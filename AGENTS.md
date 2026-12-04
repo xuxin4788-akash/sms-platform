@@ -68,9 +68,10 @@ A team-oriented SMS marketing management platform with Spanish (es) UI. Built wi
 - **Build Android APK**: set `SMS_SERVER_URL`, then `pnpm --dir mobile exec cap sync android && cd mobile/android && ./gradlew assembleDebug`
 
 ## Routing (Public Landing + SPA)
-- `GET /` — anonymous visitors get the **public landing page** (`templates/landing.html`, no login; brand showcase + "Entrar al Panel" CTA + capability cards). Logged-in users get the SPA directly.
-- `GET /panel` — always renders the SPA (`templates/index.html`): shows the login card when anonymous, or the main app when a session exists.
-- Deep links use hash routing inside the SPA (`#/dashboard`, `#/records`, `#/quick-send-embed`, ...). When an anonymous visitor opens a saved `#/...` link on `/`, `landing.html` JS bounces them to `/panel#/...` so the SPA (and embed screens) still work.
+- `GET /` — **always** renders the SPA (`templates/index.html`): shows the login card when anonymous, or the main app when a session exists. pagoserve.com stays the SMS Marketing entry point.
+- `GET /panel` — always renders the SPA, same behavior as `/` (explicit panel URL).
+- `GET /home` — public brand landing page (`templates/landing.html`, no login required; brand showcase + "Entrar al Panel" CTA + capability cards). All internal links point to `/panel`.
+- Deep links use hash routing inside the SPA (`#/dashboard`, `#/records`, `#/quick-send-embed`, ...). When an anonymous visitor opens a saved `#/...` link on `/home`, `landing.html` JS bounces them to `/panel#/...` so the SPA (and embed screens) still work.
 - Static css: `style.css` (app), `landing.css` (public landing). Both served by nginx under `/static/`.
 
 ## API Endpoints

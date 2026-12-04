@@ -4268,16 +4268,10 @@ def add_cache_headers(response):
 
 @app.route('/')
 def index():
-    # Logged-in users go straight to the app; anonymous visitors get the
-    # public landing page (no login required). /panel always renders the SPA.
-    if session.get('user_id'):
-        return render_template(
-            'index.html',
-            app_environment=app.config['APP_ENVIRONMENT'],
-            app_label=app.config['APP_LABEL'],
-        )
+    # Root always renders the SPA (login card when anonymous, panel when a
+    # session exists) — pagoserve.com is the SMS Marketing entry point.
     return render_template(
-        'landing.html',
+        'index.html',
         app_environment=app.config['APP_ENVIRONMENT'],
         app_label=app.config['APP_LABEL'],
     )
@@ -4287,6 +4281,16 @@ def index():
 def panel():
     return render_template(
         'index.html',
+        app_environment=app.config['APP_ENVIRONMENT'],
+        app_label=app.config['APP_LABEL'],
+    )
+
+
+@app.route('/home')
+def public_landing():
+    # Public brand landing page (no login required).
+    return render_template(
+        'landing.html',
         app_environment=app.config['APP_ENVIRONMENT'],
         app_label=app.config['APP_LABEL'],
     )
