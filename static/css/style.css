@@ -166,6 +166,47 @@ body {
     min-height: 100vh;
 }
 
+/* Modo publico (vista de solo lectura sin login): oculta sidebar y muestra
+   el contenido a ancho completo. Se activa con public-mode en main-layout. */
+.main-layout.public-mode .sidebar {
+    display: none;
+}
+
+.main-layout.public-mode .main-content {
+    margin-left: 0;
+}
+
+.main-layout.public-mode .topbar {
+    justify-content: space-between;
+}
+
+.public-mode .topbar-login-btn {
+    display: inline-flex;
+}
+
+.topbar-login-btn {
+    display: none;
+}
+
+.public-banner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.public-banner svg {
+    color: var(--primary);
+}
+
+@media (max-width: 768px) {
+    .main-layout.public-mode .main-content {
+        margin-left: 0;
+    }
+}
+
 .topbar {
     height: var(--topbar-height);
     background: var(--surface);

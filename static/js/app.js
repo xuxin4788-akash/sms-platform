@@ -485,7 +485,43 @@ async function checkAuth() {
         var data = await api('/api/auth/me');
         state.user = data.user;
         showMainApp();
-    } catch (e) { showLogin(); }
+    } catch (e) {
+        // Paginas publicas de solo lectura (CDR / estadisticas) no requieren login.
+        if (isPublicVoicePage()) {
+            showPublicLayout();
+        } else {
+            showLogin();
+        }
+    }
+}
+
+function goLogin() {
+    document.getElementById('public-banner') && (document.getElementById('public-banner').style.display = 'none');
+    document.getElementById('main-layout').classList.remove('public-mode');
+    // Unset any residual "public page" page name so login lands on dashboard.
+    state.currentPage = 'dashboard';
+    showLogin();
+}
+
+function isPublicVoicePage() {
+    var hash = (window.location.hash || '').replace('#/', '') || '';
+    return hash === 'voice-cdr' || hash === 'voice-cdr-stats';
+}
+
+function showPublicLayout() {
+    // El layout principal se mantiene, sin sidebar, en modo solo lectura.
+    document.getElementById('login-screen').style.display = 'none';
+    document.getElementById('main-layout').style.display = 'flex';
+    document.getElementById('main-layout').classList.add('public-mode');
+    document.getElementById('public-banner') && (document.getElementById('public-banner').style.display = 'flex');
+    document.querySelectorAll('.nav-item').forEach(function (el) {
+        var p = el.dataset.page;
+        var show = p === 'voice-cdr' || p === 'voice-cdr-stats';
+        el.style.display = show ? 'flex' : 'none';
+    });
+    var hash = (window.location.hash || '').replace('#/', '') || 'voice-cdr';
+    if (hash !== 'voice-cdr' && hash !== 'voice-cdr-stats') hash = 'voice-cdr';
+    navigateTo(hash);
 }
 
 function showLogin() {
@@ -529,6 +565,11 @@ function showMainApp() {
         var page = el.dataset.page;
         // Admin always sees everything
         if (role === 'admin') {
+            el.style.display = 'flex';
+            return;
+        }
+        // CDR 话单明细/分机统计 son paginas publicas de solo lectura: visibles para todos.
+        if (page === 'voice-cdr' || page === 'voice-cdr-stats') {
             el.style.display = 'flex';
             return;
         }
@@ -681,10 +722,8 @@ function navigateTo(page) {
             if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
             renderWorkQuality(content); break;
         case 'voice-cdr':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
             renderVoiceCdr(content); break;
         case 'voice-cdr-stats':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
             renderVoiceCdrStats(content); break;
         case 'team-api-select':
             if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
@@ -703,6 +742,15 @@ function navigateTo(page) {
 
 window.addEventListener('hashchange', function() {
     var hash = window.location.hash.replace('#/', '') || 'dashboard';
+    // Sin sesion: solo las paginas publicas de solo lectura pueden mostrarse.
+    if (!state.user) {
+        if (hash === 'voice-cdr' || hash === 'voice-cdr-stats') {
+            navigateTo(hash);
+        } else {
+            goLogin();
+        }
+        return;
+    }
     navigateTo(hash);
 });
 
@@ -4135,7 +4183,6 @@ var VOICE_CDR_HEADERS = [
 ];
 
 async function renderVoiceCdr(container) {
-    if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando CDR...</p></div>';
     try {
         if (!state.voiceCdr) state.voiceCdr = { page: 1, perPage: 50, total: 0, dateFrom: '', dateTo: '', ext: '' };
@@ -4215,7 +4262,7 @@ async function renderVoiceCdr(container) {
 
         container.innerHTML = filterHtml + statsHtml + tableHtml;
     } catch (err) {
-        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：CDR 话单需已配置 Infinity（infin8linx）语音 API，且为管理员。</p></div>';
+        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：CDR 话单需已配置 Infinity（infin8linx）语音 API 才能查看。</p></div>';
     }
 }
 
@@ -4253,7 +4300,6 @@ async function voiceCdrStatsExport() {
 }
 
 async function renderVoiceCdrStats(container) {
-    if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas de extensiones...</p></div>';
     try {
         if (!state.voiceCdrStats) state.voiceCdrStats = { dateFrom: '', dateTo: '', ext: '' };
@@ -4340,7 +4386,7 @@ async function renderVoiceCdrStats(container) {
 
         container.innerHTML = filterHtml + statsHtml + chartHtml + tableHtml;
     } catch (err) {
-        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：分机话务统计需已配置 Infinity（infin8linx）语音 API，且为管理员。</p></div>';
+        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：分机话务统计需已配置 Infinity（infin8linx）语音 API 才能查看。</p></div>';
     }
 }
 

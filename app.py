@@ -12029,14 +12029,11 @@ def _voice_cdr_require_infinity():
 
 
 @app.route('/api/voice/cdr', methods=['GET'])
-@login_required
 def voice_cdr_export():
     """话单明细（CDR，实时从 Infinity 拉取）：GET /api/voice/cdr
     Params: date_from/date_to (YYYY-MM-DD, default today), ext (分机过滤),
     page/per_page (JSON 分页), export=1 → 与 Infinity 后台话单同格式 CSV.
-    Admin only."""
-    if g.user['role'] != 'admin':
-        return jsonify({'error': 'Sin permisos de administrador'}), 403
+    公开只读（无需登录）——仍要求已配置 Infinity 语音 API 才返回数据."""
     cfg, err_resp, err_code = _voice_cdr_require_infinity()
     if err_resp is not None:
         return err_resp, err_code
@@ -12103,14 +12100,12 @@ def voice_cdr_export():
 
 
 @app.route('/api/voice/extension-stats', methods=['GET'])
-@login_required
 def voice_extension_stats():
     """分机话务统计（按 日期+分机 分组，实时从 Infinity 拉取）：
     GET /api/voice/extension-stats
     Params: date_from/date_to (YYYY-MM-DD, default today), ext 过滤,
-    export=1 → 与 Infinity 后台分机统计同格式 CSV. Admin only."""
-    if g.user['role'] != 'admin':
-        return jsonify({'error': 'Sin permisos de administrador'}), 403
+    export=1 → 与 Infinity 后台分机统计同格式 CSV.
+    公开只读（无需登录）——仍要求已配置 Infinity 语音 API 才返回数据."""
     cfg, err_resp, err_code = _voice_cdr_require_infinity()
     if err_resp is not None:
         return err_resp, err_code
