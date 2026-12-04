@@ -11819,6 +11819,135 @@ def infin8linx_make_call(phone, config, extnumber=None, forced_ext='', customuui
     return False, '', last_err or 'No se pudo conectar con la URL de la API', extnumber
 
 
+def infin8linx_get_records(config, starttime, endtime, page=1, perpage=50,
+                           syncflag=1, direction=3, callmethod=3,
+                           extnumber='', destnumber='', customuuid=''):
+    """Pull call records (CDR) from Infinity (service App.Sip_Cdr.GetBill).
+
+    Per the Infinity voice API docs:
+      - starttime/endtime: 'yyyy-mm-dd hh:mm:ss' (both required)
+      - syncflag: 1=unfetched, 2=fetched, 3=all
+      - direction: 1=inbound, 2=outbound, 3=all
+      - callmethod: 0=any, 1=ext-to-ext, 2=manual, 3=API, 4=double-call,
+                    5=predictive, 6=IVR/group
+      - extnumber/destnumber/customuuid filter when given (empty = all)
+
+    Returns (bills, totalitems, error): bills is a list of raw record dicts,
+    totalitems int, error '' on success. Mirrors infin8linx_make_call error/
+    scheme/token-refresh handling (12h token, http/https self-heal, ret 600).
+    """
+    token, terr = infin8linx_get_token(config)
+    if terr:
+        return [], 0, terr
+    try:
+        db = get_db()
+        fresh = db.execute(
+            'SELECT * FROM voice_configs WHERE id=?', (config.get('id'),)).fetchone()
+        if fresh:
+            config = dict(fresh)
+    except Exception:
+        pass
+
+    def _fmt(ts):
+        s = str(ts or '').strip()
+        return s[:19] if s else ''
+
+    try:
+        itpp = int(perpage or 50)
+    except (TypeError, ValueError):
+        itpp = 50
+    itpp = min(max(itpp, 1), 1000)  # docs: min 1, max 1000
+    try:
+        curr = int(page or 1)
+    except (TypeError, ValueError):
+        curr = 1
+    payload = {
+        'service': 'App.Sip_Cdr.GetBill',
+        'token': token,
+        'starttime': _fmt(starttime),
+        'endtime': _fmt(endtime),
+        'syncflag': int(syncflag or 1),
+        'direction': int(direction or 3),
+        'callmethod': int(callmethod or 3),
+        'currentpage': curr,
+        'itemsperpage': itpp,
+        'extnumber': str(extnumber or ''),
+        'destnumber': str(destnumber or ''),
+        'userid': '',
+        'memberid': '',
+    }
+    cu = str(customuuid or '').strip()
+    if cu:
+        payload['customuuid'] = cu
+
+    def _post(scheme):
+        url = _voice_api_url({**(config or {}), 'voice_scheme': scheme})
+        return http_requests.post(url, data=payload, timeout=20)
+
+    schemes = [(config or {}).get('voice_scheme') or 'https']
+    for alt in ('http', 'https'):
+        if alt not in schemes:
+            schemes.append(alt)
+
+    def _ok_result(data):
+        body = data.get('data') or {}
+        if int(body.get('status', 1)) != 0:
+            errs = body.get('errors') or {}
+            return [], 0, str(body.get('desc') or errs.get('codemsg') or
+                              'Error al consultar registros')[:300]
+        result = body.get('result') or {}
+        if not isinstance(result, dict):
+            return [], 0, 'La respuesta no contiene un resultado valido'
+        bills = result.get('bills') or []
+        try:
+            totalitems = int(result.get('totalitems') or 0)
+        except (TypeError, ValueError):
+            totalitems = 0
+        return bills, totalitems, ''
+
+    last_err = ''
+    for idx, scheme in enumerate(schemes):
+        try:
+            resp = _post(scheme)
+            app.logger.warning('[voice-getbill] resp status=%s size=%s scheme=%s',
+                            resp.status_code, len((resp.content or b'')), scheme)
+            try:
+                data = resp.json()
+            except Exception:
+                last_err = 'Respuesta no JSON en %s://%s (revisar URL/puerto)' % (
+                    scheme, re.sub(r'^https?://', '', str((config or {}).get('api_domain') or '')))
+                continue
+            if int(data.get('ret', 0)) != 200:
+                msg = str(data.get('msg') or ('HTTP %s' % resp.status_code))
+                # Token expired/invalid -> force refresh once (same scheme).
+                if idx == 0 and ('600' in str(data.get('ret')) or 'token' in msg.lower()):
+                    token2, err2 = infin8linx_get_token(config, force=True)
+                    if token2 and not err2:
+                        payload['token'] = token2
+                        resp = _post(scheme)
+                        try:
+                            data = resp.json()
+                        except Exception:
+                            last_err = 'Respuesta no JSON (reintento con token nuevo)'
+                            continue
+                        if int(data.get('ret', 0)) == 200:
+                            return _ok_result(data)
+                return [], 0, msg[:300]
+            return _ok_result(data)
+        except Exception as e:
+            msg = str(e)
+            if 'NewConnectionError' in msg or 'Failed to establish a new connection' in msg:
+                last_err = 'No se pudo conectar con la URL de la API (%s)' % scheme
+            elif 'timed out' in msg.lower():
+                last_err = 'Tiempo de espera agotado al consultar registros por %s' % scheme
+            elif 'wrong version number' in msg.lower() or 'SSLError' in type(e).__name__:
+                last_err = 'El puerto habla HTTP plano, no HTTPS (%s)' % scheme
+            else:
+                last_err = 'Error de conexion (%s): %s' % (scheme, msg[:160])
+            continue
+    return [], 0, last_err or 'No se pudo consultar los registros'
+
+
 def infin8linx_hangup(config, extnumber):
     """Hang up the active call on an Infinity extension.
 
@@ -12125,6 +12254,62 @@ def voice_query_status(call_sid, config=None):
             except Exception:
                 price = 0.0
             return {'status': mapped, 'duration': duration, 'price': abs(price)}
+        except Exception:
+            return None
+    if provider == 'infin8linx':
+        # Infinity exposes no live per-call endpoint; refresh the status by
+        # pulling records (App.Sip_Cdr.GetBill) for a window around the call
+        # and matching the bill by customuuid (else extnumber+destnumber).
+        try:
+            db = get_db()
+            rec = db.execute(
+                "SELECT customuuid, extnumber, initiated_at, phone, country "
+                "FROM voice_records WHERE call_sid=? LIMIT 1", (call_sid,)
+            ).fetchone()
+            if not rec or not (rec['initiated_at'] or ''):
+                return None
+            vcfg = resolve_voice_config(rec['country'] or None)
+            if not vcfg:
+                return None
+            try:
+                t0 = datetime.strptime(str(rec['initiated_at'])[:19], '%Y-%m-%d %H:%M:%S')
+            except (ValueError, TypeError):
+                return None
+            start = (t0 - timedelta(hours=6)).strftime('%Y-%m-%d %H:%M:%S')
+            end = (datetime.now() + timedelta(hours=1)).strftime('%Y-%m-%d %H:%M:%S')
+            bills, total, err = infin8linx_get_records(
+                vcfg, start, end, page=1, perpage=50, syncflag=3,
+                direction=3, callmethod=3,
+                extnumber=str(rec['extnumber'] or ''),
+                customuuid=str(rec['customuuid'] or ''))
+            if err or not bills:
+                return None
+            cu = str(rec['customuuid'] or '').strip()
+            dst = ''.join(ch for ch in str(rec['phone'] or '') if ch.isdigit())
+            bill = None
+            for b in bills:
+                if cu and str(b.get('customuuid') or '').strip() == cu:
+                    bill = b
+                    break
+            if bill is None and dst:
+                for b in bills:
+                    if ''.join(ch for ch in str(b.get('destnumber') or '') if ch.isdigit()).endswith(dst[-10:]):
+                        bill = b
+                        break
+            if bill is None and bills:
+                bill = bills[0]
+            status = _map_infinity_cdr_status(bill)
+            final_status = 'completed' if status == 'answered' else status
+            try:
+                duration = int(bill.get('billsec') or bill.get('duration') or 0)
+            except (TypeError, ValueError):
+                duration = 0
+            try:
+                cause = int(bill.get('hangupcause') or 0)
+            except (TypeError, ValueError):
+                cause = 0
+            return {'status': final_status, 'duration': duration, 'price': 0.0,
+                    'hangupcause': cause}
         except Exception:
             return None
     return None
@@ -13127,6 +13312,7 @@ def voice_delete_config(config_id):
 def voice_test_config():
     """Validate Infinity credentials for a given config id or country."""
     data = request.get_json(silent=True) or {}
+    pull_requested = bool(data.get('pull'))
     config_id = data.get('config_id')
     db = get_db()
     if config_id:
@@ -13180,6 +13366,47 @@ def voice_test_config():
             pass
         _INFIN_TOKEN_CACHE[_token_cache_key(cfg)] = {
             'token': token, 'expiry': int(time.time()) + 12 * 3600}
+        if pull_requested:
+            # Data-call probe: after a successful login, pull a small sample of
+            # records via App.Sip_Cdr.GetBill to prove the CDR endpoint works.
+            try:
+                fresh = db.execute(
+                    "SELECT * FROM voice_configs WHERE id=?", (cfg['id'],)).fetchone()
+                fresh_cfg = dict(fresh) if fresh else cfg
+                now = datetime.now()
+                w_start = (now - timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S')
+                w_end = (now + timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
+                bills, total, berr = infin8linx_get_records(
+                    fresh_cfg, w_start, w_end, page=1, perpage=3,
+                    syncflag=3, direction=3, callmethod=3)
+                if berr:
+                    app.logger.warning('[voice-test] login OK but GetBill failed: %s', berr[:200])
+                    return jsonify({
+                        'success': False,
+                        'error': 'Login OK, pero al leer registros: %s' % berr
+                    }), 400
+                sample = []
+                for b in (bills or [])[:3]:
+                    sample.append({
+                        'uuid': b.get('uuid'),
+                        'extnumber': b.get('extnumber'),
+                        'destnumber': b.get('destnumber'),
+                        'starttime': b.get('starttime'),
+                        'endtime': b.get('endtime'),
+                        'billsec': b.get('billsec'),
+                        'hangupcause': b.get('hangupcause'),
+                        'customuuid': b.get('customuuid'),
+                    })
+                return jsonify({
+                    'success': True, 'pull': True, 'totalitems': total,
+                    'sample': sample,
+                    'message': 'Conexion OK con Infinity; %d registros disponibles '
+                               '(mostrando %d).' % (total, len(sample))
+                })
+            except Exception as e:  # noqa: BLE001
+                app.logger.warning('[voice-test] pull exception: %s', str(e)[:200])
+                return jsonify({'success': False,
+                                'error': 'Error al leer registros: ' + str(e)[:300]}), 400
         label = COUNTRY_LABELS.get(cfg.get('country'), 'General')
         return jsonify({'success': True,
                         'message': 'Conexion OK con Infinity (%s) via %s' % (label, scheme.upper()),
