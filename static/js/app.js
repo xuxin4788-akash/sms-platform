@@ -20,7 +20,7 @@ const DEFAULT_LIST_DATE = todayLocalStr();
 const state = {
     user: null,
     currentPage: 'dashboard',
-    dashboard: { dateFrom: '', dateTo: '', userId: '', users: null, reportTz: 'carrier' },
+    dashboard: { dateFrom: '', dateTo: '', userId: '', users: null, reportTz: 'carrier', hourlyDate: '' },
     myTeam: { dateFrom: '', dateTo: '', userId: '', tab: 'sms' },
     allTeams: { dateFrom: DEFAULT_LIST_DATE, dateTo: DEFAULT_LIST_DATE },
     userUsage: { dateFrom: '', dateTo: '' },
@@ -775,6 +775,7 @@ async function renderDashboard(container, opts) {
         if (state.dashboard.dateFrom) params.set('date_from', state.dashboard.dateFrom);
         if (state.dashboard.dateTo) params.set('date_to', state.dashboard.dateTo);
         if (state.dashboard.userId) params.set('user_id', state.dashboard.userId);
+        if (state.dashboard.hourlyDate) params.set('hourly_date', state.dashboard.hourlyDate);
         params.set('report_tz', state.dashboard.reportTz || 'carrier');
         if (opts.forceRefresh) params.set('refresh', '1');
         var qs = params.toString();
@@ -881,7 +882,8 @@ async function renderDashboard(container, opts) {
                 '<div class="stat-card"><div class="stat-label">' + (filtering ? 'Aceptados (filtro)' : 'Total Aceptados') + '</div><div class="stat-value" style="font-size:22px;">' + stats.total_sent + '</div></div>' +
             '</div>' +
             reconHtml +
-            '<div class="card mt-4"><div class="card-header"><h2>' + (filtering ? 'Envios en el Periodo' : 'Envios de los Ultimos 7 Dias') + '</h2></div><div class="chart-container"><div class="bar-chart" id="weekly-chart"></div></div></div>';
+            '<div class="card mt-4"><div class="card-header"><h2>' + (filtering ? 'Envios en el Periodo' : 'Envios de los Ultimos 7 Dias') + '</h2></div><div class="chart-container"><div class="bar-chart" id="weekly-chart"></div></div></div>' +
+            buildHourlyCard(stats.hourly, todayStr);
         var chartEl = document.getElementById('weekly-chart');
         var maxCount = Math.max.apply(null, stats.last_7_days.map(function(d) { return d.count; }).concat([1]));
         chartEl.innerHTML = stats.last_7_days.map(function(d) {
@@ -892,6 +894,76 @@ async function renderDashboard(container, opts) {
     } catch (err) {
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
     }
+}
+
+// ----- Per-half-hour send line chart (48 points, one every 30min) -----
+function buildHourlyCard(hourly, todayStr) {
+    return '<div class="card mt-4"><div class="card-header" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">' +
+        '<h2 style="margin:0;">Envios por Hora del Dia</h2>' +
+        '<div style="display:flex;align-items:center;gap:8px;">' +
+            '<input type="date" lang="es" id="hourly-date" value="' + escapeHtml((hourly && hourly.date) || '') + '" max="' + todayStr + '" onchange="handleHourlyDate(this.value)" style="padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:13px;">' +
+            '<span style="font-size:11px;color:#64748B;">Aceptados por el operador, cada 30 min (' + escapeHtml((hourly && hourly.report_tz) || 'carrier') + ')</span>' +
+        '</div></div><div class="chart-container">' + buildHourlySvg(hourly) + '</div></div>';
+}
+
+function buildHourlySvg(hourly) {
+    if (!hourly || !hourly.slots || !hourly.slots.length) {
+        return '<div class="empty-state"><p>Sin datos para esta fecha.</p></div>';
+    }
+    var slots = hourly.slots;
+    var W = 860, H = 250, padL = 42, padR = 12, padT = 14, padB = 30;
+    var plotW = W - padL - padR, plotH = H - padT - padB;
+    var maxV = 1, has = false;
+    slots.forEach(function(s) { maxV = Math.max(maxV, s.count || 0); if ((s.count || 0) > 0) has = true; });
+    if (maxV < 4) maxV = 4; else maxV = Math.ceil(maxV / 5) * 5; // nice axis
+    var n = slots.length; // 48
+    function xAt(i) { return padL + (n <= 1 ? 0 : i * plotW / (n - 1)); }
+    function yAt(v) { return padT + (1 - (v || 0) / maxV) * plotH; }
+    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;" role="img" aria-label="Envios por hora">';
+    // horizontal gridlines + y labels (5 steps)
+    var steps = 4;
+    for (var g = 0; g <= steps; g++) {
+        var gy = padT + (g / steps) * plotH;
+        var gv = maxV - (g / steps) * maxV;
+        svg += '<line x1="' + padL + '" y1="' + gy + '" x2="' + (W - padR) + '" y2="' + gy + '" stroke="#E2E8F0" stroke-width="1"/>';
+        svg += '<text x="' + (padL - 6) + '" y="' + (gy + 4) + '" text-anchor="end" font-size="10" fill="#94A3B8">' + Math.round(gv) + '</text>';
+    }
+    // x labels: every 4 hours (00:00, 04:00, ... 20:00) + end
+    for (var xi = 0; xi < n; xi += 8) {
+        var xL = xAt(xi);
+        svg += '<text x="' + xL + '" y="' + (H - 12) + '" text-anchor="middle" font-size="10" fill="#94A3B8">' + escapeHtml(slots[xi].slot) + '</text>';
+    }
+    svg += '<text x="' + (W - padR) + '" y="' + (H - 12) + '" text-anchor="middle" font-size="10" fill="#94A3B8">24:00</text>';
+    if (!has) {
+        svg += '<text x="' + (padL + plotW / 2) + '" y="' + (padT + plotH / 2) + '" text-anchor="middle" font-size="13" fill="#94A3B8">Sin envios aceptados en' + (hourly.date ? ' ' + escapeHtml(hourly.date) : '') + '</text></svg>';
+        return svg;
+    }
+    // polyline
+    var pts = [];
+    for (var i = 0; i < n; i++) { pts.push(xAt(i).toFixed(1) + ',' + yAt(slots[i].count).toFixed(1)); }
+    svg += '<polyline points="' + pts.join(' ') + '" fill="none" stroke="#2563EB" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+    // area gradient fill
+    var gradId = 'hg-dash';
+    svg += '<defs><linearGradient id="' + gradId + '" x1="0" y1="0" x2="0" y2="1">' +
+        '<stop offset="0%" stop-color="#2563EB" stop-opacity="0.16"/>' +
+        '<stop offset="100%" stop-color="#2563EB" stop-opacity="0.01"/>' +
+        '</linearGradient></defs>' +
+        '<polygon points="' + padL + ',' + (padT + plotH) + ' ' + pts.join(' ') + ' ' + xAt(n - 1).toFixed(1) + ',' + (padT + plotH) + '" fill="url(#' + gradId + ')"/>';
+    // points (only non-zero for clarity)
+    for (var p = 0; p < n; p++) {
+        if (!(slots[p].count > 0)) continue;
+        var px = xAt(p), py = yAt(slots[p].count);
+        svg += '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="3" fill="#2563EB">' +
+            '<title>' + escapeHtml(slots[p].slot) + ': ' + slots[p].count + ' envios</title></circle>';
+    }
+    svg += '</svg>';
+    return svg;
+}
+
+function handleHourlyDate(value) {
+    state.dashboard.hourlyDate = value || '';
+    var content = document.getElementById('page-content');
+    if (content) renderDashboard(content);
 }
 
 function handleDashboardDate(which, value) {

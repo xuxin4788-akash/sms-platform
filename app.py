@@ -117,6 +117,24 @@ def tz_date_expr(col, offset_hours=None):
     return f"date({col}, '-6 hours')"
 
 
+def _halfhour_bucket_expr(col, offset_hours=None):
+    """SQL expression returning the half-hour bucket (0..47) of a stored UTC
+    timestamp in the selected report timezone, for the per-half-hour line
+    chart. 0 = 00:00-00:29, 47 = 23:30-23:59. Works on PostgreSQL and SQLite."""
+    if offset_hours is not None:
+        if get_db_type() == 'postgres':
+            t = f"{col} AT TIME ZONE 'UTC' + INTERVAL '{int(offset_hours)} hours'"
+            return (f"(EXTRACT(HOUR FROM {t})::int * 2 + EXTRACT(MINUTE FROM {t})::int / 30)")
+        mod = f'{int(offset_hours):+d} hours'
+        return (f"(CAST(strftime('%H', {col}, '{mod}') AS INTEGER)*2 + "
+                f"CAST(strftime('%M', {col}, '{mod}') AS INTEGER)/30)")
+    if get_db_type() == 'postgres':
+        t = f"{col} AT TIME ZONE 'UTC' AT TIME ZONE '{REPORT_TZ}'"
+        return (f"(EXTRACT(HOUR FROM {t})::int * 2 + EXTRACT(MINUTE FROM {t})::int / 30)")
+    return (f"(CAST(strftime('%H', {col}, '-6 hours') AS INTEGER)*2 + "
+            f"CAST(strftime('%M', {col}, '-6 hours') AS INTEGER)/30)")
+
+
 # Reconciliation report bases the carrier dashboard can export in.
 REPORT_TZ_CHOICES = {
     'carrier': 8,    # Rileci export uses Beijing time (UTC+8)
@@ -8359,6 +8377,10 @@ def sms_statistics():
     # 'local' (Mexico), or 'utc'. Defaults to carrier so numbers match the
     # operator's daily report exactly.
     report_tz = request.args.get('report_tz', 'carrier').strip() or 'carrier'
+    # Optional: specific day whose per-half-hour send series the dashboard
+    # shows ("Envios por Hora"). Falls back to the last day of the selected
+    # range / today when omitted.
+    hourly_date = request.args.get('hourly_date', '').strip()
     rtz_offset = REPORT_TZ_CHOICES.get(report_tz, 8)
     # 'local' maps to None (named business timezone America/Mexico_City); SQL
     # side resolves it via tz_date_expr, but Python side needs a concrete hour
@@ -8496,6 +8518,22 @@ def sms_statistics():
     else:
         total_contacts = db.execute("SELECT COUNT(*) as count FROM contacts").fetchone()['count']
 
+    # Per-half-hour send series for one business day (the line chart below the
+    # 7-day bars). Default target day = last non-empty day in last_7_days, else
+    # the last day shown (or today). Uses the same reconciliation basis
+    # (provider accepted = api_code 0, non-simulated) so the two charts agree.
+    hourly = None
+    try:
+        hday = _norm_date(hourly_date)
+        if not hday:
+            _with_data = [d['date'] for d in last_7_days if int(d.get('count') or 0) > 0]
+            hday = _with_data[-1] if _with_data else last_7_days[-1]['date']
+        hourly = _sms_hourly_series(db, g.user, hday, rtz_offset,
+                                    account_filter, account_params, report_tz)
+    except Exception as e:
+        app.logger.exception("hourly series failed (degraded dashboard): %s", e)
+        hourly = {'date': None, 'slots': [], 'report_tz': report_tz}
+
     return jsonify(
         {
         'today_sent': today_sent,
@@ -8506,11 +8544,40 @@ def sms_statistics():
         'total_all': total_all,
         'success_rate': round(success_rate, 1),
         'last_7_days': last_7_days,
+        'hourly': hourly,
         'reconciliation': recon,
         'filters': {'date_from': date_from, 'date_to': date_to, 'user_id': user_id if account_filter else ''},
         'total_contacts': total_contacts,
         'total_templates': db.execute("SELECT COUNT(*) as count FROM templates").fetchone()['count']
     })
+
+
+def _sms_hourly_series(db, user, day, rtz_offset, account_filter='', account_params=None, report_tz='carrier'):
+    """48 half-hour buckets (00:00-23:30) of provider-accepted sends for one
+    business day, in the requested report timezone. Mirrors the reconciliation
+    scope (role scope + optional account filter; simulated rows excluded)."""
+    account_params = account_params or []
+    scope_sql = _recon_scope_sql(user)
+    scope_params = _recon_scope_params(user)
+    dtcol = 'coalesce(r.sent_at, r.created_at)'
+    rows = db.execute(
+        f"""SELECT {_halfhour_bucket_expr(dtcol, rtz_offset)} AS bucket,
+                   COUNT(*) AS total,
+                   COALESCE(SUM(CASE WHEN r.api_code=0 THEN 1 ELSE 0 END),0) AS submitted
+            FROM sms_records r
+            WHERE coalesce(r.api_msg,'') NOT LIKE '%simulado%'
+              AND {tz_date_expr(dtcol, rtz_offset)} = ?
+              {scope_sql}{account_filter}
+            GROUP BY 1 ORDER BY 1""",
+        [day] + scope_params + list(account_params)
+    ).fetchall()
+    by_bucket = {int(x['bucket']): (int(x['total'] or 0), int(x['submitted'] or 0)) for x in rows}
+    slots = []
+    for i in range(48):
+        h, m = divmod(i * 30, 60)
+        total, submitted = by_bucket.get(i, (0, 0))
+        slots.append({'slot': '%02d:%02d' % (h, m), 'total': total, 'count': submitted})
+    return {'date': day, 'slots': slots, 'report_tz': report_tz}
 
 
 def _recon_scope_sql(user):
