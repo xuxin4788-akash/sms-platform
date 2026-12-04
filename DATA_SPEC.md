@@ -39,10 +39,12 @@
 | `billing_parts` | `SUM(billed_segments)`，按发送时存储的分片数 |
 
 ### 1.2 时间口径（对账日分界 `report_tz`）
-- `carrier`（默认）：**UTC+8（北京时区）**，与运营商 Rileci 日报严格一致。
-- `local`：业务本地时区（America/Mexico_City）。
+- `carrier`：**UTC+8（北京时区）**，与运营商 Rileci 日报严格一致。
+- `local`（**默认**）：业务本地时区 **America/Caracas（委内瑞拉，UTC-4，2007 年起无夏令时）**——全系统所有面板/统计/记录/结算默认按委内瑞拉当地日。
 - `utc`：UTC。
 - 日期字段统一归一化为 `YYYY-MM-DD`；`date_from`/`date_to` 相互包含；日期反转自动纠正。
+
+> **全系统时区统一（2026-12 起）**：`report_tz` 默认 `local`；`REPORT_TZ = 'America/Caracas'`；“今日”配额计数、SMS/邮件记录列表日期过滤（`ve_day_utc_bounds`：委内瑞拉日历日 ↔ naive UTC 边界，本地 00:00 = UTC 04:00）、结算/活动/团队统计/语音/网络电话等全部以委内瑞拉当地日分界；前端时间渲染固定 `APP_TZ='America/Caracas'`，不再依赖浏览器时区。存储列仍为 naive UTC。
 
 ### 1.3 顶部 KPI 与"今日发送"
 - 有日期/账号过滤 → 直接取对账块数字。
@@ -224,7 +226,7 @@
   - SMS：`role == 'team_member'`（自定义角色目前不在 SMS 拦截内）。
   - 邮件：`role not in ('admin','team_admin')`（team_member + 自定义角色）。
   - 成员须有有效 `team_creator_id`，否则团队限额不匹配 = 实际无限制（属配置问题）。
-- **计数口径（当天已用）**：按**本地日**（SQLite `date(created_at)=date('now','localtime')`；PG `date(created_at)=CURRENT_DATE`）。
+- **计数口径（当天已用）**：按**委内瑞拉本地日**（SQLite `date(created_at,'-4 hours')`；PG `(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' + INTERVAL '-4 hours')::date`，即 `ve_today_expr()`）。
   - SMS 计 `status IN ('sent','pending')`（含 simulated，因其也写 sent）；
   - 邮件计 `status IN ('sent','simulated','pending')`，退订/投诉名单地址不占额度。
 - **判定**：`used + 本批数量 > limit` → HTTP **429**，整批拒绝（不会部分发送）。单批另有限制：SMS ≤ 500 号码/次。

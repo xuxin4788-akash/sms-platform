@@ -20,7 +20,7 @@ const DEFAULT_LIST_DATE = todayLocalStr();
 const state = {
     user: null,
     currentPage: 'dashboard',
-    dashboard: { dateFrom: '', dateTo: '', userId: '', users: null, reportTz: 'carrier', hourlyDate: '' },
+    dashboard: { dateFrom: '', dateTo: '', userId: '', users: null, reportTz: 'local', hourlyDate: '' },
     myTeam: { dateFrom: '', dateTo: '', userId: '', tab: 'sms' },
     allTeams: { dateFrom: DEFAULT_LIST_DATE, dateTo: DEFAULT_LIST_DATE },
     userUsage: { dateFrom: '', dateTo: '' },
@@ -122,6 +122,18 @@ function normalizePaymentLink(link) {
     return 'https://' + v;
 }
 
+// Business timezone: the operations team is Venezuela-based. All displayed
+// timestamps render in America/Caracas (UTC-4, no DST) regardless of the
+// visitor's browser timezone. Stored values are naive UTC (ISO strings).
+var APP_TZ = 'America/Caracas';
+function appTodayStr() {
+    try {
+        return new Intl.DateTimeFormat('en-CA', { timeZone: APP_TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    } catch (e) {
+        return new Date().toISOString().slice(0, 10);
+    }
+}
+
 function parseAppDate(dateStr) {
     if (!dateStr) return null;
     if (dateStr instanceof Date) return dateStr;
@@ -139,7 +151,7 @@ function formatDate(dateStr) {
     var d = parseAppDate(dateStr);
     if (!d) return '-';
     try {
-        return d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+        return d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: APP_TZ });
     } catch { return dateStr; }
 }
 
@@ -201,7 +213,7 @@ function timeAgo(dateStr) {
         if (diff < 3600) return 'Hace ' + Math.floor(diff / 60) + 'm';
         if (diff < 86400) return 'Hace ' + Math.floor(diff / 3600) + 'h';
         if (diff < 604800) return 'Hace ' + Math.floor(diff / 86400) + 'd';
-        return d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric' });
+        return d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: APP_TZ });
     } catch { return dateStr; }
 }
 
@@ -776,7 +788,7 @@ async function renderDashboard(container, opts) {
         if (state.dashboard.dateTo) params.set('date_to', state.dashboard.dateTo);
         if (state.dashboard.userId) params.set('user_id', state.dashboard.userId);
         if (state.dashboard.hourlyDate) params.set('hourly_date', state.dashboard.hourlyDate);
-        params.set('report_tz', state.dashboard.reportTz || 'carrier');
+        params.set('report_tz', state.dashboard.reportTz || 'local');
         if (opts.forceRefresh) params.set('refresh', '1');
         var qs = params.toString();
         var stats = await api('/api/sms/statistics' + (qs ? '?' + qs : ''));
@@ -794,7 +806,7 @@ async function renderDashboard(container, opts) {
             accountSelect = '<select id="dash-user" onchange="handleDashboardUser(this.value)" style="min-width:200px;">' + opts + '</select>';
         }
 
-        var todayStr = new Date().toISOString().slice(0, 10);
+        var todayStr = appTodayStr();
         var filterBar =
             '<div class="card mb-4"><div class="card-body" style="display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;">' +
                 '<div style="display:flex;flex-direction:column;gap:4px;">' +
@@ -841,12 +853,12 @@ async function renderDashboard(container, opts) {
             (stats.cached ? 'Datos en cache (15 min)' : 'Datos actualizados ahora') +
             '</span>';
         var refreshBtn = '<button class="btn btn-ghost btn-sm" id="dash-refresh-btn" onclick="refreshDashboard()" title="Actualizar paneles ahora">Actualizar ahora</button>';
-        var curTz = state.dashboard.reportTz || 'carrier';
+        var curTz = state.dashboard.reportTz || 'local';
         var tzSelect =
             '<label style="font-size:12px;font-weight:600;color:#64748B;display:flex;flex-direction:column;gap:4px;">Zona horaria del reporte' +
             '<select id="rc-tz" onchange="handleReportTz(this.value)" style="padding:6px 8px;border:1px solid var(--border);border-radius:8px;font-size:13px;">' +
+                '<option value="local"' + (curTz === 'local' ? ' selected' : '') + '>Venezuela (UTC-4)</option>' +
                 '<option value="carrier"' + (curTz === 'carrier' ? ' selected' : '') + '>Operador (UTC+8, como el Excel)</option>' +
-                '<option value="local"' + (curTz === 'local' ? ' selected' : '') + '>Mexico (UTC-6)</option>' +
                 '<option value="utc"' + (curTz === 'utc' ? ' selected' : '') + '>UTC</option>' +
             '</select></label>';
         var reconHtml =
@@ -854,7 +866,7 @@ async function renderDashboard(container, opts) {
                 '<h2 style="margin:0;">Conciliacion con operador</h2>' +
                 '<div style="display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;">' + cacheNote + tzSelect + refreshBtn + syncBtn + '</div>' +
             '</div><div class="card-body">' +
-              '<p style="font-size:12px;color:#64748B;margin:0 0 14px;">Cuenta real con el proveedor (excluye envios simulados). El corte de dia usa la zona horaria seleccionada; para cuadrar con el Excel de Rileci elige "Operador (UTC+8)". "Aceptados" = recibidos por el operador; "Entregados" = confirmacion de entrega final; "En proceso" aun sin reporte; "Rechazados" no se facturan. Los segmentos usan la regla de facturacion por idioma (70 car. espanol/chino, 160 ingles/indonesio).</p>' +
+              '<p style="font-size:12px;color:#64748B;margin:0 0 14px;">Cuenta real con el proveedor (excluye envios simulados). El corte de dia usa la zona horaria seleccionada; el valor por defecto es Venezuela (UTC-4); para cuadrar con el Excel de Rileci elige "Operador (UTC+8)". "Aceptados" = recibidos por el operador; "Entregados" = confirmacion de entrega final; "En proceso" aun sin reporte; "Rechazados" no se facturan. Los segmentos usan la regla de facturacion por idioma (70 car. espanol/chino, 160 ingles/indonesio).</p>' +
               '<div class="stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));">' +
                 '<div class="stat-card"><div class="stat-label">Aceptados</div><div class="stat-value" style="font-size:22px;">' + (rc.submitted || 0) + '</div></div>' +
                 '<div class="stat-card"><div class="stat-label">Entregados</div><div class="stat-value" style="font-size:22px;color:var(--success);">' + (rc.delivered || 0) + '</div></div>' +
@@ -897,12 +909,19 @@ async function renderDashboard(container, opts) {
 }
 
 // ----- Per-half-hour send line chart (48 points, one every 30min) -----
+function reportTzLabel(tz) {
+    tz = tz || 'local';
+    if (tz === 'carrier') return 'Operador (UTC+8)';
+    if (tz === 'utc') return 'UTC';
+    return 'Venezuela (UTC-4)';
+}
+
 function buildHourlyCard(hourly, todayStr) {
     return '<div class="card mt-4"><div class="card-header" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">' +
         '<h2 style="margin:0;">Envios por Hora del Dia</h2>' +
         '<div style="display:flex;align-items:center;gap:8px;">' +
             '<input type="date" lang="es" id="hourly-date" value="' + escapeHtml((hourly && hourly.date) || '') + '" max="' + todayStr + '" onchange="handleHourlyDate(this.value)" style="padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:13px;">' +
-            '<span style="font-size:11px;color:#64748B;">Aceptados por el operador, cada 30 min (' + escapeHtml((hourly && hourly.report_tz) || 'carrier') + ')</span>' +
+            '<span style="font-size:11px;color:#64748B;">Aceptados por el operador, cada 30 min (' + escapeHtml(reportTzLabel(hourly && hourly.report_tz)) + ')</span>' +
         '</div></div><div class="chart-container">' + buildHourlySvg(hourly) + '</div></div>';
 }
 
@@ -980,7 +999,7 @@ function handleDashboardUser(value) {
 }
 
 function setDashboardToday() {
-    var t = new Date().toISOString().slice(0, 10);
+    var t = appTodayStr();
     state.dashboard.dateFrom = t;
     state.dashboard.dateTo = t;
     var content = document.getElementById('page-content');
@@ -1130,7 +1149,10 @@ async function renderContacts(container) {
                 if (c.next_follow_up_at) {
                     var fuDate = new Date(String(c.next_follow_up_at).replace(' ', 'T'));
                     if (!isNaN(fuDate.getTime())) {
-                        var overdueFu = fuDate.getTime() < Date.now();
+                        // El valor guardado es hora local de negocio (America/Caracas); el
+                        // vencimiento se decide comparando ese instante (naive + 4h = UTC)
+                        // contra el momento actual, independiente de la zona del navegador.
+                        var overdueFu = (fuDate.getTime() + 4 * 3600 * 1000) < Date.now();
                         var label = formatShortDate(c.next_follow_up_at);
                         fuBadge = overdueFu
                             ? '<span class="badge badge-red" style="margin-top:4px;" title="Seguimiento vencido">&#9203; Vencida ' + label + '</span>'
@@ -4924,7 +4946,7 @@ async function renderTeamConfig(container) {
         // Load today's usage per member
         try {
             var usage = await api('/api/admin/user-usage');
-            var today = new Date().toISOString().split('T')[0];
+            var today = appTodayStr();
             var rows = usage.users.map(function(u) {
                 var todayCount = (u.last_activity && u.last_activity.startsWith(today)) ? u.sent : 0;
                 return `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border)">
@@ -5531,50 +5553,54 @@ function formatDuration(sec) {
 
 function formatShortDate(v) {
     if (!v) return '';
-    var d = new Date(String(v).replace(' ', 'T'));
-    if (isNaN(d.getTime())) return String(v).slice(0, 10);
-    var dd = String(d.getDate()).padStart(2, '0');
-    var mm = String(d.getMonth() + 1).padStart(2, '0');
-    return dd + '/' + mm;
+    var d = parseAppDate(v);
+    if (!d) return String(v).slice(0, 10);
+    try {
+        var dd = new Intl.DateTimeFormat('es-ES', { day: '2-digit', timeZone: APP_TZ }).format(d);
+        var mm = new Intl.DateTimeFormat('es-ES', { month: '2-digit', timeZone: APP_TZ }).format(d);
+        return dd + '/' + mm;
+    } catch (e) {
+        var s = String(v).slice(0, 10); return s;
+    }
 }
 
 function formatShortDateTime(v) {
     if (!v) return '';
-    var d = new Date(String(v).replace(' ', 'T'));
-    if (isNaN(d.getTime())) return String(v).slice(0, 16);
-    var dd = String(d.getDate()).padStart(2, '0');
-    var mm = String(d.getMonth() + 1).padStart(2, '0');
-    var hh = String(d.getHours()).padStart(2, '0');
-    var mi = String(d.getMinutes()).padStart(2, '0');
-    return dd + '/' + mm + ' ' + hh + ':' + mi;
+    var d = parseAppDate(v);
+    if (!d) return String(v).slice(0, 16);
+    try {
+        return new Intl.DateTimeFormat('es-ES', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', timeZone: APP_TZ }).format(d);
+    } catch (e) {
+        return String(v).slice(0, 16);
+    }
 }
 
 function formatFullDate(v) {
     if (!v) return '-';
-    var d = new Date(String(v).replace(' ', 'T'));
-    if (isNaN(d.getTime())) return String(v);
-    var dd = String(d.getDate()).padStart(2, '0');
-    var mm = String(d.getMonth() + 1).padStart(2, '0');
-    var yyyy = d.getFullYear();
-    var hh = String(d.getHours()).padStart(2, '0');
-    var mi = String(d.getMinutes()).padStart(2, '0');
-    return dd + '/' + mm + '/' + yyyy + ' ' + hh + ':' + mi;
+    var d = parseAppDate(v);
+    if (!d) return String(v);
+    try {
+        return new Intl.DateTimeFormat('es-ES', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', timeZone: APP_TZ }).format(d);
+    } catch (e) {
+        return String(v);
+    }
 }
 
 function toEsDateInput(v) {
-    // Convierte 'YYYY-MM-DD HH:MM:SS' (almacenado) a formato espanol DD/MM/AAAA HH:MM.
+    // Convierte 'YYYY-MM-DD HH:MM:SS' (almacenado, hora local de negocio) a
+    // formato espanol DD/MM/AAAA HH:MM. Sin conversion de zona horaria: el valor
+    // se guarda tal cual (America/Caracas) y debe volver igual al formulario.
     // Si solo se guardo la fecha (hora por defecto 23:59:59), muestra solo DD/MM/AAAA.
     if (!v) return '';
-    var d = new Date(String(v).replace(' ', 'T'));
-    if (isNaN(d.getTime())) return '';
-    var dd = String(d.getDate()).padStart(2, '0');
-    var mm = String(d.getMonth() + 1).padStart(2, '0');
-    var base = dd + '/' + mm + '/' + d.getFullYear();
+    var s = String(v).replace('T', ' ');
+    var m = s.match(/^(\d{4})-(\d{2})-(\d{2})[ ](\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    if (!m) return String(s).slice(0, 16);
+    var base = m[3] + '/' + m[2] + '/' + m[1];
     // 23:59:59 = convenio de "solo fecha" (fin del dia)
-    if (String(v).indexOf(' 23:59:59') > 0 || String(v).indexOf('T23:59:59') > 0) return base;
-    var hh = String(d.getHours()).padStart(2, '0');
-    var mi = String(d.getMinutes()).padStart(2, '0');
-    return base + ' ' + hh + ':' + mi;
+    if (/ 23:59:59$/.test(s)) return base;
+    var hh = m[4], mi = m[5];
+    if (hh && mi) return base + ' ' + hh + ':' + mi;
+    return base;
 }
 
 async function renderCalls(container) {
@@ -7499,7 +7525,7 @@ async function loadEmailRecords() {
         var labels = { sent: ['Enviado', 'badge-green'], simulated: ['Simulado', 'badge-blue'], failed: ['Fallido', 'badge-red'], pending: ['Pendiente', 'badge-yellow'], suppressed: ['Suprimido', 'badge-gray'] };
         var rows = (data.records || []).map(function(r) {
             var lb = labels[r.status] || [r.status, 'badge-gray'];
-            var dt = r.created_at ? new Date(r.created_at.replace(' ', 'T')).toLocaleString() : '-';
+            var dt = formatDate(r.created_at);
             var err = r.error_msg ? '<div class="text-secondary text-sm" style="color:#DC2626;">' + escapeHtml(r.error_msg) + '</div>' : '';
             var appCell = r.app_name ? escapeHtml(r.app_name) : '<span class="text-secondary">-</span>';
             var fromCell = r.from_email ? escapeHtml(r.from_email) : '<span class="text-secondary">-</span>';

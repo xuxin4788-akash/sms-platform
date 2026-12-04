@@ -93,9 +93,37 @@ def get_db_type():
     return 'sqlite'
 
 
-# Business timezone (all teams are LATAM: Mexico/Colombia/Peru = UTC-6/-5).
-# Stats are bucketed by local day to match provider reconciliation reports.
-REPORT_TZ = 'America/Mexico_City'
+# Business timezone: the operations team is Venezuela-based. Stats are
+# bucketed by local day (UTC-4, America/Caracas, no DST since 2007).
+REPORT_TZ = 'America/Caracas'
+
+
+def ve_today_expr(db_type=None):
+    """SQL expression for Venezuela's current calendar day (UTC-4). Used by
+    daily-quota counters (count_today_sms/emails) and admin today stats."""
+    is_pg = (db_type or get_db_type()) == 'postgres'
+    if is_pg:
+        return "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' + INTERVAL '-4 hours')::date"
+    return "date('now', '-4 hours')"
+
+
+def ve_day_utc_bounds(date_from, date_to):
+    """Convert a Venezuela calendar-day range (YYYY-MM-DD) into naive-UTC
+    timestamp bounds that cover exactly that local day. Because Venezuela is
+    UTC-4, local 00:00 == UTC 04:00 and local 23:59:59 == next UTC 03:59:59.
+    Used by record lists whose storage is naive UTC (string comparison)."""
+    if not date_from and not date_to:
+        return None, None
+    lo = None
+    hi = None
+    if date_from:
+        lo = (datetime.strptime(date_from, '%Y-%m-%d') + timedelta(hours=4)
+              ).strftime('%Y-%m-%d %H:%M:%S')
+    if date_to:
+        hi = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(hours=4)
+              + timedelta(hours=23, minutes=59, seconds=59)
+              ).strftime('%Y-%m-%d %H:%M:%S')
+    return lo, hi
 
 
 def tz_date_expr(col, offset_hours=None):
@@ -103,7 +131,7 @@ def tz_date_expr(col, offset_hours=None):
     timestamp, for both PostgreSQL and SQLite.
 
     offset_hours: fixed integer hours offset from UTC (e.g. 8 for the
-    carrier's Beijing-time export, -6 for Mexico). When None, uses the
+    carrier's Beijing-time export, -4 for Venezuela). When None, uses the
     business timezone (REPORT_TZ) with proper named-zone handling.
     Stored columns are naive UTC (TIMESTAMP / ISO strings)."""
     if offset_hours is not None:
@@ -113,8 +141,8 @@ def tz_date_expr(col, offset_hours=None):
         return f"date({col}, '{mod}')"
     if get_db_type() == 'postgres':
         return f"({col} AT TIME ZONE 'UTC' AT TIME ZONE '{REPORT_TZ}')::date"
-    # SQLite stores ISO UTC strings; Mexico is UTC-6 (no DST since 2023).
-    return f"date({col}, '-6 hours')"
+    # SQLite stores ISO UTC strings; Venezuela is UTC-4 (no DST).
+    return f"date({col}, '-4 hours')"
 
 
 def _halfhour_bucket_expr(col, offset_hours=None):
@@ -131,14 +159,14 @@ def _halfhour_bucket_expr(col, offset_hours=None):
     if get_db_type() == 'postgres':
         t = f"{col} AT TIME ZONE 'UTC' AT TIME ZONE '{REPORT_TZ}'"
         return (f"(EXTRACT(HOUR FROM {t})::int * 2 + EXTRACT(MINUTE FROM {t})::int / 30)")
-    return (f"(CAST(strftime('%H', {col}, '-6 hours') AS INTEGER)*2 + "
-            f"CAST(strftime('%M', {col}, '-6 hours') AS INTEGER)/30)")
+    return (f"(CAST(strftime('%H', {col}, '-4 hours') AS INTEGER)*2 + "
+            f"CAST(strftime('%M', {col}, '-4 hours') AS INTEGER)/30)")
 
 
 # Reconciliation report bases the carrier dashboard can export in.
 REPORT_TZ_CHOICES = {
     'carrier': 8,    # Rileci export uses Beijing time (UTC+8)
-    'local': None,   # business local time (America/Mexico_City)
+    'local': None,   # business local time (America/Caracas, Venezuela)
     'utc': 0,
 }
 
@@ -3080,20 +3108,24 @@ def _date_range_sql(column, date_from, date_to):
     On production-size sms_records the Todos los Equipos page ran ~7 such scans
     PER team unit and blew past nginx's proxy timeout (HTTP 504).
 
-    Falls back to the date() form for unparseable input (previous behavior:
-    the DB would raise on a bad date string)."""
+    Bounds are expressed in Venezuela local days (UTC-4): a caller-provided
+    YYYY-MM-DD means that local calendar day, converted to naive-UTC window
+    [day 04:00, next day 04:00). Falls back to the date() form for unparseable
+    input (previous behavior: the DB would raise on a bad date string)."""
     sql, params = '', []
+    _lo_ru, _hi_ru = ve_day_utc_bounds(date_from, date_to)
     if date_from:
         try:
             datetime.strptime(date_from, '%Y-%m-%d')
             sql += f' AND {column} >= ?'
-            params.append(date_from)
+            params.append(_lo_ru)
         except (ValueError, TypeError):
             sql += f' AND date({column}) >= ?'
             params.append(date_from)
     if date_to:
         try:
-            nxt = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')
+            nxt = (datetime.strptime(date_to, '%Y-%m-%d')
+                   + timedelta(hours=4) + timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S')
             sql += f' AND {column} < ?'
             params.append(nxt)
         except (ValueError, TypeError):
@@ -3104,13 +3136,15 @@ def _date_range_sql(column, date_from, date_to):
 
 def _today_range_sql(column, db):
     """Sargable 'today' predicate: `column >= today AND column < tomorrow`,
-    using the DB's own clock. The `date(column) = today` form wraps the column
-    in a function and forces a full scan of sms_records on every stats request
-    (production-size table), defeating idx_sms_records_created_at."""
-    if getattr(db, 'db_type', 'sqlite') == 'postgres':
-        return (f"{column} >= CURRENT_DATE AND "
-                f"{column} < CURRENT_DATE + INTERVAL '1 day'")
-    return f"{column} >= date('now') AND {column} < date('now','+1 day')"
+    using Venezuela local day (UTC-4). The `date(column) = today` form wraps
+    the column in a function and forces a full scan of sms_records on every
+    stats request (production-size table), defeating idx_sms_records_created_at."""
+    _ve_now = datetime.now() - timedelta(hours=4)
+    _lo_t = (_ve_now.replace(hour=0, minute=0, second=0, microsecond=0)
+             + timedelta(hours=4)).strftime('%Y-%m-%d %H:%M:%S')
+    _hi_t = (_ve_now.replace(hour=0, minute=0, second=0, microsecond=0)
+             + timedelta(hours=28)).strftime('%Y-%m-%d %H:%M:%S')
+    return f"{column} >= '{_lo_t}' AND {column} < '{_hi_t}'"
 
 
 def _make_sms_price_resolver(db):
@@ -7615,8 +7649,8 @@ def effective_daily_sms_limit(db, user):
 def count_today_sms(db, user_id):
     """SMS contabilizados hoy para un usuario (enviados + pendientes)."""
     # created_at se guarda con datetime.now() (hora local naive). En SQLite
-    # date('now') es UTC; usar 'localtime' para coincidir con el dia local.
-    today_expr = "date('now','localtime')" if db.db_type != 'postgres' else "CURRENT_DATE"
+    # date('now') es UTC; usar el dia local de Venezuela (UTC-4) para el cupo.
+    today_expr = ve_today_expr(db.db_type)
     row = db.execute(
         "SELECT COUNT(*) as cnt FROM sms_records "
         "WHERE created_by=? AND date(created_at)=%s AND status IN ('sent','pending')" % today_expr,
@@ -7698,8 +7732,8 @@ def count_today_emails(db, user_id):
     intentara entregar (sent/simulated/pending); se excluyen supresiones y
     fallos terminales para no contar destinatarios que no consumen envio."""
     # created_at se guarda con datetime.now() (hora local naive); en SQLite
-    # date('now') es UTC, por eso se compara contra el dia local.
-    today_expr = "date('now','localtime')" if db.db_type != 'postgres' else "CURRENT_DATE"
+    # date('now') es UTC, por eso se compara contra el dia local de Venezuela.
+    today_expr = ve_today_expr(db.db_type)
     row = db.execute(
         "SELECT COUNT(*) as cnt FROM email_records "
         "WHERE created_by=? AND date(created_at)=%s AND status IN ('sent','simulated','pending')" % today_expr,
@@ -7990,14 +8024,16 @@ def list_sms_records():
         query += " AND r.status = ?"
         count_query += " AND status = ?"
         params.append(status)
-    if date_from:
-        query += " AND r.created_at >= ?"
-        count_query += " AND created_at >= ?"
-        params.append(date_from)
-    if date_to:
-        query += " AND r.created_at <= ?"
-        count_query += " AND created_at <= ?"
-        params.append(date_to + ' 23:59:59')
+    if date_from or date_to:
+        _lo, _hi = ve_day_utc_bounds(date_from, date_to)
+        if _lo:
+            query += " AND r.created_at >= ?"
+            count_query += " AND created_at >= ?"
+            params.append(_lo)
+        if _hi:
+            query += " AND r.created_at <= ?"
+            count_query += " AND created_at <= ?"
+            params.append(_hi)
     if search:
         query += " AND (r.phone LIKE ? OR r.contact_name LIKE ? OR r.content LIKE ? OR u.username LIKE ?)"
         count_query += " AND (phone LIKE ? OR contact_name LIKE ? OR content LIKE ?)"
@@ -8047,12 +8083,14 @@ def export_sms_records():
     if status:
         where += " AND r.status = ?"
         params.append(status)
-    if date_from:
-        where += " AND r.created_at >= ?"
-        params.append(date_from)
-    if date_to:
-        where += " AND r.created_at <= ?"
-        params.append(date_to + ' 23:59:59')
+    if date_from or date_to:
+        _lo_ex, _hi_ex = ve_day_utc_bounds(date_from, date_to)
+        if _lo_ex:
+            where += " AND r.created_at >= ?"
+            params.append(_lo_ex)
+        if _hi_ex:
+            where += " AND r.created_at <= ?"
+            params.append(_hi_ex)
     if search:
         where += (" AND (r.phone LIKE ? OR r.contact_name LIKE ? "
                   "OR r.content LIKE ? OR u.username LIKE ?)")
@@ -8162,8 +8200,8 @@ def activity_feed():
     page = max(1, int(request.args.get('page', '1') or 1))
     per_page = min(200, max(1, int(request.args.get('per_page', '25') or 25)))
     export = request.args.get('export', '').strip() == '1'
-    tz = request.args.get('report_tz', 'carrier').strip()
-    tz = tz if tz in ('carrier', 'local') else 'carrier'
+    tz = request.args.get('report_tz', 'local').strip()
+    tz = tz if tz in ('carrier', 'local') else 'local'
 
     db = get_db()
     uid, role = g.user['id'], g.user['role']
@@ -8193,10 +8231,12 @@ def activity_feed():
         if scope_ids is not None:
             sql += " AND v.created_by IN (%s)" % ','.join(['?'] * len(scope_ids))
             prm.extend(scope_ids)
-        if date_from:
-            sql += " AND COALESCE(v.initiated_at, v.created_at) >= ?"; prm.append(date_from)
-        if date_to:
-            sql += " AND COALESCE(v.initiated_at, v.created_at) <= ?"; prm.append(date_to + ' 23:59:59')
+        if date_from or date_to:
+            _alo, _ahi = ve_day_utc_bounds(date_from, date_to)
+            if _alo:
+                sql += " AND COALESCE(v.initiated_at, v.created_at) >= ?"; prm.append(_alo)
+            if _ahi:
+                sql += " AND COALESCE(v.initiated_at, v.created_at) <= ?"; prm.append(_ahi)
         if search:
             sql += (" AND (v.phone LIKE ? OR v.contact_name LIKE ? OR v.status LIKE ?)")
             prm.extend(['%' + search + '%'] * 3)
@@ -8212,10 +8252,12 @@ def activity_feed():
         if scope_ids is not None:
             sql += " AND r.created_by IN (%s)" % ','.join(['?'] * len(scope_ids))
             prm.extend(scope_ids)
-        if date_from:
-            sql += " AND COALESCE(r.sent_at, r.created_at) >= ?"; prm.append(date_from)
-        if date_to:
-            sql += " AND COALESCE(r.sent_at, r.created_at) <= ?"; prm.append(date_to + ' 23:59:59')
+        if date_from or date_to:
+            _alo, _ahi = ve_day_utc_bounds(date_from, date_to)
+            if _alo:
+                sql += " AND COALESCE(r.sent_at, r.created_at) >= ?"; prm.append(_alo)
+            if _ahi:
+                sql += " AND COALESCE(r.sent_at, r.created_at) <= ?"; prm.append(_ahi)
         if search:
             sql += (" AND (r.phone LIKE ? OR r.contact_name LIKE ? OR r.content LIKE ? OR r.status LIKE ?)")
             prm.extend(['%' + search + '%'] * 4)
@@ -8233,10 +8275,12 @@ def activity_feed():
         if scope_ids is not None:
             sql += " AND e.created_by IN (%s)" % ','.join(['?'] * len(scope_ids))
             prm.extend(scope_ids)
-        if date_from:
-            sql += " AND COALESCE(e.sent_at, e.created_at) >= ?"; prm.append(date_from)
-        if date_to:
-            sql += " AND COALESCE(e.sent_at, e.created_at) <= ?"; prm.append(date_to + ' 23:59:59')
+        if date_from or date_to:
+            _alo, _ahi = ve_day_utc_bounds(date_from, date_to)
+            if _alo:
+                sql += " AND COALESCE(e.sent_at, e.created_at) >= ?"; prm.append(_alo)
+            if _ahi:
+                sql += " AND COALESCE(e.sent_at, e.created_at) <= ?"; prm.append(_ahi)
         if search:
             sql += (" AND (e.recipient_email LIKE ? OR e.contact_name LIKE ? OR e.subject LIKE ? OR e.status LIKE ? OR e.app_name LIKE ?)")
             prm.extend(['%' + search + '%'] * 5)
@@ -8374,18 +8418,18 @@ def sms_statistics():
     date_to = request.args.get('date_to', '').strip()
     user_id = request.args.get('user_id', '').strip()
     # Reconciliation day boundary: 'carrier' (UTC+8, matches Rileci export),
-    # 'local' (Mexico), or 'utc'. Defaults to carrier so numbers match the
-    # operator's daily report exactly.
-    report_tz = request.args.get('report_tz', 'carrier').strip() or 'carrier'
+    # 'local' (Venezuela, UTC-4 — same as the operators team), or 'utc'.
+    # Defaults to 'local' so every panel shows Venezuelan local time.
+    report_tz = request.args.get('report_tz', 'local').strip() or 'local'
     # Optional: specific day whose per-half-hour send series the dashboard
     # shows ("Envios por Hora"). Falls back to the last day of the selected
     # range / today when omitted.
     hourly_date = request.args.get('hourly_date', '').strip()
-    rtz_offset = REPORT_TZ_CHOICES.get(report_tz, 8)
-    # 'local' maps to None (named business timezone America/Mexico_City); SQL
+    rtz_offset = REPORT_TZ_CHOICES.get(report_tz)
+    # 'local' maps to None (named business timezone America/Caracas); SQL
     # side resolves it via tz_date_expr, but Python side needs a concrete hour
-    # offset for "today"/"now" math: Mexico is UTC-6 with no DST since 2023.
-    _py_offset = -6 if rtz_offset is None else int(rtz_offset or 0)
+    # offset for "today"/"now" math: Venezuela is UTC-4 with no DST since 2007.
+    _py_offset = -4 if rtz_offset is None else int(rtz_offset or 0)
 
     # Normalize dates to YYYY-MM-DD when possible
     def _norm_date(v):
@@ -9651,12 +9695,14 @@ def admin_settlement():
     ).fetchall()
 
     def _date_cond(alias, col='created_at'):
-        """Return (sql, params) filtering expr on the tr's alias + column."""
+        """Return (sql, params) filtering expr on the tr's alias + column,
+        using the Venezuela local day (UTC-4) converted to naive-UTC bounds."""
         cond, params = '', []
-        if date_from:
-            cond += f" AND {alias}.{col} >= ?"; params.append(date_from + ' 00:00:00')
-        if date_to:
-            cond += f" AND {alias}.{col} <= ?"; params.append(date_to + ' 23:59:59')
+        _lo_st, _hi_st = ve_day_utc_bounds(date_from, date_to)
+        if _lo_st:
+            cond += f" AND {alias}.{col} >= ?"; params.append(_lo_st)
+        if _hi_st:
+            cond += f" AND {alias}.{col} <= ?"; params.append(_hi_st)
         return cond, params
 
     # team_map: user_id -> team_admin user_id (or themselves for admin/team_admin with no parent)
@@ -9888,7 +9934,7 @@ def admin_work_quality():
 
     stale_days = max(1, int(request.args.get('stale_days', 7) or 7))
     team_filter = request.args.get('team', '').strip()
-    now = datetime.utcnow()
+    now = datetime.utcnow() - timedelta(hours=4)  # ahora en America/Caracas (naive), igual semantica que next_follow_up_at
     now_s = now.strftime('%Y-%m-%d %H:%M:%S')
     stale_cut = (now - timedelta(days=stale_days)).strftime('%Y-%m-%d %H:%M:%S')
 
@@ -9921,8 +9967,13 @@ def admin_work_quality():
         owner_contacts.setdefault(cd['created_by'], []).append(cd)
 
     def _win(table_alias):
+        _lo_w, _hi_w = ve_day_utc_bounds(date_from, date_to)
+        if not _lo_w:
+            _lo_w = date_from + ' 00:00:00'
+        if not _hi_w:
+            _hi_w = date_to + ' 23:59:59'
         return (f" AND {table_alias}.created_at >= ? AND {table_alias}.created_at <= ?",
-                [date_from + ' 00:00:00', date_to + ' 23:59:59'])
+                [_lo_w, _hi_w])
 
     # ---- last real touch per phone-key (last 10 digits), bounded to 180 days ----
     def _last_touch(table, alias):
@@ -9940,7 +9991,15 @@ def admin_work_quality():
         out = {}
         for r in db.execute(q).fetchall():
             tv = r['t']
-            out[r['k']] = tv.strftime('%Y-%m-%d %H:%M:%S') if hasattr(tv, 'strftime') else str(tv)[:19]
+            # created_at is naive UTC; the promise (next_follow_up_at) is stored as
+            # naive Venezuela/local time, so shift touches to America/Caracas (UTC-4)
+            # before comparing/bucketing them.
+            s = tv.strftime('%Y-%m-%d %H:%M:%S') if hasattr(tv, 'strftime') else str(tv)[:19]
+            try:
+                s = (datetime.strptime(s, '%Y-%m-%d %H:%M:%S') - timedelta(hours=4)).strftime('%Y-%m-%d %H:%M:%S')
+            except ValueError:
+                pass
+            out[r['k']] = s
         return out
 
     last_sms = _last_touch('sms_records', 'sr')
@@ -9958,7 +10017,12 @@ def admin_work_quality():
         f"FROM email_records er WHERE {ew} AND COALESCE(er.recipient_email,'')<>'' GROUP BY k"
     ).fetchall():
         tv = r['t']
-        last_email[r['k']] = tv.strftime('%Y-%m-%d %H:%M:%S') if hasattr(tv, 'strftime') else str(tv)[:19]
+        s = tv.strftime('%Y-%m-%d %H:%M:%S') if hasattr(tv, 'strftime') else str(tv)[:19]
+        try:
+            s = (datetime.strptime(s, '%Y-%m-%d %H:%M:%S') - timedelta(hours=4)).strftime('%Y-%m-%d %H:%M:%S')
+        except ValueError:
+            pass
+        last_email[r['k']] = s
 
     def _max_touch(cd):
         cands = []
@@ -10136,11 +10200,12 @@ def export_teams_stats():
 
     date_filter_r = ''
     date_params = []
+    _er_day = tz_date_expr('r.created_at', -4)
     if date_from:
-        date_filter_r += " AND date(r.created_at) >= ?"
+        date_filter_r += f" AND {_er_day} >= date(?)"
         date_params.append(date_from)
     if date_to:
-        date_filter_r += " AND date(r.created_at) <= ?"
+        date_filter_r += f" AND {_er_day} <= date(?)"
         date_params.append(date_to)
 
     unit_price = get_sms_unit_price(db)
@@ -10185,7 +10250,7 @@ def export_teams_stats():
         c.font = header_font
         c.alignment = Alignment(horizontal="center")
 
-    today_expr = "date('now')" if not is_pg else "CURRENT_DATE"
+    today_expr = ve_today_expr()
 
     for tr in team_rows:
         team_total = tr['total'] or 0
@@ -10267,6 +10332,7 @@ def export_teams_stats():
 @login_required
 def get_team_daily_stats():
     """Get daily SMS statistics for the team (last 30 days)"""
+    from datetime import datetime, timedelta
     db = get_db()
     user_id = session['user_id']
     role = session['role']
@@ -10286,28 +10352,31 @@ def get_team_daily_stats():
             date_filter = " AND created_by = ?"
             params = (user_id,)
 
-    # Get last 30 days daily stats
+    # Get last 30 days daily stats (Venezuela local day, UTC-4)
+    _u_day = tz_date_expr('created_at', -4)
+    _cutoff = (datetime.now() - timedelta(hours=4) - timedelta(days=29)).strftime('%Y-%m-%d')
     rows = db.execute(f"""
         SELECT
-            DATE(created_at) as day,
+            {_u_day} as day,
             COUNT(*) as total,
             SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END) as sent,
             SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) as failed
         FROM sms_records
-        WHERE created_at >= date('now', '-30 days') {date_filter}
-        GROUP BY DATE(created_at)
+        WHERE {_u_day} >= ? {date_filter}
+        GROUP BY {_u_day}
         ORDER BY day ASC
-    """, params).fetchall()
+    """, [_cutoff] + list(params)).fetchall()
 
     # Fill in missing days with zeros
-    from datetime import datetime, timedelta
     stats = {}
     for row in rows:
         stats[row['day']] = {'total': row['total'], 'sent': row['sent'], 'failed': row['failed']}
 
+    _base_ve = datetime.now() - timedelta(hours=4)
+    _now_ve = _base_ve.strftime('%Y-%m-%d')
     result = []
     for i in range(29, -1, -1):
-        day = (datetime.now() - timedelta(days=i)).strftime('%Y-%m-%d')
+        day = (_base_ve - timedelta(days=i)).strftime('%Y-%m-%d')
         result.append({
             'day': day,
             'total': stats.get(day, {}).get('total', 0),
@@ -10318,7 +10387,7 @@ def get_team_daily_stats():
     # Compute summary totals
     total_all = sum(r['total'] for r in result)
     sent_all = sum(r['sent'] for r in result)
-    today_str = datetime.now().strftime('%Y-%m-%d')
+    today_str = _now_ve
     today_all = stats.get(today_str, {}).get('total', 0)
 
     return jsonify({'daily_stats': result, 'total': total_all, 'today': today_all, 'sent': sent_all})
@@ -10332,6 +10401,7 @@ def get_team_stats():
     if session['role'] != 'admin':
         return jsonify({'error': 'Acceso denegado'}), 403
 
+    from datetime import datetime, timedelta
     db = get_db()
 
     # Get all team admins with their team info
@@ -10365,35 +10435,35 @@ def get_team_stats():
             WHERE created_by IN ({placeholders})
         """, member_ids).fetchone()
 
-        # Today's SMS count
+        # Today's SMS count (Venezuela local day)
         today_row = db.execute(f"""
             SELECT COUNT(*) as cnt
             FROM sms_records
             WHERE created_by IN ({placeholders})
-              AND DATE(created_at) = DATE('now')
-        """, member_ids).fetchone()
+              AND {tz_date_expr('created_at', -4)} = ?
+        """, member_ids + [(datetime.now() - timedelta(hours=4)).strftime('%Y-%m-%d')]).fetchone()
 
-        # Last 30 days daily breakdown for chart
+        # Last 30 days daily breakdown for chart (Venezuela local day)
         daily_rows = db.execute(f"""
             SELECT
-                DATE(created_at) as day,
+                {tz_date_expr('created_at', -4)} as day,
                 COUNT(*) as total,
                 SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END) as sent
             FROM sms_records
             WHERE created_by IN ({placeholders})
-              AND created_at >= date('now', '-30 days')
-            GROUP BY DATE(created_at)
+              AND {tz_date_expr('created_at', -4)} >= ?
+            GROUP BY {tz_date_expr('created_at', -4)}
             ORDER BY day ASC
-        """, member_ids).fetchall()
+        """, member_ids + [(datetime.now() - timedelta(hours=4) - timedelta(days=29)).strftime('%Y-%m-%d')]).fetchall()
 
         daily_stats = {}
         for dr in daily_rows:
             daily_stats[dr['day']] = {'total': dr['total'], 'sent': dr['sent']}
 
-        from datetime import datetime, timedelta
+        _base_ve = datetime.now() - timedelta(hours=4)
         chart_data = []
         for i in range(29, -1, -1):
-            day = (datetime.now() - timedelta(days=i)).strftime('%Y-%m-%d')
+            day = (_base_ve - timedelta(days=i)).strftime('%Y-%m-%d')
             chart_data.append({
                 'day': day,
                 'total': daily_stats.get(day, {}).get('total', 0),
@@ -12715,10 +12785,10 @@ def voice_list_records():
         like = f'%{search}%'
         params.extend([like, like, like])
     if date_from:
-        where.append("date(r.created_at) >= date(?)")
+        where.append(f"{tz_date_expr('r.created_at', -4)} >= date(?)")
         params.append(date_from)
     if date_to:
-        where.append("date(r.created_at) <= date(?)")
+        where.append(f"{tz_date_expr('r.created_at', -4)} <= date(?)")
         params.append(date_to)
     where_sql = ' AND '.join(where)
 
@@ -12765,9 +12835,12 @@ def voice_statistics():
     elif g.user['role'] == 'team_admin':
         scope = ' AND created_by IN (SELECT id FROM users WHERE id=? OR team_creator_id=?)'
         params = [g.user['id'], g.user['id']]
-    today = datetime.now().strftime('%Y-%m-%d')
+    # Venezuela business timezone (UTC-4, no DST): daily buckets use local day.
+    _day_expr = tz_date_expr('initiated_at', -4)
+    _offset_now = datetime.now() - timedelta(hours=4)
+    today = _offset_now.strftime('%Y-%m-%d')
     today_calls = db.execute(
-        f"SELECT COUNT(*) AS c FROM voice_records WHERE date(initiated_at)=? {scope}", [today] + params
+        f"SELECT COUNT(*) AS c FROM voice_records WHERE {_day_expr}=? {scope}", [today] + params
     ).fetchone()['c']
     total = db.execute(f"SELECT COUNT(*) AS c FROM voice_records WHERE 1=1 {scope}", params).fetchone()['c']
     completed = db.execute(
@@ -12786,9 +12859,9 @@ def voice_statistics():
     ).fetchone()['s'] or 0
     last7 = []
     for i in range(6, -1, -1):
-        day = (datetime.now() - timedelta(days=i)).strftime('%Y-%m-%d')
+        day = (_offset_now - timedelta(days=i)).strftime('%Y-%m-%d')
         c = db.execute(
-            f"SELECT COUNT(*) AS c FROM voice_records WHERE date(initiated_at)=? {scope}", [day] + params
+            f"SELECT COUNT(*) AS c FROM voice_records WHERE {_day_expr}=? {scope}", [day] + params
         ).fetchone()['c']
         last7.append({'date': day, 'count': c})
     answer_rate = (completed / total * 100) if total else 0
@@ -12840,7 +12913,8 @@ def _sync_webphone_daily(user_id, stat_date):
         "COALESCE(SUM(CASE WHEN outcome IN ('failed','rejected','no-answer','busy','canceled') "
         "                 THEN 1 ELSE 0 END),0) AS failed, "
         "COALESCE(SUM(CASE WHEN outcome='answered' THEN duration ELSE 0 END),0) AS dur "
-        "FROM webphone_records WHERE created_by=? AND date(initiated_at)=?",
+        "FROM webphone_records WHERE created_by=? AND "
+        f"{tz_date_expr('initiated_at', -4)}=?",
         (user_id, stat_date)).fetchone()
     # Billing: only answered calls are charged, per caller country price/minute,
     # each answered call rounded up to its own minute so short calls still bill 1min.
@@ -12849,8 +12923,9 @@ def _sync_webphone_daily(user_id, stat_date):
     uprice = get_webphone_unit_price_for(user_id, db=db)
     try:
         rows = db.execute(
-            "SELECT outcome, duration FROM webphone_records "
-            "WHERE created_by=? AND date(initiated_at)=?", (user_id, stat_date)).fetchall()
+            f"SELECT outcome, duration FROM webphone_records "
+            f"WHERE created_by=? AND {tz_date_expr('initiated_at', -4)}=?",
+            (user_id, stat_date)).fetchall()
         for r in rows:
             if r['outcome'] == 'answered':
                 d = max(0, int(r['duration'] or 0))
@@ -12981,13 +13056,14 @@ def webphone_record_create():
         pass
     # Keep the per-account per-day aggregate in sync.
     # NB: initiated_at is a datetime when read back from PostgreSQL (not a str as
-    # in SQLite), so normalise to 'YYYY-MM-DD' before slicing.
+    # in SQLite), so normalise to 'YYYY-MM-DD' before slicing. Bucket by the
+    # Venezuela local day (UTC-4) so daily aggregates match the panel.
     raws = row['initiated_at'] or now_ts
     if hasattr(raws, 'strftime'):
-        init_s = raws.strftime('%Y-%m-%d %H:%M:%S')
+        init_dt = raws if raws.tzinfo is None else raws.replace(tzinfo=None)
     else:
-        init_s = str(raws)
-    day = init_s[:10]
+        init_dt = datetime.strptime(str(raws)[:19], '%Y-%m-%d %H:%M:%S')
+    day = (init_dt - timedelta(hours=4)).strftime('%Y-%m-%d')
     try:
         _sync_webphone_daily(uid, day)
     except Exception:
@@ -13022,10 +13098,10 @@ def webphone_records_list():
         like = f'%{search}%'
         params.extend([like, like, like])
     if date_from:
-        where.append("date(r.initiated_at) >= date(?)")
+        where.append(f"{tz_date_expr('r.initiated_at', -4)} >= date(?)")
         params.append(date_from)
     if date_to:
-        where.append("date(r.initiated_at) <= date(?)")
+        where.append(f"{tz_date_expr('r.initiated_at', -4)} <= date(?)")
         params.append(date_to)
     where_sql = ' AND '.join(where)
 
@@ -13098,10 +13174,11 @@ def webphone_statistics():
         f"SELECT COALESCE(SUM(duration),0) AS s FROM webphone_records r "
         f"WHERE {where_sql} AND r.outcome='answered'", scope_params).fetchone()['s'] or 0
 
-    today = datetime.now().strftime('%Y-%m-%d')
+    today = (datetime.now() - timedelta(hours=4)).strftime('%Y-%m-%d')
+    _wp_day_expr = tz_date_expr('r.initiated_at', -4)
     today_calls = db.execute(
         f"SELECT COUNT(*) AS c FROM webphone_records r WHERE {where_sql} "
-        "AND date(r.initiated_at)=?", scope_params + [today]).fetchone()['c']
+        f"AND {_wp_day_expr}=?", scope_params + [today]).fetchone()['c']
 
     # Per-account aggregate rows (one row per account) — admin-oriented Datos por Cuenta.
     date_from = request.args.get('date_from', '').strip()
@@ -13109,10 +13186,10 @@ def webphone_statistics():
     day_where = ["1=1"]
     day_params = []
     if date_from:
-        day_where.append("date(r.initiated_at) >= date(?)")
+        day_where.append(f"{_wp_day_expr} >= date(?)")
         day_params.append(date_from)
     if date_to:
-        day_where.append("date(r.initiated_at) <= date(?)")
+        day_where.append(f"{_wp_day_expr} <= date(?)")
         day_params.append(date_to)
     inner_sql = (f"SELECT r.created_by AS user_id, u.id AS uid, u.username, u.full_name, "
                  f"u.role AS role, "
@@ -13161,11 +13238,12 @@ def webphone_statistics():
         items.append(it)
 
     last7 = []
+    _base_ve = datetime.now() - timedelta(hours=4)
     for i in range(6, -1, -1):
-        day = (datetime.now() - timedelta(days=i)).strftime('%Y-%m-%d')
+        day = (_base_ve - timedelta(days=i)).strftime('%Y-%m-%d')
         c = db.execute(
             f"SELECT COUNT(*) AS c FROM webphone_records r WHERE {where_sql} "
-            "AND date(r.initiated_at)=?", scope_params + [day]).fetchone()['c']
+            f"AND {tz_date_expr('r.initiated_at', -4)}=?", scope_params + [day]).fetchone()['c']
         last7.append({'date': day, 'count': c})
 
     answer_rate = (answered / total * 100) if total else 0
@@ -16956,12 +17034,14 @@ def email_records_api():
     if status in ('sent', 'simulated', 'failed', 'pending', 'suppressed'):
         where += " AND r.status = ?"
         params.append(status)
-    if date_from:
-        where += " AND DATE(r.created_at) >= ?"
-        params.append(date_from)
-    if date_to:
-        where += " AND DATE(r.created_at) <= ?"
-        params.append(date_to)
+    if date_from or date_to:
+        _lo_em, _hi_em = ve_day_utc_bounds(date_from, date_to)
+        if _lo_em:
+            where += " AND r.created_at >= ?"
+            params.append(_lo_em)
+        if _hi_em:
+            where += " AND r.created_at <= ?"
+            params.append(_hi_em)
     total = db.execute(f"SELECT COUNT(*) AS total FROM email_records r WHERE {where}", params).fetchone()['total']
     offset = (page - 1) * per_page
     rows = db.execute(
@@ -16986,10 +17066,13 @@ def email_statistics_api():
     where, params = _email_scope_where(user)
     date_from = request.args.get('date_from', '').strip()
     date_to = request.args.get('date_to', '').strip()
+    # Venezuela business timezone (UTC-4, no DST): daily buckets use local day.
+    _day_expr = tz_date_expr('r.created_at', -4)
+    _offset_now = datetime.now() - timedelta(hours=4)
     if date_from:
-        where += " AND DATE(r.created_at) >= ?"; params.append(date_from)
+        where += f" AND {_day_expr} >= ?"; params.append(date_from)
     if date_to:
-        where += " AND DATE(r.created_at) <= ?"; params.append(date_to)
+        where += f" AND {_day_expr} <= ?"; params.append(date_to)
     row = db.execute(
         f"SELECT COUNT(*) AS total, "
         f"SUM(CASE WHEN r.status IN ('sent','simulated') THEN 1 ELSE 0 END) AS sent, "
@@ -17003,13 +17086,13 @@ def email_statistics_api():
     failed = int(row['failed'] or 0)
     pending = int(row['pending'] or 0)
     suppressed = int(row['suppressed'] or 0)
-    # last 7 days (date filter reused for the windowed query)
-    cutoff = (datetime.now() - timedelta(days=6)).strftime('%Y-%m-%d')
-    chart_where = where + " AND DATE(r.created_at) >= ?"
+    # last 7 days in Venezuela timezone (date filter reused for the windowed query)
+    cutoff = (_offset_now - timedelta(days=6)).strftime('%Y-%m-%d')
+    chart_where = where + f" AND {_day_expr} >= ?"
     chart_params = params + [cutoff]
     chart = db.execute(
-        f"SELECT DATE(r.created_at) AS d, COUNT(*) AS n FROM email_records r "
-        f"WHERE {chart_where} GROUP BY DATE(r.created_at)", chart_params
+        f"SELECT {_day_expr} AS d, COUNT(*) AS n FROM email_records r "
+        f"WHERE {chart_where} GROUP BY {_day_expr}", chart_params
     ).fetchall()
     # Billing: a record is billed once (1 email = 1 billing unit) when actually
     # sent (status='sent', NOT simulated). Cost = global unit_price * sent count
