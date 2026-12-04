@@ -11948,6 +11948,194 @@ def infin8linx_get_records(config, starttime, endtime, page=1, perpage=50,
     return [], 0, last_err or 'No se pudo consultar los registros'
 
 
+_VOICE_CDR_DIR_LABEL = {'1': '呼入', '2': '呼出'}
+_VOICE_CDR_HANGUP_LABEL = {'10040': '主叫挂机', '10041': '被叫挂机'}
+_VOICE_CDR_METHOD_LABEL = {'0': '任意', '1': '内部分机', '2': '手拨',
+                           '3': 'API呼叫', '4': '双呼', '5': '预测外呼', '6': 'IVR/群呼'}
+_VOICE_CDR_MAX_ROWS = 50000
+
+
+def _infinity_walk_records(config, start, end, extnumber=''):
+    """Pull every CDR bill in the [start, end] window from Infinity by paging
+    through App.Sip_Cdr.GetBill until totalitems is covered.
+    Returns (bills, error): bills is the flat list of raw record dicts."""
+    bills, total, err = infin8linx_get_records(
+        config, start, end, page=1, perpage=1000, syncflag=3,
+        direction=3, callmethod=0, extnumber=extnumber)
+    if err:
+        return [], err
+    if not bills or total <= 0:
+        return bills or [], ''
+    items = list(bills or [])
+    page = 1
+    while len(items) < min(total, _VOICE_CDR_MAX_ROWS):
+        page += 1
+        more, _, e2 = infin8linx_get_records(
+            config, start, end, page=page, perpage=1000, syncflag=3,
+            direction=3, callmethod=0, extnumber=extnumber)
+        if e2:
+            return items, e2
+        if not more:
+            break
+        items.extend(more)
+        if len(items) > _VOICE_CDR_MAX_ROWS:
+            items = items[:_VOICE_CDR_MAX_ROWS]
+            break
+    return items, ''
+
+
+def _voice_cdr_csv(filename, headers, rows):
+    import io as _io
+    import csv as _csv
+    from flask import Response as _FlaskResponse
+    buf = _io.StringIO()
+    buf.write('\ufeff')
+    writer = _csv.writer(buf)
+    writer.writerow(headers)
+    for r in rows:
+        writer.writerow([('' if v is None else str(v)) for v in r])
+    resp = _FlaskResponse(buf.getvalue(), mimetype='text/csv; charset=utf-8')
+    resp.headers['Content-Disposition'] = 'attachment; filename="%s"' % filename
+    resp.headers['X-Total-Rows'] = str(len(rows))
+    return resp
+
+
+def _voice_cdr_require_infinity():
+    cfg = get_voice_config(None)
+    if not cfg or cfg.get('provider') != 'infin8linx':
+        return None, jsonify({'error': 'No hay configuracion Infinity activa (voice)'}), 400
+    return cfg, None, None
+
+
+@app.route('/api/voice/cdr', methods=['GET'])
+@login_required
+def voice_cdr_export():
+    """话单明细（CDR，实时从 Infinity 拉取）：GET /api/voice/cdr
+    Params: date_from/date_to (YYYY-MM-DD, default today), ext (分机过滤),
+    page/per_page (JSON 分页), export=1 → 与 Infinity 后台话单同格式 CSV.
+    Admin only."""
+    if g.user['role'] != 'admin':
+        return jsonify({'error': 'Sin permisos de administrador'}), 403
+    cfg, err_resp, err_code = _voice_cdr_require_infinity()
+    if err_resp is not None:
+        return err_resp, err_code
+    date_from = (request.args.get('date_from') or '').strip() or time.strftime('%Y-%m-%d')
+    date_to = (request.args.get('date_to') or '').strip() or date_from
+    try:
+        datetime.strptime(date_from, '%Y-%m-%d')
+        datetime.strptime(date_to, '%Y-%m-%d')
+    except (ValueError, TypeError):
+        return jsonify({'error': 'Formato de fecha invalido (YYYY-MM-DD)'}), 400
+    if date_to < date_from:
+        return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
+    ext = (request.args.get('ext') or '').strip()
+    bills, err = _infinity_walk_records(
+        cfg, date_from + ' 00:00:00', date_to + ' 23:59:59', extnumber=ext)
+    if err:
+        return jsonify({'error': err}), 502
+    rows = []
+    for b in bills:
+        b = b or {}
+        rows.append({
+            'empresa': str(b.get('companycode') or '') or (cfg.get('name') or ''),
+            'extension': str(b.get('extnumber') or ''),
+            'caller': str(b.get('disnumber') or ''),
+            'destinatario': str(b.get('destnumber') or ''),
+            'inicio': str(b.get('starttime') or ''),
+            'respuesta': str(b.get('answertime') or ''),
+            'fin': str(b.get('endtime') or ''),
+            'espera_seg': int(b.get('duration') or 0),
+            'duracion_seg': int(b.get('billsec') or 0),
+            'direccion': b.get('direction'),
+            'cuelga': b.get('hangupdirection'),
+            'metodo': b.get('callmethod'),
+            'grabacion': str(b.get('recordfilename') or ''),
+            'customuuid': str(b.get('customuuid') or ''),
+        })
+    if request.args.get('export') in ('1', 'true', 'True'):
+        def _hhmmss(s):
+            s = int(s or 0)
+            return '%02d:%02d:%02d' % (s // 3600, (s % 3600) // 60, s % 60)
+        headers = ['公司名', '分机号码', '主叫号码', '被叫号码', '呼叫时间', '应答时间',
+                   '结束时间', '等待时长', '通话时长', '呼叫方向', '挂机方向', '呼叫类型',
+                   '客户端ip', '服务端ip', '录音文件', '关联ID(customuuid)']
+        out = []
+        for r in rows:
+            out.append([
+                r['empresa'], r['extension'], r['caller'], r['destinatario'],
+                r['inicio'], r['respuesta'], r['fin'],
+                _hhmmss(r['espera_seg']), _hhmmss(r['duracion_seg']),
+                _VOICE_CDR_DIR_LABEL.get(str(r['direccion']), str(r['direccion'] or '')),
+                _VOICE_CDR_HANGUP_LABEL.get(str(r['cuelga']), ''),
+                _VOICE_CDR_METHOD_LABEL.get(str(r['metodo']), str(r['metodo'] or '')),
+                '', '', r['grabacion'], r['customuuid'],
+            ])
+        return _voice_cdr_csv('cdr_voice_%s_%s.csv' % (date_from, date_to), headers, out)
+    per_page = min(max(request.args.get('per_page', 50, type=int) or 50, 1), 500)
+    page = max(request.args.get('page', 1, type=int) or 1, 1)
+    start_i = (page - 1) * per_page
+    return jsonify({
+        'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
+        'total': len(rows), 'page': page, 'per_page': per_page,
+        'records': rows[start_i:start_i + per_page],
+    })
+
+
+@app.route('/api/voice/extension-stats', methods=['GET'])
+@login_required
+def voice_extension_stats():
+    """分机话务统计（按 日期+分机 分组，实时从 Infinity 拉取）：
+    GET /api/voice/extension-stats
+    Params: date_from/date_to (YYYY-MM-DD, default today), ext 过滤,
+    export=1 → 与 Infinity 后台分机统计同格式 CSV. Admin only."""
+    if g.user['role'] != 'admin':
+        return jsonify({'error': 'Sin permisos de administrador'}), 403
+    cfg, err_resp, err_code = _voice_cdr_require_infinity()
+    if err_resp is not None:
+        return err_resp, err_code
+    date_from = (request.args.get('date_from') or '').strip() or time.strftime('%Y-%m-%d')
+    date_to = (request.args.get('date_to') or '').strip() or date_from
+    try:
+        datetime.strptime(date_from, '%Y-%m-%d')
+        datetime.strptime(date_to, '%Y-%m-%d')
+    except (ValueError, TypeError):
+        return jsonify({'error': 'Formato de fecha invalido (YYYY-MM-DD)'}), 400
+    if date_to < date_from:
+        return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
+    ext = (request.args.get('ext') or '').strip()
+    bills, err = _infinity_walk_records(
+        cfg, date_from + ' 00:00:00', date_to + ' 23:59:59', extnumber=ext)
+    if err:
+        return jsonify({'error': err}), 502
+    from collections import defaultdict
+    agg = defaultdict(lambda: {'total': 0, 'contestadas': 0, 'seg': 0})
+    for b in bills:
+        b = b or {}
+        key = ((str(b.get('starttime') or '')[:10]) or date_from,
+               str(b.get('extnumber') or ''))
+        agg[key]['total'] += 1
+        if str(b.get('answertime') or '').strip():
+            agg[key]['contestadas'] += 1
+        agg[key]['seg'] += int(b.get('billsec') or 0)
+    rows = [{
+        'fecha': k[0], 'extension': k[1],
+        'total': v['total'], 'contestadas': v['contestadas'],
+        'no_contestadas': v['total'] - v['contestadas'],
+        'tasa': round(v['contestadas'] * 100.0 / v['total'], 2) if v['total'] else 0,
+        'duracion_total_seg': v['seg'],
+    } for k, v in sorted(agg.items())]
+    if request.args.get('export') in ('1', 'true', 'True'):
+        headers = ['日期', '分机号码', '总呼叫次数', '接通次数', '未接通次数',
+                   '接通率', '总通话时长(秒)']
+        out = [[r['fecha'], r['extension'], r['total'], r['contestadas'],
+                r['no_contestadas'], '%.2f%%' % r['tasa'], r['duracion_total_seg']]
+               for r in rows]
+        return _voice_cdr_csv('estadisticas_extensiones_%s_%s.csv' % (date_from, date_to),
+                              headers, out)
+    return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
+                    'total': len(rows), 'rows': rows})
+
+
 def infin8linx_hangup(config, extnumber):
     """Hang up the active call on an Infinity extension.
 
