@@ -680,6 +680,12 @@ function navigateTo(page) {
         case 'work-quality':
             if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
             renderWorkQuality(content); break;
+        case 'voice-cdr':
+            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            renderVoiceCdr(content); break;
+        case 'voice-cdr-stats':
+            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            renderVoiceCdrStats(content); break;
         case 'team-api-select':
             if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
             renderTeamApiConfig(content); break;
@@ -4058,6 +4064,283 @@ function drawDailyChart(labels, values) {
         ctx.strokeStyle = '#fff';
         ctx.lineWidth = 2;
         ctx.stroke();
+    }
+}
+
+// ============================================================
+// CDR 话单明细 (f1) + 分机话务统计 (f2) - Admin only
+// ============================================================
+var VOICE_CDR_DIR_LABEL = { '1': '呼入', '2': '呼出' };
+var VOICE_CDR_HANGUP_LABEL = { '10040': '主叫挂机', '10041': '被叫挂机' };
+var VOICE_CDR_METHOD_LABEL = {
+    '0': '任意', '1': '内部分机', '2': '手拨', '3': 'API呼叫',
+    '4': '双呼', '5': '预测外呼', '6': 'IVR/群呼'
+};
+
+function voiceCdrClock(sec) {
+    var s = Number(sec) || 0;
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), s2 = s % 60;
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return p(h) + ':' + p(m) + ':' + p(s2);
+}
+
+function voiceCdrExtUrl() {
+    var st = state.voiceCdr;
+    var params = new URLSearchParams();
+    if (st.dateFrom) params.set('date_from', st.dateFrom);
+    if (st.dateTo) params.set('date_to', st.dateTo);
+    if (st.ext) params.set('ext', st.ext.trim());
+    if (st.page) params.set('page', st.page);
+    if (st.perPage) params.set('per_page', st.perPage);
+    return params.toString();
+}
+
+async function voiceCdrExport() {
+    var btn = document.getElementById('voice-cdr-export-btn');
+    var defaultHtml = btn ? btn.innerHTML : '';
+    if (btn) { btn.disabled = true; btn.innerHTML = 'Exportando...'; }
+    try {
+        var st = state.voiceCdr;
+        var qs = new URLSearchParams();
+        if (st.dateFrom) qs.set('date_from', st.dateFrom);
+        if (st.dateTo) qs.set('date_to', st.dateTo);
+        if (st.ext) qs.set('ext', st.ext.trim());
+        qs.set('export', '1');
+        var response = await fetch('/api/voice/cdr?' + qs.toString(), { credentials: 'include' });
+        if (!response.ok) {
+            var dataE = await response.json().catch(function () { return {}; });
+            throw new Error(dataE.error || 'Error al exportar');
+        }
+        var blob = await response.blob();
+        var url = window.URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = 'cdr_voice_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        window.URL.revokeObjectURL(url);
+        showToast('Exportacion CDR completada', 'success');
+    } catch (err) {
+        showToast(err.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = defaultHtml; }
+    }
+}
+
+var VOICE_CDR_HEADERS = [
+    '公司名', '分机号码', '主叫号码', '被叫号码', '呼叫时间', '应答时间', '结束时间',
+    '等待时长', '通话时长', '呼叫方向', '挂机方向', '呼叫类型', '客户端ip', '服务端ip',
+    '录音文件', '关联ID(customuuid)'
+];
+
+async function renderVoiceCdr(container) {
+    if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
+    container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando CDR...</p></div>';
+    try {
+        if (!state.voiceCdr) state.voiceCdr = { page: 1, perPage: 50, total: 0, dateFrom: '', dateTo: '', ext: '' };
+        var data = await api('/api/voice/cdr?' + voiceCdrExtUrl());
+        state.voiceCdr.total = data.total || 0;
+        var records = data.records || [];
+        var totalPages = Math.max(1, Math.ceil((data.total || 0) / (data.per_page || 50)));
+
+        // 本页聚合统计
+        var outbound = 0, inbound = 0, answered = 0, pageDur = 0;
+        records.forEach(function (r) {
+            if (String(r.direccion) === '2') outbound++;
+            else if (String(r.direccion) === '1') inbound++;
+            if (r.respuesta) answered++;
+            pageDur += Number(r.duracion_seg) || 0;
+        });
+
+        var filterHtml =
+            '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">CDR 话单明细</h1>' +
+            '<div class="filter-row filter-row-multi">' +
+            '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdr.dateFrom || '') + '" onchange="state.voiceCdr.dateFrom=this.value">' +
+            '<span class="text-secondary filter-sep">a</span>' +
+            '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdr.dateTo || '') + '" onchange="state.voiceCdr.dateTo=this.value">' +
+            '<input type="text" class="form-control" style="max-width:140px;" placeholder="分机" value="' + escapeHtml(state.voiceCdr.ext || '') + '" onchange="state.voiceCdr.ext=this.value">' +
+            '<button class="btn btn-primary btn-sm" onclick="state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Filtrar</button>' +
+            '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.dateFrom=todayLocalStr();state.voiceCdr.dateTo=todayLocalStr();state.voiceCdr.ext=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Hoy</button>' +
+            '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdr.dateFrom=\'\';state.voiceCdr.dateTo=\'\';state.voiceCdr.ext=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Limpiar</button>' +
+            '<button class="btn btn-primary btn-sm" id="voice-cdr-export-btn" onclick="voiceCdrExport()">导出 CSV</button>' +
+            '</div></div>';
+
+        function sc(label, value, color) {
+            return '<div class="stat-card"><div class="stat-value" style="' + (color ? 'color:' + color : '') + '">' + value + '</div><div class="stat-label">' + label + '</div></div>';
+        }
+        var statsHtml = '<div class="stat-grid mb-4" style="display:flex;flex-wrap:wrap;gap:16px;">' +
+            sc('话单总数', data.total, '#0EA5E9') +
+            sc('本页呼出', outbound, '#2563EB') +
+            sc('本页呼入', inbound, '#7C3AED') +
+            sc('本页接通', answered, '#059669') +
+            sc('本页通话时长', voiceCdrClock(pageDur), '#0F766E') +
+            '</div>';
+
+        var rows = records.length === 0
+            ? '<tr><td colspan="16" class="text-center text-secondary" style="padding:32px;">该时间范围 / 分机下无话单记录</td></tr>'
+            : records.map(function (r) {
+                var dir = VOICE_CDR_DIR_LABEL[String(r.direccion)] || r.direccion || '-';
+                var hang = VOICE_CDR_HANGUP_LABEL[String(r.cuelga)] || '-';
+                var method = VOICE_CDR_METHOD_LABEL[String(r.metodo)] || r.metodo || '-';
+                return '<tr>' +
+                    '<td>' + escapeHtml(r.empresa || '-') + '</td>' +
+                    '<td>' + escapeHtml(r.extension || '-') + '</td>' +
+                    '<td>' + escapeHtml(r.caller || '-') + '</td>' +
+                    '<td>' + escapeHtml(r.destinatario || '-') + '</td>' +
+                    '<td class="text-sm">' + escapeHtml(r.inicio || '-') + '</td>' +
+                    '<td class="text-sm">' + escapeHtml(r.respuesta || '-') + '</td>' +
+                    '<td class="text-sm">' + escapeHtml(r.fin || '-') + '</td>' +
+                    '<td style="text-align:right;" class="text-sm">' + voiceCdrClock(r.espera_seg) + '</td>' +
+                    '<td style="text-align:right;" class="text-sm">' + voiceCdrClock(r.duracion_seg) + '</td>' +
+                    '<td>' + dir + '</td>' +
+                    '<td>' + hang + '</td>' +
+                    '<td>' + method + '</td>' +
+                    '<td class="text-sm text-secondary">(登记)</td>' +
+                    '<td class="text-sm text-secondary">(登记)</td>' +
+                    '<td class="text-sm">' + escapeHtml(r.grabacion || '-') + '</td>' +
+                    '<td class="text-sm text-secondary" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escapeHtml(r.customuuid || '') + '">' + escapeHtml(r.customuuid || '-') + '</td>' +
+                    '</tr>';
+            }).join('');
+
+        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">话单明细（16列，对应 Infinity 话单表）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + data.total + ' 条</span></div><div class="card-body"><div class="table-container" style="overflow-x:auto;"><table style="min-width:1750px;font-size:12.5px;"><thead><tr>' +
+            VOICE_CDR_HEADERS.map(function (h) { return '<th>' + h + '</th>'; }).join('') +
+            '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
+            '<div class="pagination" style="padding:12px 4px 0;display:flex;justify-content:space-between;align-items:center;">' +
+            '<span class="text-secondary text-sm">' + data.total + ' 条 · 第 ' + data.page + ' / ' + totalPages + ' 页</span>' +
+            '<div style="display:flex;gap:8px;">' +
+            (data.page > 1 ? '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.page=' + (data.page - 1) + ';renderVoiceCdr(document.getElementById(\'page-content\'))">上一页</button>' : '') +
+            (data.page < totalPages ? '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.page=' + (data.page + 1) + ';renderVoiceCdr(document.getElementById(\'page-content\'))">下一页</button>' : '') +
+            '</div></div></div></div>';
+
+        container.innerHTML = filterHtml + statsHtml + tableHtml;
+    } catch (err) {
+        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：CDR 话单需已配置 Infinity（infin8linx）语音 API，且为管理员。</p></div>';
+    }
+}
+
+async function voiceCdrStatsExport() {
+    var btn = document.getElementById('voice-cdr-stats-export-btn');
+    var defaultHtml = btn ? btn.innerHTML : '';
+    if (btn) { btn.disabled = true; btn.innerHTML = 'Exportando...'; }
+    try {
+        var st = state.voiceCdrStats;
+        var qs = new URLSearchParams();
+        if (st.dateFrom) qs.set('date_from', st.dateFrom);
+        if (st.dateTo) qs.set('date_to', st.dateTo);
+        if (st.ext) qs.set('ext', st.ext.trim());
+        qs.set('export', '1');
+        var response = await fetch('/api/voice/extension-stats?' + qs.toString(), { credentials: 'include' });
+        if (!response.ok) {
+            var dataE = await response.json().catch(function () { return {}; });
+            throw new Error(dataE.error || 'Error al exportar');
+        }
+        var blob = await response.blob();
+        var url = window.URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = 'estadisticas_extensiones_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        window.URL.revokeObjectURL(url);
+        showToast('Exportacion de estadisticas completada', 'success');
+    } catch (err) {
+        showToast(err.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = defaultHtml; }
+    }
+}
+
+async function renderVoiceCdrStats(container) {
+    if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
+    container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas de extensiones...</p></div>';
+    try {
+        if (!state.voiceCdrStats) state.voiceCdrStats = { dateFrom: '', dateTo: '', ext: '' };
+        var params = new URLSearchParams();
+        if (state.voiceCdrStats.dateFrom) params.set('date_from', state.voiceCdrStats.dateFrom);
+        if (state.voiceCdrStats.dateTo) params.set('date_to', state.voiceCdrStats.dateTo);
+        if (state.voiceCdrStats.ext) params.set('ext', state.voiceCdrStats.ext.trim());
+        var data = await api('/api/voice/extension-stats?' + params.toString());
+        var rows = data.rows || [];
+
+        // 汇总
+        var total = 0, answered = 0, dur = 0, exts = {};
+        rows.forEach(function (r) { total += r.total; answered += r.contestadas; dur += r.duracion_total_seg; exts[r.extension] = 1; });
+        var rate = total ? (answered * 100.0 / total).toFixed(1) : '0.0';
+
+        function sc(label, value, color) {
+            return '<div class="stat-card"><div class="stat-value" style="' + (color ? 'color:' + color : '') + '">' + value + '</div><div class="stat-label">' + label + '</div></div>';
+        }
+        var statsHtml = '<div class="stat-grid mb-4" style="display:flex;flex-wrap:wrap;gap:16px;">' +
+            sc('分机数', Object.keys(exts).length, '#0EA5E9') +
+            sc('总呼叫', total, '#2563EB') +
+            sc('接通', answered, '#059669') +
+            sc('未接通', total - answered, '#DC2626') +
+            sc('接通率', rate + '%', '#D97706') +
+            sc('总时长', voiceCdrClock(dur), '#0F766E') +
+            '</div>';
+
+        // 柱状图 (按分机聚合，最多前 15 个分机)
+        var byExt = {};
+        rows.forEach(function (r) {
+            if (!byExt[r.extension]) byExt[r.extension] = { total: 0, answered: 0 };
+            byExt[r.extension].total += r.total;
+            byExt[r.extension].answered += r.contestadas;
+        });
+        var extList = Object.keys(byExt).sort(function (a, b) { return byExt[b].total - byExt[a].total; }).slice(0, 15);
+        var maxExt = Math.max.apply(null, extList.map(function (e) { return byExt[e].total; }).concat([1]));
+        var bars = extList.map(function (e) {
+            var b = byExt[e];
+            var h = Math.round((b.total / maxExt) * 120);
+            var ansH = Math.round((b.answered / maxExt) * 120);
+            return '<div style="flex:1;min-width:26px;display:flex;flex-direction:column;align-items:center;gap:4px;" title="分机 ' + e + '：' + b.total + ' 次，接通 ' + b.answered + ' 次">' +
+                '<div class="text-secondary" style="font-size:10px;">' + b.total + '</div>' +
+                '<div style="width:22px;display:flex;flex-direction:column;justify-content:flex-end;height:130px;background:#F1F5F9;border-radius:4px 4px 0 0;overflow:hidden;">' +
+                '<div style="width:100%;height:' + ansH + 'px;background:linear-gradient(180deg,#059669,#34D399);"></div>' +
+                '<div style="width:100%;height:' + Math.max(h - ansH, 2) + 'px;background:linear-gradient(180deg,#F87171,#FCA5A5);"></div>' +
+                '</div>' +
+                '<div class="text-secondary" style="font-size:10px;max-width:44px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(e) + '</div></div>';
+        }).join('');
+        var chartHtml = '<div class="card mb-4"><div class="card-body"><h2 style="font-size:16px;font-weight:600;margin-bottom:4px;">分机呼叫量（前 15，绿=接通 红=未接通）</h2>' +
+            '<div class="text-secondary text-sm mb-3">' + (data.date_from || '') + ' → ' + (data.date_to || '') + (state.voiceCdrStats.ext ? ' · 分机 ' + escapeHtml(state.voiceCdrStats.ext) : '') + '</div>' +
+            (extList.length ? '<div style="display:flex;align-items:flex-end;gap:6px;min-height:160px;overflow-x:auto;padding-bottom:4px;">' + bars + '</div>' : '<div class="text-center text-secondary" style="padding:24px;">该时间范围无话单数据</div>') +
+            '</div></div>';
+
+        var filterHtml =
+            '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">分机话务统计</h1>' +
+            '<div class="filter-row filter-row-multi">' +
+            '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdrStats.dateFrom || '') + '" onchange="state.voiceCdrStats.dateFrom=this.value">' +
+            '<span class="text-secondary filter-sep">a</span>' +
+            '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdrStats.dateTo || '') + '" onchange="state.voiceCdrStats.dateTo=this.value">' +
+            '<input type="text" class="form-control" style="max-width:140px;" placeholder="分机" value="' + escapeHtml(state.voiceCdrStats.ext || '') + '" onchange="state.voiceCdrStats.ext=this.value">' +
+            '<button class="btn btn-primary btn-sm" onclick="renderVoiceCdrStats(document.getElementById(\'page-content\'))">Filtrar</button>' +
+            '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdrStats.dateFrom=todayLocalStr();state.voiceCdrStats.dateTo=todayLocalStr();state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Hoy</button>' +
+            '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdrStats.dateFrom=\'\';state.voiceCdrStats.dateTo=\'\';state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Limpiar</button>' +
+            '<button class="btn btn-primary btn-sm" id="voice-cdr-stats-export-btn" onclick="voiceCdrStatsExport()">导出 CSV</button>' +
+            '</div></div>';
+
+        var tRows = rows.length === 0
+            ? '<tr><td colspan="7" class="text-center text-secondary" style="padding:32px;">该时间范围 / 分机下无话单数据</td></tr>'
+            : rows.map(function (r) {
+                var rateColor = r.tasa >= 80 ? '#059669' : (r.tasa >= 50 ? '#D97706' : '#DC2626');
+                return '<tr>' +
+                    '<td>' + escapeHtml(r.fecha) + '</td>' +
+                    '<td>' + escapeHtml(r.extension) + '</td>' +
+                    '<td style="text-align:right;">' + r.total + '</td>' +
+                    '<td style="text-align:right;color:#059669;font-weight:600;">' + r.contestadas + '</td>' +
+                    '<td style="text-align:right;color:#DC2626;">' + r.no_contestadas + '</td>' +
+                    '<td style="text-align:right;color:' + rateColor + ';font-weight:600;">' + r.tasa.toFixed(2) + '%</td>' +
+                    '<td style="text-align:right;">' + voiceCdrClock(r.duracion_total_seg) + '</td>' +
+                    '</tr>';
+            }).join('');
+        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">分机话务统计（按日期+分机汇总）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + rows.length + ' 行</span></div><div class="card-body"><div class="table-container"><table><thead><tr>' +
+            '<th>日期</th><th>分机号码</th><th style="text-align:right;">总呼叫次数</th><th style="text-align:right;">接通次数</th><th style="text-align:right;">未接通次数</th><th style="text-align:right;">接通率</th><th style="text-align:right;">总通话时长</th>' +
+            '</tr></thead><tbody>' + tRows + '</tbody></table></div></div></div>';
+
+        container.innerHTML = filterHtml + statsHtml + chartHtml + tableHtml;
+    } catch (err) {
+        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：分机话务统计需已配置 Infinity（infin8linx）语音 API，且为管理员。</p></div>';
     }
 }
 
