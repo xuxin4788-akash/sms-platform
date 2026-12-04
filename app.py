@@ -8360,6 +8360,10 @@ def sms_statistics():
     # operator's daily report exactly.
     report_tz = request.args.get('report_tz', 'carrier').strip() or 'carrier'
     rtz_offset = REPORT_TZ_CHOICES.get(report_tz, 8)
+    # 'local' maps to None (named business timezone America/Mexico_City); SQL
+    # side resolves it via tz_date_expr, but Python side needs a concrete hour
+    # offset for "today"/"now" math: Mexico is UTC-6 with no DST since 2023.
+    _py_offset = -6 if rtz_offset is None else int(rtz_offset or 0)
 
     # Normalize dates to YYYY-MM-DD when possible
     def _norm_date(v):
@@ -8427,7 +8431,7 @@ def sms_statistics():
         top_sent = recon.get('submitted', 0)
         today_total = recon.get('total', 0)
     else:
-        tday = (datetime.now() + timedelta(hours=rtz_offset)).strftime('%Y-%m-%d')
+        tday = (datetime.now() + timedelta(hours=_py_offset)).strftime('%Y-%m-%d')
         today_row = db.execute(
             f"""SELECT
                   COALESCE(SUM(CASE WHEN r.api_code=0 THEN 1 ELSE 0 END),0) AS accepted,
@@ -8469,7 +8473,7 @@ def sms_statistics():
         last_7_days = [{'date': (_anchor - timedelta(days=i)).strftime('%Y-%m-%d'), 'count': 0}
                        for i in range(6, -1, -1)]
     else:
-        _now_tz = datetime.now() + timedelta(hours=rtz_offset)
+        _now_tz = datetime.now() + timedelta(hours=_py_offset)
         last_7_days = [{'date': (_now_tz - timedelta(days=i)).strftime('%Y-%m-%d'), 'count': 0}
                        for i in range(6, -1, -1)]
     last_7_days = [
