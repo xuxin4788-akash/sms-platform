@@ -51,3 +51,11 @@
 - No drop shadows heavier than card level
 - No neon/saturated accent colors
 - No decorative illustrations (use icons only)
+
+## Public Landing (Pagoserve.com 公开落地页)
+- 定位：对外品牌展示页，无需登录即可访问；承载「品牌信任 + 能力概览 + 登录入口」三件事
+- 语言：西语（与平台 UI 一致，面向拉美客户群：México/Colombia/Perú）
+- 布局：单页导航（logo+「Entrar」按钮）→ Hero（平台定位一句话 + 主 CTA）→ 6 张能力卡片（SMS / Llamadas / Correos / Enlaces de pago / Equipos / Reportes）→ 数据横幅（>10,000 SMS diarios、México-Colombia-Perú、Equipos ilimitados）→ 底部 CTA → Footer
+- 视觉：沿用平台蓝白体系（#2563EB 主色、#EFF6FF 浅蓝底、白卡、12px 圆角）、Inter 字体、图标仅用线性 SVG；Hero 用浅蓝渐变底（仅背景允许，按钮仍 flat），无装饰插画
+- 动效：仅在 Hero 与 CTA 上做轻量 hover 过渡（150ms ease），不做滚动动画，保证移动端流畅
+- 禁忌：不在落地页放登录表单、不放隐私外露数据；避免「科技蓝+渐变按钮」的模板化 SaaS 首页感——用「发件动作」类图标（纸飞机/电话/信封/链接）强化收款沟通场景而不是抽象几何

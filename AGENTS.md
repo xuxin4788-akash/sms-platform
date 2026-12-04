@@ -37,13 +37,16 @@ A team-oriented SMS marketing management platform with Spanish (es) UI. Built wi
 │   ├── README.md          # Deployment guide
 │   └── config/            # pjsip/rtp/http/extensions + entrypoint (peers 1001-1200)
 ├── static/
-│   ├── css/style.css      # Application styles
+│   ├── css/
+│   │   ├── style.css       # Application styles
+│   │   └── landing.css     # Public landing page styles (templates/landing.html)
 │   ├── phone/             # Standalone SIP.js web softphone (served at /static/phone/)
 │   └── js/
 │       ├── app.js         # SPA frontend logic
 │       └── mobile.js      # Capacitor/Web Contact Picker native bridge
 ├── templates/
-│   └── index.html         # Main HTML template
+│   ├── index.html         # Main SPA template (login + panel, served at /panel and for logged-in /)
+│   └── landing.html       # Public landing page (no login, served at / for anonymous visitors)
 ├── mobile/                # Capacitor Android project
 │   ├── capacitor.config.ts
 │   ├── package.json
@@ -63,6 +66,12 @@ A team-oriented SMS marketing management platform with Spanish (es) UI. Built wi
 - **Web softphone stack**: `docker compose build asterisk && docker compose up -d && docker compose restart nginx`; open `https://<DOMAIN>/static/phone/` (echo test: dial 7777). Needs firewall UDP 10000-10800 + 5060 and `PHONE_PEER_SECRET` in .env; VOS3000 dial prefix via `VOS3000_PREFIX`.
 - **Sync Android web assets**: `cd mobile && pnpm install && pnpm run sync:web`
 - **Build Android APK**: set `SMS_SERVER_URL`, then `pnpm --dir mobile exec cap sync android && cd mobile/android && ./gradlew assembleDebug`
+
+## Routing (Public Landing + SPA)
+- `GET /` — anonymous visitors get the **public landing page** (`templates/landing.html`, no login; brand showcase + "Entrar al Panel" CTA + capability cards). Logged-in users get the SPA directly.
+- `GET /panel` — always renders the SPA (`templates/index.html`): shows the login card when anonymous, or the main app when a session exists.
+- Deep links use hash routing inside the SPA (`#/dashboard`, `#/records`, `#/quick-send-embed`, ...). When an anonymous visitor opens a saved `#/...` link on `/`, `landing.html` JS bounces them to `/panel#/...` so the SPA (and embed screens) still work.
+- Static css: `style.css` (app), `landing.css` (public landing). Both served by nginx under `/static/`.
 
 ## API Endpoints
 | Method | Path | Auth | Description |

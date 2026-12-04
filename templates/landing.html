@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pagoserve — Plataforma de Mensajeria, Voz y Cobranza</title>
+    <meta name="description" content="Pagoserve: envia SMS, realiza llamadas de voz y correos desde un solo panel. Gestiona tus equipos, contactos y cobranzas de forma simple y segura.">
+    <link rel="preconnect" href="https://fonts.googleapis.cn">
+    <link rel="preconnect" href="https://fonts.gstatic.cn" crossorigin>
+    <link href="https://fonts.googleapis.cn/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/landing.css?v=20261205l1">
+</head>
+<body>
+    {% if app_environment == 'test' %}
+    <div id="env-ribbon" style="position:fixed;top:0;left:0;right:0;z-index:9999;background:#F59E0B;color:#1F2937;font-size:12px;font-weight:700;text-align:center;letter-spacing:1px;padding:4px 8px;text-transform:uppercase;pointer-events:none;">
+        {{ app_label or 'ENTORNO DE PRUEBAS' }}
+    </div>
+    <style>body { padding-top: 26px; }</style>
+    {% endif %}
+
+    <!-- Top nav -->
+    <header class="site-nav">
+        <div class="container nav-inner">
+            <a class="brand" href="/">
+                <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                </svg>
+                Pagoserve <small>comunicacion y cobranza</small>
+            </a>
+            <nav class="nav-links">
+                <a href="#funciones">Funciones</a>
+                <a href="#cobertura">Cobertura</a>
+                <a href="/panel" class="btn btn-primary">Entrar al Panel</a>
+            </nav>
+        </div>
+    </header>
+
+    <!-- Hero -->
+    <section class="hero">
+        <div class="container hero-grid">
+            <div>
+                <div class="hero-eyebrow">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"></path><path d="M22 2l-7 20-4-9-9-4z"></path></svg>
+                    SMS · Voz · Correo · Cobranza
+                </div>
+                <h1>La comunicacion con tus clientes en <em>un solo panel</em></h1>
+                <p class="lead">Pagoserve centraliza envio de SMS, llamadas de voz y campanas de correo para tu equipo de cobranza. Organiza contactos, mide resultados y automatiza el seguimiento.</p>
+                <div class="hero-cta">
+                    <a href="/panel" class="btn btn-primary btn-lg">Comenzar ahora</a>
+                    <a href="#funciones" class="btn btn-outline btn-lg">Ver funciones</a>
+                </div>
+                <p class="hero-note"><span class="dot">●</span> Sin instalaciones, acceso desde cualquier dispositivo</p>
+            </div>
+            <div class="hero-visual">
+                <div class="visual-card vc-main">
+                    <div class="vc-row">
+                        <div class="vc-icon">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
+                        </div>
+                        <div class="vc-body"><div class="vc-title">Campana SMS</div><div class="vc-sub">2,450 enviados · 98% entregados</div></div>
+                        <span class="vc-pill">Entregado</span>
+                    </div>
+                    <div class="vc-row">
+                        <div class="vc-icon">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"></path></svg>
+                        </div>
+                        <div class="vc-body"><div class="vc-title">Llamada de voz</div><div class="vc-sub">Cliente contactado · 2m 41s</div></div>
+                        <span class="vc-pill">Contestada</span>
+                    </div>
+                    <div class="vc-row">
+                        <div class="vc-icon">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"></rect><path d="m22 7-10 5L2 7"></path></svg>
+                        </div>
+                        <div class="vc-body"><div class="vc-title">Correo de cobranza</div><div class="vc-sub">Recordatorio de pago</div></div>
+                        <span class="vc-pill">Leido</span>
+                    </div>
+                </div>
+                <div class="visual-card vc-float">
+                    <div class="vc-title">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
+                        Cobranza recuperada este mes
+                    </div>
+                    <div class="vc-bar"><i style="width:78%"></i></div>
+                    <div class="vc-sub" style="margin-top:6px;font-size:12px;color:#64748B;">78% de objetivo alcanzado</div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Features -->
+    <section class="section" id="funciones">
+        <div class="container">
+            <div class="section-head">
+                <h2>Todo lo que tu equipo necesita</h2>
+                <p>Una plataforma pensada para equipos de cobranza y comunicacion que manejan miles de interacciones al dia.</p>
+            </div>
+            <div class="features">
+                <div class="feature">
+                    <div class="f-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg></div>
+                    <h3>Envio masivo de SMS</h3>
+                    <p>Plantillas, variables por contacto y registro de estado en tiempo real. Hasta miles de mensajes por dia desde un solo lugar.</p>
+                </div>
+                <div class="feature">
+                    <div class="f-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"></path></svg></div>
+                    <h3>Llamadas de voz</h3>
+                    <p>Marcacion por voz con guiones personalizados, seguimiento de estado y estadisticas por agente y equipo.</p>
+                </div>
+                <div class="feature">
+                    <div class="f-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"></rect><path d="m22 7-10 5L2 7"></path></svg></div>
+                    <h3>Campanas de correo</h3>
+                    <p>Envios masivos con plantillas, bajas automaticas (unsubscribe) y bandeja de respuestas centralizada.</p>
+                </div>
+                <div class="feature">
+                    <div class="f-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg></div>
+                    <h3>Enlaces de pago</h3>
+                    <p>Genera enlaces de cobro personalizados por contacto y acompanalos en cada mensaje para recuperar pagos mas rapido.</p>
+                </div>
+                <div class="feature">
+                    <div class="f-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg></div>
+                    <h3>Equipos y permisos</h3>
+                    <p>Administrador, jefe de equipo y miembros: cada rol ve solo lo que debe. Controla acceso, limites y responsables.</p>
+                </div>
+                <div class="feature">
+                    <div class="f-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg></div>
+                    <h3>Reportes y liquidacion</h3>
+                    <p>Estadisticas por equipo y agente, exportacion CSV y liquidacion cruzada de SMS, voz, telefono web y correo.</p>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Stats -->
+    <section class="section" id="cobertura">
+        <div class="container">
+            <div class="stats">
+                <div class="stat"><strong>+10,000</strong><span>SMS al dia</span></div>
+                <div class="stat"><strong>3 paises</strong><span>Mexico · Colombia · Peru</span></div>
+                <div class="stat"><strong>24/7</strong><span>Disponibilidad del panel</span></div>
+            </div>
+        </div>
+    </section>
+
+    <!-- CTA -->
+    <section style="padding-bottom:84px;">
+        <div class="container">
+            <div class="cta-band">
+                <h2>Listo para comunicar mejor?</h2>
+                <p>Accede al panel y empieza a gestionar tus campanas hoy mismo.</p>
+                <a href="/panel" class="btn btn-primary btn-lg">Entrar al Panel</a>
+            </div>
+        </div>
+    </section>
+
+    <!-- Footer -->
+    <footer class="site-footer">
+        <div class="container footer-inner">
+            <div class="brand" style="font-size:16px;">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+                Pagoserve
+            </div>
+            <div class="footer-links">
+                <a href="/panel">Acceso al panel</a>
+                <a href="#funciones">Funciones</a>
+                <a href="#cobertura">Cobertura</a>
+            </div>
+            <div>© 2026 Pagoserve. Todos los derechos reservados.</div>
+        </div>
+    </footer>
+
+    <!-- Fallback: if an anonymous visitor opens a saved #/deep-link, the SPA
+         must render, so bounce them to /panel keeping the hash fragment. -->
+    <script>
+        (function () {
+            var h = window.location.hash || '';
+            if (h.indexOf('#/') === 0) {
+                window.location.replace('/panel' + h);
+            }
+        })();
+    </script>
+</body>
+</html>
