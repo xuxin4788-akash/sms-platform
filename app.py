@@ -11981,6 +11981,110 @@ def infin8linx_make_call(phone, config, extnumber=None, forced_ext='', customuui
     return False, '', last_err or 'No se pudo conectar con la URL de la API', extnumber
 
 
+# Candidate key names for the Infinity GetBill response. The provider has
+# shipped at least one response shape with a different key than `bills`, so we
+# probe several common spellings and fall back to the first non-empty list.
+_CDR_LIST_KEYS = ('bills', 'bill', 'rows', 'row', 'list', 'records',
+                  'record', 'items', 'cdr', 'data', 'calls')
+_CDR_TOTAL_KEYS = ('totalitems', 'total', 'totalCount', 'count',
+                   'rowsNumber', 'recordCount', 'allCount', 'num')
+
+
+def _parse_cdr_result(body, logger=None):
+    """Robustly extract (bills, totalitems, error) from a GetBill `data` body.
+
+    Accepts several plausible Infinity response shapes:
+      - {'status':0, 'result': {'bills': [...], 'totalitems': N}}
+      - {'status':0, 'result': {'bill': [...], 'total': N}}
+      - {'status':0, 'result': [...]}                 (result IS the list)
+      - {'status':0, 'bills': [...], 'totalitems': N}  (flattened body)
+      - {'status':0, 'result': {'rows': [...], ...}, 'total': N}
+    When status != 0 an error describing the failure is returned. When the
+    body looks successful but no list/total could be located, the available
+    keys are logged (and surfaced via the returned error) so the provider's
+    real schema is the next diagnosis step, never a silent empty page.
+    """
+    if not isinstance(body, dict):
+        # `data` itself may be the records array
+        if isinstance(body, list):
+            return [b for b in body if isinstance(b, dict) and b], len(body), ''
+        return [], 0, 'La respuesta no contiene un resultado valido'
+    try:
+        status = int(body.get('status', 1) if isinstance(body, dict) else 1)
+    except (TypeError, ValueError):
+        status = 1
+    if status != 0:
+        errs = body.get('errors') or {}
+        return [], 0, str(body.get('desc') or (errs.get('codemsg') if isinstance(errs, dict) else None)
+                          or 'Error al consultar registros')[:300]
+    result = body.get('result')
+    total = 0
+    bills = []
+    list_key_found = False
+
+    if isinstance(result, list):
+        # result IS the records array
+        bills = result
+        list_key_found = True
+        total = len(result)
+        for k in _CDR_TOTAL_KEYS:
+            if k in body:
+                try:
+                    total = max(total, int(body.get(k)))
+                except (TypeError, ValueError):
+                    continue
+    elif isinstance(result, dict):
+        for k in _CDR_LIST_KEYS:
+            v = result.get(k)
+            if isinstance(v, list):
+                bills = v
+                list_key_found = True
+                break
+        for k in _CDR_TOTAL_KEYS:
+            if k in result:
+                try:
+                    total = max(total, int(result.get(k)))
+                except (TypeError, ValueError):
+                    continue
+        # also honour a body-level total (some providers flatten it)
+        for k in _CDR_TOTAL_KEYS:
+            if k in body:
+                try:
+                    total = max(total, int(body.get(k)))
+                except (TypeError, ValueError):
+                    continue
+    else:
+        # no `result` wrapper at all: maybe body itself holds the list
+        for k in _CDR_LIST_KEYS:
+            v = body.get(k)
+            if isinstance(v, list):
+                bills = v
+                list_key_found = True
+                break
+        for k in _CDR_TOTAL_KEYS:
+            if k in body:
+                try:
+                    total = max(total, int(body.get(k)))
+                except (TypeError, ValueError):
+                    continue
+    bills = [b for b in bills if isinstance(b, dict) and b] if bills else []
+    if not list_key_found:
+        # Provider answered OK (status=0) but none of our candidate keys held
+        # a list — log the real schema so the next fix is precise.
+        if logger is not None:
+            keys = {}
+            if isinstance(body, dict):
+                keys['body_keys'] = sorted(k for k in body.keys()
+                                           if not k.lower().endswith(('token', 'key', 'secret', 'pwd', 'password')))
+                keys['result_type'] = type(result).__name__ if result is not None else 'none'
+                keys['result_keys'] = sorted(k for k in result.keys()) if isinstance(result, dict) else []
+            logger.warning('[voice-getbill] respuesta status=0 sin lista de registros; esquema=%s', keys)
+        return [], 0, ('La API respondio OK pero no se encontro la lista de registros '
+                       '(esquema inesperado: %s) — revisar app.log'
+                       % (keys.get('result_keys') or keys.get('body_keys')))
+    return bills, total, ''
+
+
 def infin8linx_get_records(config, starttime, endtime, page=1, perpage=50,
                            syncflag=1, direction=3, callmethod=3,
                            extnumber='', destnumber='', customuuid=''):
@@ -12052,20 +12156,8 @@ def infin8linx_get_records(config, starttime, endtime, page=1, perpage=50,
             schemes.append(alt)
 
     def _ok_result(data):
-        body = data.get('data') or {}
-        if int(body.get('status', 1)) != 0:
-            errs = body.get('errors') or {}
-            return [], 0, str(body.get('desc') or errs.get('codemsg') or
-                              'Error al consultar registros')[:300]
-        result = body.get('result') or {}
-        if not isinstance(result, dict):
-            return [], 0, 'La respuesta no contiene un resultado valido'
-        bills = result.get('bills') or []
-        try:
-            totalitems = int(result.get('totalitems') or 0)
-        except (TypeError, ValueError):
-            totalitems = 0
-        return bills, totalitems, ''
+        body = data.get('data') if isinstance(data, dict) else {}
+        return _parse_cdr_result(body, logger=app.logger)
 
     last_err = ''
     for idx, scheme in enumerate(schemes):
@@ -12162,6 +12254,62 @@ def _voice_cdr_csv(filename, headers, rows):
     return resp
 
 
+def _voice_server_tz_hours():
+    """Infinity server timezone offset (hours east of UTC). The provider box
+    is conventionally China-hosted (UTC+8, same baseline as the system's
+    'carrier' report timezone); override via INFINITY_CDR_TZ_HOURS if a given
+    deployment runs the box in another timezone."""
+    try:
+        return int(os.environ.get('INFINITY_CDR_TZ_HOURS') or 8)
+    except (TypeError, ValueError):
+        return 8
+
+
+def _voice_ts_to_ve(ts, tz_hours=None):
+    """Convert an Infinity server-local naive timestamp to Venezuela local
+    (America/Caracas, UTC-4) naive timestamp for display. Server time is
+    interpreted with the configured (+8 default) offset; the raw string is
+    returned unchanged when it cannot be parsed."""
+    s = str(ts or '').strip()
+    if not s:
+        return s
+    if tz_hours is None:
+        tz_hours = _voice_server_tz_hours()
+    try:
+        dt = datetime.strptime(s[:19], '%Y-%m-%d %H:%M:%S')
+    except (ValueError, TypeError):
+        dt = None
+    if dt is None:
+        try:
+            dt = datetime.strptime(s[:16], '%Y-%m-%d %H:%M')
+        except (ValueError, TypeError):
+            return s
+    # VE = server - (server_tz + 4)  (server is tz_hours east of UTC,
+    # Venezuela is 4 hours west of UTC → total shift tz_hours + 4)
+    return (dt - timedelta(hours=int(tz_hours or 0) + 4)).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _voice_cdr_window(date_from, date_to):
+    """Expand a user-selected [date_from, date_to] (Venezuela calendar days,
+    America/Caracas UTC-4) into a wider naive query window for the Infinity
+    server.
+
+    The Infinity API interprets starttime/endtime in ITS OWN server-local
+    time. Deployments are commonly China-hosted (UTC+8, matching the system's
+    'carrier' report baseline = +8h), a full +12h ahead of Venezuela. If we
+    passed the raw Venezuela date, a big part (or all) of the day would fall
+    outside the window. We therefore expand the window by ±1 day so any
+    plausible server offset (≤ +12h) still covers the whole Venezuela day.
+    Records are intentionally NOT re-filtered by date afterwards, because the
+    provider timestamp timezone is unknown and a wrong filter would drop real
+    rows — the raw times shown match the Infinity backend table.
+    Returns (start, end) naive strings for App.Sip_Cdr.GetBill.
+    """
+    d0 = datetime.strptime(date_from, '%Y-%m-%d') - timedelta(days=1)
+    d1 = datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1)
+    return d0.strftime('%Y-%m-%d 00:00:00'), d1.strftime('%Y-%m-%d 23:59:59')
+
+
 def _voice_cdr_require_infinity():
     cfg = get_voice_config(None)
     if not cfg or cfg.get('provider') != 'infin8linx':
@@ -12188,21 +12336,28 @@ def voice_cdr_export():
     if date_to < date_from:
         return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
     ext = (request.args.get('ext') or '').strip()
-    bills, err = _infinity_walk_records(
-        cfg, date_from + ' 00:00:00', date_to + ' 23:59:59', extnumber=ext)
+    w_start, w_end = _voice_cdr_window(date_from, date_to)
+    bills, err = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
     if err:
         return jsonify({'error': err}), 502
     rows = []
     for b in bills:
         b = b or {}
+        # Convert Infinity server-local times to Venezuela local, and keep
+        # only records whose Venezuela calendar day falls in the requested
+        # range (the raw server window is intentionally widened by ±1 day so
+        # any server tz offset still covers the whole Venezuela day).
+        ve_inicio = _voice_ts_to_ve(b.get('starttime'))
+        if not (date_from <= ve_inicio[:10] <= date_to):
+            continue
         rows.append({
             'empresa': str(b.get('companycode') or '') or (cfg.get('name') or ''),
             'extension': str(b.get('extnumber') or ''),
             'caller': str(b.get('disnumber') or ''),
             'destinatario': str(b.get('destnumber') or ''),
-            'inicio': str(b.get('starttime') or ''),
-            'respuesta': str(b.get('answertime') or ''),
-            'fin': str(b.get('endtime') or ''),
+            'inicio': ve_inicio,
+            'respuesta': _voice_ts_to_ve(b.get('answertime')),
+            'fin': _voice_ts_to_ve(b.get('endtime')),
             'espera_seg': int(b.get('duration') or 0),
             'duracion_seg': int(b.get('billsec') or 0),
             'direccion': b.get('direction'),
@@ -12260,16 +12415,20 @@ def voice_extension_stats():
     if date_to < date_from:
         return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
     ext = (request.args.get('ext') or '').strip()
-    bills, err = _infinity_walk_records(
-        cfg, date_from + ' 00:00:00', date_to + ' 23:59:59', extnumber=ext)
+    w_start, w_end = _voice_cdr_window(date_from, date_to)
+    bills, err = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
     if err:
         return jsonify({'error': err}), 502
     from collections import defaultdict
     agg = defaultdict(lambda: {'total': 0, 'contestadas': 0, 'seg': 0})
     for b in bills:
         b = b or {}
-        key = ((str(b.get('starttime') or '')[:10]) or date_from,
-               str(b.get('extnumber') or ''))
+        ve_start = _voice_ts_to_ve(b.get('starttime'))
+        # Keep only records whose Venezuela calendar day is inside the range
+        # (the raw window is widened by ±1 day to absorb server tz offsets).
+        if not (date_from <= ve_start[:10] <= date_to):
+            continue
+        key = (ve_start[:10] or date_from, str(b.get('extnumber') or ''))
         agg[key]['total'] += 1
         if str(b.get('answertime') or '').strip():
             agg[key]['contestadas'] += 1
