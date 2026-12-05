@@ -12178,7 +12178,7 @@ def voice_cdr_export():
     cfg, err_resp, err_code = _voice_cdr_require_infinity()
     if err_resp is not None:
         return err_resp, err_code
-    date_from = (request.args.get('date_from') or '').strip() or time.strftime('%Y-%m-%d')
+    date_from = (request.args.get('date_from') or '').strip() or (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
     date_to = (request.args.get('date_to') or '').strip() or date_from
     try:
         datetime.strptime(date_from, '%Y-%m-%d')
@@ -12250,7 +12250,7 @@ def voice_extension_stats():
     cfg, err_resp, err_code = _voice_cdr_require_infinity()
     if err_resp is not None:
         return err_resp, err_code
-    date_from = (request.args.get('date_from') or '').strip() or time.strftime('%Y-%m-%d')
+    date_from = (request.args.get('date_from') or '').strip() or (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
     date_to = (request.args.get('date_to') or '').strip() or date_from
     try:
         datetime.strptime(date_from, '%Y-%m-%d')

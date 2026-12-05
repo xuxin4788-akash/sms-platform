@@ -5,13 +5,23 @@
 // ============================================================
 // State Management
 // ============================================================
-// Fecha local del dia en formato YYYY-MM-DD (no UTC, para que respete la zona horaria del usuario)
+// Business timezone: the operations team is Venezuela-based. All displayed
+// timestamps render in America/Caracas (UTC-4, no DST) regardless of the
+// visitor's browser timezone. Stored values are naive UTC (ISO strings).
+var APP_TZ = 'America/Caracas';
+
+// Fecha local de negocio (Venezuela) en formato YYYY-MM-DD; no depende de la
+// zona horaria del navegador.
 function todayLocalStr() {
-    const d = new Date();
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return y + '-' + m + '-' + day;
+    try {
+        return new Intl.DateTimeFormat('en-CA', { timeZone: APP_TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    } catch (e) {
+        const d = new Date();
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return y + '-' + m + '-' + day;
+    }
 }
 
 // Por defecto, las listas de registros (SMS, voz, contenido) filtran el dia actual.
@@ -125,7 +135,7 @@ function normalizePaymentLink(link) {
 // Business timezone: the operations team is Venezuela-based. All displayed
 // timestamps render in America/Caracas (UTC-4, no DST) regardless of the
 // visitor's browser timezone. Stored values are naive UTC (ISO strings).
-var APP_TZ = 'America/Caracas';
+// (APP_TZ is declared at the top of the file, next to state management.)
 function appTodayStr() {
     try {
         return new Intl.DateTimeFormat('en-CA', { timeZone: APP_TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
