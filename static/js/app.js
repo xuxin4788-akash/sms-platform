@@ -4239,6 +4239,7 @@ function voiceCdrClock(sec) {
 function voiceCdrExtUrl() {
     var st = state.voiceCdr;
     var params = new URLSearchParams();
+    if (st.country) params.set('country', st.country);
     if (st.dateFrom) params.set('date_from', st.dateFrom);
     if (st.dateTo) params.set('date_to', st.dateTo);
     if (st.ext) params.set('ext', st.ext.trim());
@@ -4254,6 +4255,7 @@ async function voiceCdrExport() {
     try {
         var st = state.voiceCdr;
         var qs = new URLSearchParams();
+        if (st.country) qs.set('country', st.country);
         if (st.dateFrom) qs.set('date_from', st.dateFrom);
         if (st.dateTo) qs.set('date_to', st.dateTo);
         if (st.ext) qs.set('ext', st.ext.trim());
@@ -4289,11 +4291,22 @@ var VOICE_CDR_HEADERS = [
 async function renderVoiceCdr(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando CDR...</p></div>';
     try {
-        if (!state.voiceCdr) state.voiceCdr = { page: 1, perPage: 50, total: 0, dateFrom: '', dateTo: '', ext: '' };
+        if (!state.voiceCdr) state.voiceCdr = { page: 1, perPage: 50, total: 0, dateFrom: '', dateTo: '', ext: '', country: '' };
         var data = await api('/api/voice/cdr?' + voiceCdrExtUrl());
         state.voiceCdr.total = data.total || 0;
         var records = data.records || [];
         var totalPages = Math.max(1, Math.ceil((data.total || 0) / (data.per_page || 50)));
+
+        // 国家下拉（真实 Infinity 配置列表；默认 = 后端实际生效的国家）
+        var countries = data.countries || [];
+        var curCountry = state.voiceCdr.country || data.country || '';
+        function countrySelectCdr() {
+            var opts = '<option value="">(自动)</option>' + countries.map(function (c) {
+                var sel = c.country === curCountry ? ' selected' : '';
+                return '<option value="' + escapeHtml(c.country) + '"' + sel + '>' + escapeHtml(c.label) + '</option>';
+            }).join('');
+            return '<select class="form-control" style="max-width:150px;" onchange="state.voiceCdr.country=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' + opts + '</select>';
+        }
 
         // 本页聚合统计
         var outbound = 0, inbound = 0, answered = 0, pageDur = 0;
@@ -4306,7 +4319,9 @@ async function renderVoiceCdr(container) {
 
         var filterHtml =
             '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">CDR 话单明细</h1>' +
+            (data.country ? '<span class="badge header-badge" style="background:var(--primary);color:#fff;margin-left:8px;">' + escapeHtml(data.country) + '</span>' : '') +
             '<div class="filter-row filter-row-multi">' +
+            countrySelectCdr() +
             '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdr.dateFrom || '') + '" onchange="state.voiceCdr.dateFrom=this.value">' +
             '<span class="text-secondary filter-sep">a</span>' +
             '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdr.dateTo || '') + '" onchange="state.voiceCdr.dateTo=this.value">' +
@@ -4377,6 +4392,7 @@ async function voiceCdrStatsExport() {
     try {
         var st = state.voiceCdrStats;
         var qs = new URLSearchParams();
+        if (st.country) qs.set('country', st.country);
         if (st.dateFrom) qs.set('date_from', st.dateFrom);
         if (st.dateTo) qs.set('date_to', st.dateTo);
         if (st.ext) qs.set('ext', st.ext.trim());
@@ -4406,13 +4422,25 @@ async function voiceCdrStatsExport() {
 async function renderVoiceCdrStats(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas de extensiones...</p></div>';
     try {
-        if (!state.voiceCdrStats) state.voiceCdrStats = { dateFrom: '', dateTo: '', ext: '' };
+        if (!state.voiceCdrStats) state.voiceCdrStats = { dateFrom: '', dateTo: '', ext: '', country: '' };
         var params = new URLSearchParams();
+        if (state.voiceCdrStats.country) params.set('country', state.voiceCdrStats.country);
         if (state.voiceCdrStats.dateFrom) params.set('date_from', state.voiceCdrStats.dateFrom);
         if (state.voiceCdrStats.dateTo) params.set('date_to', state.voiceCdrStats.dateTo);
         if (state.voiceCdrStats.ext) params.set('ext', state.voiceCdrStats.ext.trim());
         var data = await api('/api/voice/extension-stats?' + params.toString());
         var rows = data.rows || [];
+
+        // 国家下拉（真实 Infinity 配置列表；默认 = 后端实际生效的国家）
+        var countries = data.countries || [];
+        var curCountry = state.voiceCdrStats.country || data.country || '';
+        function countrySelectCdrStats() {
+            var opts = '<option value="">(自动)</option>' + countries.map(function (c) {
+                var sel = c.country === curCountry ? ' selected' : '';
+                return '<option value="' + escapeHtml(c.country) + '"' + sel + '>' + escapeHtml(c.label) + '</option>';
+            }).join('');
+            return '<select class="form-control" style="max-width:150px;" onchange="state.voiceCdrStats.country=this.value;renderVoiceCdrStats(document.getElementById(\'page-content\'))">' + opts + '</select>';
+        }
 
         // 汇总
         var total = 0, answered = 0, dur = 0, exts = {};
@@ -4459,7 +4487,9 @@ async function renderVoiceCdrStats(container) {
 
         var filterHtml =
             '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">分机话务统计</h1>' +
+            (data.country ? '<span class="badge header-badge" style="background:var(--primary);color:#fff;margin-left:8px;">' + escapeHtml(data.country) + '</span>' : '') +
             '<div class="filter-row filter-row-multi">' +
+            countrySelectCdrStats() +
             '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdrStats.dateFrom || '') + '" onchange="state.voiceCdrStats.dateFrom=this.value">' +
             '<span class="text-secondary filter-sep">a</span>' +
             '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdrStats.dateTo || '') + '" onchange="state.voiceCdrStats.dateTo=this.value">' +

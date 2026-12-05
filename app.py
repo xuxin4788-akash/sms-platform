@@ -11522,6 +11522,27 @@ VOICE_STATUS_LABELS = {
 }
 
 
+def _voice_cfg_to_dict(row, cc=''):
+    """Convert a raw voice_configs row to the dict shape used everywhere."""
+    d = dict(row)
+    return {
+        'id': d.get('id'),
+        'name': d.get('name') or '',
+        'country': d.get('country') or cc or '',
+        'provider': (d.get('provider') or 'simulation').strip().lower(),
+        'api_domain': d.get('api_domain') or '',
+        'voice_appid': d.get('voice_appid') or '',
+        'voice_accesskey': d.get('voice_accesskey') or '',
+        'from_number': d.get('from_number') or '',
+        'dest_prefix': (d.get('dest_prefix') or '').strip(),
+        'voice_token': d.get('voice_token') or '',
+        'voice_token_expiry': int(d.get('voice_token_expiry') or 0),
+        'is_active': bool(d.get('is_active')),
+        'updated_at': d.get('updated_at'),
+        '_country': d.get('country') or cc or '',
+    }
+
+
 def get_voice_config(country=None):
     """Return a voice config row as a dict.
 
@@ -11543,23 +11564,38 @@ def get_voice_config(country=None):
         ).fetchone()
     if not row:
         return None
-    d = dict(row)
-    return {
-        'id': d.get('id'),
-        'name': d.get('name') or '',
-        'country': d.get('country') or cc or '',
-        'provider': (d.get('provider') or 'simulation').strip().lower(),
-        'api_domain': d.get('api_domain') or '',
-        'voice_appid': d.get('voice_appid') or '',
-        'voice_accesskey': d.get('voice_accesskey') or '',
-        'from_number': d.get('from_number') or '',
-        'dest_prefix': (d.get('dest_prefix') or '').strip(),
-        'voice_token': d.get('voice_token') or '',
-        'voice_token_expiry': int(d.get('voice_token_expiry') or 0),
-        'is_active': bool(d.get('is_active')),
-        'updated_at': d.get('updated_at'),
-        '_country': d.get('country') or cc or '',
-    }
+    return _voice_cfg_to_dict(row, cc)
+
+
+def _real_infin8linx_rows():
+    """All active voice_configs rows that are REAL Infinity integrations
+    (provider=infin8linx AND api_domain/appid/accesskey all populated),
+    ordered by id. Simulation/placeholder rows never qualify."""
+    db = get_db()
+    return db.execute(
+        "SELECT * FROM voice_configs WHERE is_active = 1 "
+        "AND LOWER(TRIM(provider)) = 'infin8linx' "
+        "AND TRIM(COALESCE(api_domain, '')) <> '' "
+        "AND TRIM(COALESCE(voice_appid, '')) <> '' "
+        "AND TRIM(COALESCE(voice_accesskey, '')) <> '' "
+        "ORDER BY id"
+    ).fetchall()
+
+
+def voice_cdr_countries():
+    """Countries available for the public CDR / extension-stats pages:
+    every active REAL Infinity config, plus a label. Ordered by id so the
+    first entry doubles as the default country when the UI has no selection."""
+    out = []
+    for row in _real_infin8linx_rows():
+        d = dict(row)
+        cc = (d.get('country') or '').strip()
+        out.append({
+            'country': cc,
+            'label': COUNTRY_LABELS.get(cc, cc or ('Global' if not cc else cc.upper())),
+            'name': d.get('name') or '',
+        })
+    return out
 
 
 def list_voice_configs():
@@ -12310,8 +12346,21 @@ def _voice_cdr_window(date_from, date_to):
     return d0.strftime('%Y-%m-%d 00:00:00'), d1.strftime('%Y-%m-%d 23:59:59')
 
 
-def _voice_cdr_require_infinity():
-    cfg = get_voice_config(None)
+def _voice_cdr_require_infinity(country=None):
+    """Resolve the Infinity voice config backing the public CDR pages.
+
+    When `country` (mx/co/pe) is given, that country's config is required.
+    Without a country (or when it's empty/invalid) the FIRST *real* Infinity
+    config is preferred — a fully-credentialed active `infin8linx` row — over
+    a generic active row, so a simulation/placeholder config (e.g. Mexico)
+    never shadows the actual carrier (e.g. Peru). Returns (cfg, err, code)."""
+    cc = normalize_country(country)
+    cfg = None
+    if cc:
+        cfg = get_voice_config(cc)
+    else:
+        rows = _real_infin8linx_rows()
+        cfg = _voice_cfg_to_dict(rows[0]) if rows else get_voice_config(None)
     if not cfg or cfg.get('provider') != 'infin8linx':
         return None, jsonify({'error': 'No hay configuracion Infinity activa (voice)'}), 400
     return cfg, None, None
@@ -12321,9 +12370,10 @@ def _voice_cdr_require_infinity():
 def voice_cdr_export():
     """话单明细（CDR，实时从 Infinity 拉取）：GET /api/voice/cdr
     Params: date_from/date_to (YYYY-MM-DD, default today), ext (分机过滤),
+    country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
     page/per_page (JSON 分页), export=1 → 与 Infinity 后台话单同格式 CSV.
     公开只读（无需登录）——仍要求已配置 Infinity 语音 API 才返回数据."""
-    cfg, err_resp, err_code = _voice_cdr_require_infinity()
+    cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
     date_from = (request.args.get('date_from') or '').strip() or (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
@@ -12390,6 +12440,8 @@ def voice_cdr_export():
     start_i = (page - 1) * per_page
     return jsonify({
         'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
+        'country': cfg.get('country') or '',
+        'countries': voice_cdr_countries(),
         'total': len(rows), 'page': page, 'per_page': per_page,
         'records': rows[start_i:start_i + per_page],
     })
@@ -12400,9 +12452,10 @@ def voice_extension_stats():
     """分机话务统计（按 日期+分机 分组，实时从 Infinity 拉取）：
     GET /api/voice/extension-stats
     Params: date_from/date_to (YYYY-MM-DD, default today), ext 过滤,
+    country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
     export=1 → 与 Infinity 后台分机统计同格式 CSV.
     公开只读（无需登录）——仍要求已配置 Infinity 语音 API 才返回数据."""
-    cfg, err_resp, err_code = _voice_cdr_require_infinity()
+    cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
     date_from = (request.args.get('date_from') or '').strip() or (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
@@ -12449,6 +12502,8 @@ def voice_extension_stats():
         return _voice_cdr_csv('estadisticas_extensiones_%s_%s.csv' % (date_from, date_to),
                               headers, out)
     return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
+                    'country': cfg.get('country') or '',
+                    'countries': voice_cdr_countries(),
                     'total': len(rows), 'rows': rows})
 
 
