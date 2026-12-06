@@ -12399,8 +12399,13 @@ def voice_cdr_export():
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
-    date_from = (request.args.get('date_from') or '').strip() or (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
-    date_to = (request.args.get('date_to') or '').strip() or date_from
+    # Default to the last 7 Venezuela-calendar days so the page always shows
+    # the most recent records instead of "today only" (which is commonly empty
+    # and made users think there was no data at all).
+    _ve_today = (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
+    date_from = (request.args.get('date_from') or '').strip() or (
+        datetime.utcnow() - timedelta(hours=4, days=6)).strftime('%Y-%m-%d')
+    date_to = (request.args.get('date_to') or '').strip() or _ve_today
     try:
         datetime.strptime(date_from, '%Y-%m-%d')
         datetime.strptime(date_to, '%Y-%m-%d')
@@ -12481,8 +12486,12 @@ def voice_extension_stats():
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
-    date_from = (request.args.get('date_from') or '').strip() or (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
-    date_to = (request.args.get('date_to') or '').strip() or date_from
+    # Same "last 7 days by default" behaviour as the CDR table so the stats
+    # page shows the most recent activity instead of an empty today.
+    _ve_today = (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
+    date_from = (request.args.get('date_from') or '').strip() or (
+        datetime.utcnow() - timedelta(hours=4, days=6)).strftime('%Y-%m-%d')
+    date_to = (request.args.get('date_to') or '').strip() or _ve_today
     try:
         datetime.strptime(date_from, '%Y-%m-%d')
         datetime.strptime(date_to, '%Y-%m-%d')
