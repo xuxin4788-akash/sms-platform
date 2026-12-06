@@ -11535,6 +11535,7 @@ def _voice_cfg_to_dict(row, cc=''):
         'voice_accesskey': d.get('voice_accesskey') or '',
         'from_number': d.get('from_number') or '',
         'dest_prefix': (d.get('dest_prefix') or '').strip(),
+        'voice_scheme': (d.get('voice_scheme') or 'https').strip().lower() or 'https',
         'voice_token': d.get('voice_token') or '',
         'voice_token_expiry': int(d.get('voice_token_expiry') or 0),
         'is_active': bool(d.get('is_active')),
@@ -11614,6 +11615,7 @@ def list_voice_configs():
             'voice_appid': d.get('voice_appid') or '',
             'from_number': d.get('from_number') or '',
             'dest_prefix': (d.get('dest_prefix') or '').strip(),
+            'voice_scheme': (d.get('voice_scheme') or 'https').strip().lower() or 'https',
             'has_accesskey': bool(d.get('voice_accesskey')),
             'is_active': bool(d.get('is_active')),
             'configured': bool(
@@ -12195,12 +12197,29 @@ def infin8linx_get_records(config, starttime, endtime, page=1, perpage=50,
         body = data.get('data') if isinstance(data, dict) else {}
         return _parse_cdr_result(body, logger=app.logger)
 
+    def _persist_scheme(scheme):
+        # Remember which protocol actually worked so subsequent calls (CDR
+        # pages, token refresh) start from the right scheme instead of
+        # guessing https first (many VoIP gateways speak plain http on 443x).
+        try:
+            db2 = get_db()
+            db2.execute("UPDATE voice_configs SET voice_scheme=? WHERE id=?",
+                        (scheme, (config or {}).get('id')))
+            db2.commit()
+            _INFIN_TOKEN_CACHE[_token_cache_key(config)] = dict(
+                _INFIN_TOKEN_CACHE.get(_token_cache_key(config)) or {},
+                scheme=scheme)
+        except Exception:
+            pass
+
     last_err = ''
+    attempts = []
     for idx, scheme in enumerate(schemes):
         try:
             resp = _post(scheme)
             app.logger.warning('[voice-getbill] resp status=%s size=%s scheme=%s',
                             resp.status_code, len((resp.content or b'')), scheme)
+            attempts.append('%s:%s' % (scheme, resp.status_code))
             try:
                 data = resp.json()
             except Exception:
@@ -12221,8 +12240,10 @@ def infin8linx_get_records(config, starttime, endtime, page=1, perpage=50,
                             last_err = 'Respuesta no JSON (reintento con token nuevo)'
                             continue
                         if int(data.get('ret', 0)) == 200:
+                            _persist_scheme(scheme)
                             return _ok_result(data)
                 return [], 0, msg[:300]
+            _persist_scheme(scheme)
             return _ok_result(data)
         except Exception as e:
             msg = str(e)
@@ -12234,8 +12255,10 @@ def infin8linx_get_records(config, starttime, endtime, page=1, perpage=50,
                 last_err = 'El puerto habla HTTP plano, no HTTPS (%s)' % scheme
             else:
                 last_err = 'Error de conexion (%s): %s' % (scheme, msg[:160])
+            attempts.append('%s:ERR:%s' % (scheme, type(e).__name__))
             continue
-    return [], 0, last_err or 'No se pudo consultar los registros'
+    diag = '; '.join(attempts) if attempts else 'sin intentos'
+    return [], 0, (last_err or 'No se pudo consultar los registros') + ' [intentos: %s]' % diag
 
 
 _VOICE_CDR_DIR_LABEL = {'1': '呼入', '2': '呼出'}
