@@ -15119,6 +15119,11 @@ def send_email_via_smtp(cfg, to_email, subject, body_html, from_email=None, from
     # Same RFC 8058 one-click unsubscribe headers as bulk sends, so the config
     # page test button verifies exactly what Gmail checks.
     body_html = _apply_unsub_headers(msg, sender_email, to_email, body_html)
+    # SES Configuration Set tag, mirroring bulk sends (see _build_email_message).
+    ses_cfg = (os.environ.get('SES_CONFIGURATION_SET') or '').strip()
+    ses_host = (cfg.get('host') or '').strip().lower()
+    if ses_cfg and ('amazonses.com' in ses_host or ses_host.startswith('email-smtp')):
+        msg['X-SES-CONFIGURATION-SET'] = ses_cfg
     # Plain text fallback: strip tags minimally.
     plain = re.sub(r'<br\s*/?>', '\n', body_html or '')
     plain = re.sub(r'</p\s*>', '\n', plain, flags=re.I)
@@ -16432,6 +16437,15 @@ def _build_email_message(cfg, to_email, subject, body_html, from_email=None, fro
     # senders since 2024 and its absence is a strong spam signal for any
     # volume. Both the header and a visible footer link are added.
     body_html = _apply_unsub_headers(msg, sender_email, to_email, body_html)
+    # SES Configuration Set: when sending through SES SMTP and a configuration
+    # set name is configured, tag the message so SES emits Bounce/Complaint
+    # events to the linked SNS topic (which our /api/email/sns/callback auto-
+    # suppresses bad addresses). Only applied for SES hosts to avoid leaking a
+    # meaningless header to third-party SMTP relays.
+    ses_cfg = (os.environ.get('SES_CONFIGURATION_SET') or '').strip()
+    ses_host = (cfg.get('host') or '').strip().lower()
+    if ses_cfg and ('amazonses.com' in ses_host or ses_host.startswith('email-smtp')):
+        msg['X-SES-CONFIGURATION-SET'] = ses_cfg
     # SES VERP-style envelope for bounce attribution via the From address;
     # plain = minimal text fallback.
     plain = re.sub(r'<br\s*/?>', '\n', body_html or '')

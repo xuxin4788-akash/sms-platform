@@ -62,6 +62,10 @@ services:
       # next to the on/off switch (the trunk itself stays defined in asterisk).
       - VOS3000_HOST=${VOS3000_HOST:-43.112.27.24}
       - VOS3000_PORT=${VOS3000_PORT:-5060}
+      # SES configuration set name; when sending via SES SMTP, bulk emails carry
+      # X-SES-CONFIGURATION-SET so Bounce/Complaint SNS events reach our
+      # /api/email/sns/callback (auto-suppression of bad addresses).
+      - SES_CONFIGURATION_SET=${SES_CONFIGURATION_SET:-}
     volumes:
       - app-logs:/app/logs
       - recordings:/recordings:ro
