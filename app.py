@@ -16260,13 +16260,25 @@ def send_email():
     # preview the real mailbox.
     resolve_sender = _make_email_sender_resolver(db, user, cfg)
 
+    # Short-link cache: one DB upsert per distinct payment URL per job.
+    _link_cache = {}
+
     def render(text, c):
         msg = text.replace('{nombre}', c.get('name') or '')
         msg = msg.replace('{telefono}', c.get('phone') or '')
         msg = msg.replace('{app_name}', c.get('app_name') or '')
         msg = msg.replace('{amount}', _fmt_money(c.get('amount') or 0))
         msg = msg.replace('{discount}', _fmt_money(c.get('discount_amount') or 0))
-        msg = msg.replace('{payment_link}', c.get('payment_link') or '')
+        plink = c.get('payment_link') or ''
+        if plink:
+            # Shorten external URLs to our own domain (pagoserve.com/l/...):
+            # keeps the visible link on the authenticated domain, adds click
+            # tracking and avoids third-party shorteners that mailbox filters
+            # treat as phishing (e.g. mipago.cc).
+            if plink not in _link_cache:
+                _link_cache[plink] = shorten_payment_link(plink)
+            plink = _link_cache[plink]
+        msg = msg.replace('{payment_link}', plink)
         return msg
 
     job_id = uuid.uuid4().hex
