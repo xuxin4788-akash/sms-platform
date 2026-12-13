@@ -6058,6 +6058,24 @@ function _smsConfigCardHtml(c) {
     return '<div class="card mb-3"><div class="card-header" style="display:flex;align-items:center;gap:10px;"><h3 style="margin:0;">' + escapeHtml(c.name) + ' <span class="badge ' + (c.country === 'MX' ? 'badge-green' : 'badge-blue') + '">' + escapeHtml(c.country) + '</span></h3><span class="badge ' + (c.is_active ? 'badge-green' : 'badge-gray') + '" style="margin-left:auto;">' + (c.is_active ? 'Activa' : 'Inactiva') + '</span></div><div class="card-body"><form onsubmit="handleSaveApiConfig(event, ' + c.id + ')"><div class="form-grid"><div class="form-group"><label>Dominio del Servidor</label><input type="text" name="domain" value="' + escapeHtml(c.domain || '') + '" placeholder="api.infin8linx.com"></div><div class="form-group"><label>Cuenta de Interfaz (SPID)</label><input type="text" name="spid" value="' + escapeHtml(c.spid || '') + '" placeholder="Su cuenta de interfaz"></div><div class="form-group"><label>Contrasena API</label><input type="password" name="api_pwd" value="' + escapeHtml(c.api_pwd || '') + '" placeholder="Contrasena de la API"></div><div class="form-group"><label>Nombre del Remitente</label><input type="text" name="sender_name" value="' + escapeHtml(c.sender_name || '') + '" placeholder="MiEmpresa"></div><div class="form-group"><label>Costo por SMS (' + escapeHtml(c.country || 'pais') + ')</label><input type="number" name="unit_price" value="' + (c.unit_price != null ? c.unit_price : 0) + '" min="0" step="0.0001" placeholder="0.0000"></div></div><div class="flex gap-2 mt-3"><button type="submit" class="btn btn-primary">Guardar</button><button type="button" class="btn btn-secondary" onclick="testApiConfig(' + c.id + ')">Probar</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteApiConfig(' + c.id + ')">Eliminar</button></div></form>' + (isCfg ? '<div class="mt-3"><span class="badge badge-green">API Configurada</span></div>' : '<div class="mt-3"><span class="badge badge-yellow">API No Configurada - Modo Simulacion</span></div>') + '</div></div>';
 }
 
+// Two provider callback URLs per country (final CDR + realtime status), each
+// with its own copy button. Infinity is configured with one per field.
+function _voiceCallbackUrlsHtml(c) {
+    function row(label, url) {
+        return '<div style="display:flex;gap:8px;align-items:center;">' +
+            '<span style="flex-shrink:0;font-weight:600;min-width:150px;">' + label + '</span>' +
+            '<code style="flex:1;word-break:break-all;font-size:12px;">' + escapeHtml(url || '') + '</code>' +
+            '<button type="button" class="btn btn-outline" style="padding:2px 10px;font-size:12px;flex-shrink:0;white-space:nowrap;" onclick="copySmsContent(\'' + (url || '') + '\', this)">Copiar</button>' +
+            '</div>';
+    }
+    return '<div class="alert alert-info" style="margin-top:0;font-size:13px;">' +
+        '<strong>Direcciones de callback</strong> — config&#250;relas en Infinity para este pa&#237;s (cada pa&#237;s con sus propias direcciones):' +
+        '<div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">' +
+        row('CDR (registro):', c.callback_url) +
+        row('Estado (tiempo real):', c.status_callback_url) +
+        '</div></div>';
+}
+
 function _voiceConfigCardHtml(c) {
     var label = VOICE_COUNTRY_LABELS[c.country] || c.name || c.country;
     var statusBadge = c.configured
@@ -6070,13 +6088,7 @@ function _voiceConfigCardHtml(c) {
             '<span style="margin-left:auto;">' + statusBadge + '</span>' +
           '</div>' +
           '<div class="card-body">' +
-            '<div class="alert alert-info" style="margin-top:0;font-size:13px;">' +
-              '<strong>URL de callback CDR (registro de llamadas)</strong> — config&#250;rela en Infinity para este pa&#237;s. Cada pa&#237;s tiene su propia direcci&#243;n:' +
-              '<div style="display:flex;gap:8px;align-items:center;margin-top:6px;">' +
-                '<code style="flex:1;word-break:break-all;font-size:12px;">' + escapeHtml(c.callback_url || '') + '</code>' +
-                '<button type="button" class="btn btn-outline" style="padding:2px 10px;font-size:12px;flex-shrink:0;white-space:nowrap;" onclick="copySmsContent(\'' + (c.callback_url || '') + '\', this)">Copiar</button>' +
-              '</div>' +
-            '</div>' +
+            _voiceCallbackUrlsHtml(c) +
             '<form onsubmit="saveVoiceConfig(event, ' + c.id + ')">' +
               '<div class="form-grid">' +
                 '<div class="form-group"><label>URL de la API</label><input type="text" name="api_domain" value="' + escapeHtml(c.api_domain || '') + '" placeholder="host:puerto (ej: mex.infin8link.com:4434)"></div>' +
@@ -6319,13 +6331,7 @@ async function renderVoiceConfig(container) {
                     '<span style="margin-left:auto;">' + statusBadge + '</span>' +
                   '</div>' +
                   '<div class="card-body">' +
-                    '<div class="alert alert-info" style="margin-top:0;font-size:13px;">' +
-                      '<strong>URL de callback CDR (registro de llamadas)</strong> — config&#250;rela en Infinity para este pa&#237;s. Cada pa&#237;s tiene su propia direcci&#243;n:' +
-                      '<div style="display:flex;gap:8px;align-items:center;margin-top:6px;">' +
-                        '<code style="flex:1;word-break:break-all;font-size:12px;">' + escapeHtml(c.callback_url || '') + '</code>' +
-                        '<button type="button" class="btn btn-outline" style="padding:2px 10px;font-size:12px;flex-shrink:0;white-space:nowrap;" onclick="copySmsContent(\'' + (c.callback_url || '') + '\', this)">Copiar</button>' +
-                      '</div>' +
-                    '</div>' +
+                    _voiceCallbackUrlsHtml(c) +
                     '<form onsubmit="saveVoiceConfig(event, ' + c.id + ')">' +
                       '<div class="form-grid">' +
                         '<div class="form-group"><label>URL de la API</label><input type="text" name="api_domain" value="' + escapeHtml(c.api_domain || '') + '" placeholder="host:puerto (ej: mex.infin8link.com:4434)"></div>' +

@@ -11646,12 +11646,13 @@ def voice_cdr_countries():
     return out
 
 
-def _voice_cdr_callback_url(country=''):
-    """Public per-country CDR callback URL.
+def _voice_cdr_callback_url(country='', path='/api/voice/cdr'):
+    """Public per-country provider callback URLs.
 
     Each Infinity account (one row per country) gets its own callback address
     so the provider can be configured per account; the endpoint reads the
-    ?country= query for correlation/validation.
+    ?country= query for correlation/validation. ``path`` selects the final CDR
+    endpoint (default) or the realtime STATUS endpoint (/api/voice/cdr/status).
     """
     base = os.environ.get('COZE_PROJECT_DOMAIN_DEFAULT', '').strip().rstrip('/')
     if not base:
@@ -11663,8 +11664,8 @@ def _voice_cdr_callback_url(country=''):
         base = 'https://' + base
     cc = normalize_country(country)
     if cc:
-        return '%s/api/voice/cdr?country=%s' % (base, cc)
-    return '%s/api/voice/cdr' % base
+        return '%s%s?country=%s' % (base, path, cc)
+    return '%s%s' % (base, path)
 
 
 def list_voice_configs():
@@ -11687,6 +11688,8 @@ def list_voice_configs():
             'has_accesskey': bool(d.get('voice_accesskey')),
             'is_active': bool(d.get('is_active')),
             'callback_url': _voice_cdr_callback_url(d.get('country') or ''),
+            'status_callback_url': _voice_cdr_callback_url(
+                d.get('country') or '', path='/api/voice/cdr/status'),
             'configured': bool(
                 (d.get('provider') or '').strip().lower() == 'infin8linx'
                 and (d.get('api_domain') or '') and (d.get('voice_appid') or '')
@@ -13859,6 +13862,112 @@ def voice_cdr_callback():
     except Exception as exc:
         app.logger.exception('[voice-cdr] processing failed')
         # Always 200 so Infinity does not retry-storm; log the error instead.
+        return jsonify({'ok': False, 'error': str(exc)[:200]}), 200
+
+
+@app.route('/api/voice/cdr/status', methods=['POST'])
+def voice_cdr_status_callback():
+    """Realtime STATUS callback — Infinity docs page e3698 (ring/answer/hangup).
+
+    Consumed for live UX: advances the record's intermediate state
+    (initiated → ringing → answered) or marks it ``pending`` when Infinity
+    reports hangup but the final CDR has not arrived yet. The realtime packet
+    carries NO billing fields (no billsec/answertime/endtime/hangupcause), so
+    this endpoint NEVER writes terminal status, duration, answer_at,
+    finished_at or hangupcause — those come exclusively from the final CDR
+    push (/api/voice/cdr, docs page 36660). Terminal records are left
+    untouched (deduped). Public (no login), same optional
+    INFINITY_CALLBACK_IPS allow-list as the CDR endpoint.
+    """
+    st = request.get_json(silent=True) or request.form.to_dict() or {}
+    app.logger.warning('[voice-cdr-status] received raw: %s',
+                       json.dumps(st, ensure_ascii=False)[:800])
+    _allow_ips = {s.strip() for s in os.environ.get('INFINITY_CALLBACK_IPS', '').split(',') if s.strip()}
+    if _allow_ips:
+        _peer = (request.headers.get('X-Forwarded-For', '').split(',')[0].strip()
+                 or (request.remote_addr or ''))
+        if _peer not in _allow_ips:
+            app.logger.warning('[voice-cdr-status] rejected callback from %s', _peer)
+            return jsonify({'ok': False, 'error': 'forbidden'}), 403
+    try:
+        cb_country = normalize_country(
+            request.args.get('country', '')
+            or (st.get('country') if isinstance(st, dict) else '')
+            or (request.form.get('country', '') if request.form else '')
+        )
+        cust = str(st.get('customuuid') or '').strip()
+        if cust in ('0', '-', 'none', 'null'):
+            cust = ''
+        provider_uuid = str(st.get('uuid') or '').strip()
+        # Official e3698 field: callee = the dialed destination; extnumber = ext.
+        dest = ''.join(ch for ch in str(st.get('callee') or '') if ch.isdigit())
+        ext = str(st.get('extnumber') or '').strip()
+        raw_status = str(st.get('status') or '').strip().lower()
+        if raw_status not in ('ring', 'answer', 'hangup'):
+            app.logger.warning('[voice-cdr-status] unknown status %r (ignored)', raw_status)
+            return jsonify({'ok': True, 'matched': False, 'kind': 'status_callback',
+                            'ignored': True, 'reason': 'unknown_status'}), 200
+        new_status = {'ring': 'ringing', 'answer': 'answered', 'hangup': 'pending'}[raw_status]
+        # Intermediate-state ladder; a realtime event may never move a record
+        # backwards (late ring after answer/hangup, answer after hangup, ...).
+        _ORDER = {'initiated': 0, 'ringing': 1, 'answered': 2, 'pending': 3}
+
+        db = get_db()
+        row = None
+        if cust:
+            row = db.execute(
+                "SELECT id FROM voice_records WHERE customuuid=? ORDER BY id DESC LIMIT 1",
+                (cust,)).fetchone()
+        if row is None and provider_uuid:
+            row = db.execute(
+                "SELECT id FROM voice_records WHERE provider_uuid=? ORDER BY id DESC LIMIT 1",
+                (provider_uuid,)).fetchone()
+        if row is None and dest:
+            like = '%' + dest[-10:]
+            _cutoff = (datetime.utcnow() - timedelta(days=3)).strftime('%Y-%m-%d %H:%M:%S')
+            if ext:
+                _tpl = ("SELECT id FROM voice_records WHERE phone LIKE ? AND extnumber=? "
+                        "AND status IN ('pending','initiated','ringing','answered') AND initiated_at >= ? ")
+                _args = [like, ext, _cutoff]
+            else:
+                _tpl = ("SELECT id FROM voice_records WHERE phone LIKE ? "
+                        "AND status IN ('pending','initiated','ringing','answered') AND initiated_at >= ? ")
+                _args = [like, _cutoff]
+            if cb_country:
+                row = db.execute(_tpl + "AND country=? ORDER BY id DESC LIMIT 1",
+                                 _args + [cb_country]).fetchone()
+            if row is None:
+                row = db.execute(_tpl + "ORDER BY id DESC LIMIT 1", _args).fetchone()
+        if row is None:
+            app.logger.warning('[voice-cdr-status] no matching record for %s (country=%s)',
+                               cust or provider_uuid or dest, cb_country or '-')
+            return jsonify({'ok': True, 'matched': False, 'country': cb_country or ''}), 200
+
+        rid = row['id']
+        cur = db.execute("SELECT status FROM voice_records WHERE id=?", (rid,)).fetchone()
+        current = (cur['status'] if cur else '') or ''
+        if current in ('completed', 'failed', 'no-answer', 'busy', 'canceled'):
+            return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': current,
+                            'deduped': True, 'ignored': True}), 200
+        if current == new_status:
+            return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': current,
+                            'unchanged': True}), 200
+        if _ORDER.get(new_status, -1) < _ORDER.get(current, 99):
+            # Late/out-of-order realtime event — keep the more advanced state.
+            return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': current,
+                            'ignored': True, 'reason': 'out_of_order'}), 200
+        db.execute("UPDATE voice_records SET status=? WHERE id=?", (new_status, rid))
+        db.commit()
+        try:
+            log_send('voice_cdr_status', json.dumps({'id': rid, 'status': new_status,
+                                                     'uuid': provider_uuid,
+                                                     'country': cb_country}, ensure_ascii=False), 'success')
+        except Exception:
+            pass
+        return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': new_status,
+                        'country': cb_country or ''}), 200
+    except Exception as exc:
+        app.logger.exception('[voice-cdr-status] processing failed')
         return jsonify({'ok': False, 'error': str(exc)[:200]}), 200
 
 
