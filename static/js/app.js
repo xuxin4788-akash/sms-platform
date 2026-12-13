@@ -6370,6 +6370,18 @@ async function saveVoiceConfig(event, configId) {
     try {
         var res = await api('/api/config/voice/' + configId, { method: 'PUT', body: body });
         result.innerHTML = '<div class="alert alert-success">' + escapeHtml(res.message || 'Guardado') + '</div>';
+        // Update the status badge in-place so the configured state reflects the
+        // saved credentials immediately (no page reload needed).
+        var badge = form.closest('.card').querySelector('.card-header .badge-green, .card-header .badge-yellow');
+        if (badge) {
+            if (res.configured) {
+                badge.className = 'badge badge-green';
+                badge.textContent = 'Configurada';
+            } else {
+                badge.className = 'badge badge-yellow';
+                badge.textContent = 'No configurada - Simulacion';
+            }
+        }
     } catch (e) {
         result.innerHTML = '<div class="alert alert-error">' + escapeHtml(e.message) + '</div>';
     }

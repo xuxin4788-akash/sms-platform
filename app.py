@@ -14041,7 +14041,11 @@ def voice_update_config(config_id):
     params.append(config_id)
     db.execute("UPDATE voice_configs SET " + sets + " WHERE id=?", params)
     db.commit()
-    return jsonify({'message': 'Configuracion actualizada'})
+    return jsonify({
+        'message': 'Configuracion actualizada',
+        'provider': provider,
+        'configured': bool(api_domain.strip() and voice_appid.strip() and voice_accesskey.strip()),
+    })
 
 
 @app.route('/api/config/voice/<int:config_id>', methods=['DELETE'])
