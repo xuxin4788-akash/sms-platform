@@ -7309,6 +7309,15 @@ function toggleEmailFixedTemplateMode() {
     var on = !!(cb && cb.checked);
     var lockAttrs = { disabled: true, readOnly: true, background: '#F1F5F9', color: '#334155', cursor: 'not-allowed' };
     if (on) {
+        // Before locking with the fixed text, back up a free-form draft the
+        // sender may have typed (only when it differs from the template), so
+        // un-checking the switch restores their work instead of losing it.
+        var curSubj = subjEl.value || '';
+        var curBody = bodyEl.value || '';
+        if (!window._emailDraftBackup &&
+            (curSubj !== (tpl.subject || '') || curBody !== (tpl.body || ''))) {
+            window._emailDraftBackup = { subject: curSubj, body: curBody };
+        }
         subjEl.disabled = true; subjEl.readOnly = true;
         subjEl.style.background = lockAttrs.background; subjEl.style.color = lockAttrs.color; subjEl.style.cursor = lockAttrs.cursor;
         subjEl.value = tpl.subject || '';
@@ -7321,6 +7330,13 @@ function toggleEmailFixedTemplateMode() {
         subjEl.style.background = ''; subjEl.style.color = ''; subjEl.style.cursor = '';
         bodyEl.disabled = false; bodyEl.readOnly = false;
         bodyEl.style.background = ''; bodyEl.style.color = ''; bodyEl.style.cursor = '';
+        // Restore the draft the sender was writing before switching to the
+        // fixed template (if any); otherwise keep the current content.
+        if (window._emailDraftBackup) {
+            subjEl.value = window._emailDraftBackup.subject;
+            bodyEl.value = window._emailDraftBackup.body;
+            window._emailDraftBackup = null;
+        }
         if (chips) chips.innerHTML = variableChips('email-body');
     }
 }
@@ -7513,6 +7529,9 @@ async function handleSendEmail() {
     try {
         var res = await api('/api/email/send', { method: 'POST', body: payload });
         state.emailSend.selected.clear();
+        // A send finalizes the draft: clear any fixed-template switch backup
+        // so a later toggle never resurrects an already-sent draft.
+        window._emailDraftBackup = null;
         if (fixedEnabled) {
             // Fixed template is read-only and never cleared between sends.
             document.getElementById('email-subject').value = fixedTpl.subject || '';

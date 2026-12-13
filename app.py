@@ -17437,7 +17437,14 @@ def email_statistics_api():
     })
 
 
-init_db()
+# init_db() runs migrations that query schema via get_db()/table_columns(),
+# which require a Flask app context (they read flask.g). At import time there
+# is no request context, so wrap the call explicitly: without this, on a
+# fresh install every migration silently fails with "Working outside of
+# application context" and the users table is left missing login-columns,
+# breaking login with a 500.
+with app.app_context():
+    init_db()
 
 # Start daily auto-clear worker after the database is ready. In production,
 # Gunicorn imports this module once per worker; the advisory/SQLite lock
@@ -17537,6 +17544,13 @@ def ai_assist():
     except Exception as e:
         app.logger.error('ai_assist upstream connect error: %s', e)
         return jsonify({'error': 'No se pudo conectar con OpenAI: %s' % str(e)}), 502
+
+    # SSE is defined as UTF-8. requests' iter_lines(decode_unicode=True) below
+    # falls back to ISO-8859-1 when the upstream omits a charset on the
+    # Content-Type header, which garbles Chinese/Spanish accented text into
+    # mojibake. Force the decoder to UTF-8 before reading any body so both the
+    # error snippet and the token stream decode correctly.
+    upstream.encoding = 'utf-8'
 
     if upstream.status_code != 200:
         # Drain a bit of the body for the error message (do not log the key).
