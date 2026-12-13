@@ -7239,18 +7239,25 @@ async function renderEmailSend(container) {
               (state.user.role === 'admin' ? ' Configurelo en <a href="#/email-config" style="color:inherit;text-decoration:underline;">Configuracion de Correo</a>.' : ' Pida al administrador que configure el correo empresarial.') + '</div>';
 
         var fixedTpl = window._emailFixedTemplate || {};
-        var fixedEnabled = !!(fixedTpl.enabled);
+        var tplExists = !!(fixedTpl && (fixedTpl.subject || fixedTpl.body));
+        // Template is now OPTIONAL: prefill + lock by default when the admin has
+        // enabled it, but the sender may toggle it off to write a free message.
+        var fixedEnabled = tplExists && !!(fixedTpl.enabled);
         var fixedBanner = '';
-        if (fixedEnabled) {
+        if (tplExists) {
             fixedBanner = '<div class="alert alert-info" style="margin-bottom:16px;border-color:#93C5FD;background:#EFF6FF;color:#1E3A8A;">' +
-                '<strong>Plantilla fija activada.</strong> El asunto y el mensaje no se pueden editar: todos los correos se envian con el texto aprobado por el administrador. (Variables de contacto como {nombre} si se completan por cada destinatario.)' +
+                '<strong>' + (fixedEnabled ? 'Plantilla fija activada' : 'Plantilla fija disponible') + '.</strong> ' +
+                (fixedEnabled
+                    ? 'El asunto y el mensaje se envian con el texto aprobado por el administrador, salvo que desactives la casilla "Usar plantilla fija" para redactar un mensaje libre. (Variables de contacto como {nombre} se completan por cada destinatario.)'
+                    : 'Usa la casilla "Usar plantilla fija" para enviar con el texto aprobado, o dejala desactivada para redactar un mensaje libre.') +
                 (fixedTpl.updated_by ? ' Configurada por ' + escapeHtml(fixedTpl.updated_by) + '.' : '') +
                 '</div>';
         }
-        var subjectAttr = fixedEnabled ? ' disabled readonly aria-readonly="true" style="background:#F1F5F9;color:#334155;cursor:not-allowed;"' : '';
-        var bodyAttr = fixedEnabled ? ' disabled readonly aria-readonly="true" style="background:#F1F5F9;color:#334155;cursor:not-allowed;"' : '';
-        var fixedSubject = fixedEnabled ? escapeHtml(fixedTpl.subject || '') : '';
-        var fixedBody = fixedEnabled ? escapeHtml(fixedTpl.body || '') : '';
+        var useFixedAttr = tplExists ? '<label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin:6px 0 2px;"><input type="checkbox" id="email-use-fixed" onchange="toggleEmailFixedTemplateMode()" ' + (fixedEnabled ? 'checked' : '') + '> Usar plantilla fija (texto aprobado)</label>' : '';
+        var subjectAttr = (tplExists && fixedEnabled) ? ' disabled readonly aria-readonly="true" style="background:#F1F5F9;color:#334155;cursor:not-allowed;"' : '';
+        var bodyAttr = (tplExists && fixedEnabled) ? ' disabled readonly aria-readonly="true" style="background:#F1F5F9;color:#334155;cursor:not-allowed;"' : '';
+        var fixedSubject = (tplExists && fixedEnabled) ? escapeHtml(fixedTpl.subject || '') : '';
+        var fixedBody = (tplExists && fixedEnabled) ? escapeHtml(fixedTpl.body || '') : '';
         var chipsHtml = fixedEnabled ? '' : variableChips('email-body');
 
         container.innerHTML =
@@ -7278,8 +7285,9 @@ async function renderEmailSend(container) {
                 '</div>' +
                 '<div id="email-group" class="form-group" style="display:none;"><label>Grupo</label><select id="email-group-select" onchange="refreshEmailQuotaUI();refreshEmailSenderPreview()"><option value="">-- Seleccione --</option>' + groupOpts + '</select><small class="text-secondary">Se enviara a todos los contactos del grupo que tengan correo registrado.</small></div>' +
                 '<div id="email-sender-preview" style="margin:4px 0 16px;"></div>' +
+                useFixedAttr +
                 '<div class="form-group mt-3"><label>Asunto *' + (fixedEnabled ? ' <span style="font-weight:400;color:#1D4ED8;">(plantilla fija)</span>' : '') + '</label><input type="text" id="email-subject" maxlength="500"' + subjectAttr + ' value="' + fixedSubject + '" placeholder="Ej: Tu estado de cuenta / Recordatorio de pago"></div>' +
-                '<div class="form-group"><label>Mensaje *' + (fixedEnabled ? ' <span style="font-weight:400;color:#1D4ED8;">(plantilla fija)</span>' : '') + '</label><textarea id="email-body" rows="8"' + bodyAttr + ' placeholder="Estimado {nombre}, le recordamos que...">' + fixedBody + '</textarea><div class="var-chips">' + chipsHtml + '</div><small class="text-secondary">Variables por contacto: {nombre}, {telefono}, {app_name}, {amount}, {discount}, {payment_link}. Los saltos de linea se conservan.' + (fixedEnabled ? ' La reduccion de enlaces y el texto fijo los aplica el servidor.' : '') + '</small></div>' +
+                '<div class="form-group"><label>Mensaje *' + (fixedEnabled ? ' <span style="font-weight:400;color:#1D4ED8;">(plantilla fija)</span>' : '') + '</label><textarea id="email-body" rows="8"' + bodyAttr + ' placeholder="Estimado {nombre}, le recordamos que...">' + fixedBody + '</textarea><div class="var-chips" id="email-var-chips">' + chipsHtml + '</div><small class="text-secondary">Variables por contacto: {nombre}, {telefono}, {app_name}, {amount}, {discount}, {payment_link}. Los saltos de linea se conservan.' + (fixedEnabled ? ' La reduccion de enlaces y el texto fijo los aplica el servidor.' : '') + '</small></div>' +
                 '<div id="email-error" class="alert alert-error" style="display:none;"></div>' +
                 '<div style="display:flex;gap:8px;margin-top:8px;align-items:center;"><button class="btn btn-primary" id="email-send-btn" onclick="handleSendEmail()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg> Enviar Correo(s)</button><span id="email-send-hint" class="text-secondary text-sm"></span></div>' +
             '</div></div>';
@@ -7287,6 +7295,32 @@ async function renderEmailSend(container) {
         loadEmailContactsForSelection();
     } catch (err) {
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
+    }
+}
+
+function toggleEmailFixedTemplateMode() {
+    var cb = document.getElementById('email-use-fixed');
+    var tpl = window._emailFixedTemplate || {};
+    var subjEl = document.getElementById('email-subject');
+    var bodyEl = document.getElementById('email-body');
+    var chips = document.getElementById('email-var-chips');
+    if (!subjEl || !bodyEl) return;
+    var on = !!(cb && cb.checked);
+    var lockAttrs = { disabled: true, readOnly: true, background: '#F1F5F9', color: '#334155', cursor: 'not-allowed' };
+    if (on) {
+        subjEl.disabled = true; subjEl.readOnly = true;
+        subjEl.style.background = lockAttrs.background; subjEl.style.color = lockAttrs.color; subjEl.style.cursor = lockAttrs.cursor;
+        subjEl.value = tpl.subject || '';
+        bodyEl.disabled = true; bodyEl.readOnly = true;
+        bodyEl.style.background = lockAttrs.background; bodyEl.style.color = lockAttrs.color; bodyEl.style.cursor = lockAttrs.cursor;
+        bodyEl.value = tpl.body || '';
+        if (chips) chips.innerHTML = '';
+    } else {
+        subjEl.disabled = false; subjEl.readOnly = false;
+        subjEl.style.background = ''; subjEl.style.color = ''; subjEl.style.cursor = '';
+        bodyEl.disabled = false; bodyEl.readOnly = false;
+        bodyEl.style.background = ''; bodyEl.style.color = ''; bodyEl.style.cursor = '';
+        if (chips) chips.innerHTML = variableChips('email-body');
     }
 }
 
@@ -7441,7 +7475,9 @@ async function doEmailSenderPreview() {
 
 async function handleSendEmail() {
     var fixedTpl = window._emailFixedTemplate || {};
-    var fixedEnabled = !!(fixedTpl.enabled) && !!(fixedTpl.subject) && !!(fixedTpl.body);
+    var useFixedCb = document.getElementById('email-use-fixed');
+    // Template is OPTIONAL: only used when the sender keeps the switch on.
+    var fixedEnabled = !!(useFixedCb && useFixedCb.checked) && !!(fixedTpl.subject) && !!(fixedTpl.body);
     var subject = fixedEnabled ? fixedTpl.subject : ((document.getElementById('email-subject') || {}).value || '');
     var body = fixedEnabled ? fixedTpl.body : ((document.getElementById('email-body') || {}).value || '');
     var errEl = document.getElementById('email-error');
@@ -7451,7 +7487,7 @@ async function handleSendEmail() {
         errEl.style.display = 'block';
         return;
     }
-    var payload = { subject: subject, body: body };
+    var payload = { subject: subject, body: body, use_fixed_template: !!fixedEnabled };
     if (state.emailSend.mode === 'group') {
         var gid = (document.getElementById('email-group-select') || {}).value;
         if (!gid) { errEl.textContent = 'Selecciona un grupo.'; errEl.style.display = 'block'; return; }

@@ -16249,11 +16249,15 @@ def send_email():
     mode = data.get('mode', 'contacts')
     contact_ids = data.get('contact_ids') or []
     group_id = data.get('group_id')
-    # Fixed (locked) email template: when enabled, the server IGNORES any
-    # free-form subject/body sent by the client and forces the single approved
-    # copy. This makes the lock tamper-proof (raw API calls are also covered).
+    # Fixed (locked) email template is OPTIONAL: the sender decides per-send via
+    # `use_fixed_template` (the "Usar plantilla fija" switch). When the flag is
+    # true AND the template is enabled+non-empty, the server IGNORES any free-form
+    # subject/body from the client and forces the single approved copy. When the
+    # flag is false/absent, free-form text is kept (tamper-proof raw calls that
+    # explicitly opt in are still covered; opt-out is honored for flexibility).
     fixed_tpl = get_email_fixed_template()
-    fixed_used = bool(fixed_tpl and fixed_tpl.get('enabled')
+    use_fixed_flag = data.get('use_fixed_template', True)
+    fixed_used = bool(use_fixed_flag and fixed_tpl and fixed_tpl.get('enabled')
                      and (fixed_tpl.get('subject') or '').strip()
                      and (fixed_tpl.get('body') or '').strip())
     if fixed_used:
