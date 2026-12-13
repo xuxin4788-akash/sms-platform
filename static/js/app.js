@@ -1564,40 +1564,15 @@ var _webphonePending = [];
 var _webphoneContactId = '';
 var _webphoneLoaded = false;
 
-// ---- Floating diagnostic card ------------------------------------------
-// Records each handshake step so failures are visible without DevTools.
+// ---- Floating diagnostic card (hidden) ----------------------------------
+// Diagnostic handshake log is disabled: keep the call sites (no-op) so the
+// floating "WebPhone debug" panel is never created on screen.
 function webphoneEnsureDebug() {
-    var box = document.getElementById('webphone-debug');
-    if (box) { return box; }
-    try {
-        box = document.createElement('div');
-        box.id = 'webphone-debug';
-        box.style.cssText = 'position:fixed; right:12px; bottom:12px; z-index:99999; width:300px; max-height:220px; overflow:auto; background:rgba(15,23,42,.94); color:#E2E8F0; font:11px/1.5 ui-monospace,Menlo,Consolas,monospace; border-radius:8px; padding:8px; box-shadow:0 8px 24px rgba(0,0,0,.35);';
-        var head = document.createElement('div');
-        head.style.cssText = 'display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; color:#93C5FD;';
-        head.innerHTML = '<span>WebPhone debug</span>';
-        var cls = document.createElement('button');
-        cls.textContent = 'x'; cls.style.cssText = 'background:none;border:0;color:#94A3B8;cursor:pointer;font-size:12px;';
-        cls.onclick = function () { box.style.display = 'none'; };
-        head.appendChild(cls);
-        var log = document.createElement('div'); log.id = 'webphone-debug-log';
-        box.appendChild(head); box.appendChild(log);
-        document.body.appendChild(box);
-    } catch (e) { /* noop */ }
-    return box;
+    return null;
 }
 function dbg(msg) {
-    try {
-        webphoneEnsureDebug();
-        var log = document.getElementById('webphone-debug-log');
-        if (!log) { return; }
-        var line = document.createElement('div');
-        var t = new Date();
-        line.textContent = ('0' + t.getHours()).slice(-2) + ':' + ('0' + t.getMinutes()).slice(-2) + ':' + ('0' + t.getSeconds()).slice(-2) + '  ' + msg;
-        log.appendChild(line);
-        while (log.childNodes.length > 60) { log.removeChild(log.firstChild); }
-        log.scrollTop = log.scrollHeight;
-    } catch (e) { /* noop */ }
+    // no-op: WebPhone diagnostic panel intentionally hidden.
+    void msg;
 }
 
 function webphoneSetBtn(btn, active) {
