@@ -92,6 +92,21 @@ function escapeHtml(str) {
     return div.innerHTML;
 }
 
+// Reusable loading placeholder for page containers.
+function loadingHtml() {
+    return '<div class="text-center text-secondary">Cargando...</div>';
+}
+
+// Admin-only guard used by hash-router cases: renders denial + returns false
+// when the caller is not a system admin, so the caller can `break`.
+function requireAdmin(content) {
+    if (!state.user || state.user.role !== 'admin') {
+        renderAccessDenied(content);
+        return false;
+    }
+    return true;
+}
+
 // Available message/template variables. Click on a chip to insert it at the
 // textarea's caret position (or at the end if the field is not focused).
 const TEMPLATE_VARS = [
@@ -701,29 +716,29 @@ function navigateTo(page) {
         case 'email-replies':
             renderEmailReplies(content); loadEmailReplies(); break;
         case 'email-config':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             _configPageMode = 'sms';
             renderEmailConfig(content); break;
         case 'email-senders':
             renderEmailSendersPage(content); break;
         case 'email-pricing':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             renderEmailPricing(content); break;
         case 'voice-config':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             _configPageMode = 'sms';
             renderVoiceConfig(content); break;
         case 'api-config':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             renderUnifiedConfig(content); break;
         case 'extensions':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             renderExtensions(content); break;
         case 'sip-trunks':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             renderSipTrunks(content); break;
         case 'client-trunks':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             renderClientTrunks(content); break;
         case 'retention':
             if (state.user.role !== 'admin' && state.user.role !== 'team_admin') { renderAccessDenied(content); break; }
@@ -735,20 +750,20 @@ function navigateTo(page) {
         case 'all-teams': renderAllTeams(content); break;
         case 'team-stats': renderTeamStats(content); break;
         case 'settlement':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             renderSettlement(content); break;
         case 'activity':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             renderActivityFeed(content); break;
         case 'work-quality':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             renderWorkQuality(content); break;
         case 'voice-cdr':
             renderVoiceCdr(content); break;
         case 'voice-cdr-stats':
             renderVoiceCdrStats(content); break;
         case 'team-api-select':
-            if (state.user.role !== 'admin') { renderAccessDenied(content); break; }
+            if (!requireAdmin(content)) break;
             renderTeamApiConfig(content); break;
         case 'role-permissions': renderRolePermissions(content); break;
         case 'config':
@@ -781,7 +796,7 @@ window.addEventListener('hashchange', function() {
 // ============================================================
 async function renderDashboard(container, opts) {
     opts = opts || {};
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var isManager = state.user && (state.user.role === 'admin' || state.user.role === 'team_admin');
 
@@ -1109,7 +1124,7 @@ function handleReportTz(value) {
 // Contacts
 // ============================================================
 async function renderContacts(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var groups = await api('/api/groups');
         var params = new URLSearchParams({ page: state.contacts.page, per_page: state.contacts.perPage });
@@ -1838,7 +1853,7 @@ function webphoneOnFrameLoaded() {
 // Groups
 // ============================================================
 async function renderGroups(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var data = await api('/api/groups');
         var rows = data.groups.length === 0
@@ -1880,7 +1895,7 @@ async function deleteGroup(id) {
 // Templates
 // ============================================================
 async function renderTemplates(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var data = await api('/api/templates');
         var rows = data.templates.length === 0
@@ -2376,7 +2391,7 @@ async function handleSendSMS() {
 // Records
 // ============================================================
 async function renderRecords(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var params = new URLSearchParams({ page: state.records.page, per_page: state.records.perPage, scope: 'own' });
         if (state.records.status) params.set('status', state.records.status);
@@ -2480,7 +2495,7 @@ async function loadRecordsFilters() {
 }
 
 async function renderContentSearch(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var filters = await loadRecordsFilters();
         var teamOpts = filters.teams || [];
@@ -2572,7 +2587,7 @@ async function equipoSelectHtml(selectedId) {
 
 async function renderUsers(container) {
     if (!['admin', 'team_admin'].includes(state.user.role)) { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3><p>Solo administradores pueden ver esta seccion.</p></div>'; return; }
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var myRole = state.user.role;
         var title = myRole === 'admin' ? 'Gestion de Usuarios' : 'Mi Equipo';
@@ -4529,7 +4544,7 @@ async function renderVoiceCdrStats(container) {
 // ============================================================
 async function renderTeamStats(container) {
     if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var data = await api('/api/admin/team-stats');
         var s = data.summary;
@@ -4676,7 +4691,7 @@ function drawTeamStatsChart(teams) {
 // ============================================================
 async function renderTeamApiConfig(container) {
     if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var data = await api('/api/config/team-api-config');
         var teams = data.teams || [];
@@ -4761,7 +4776,7 @@ async function updateTeamApiConfig(teamAdminId, apiConfigId) {
 
 async function renderRolePermissions(container) {
     if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var data = await api('/api/role-permissions');
         var pages = data.available_pages || [];
@@ -4865,7 +4880,7 @@ function refreshEmailConfigPage() {
 
 async function renderConfig(container) {
     if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var results = await Promise.all([api('/api/config/sms'), api('/api/config/logs'), api('/api/config/auto-clear')]);
         if (state.user.role === 'admin') {
@@ -4956,7 +4971,7 @@ async function testApiConnection() {
 
 async function renderTeamConfig(container) {
     if (state.user.role !== 'team_admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var data = await api('/api/config/daily-limit');
         container.innerHTML = `
@@ -5644,7 +5659,7 @@ function toEsDateInput(v) {
 }
 
 async function renderCalls(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var [stats, groupsData, templatesData] = await Promise.all([
             api('/api/voice/statistics'),
@@ -5722,7 +5737,7 @@ const WEBPHONE_OUTCOME_LABELS = {
 };
 
 async function renderWebphoneStats(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var stats = await api('/api/webphone/statistics');
         container.innerHTML = renderWebphoneStatsHtml(stats);
@@ -6178,7 +6193,7 @@ function switchUnifiedTab(key) {
 // Render the "Envios por APP" block inside a unified-config tab (no page
 // chrome / standalone heading since it lives inside the tab area).
 async function renderEmailSendersTab(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var data = await api('/api/config/email/senders');
         data = data || {};
@@ -6192,7 +6207,7 @@ async function renderEmailSendersTab(container) {
 async function renderUnifiedConfig(container) {
     _configPageMode = 'unified';
     if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var res = await Promise.all([
             api('/api/config/sms'),
@@ -6304,7 +6319,7 @@ function clearCallsFilters() { state.calls.status = ''; state.calls.search = '';
 var VOICE_COUNTRY_LABELS = { mx: 'Mexico', co: 'Colombia', pe: 'Peru', ar: 'Argentina' };
 
 async function renderVoiceConfig(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var res = await api('/api/config/voice');
         var configs = res.configs || [];
@@ -7224,7 +7239,7 @@ function applyQuotaUI(channel, bannerElId, btnId, selectedCount) {
 }
 
 async function renderEmailSend(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     // Reset compose state so it matches the freshly rendered UI (contacts tab
     // active, empty search, no selection). Previously the mode persisted
     // across visits: after one click on "Por Grupo", re-entering the page
@@ -7806,7 +7821,7 @@ function clearEmailRepliesFilters() {
 
 // ---- Admin SMTP config ----
 async function renderEmailConfig(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     try {
         var results = await Promise.all([
             api('/api/config/email/providers'),
@@ -7878,7 +7893,7 @@ var SMS_PRICING_COUNTRIES = [
 ];
 
 async function renderEmailPricing(container) {
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     var smsPricingLoadError = '';
     var wpLoadError = '';
     try {
@@ -8068,7 +8083,7 @@ async function deleteWebphonePricing(configId) {
 
 function renderEmailSendersPage(container) {
     _configPageMode = 'email-senders';
-    container.innerHTML = '<div class="text-center text-secondary">Cargando...</div>';
+    container.innerHTML = loadingHtml();
     api('/api/config/email/senders').then(function(data) {
         data = data || {};
         container.innerHTML =

@@ -93,6 +93,71 @@ def get_db_type():
     return 'sqlite'
 
 
+# ---------------------------------------------------------------------------
+# Shared request/db helpers (deduplicated across ~17000 lines)
+# ---------------------------------------------------------------------------
+def json_body():
+    """Parse the JSON request body (empty dict when absent/invalid)."""
+    return request.get_json(silent=True) or {}
+
+
+def pagination_params(default_per_page=20):
+    """Return (page, per_page, offset) from query args, clamped to sane bounds."""
+    page = max(1, request.args.get('page', 1, type=int) or 1)
+    per_page = request.args.get('per_page', default_per_page, type=int) or default_per_page
+    per_page = max(1, min(per_page, 500))
+    return page, per_page, (page - 1) * per_page
+
+
+def date_range_params():
+    """Stripped (date_from, date_to) query args ('' when absent)."""
+    return (request.args.get('date_from', '').strip(),
+            request.args.get('date_to', '').strip())
+
+
+def db_error(exc, db=None):
+    """Uniform 500 DB-error response with best-effort rollback."""
+    try:
+        (db or get_db()).rollback()
+    except Exception:
+        pass
+    return jsonify({'error': 'Error de base de datos: ' + str(exc)}), 500
+
+
+def log_send(action, details, status='success'):
+    """Append a row to the send_logs audit table and commit."""
+    db = get_db()
+    db.execute(
+        "INSERT INTO send_logs (action, details, status) VALUES (?, ?, ?)",
+        (action, details, status)
+    )
+    db.commit()
+
+
+def parse_unit_price(data, label=''):
+    """Parse a non-negative unit price from request data. Returns (value, error).
+    label (e.g. 'por SMS') customizes the error messages for channel-specific rows."""
+    noun = (' ' + label) if label else ''
+    try:
+        value = round(float(data.get('unit_price') or 0), 6)
+    except (TypeError, ValueError):
+        return 0.0, f'El precio{noun} debe ser un numero valido'
+    if value < 0:
+        return 0.0, f'El precio{noun} no puede ser negativo'
+    return value, None
+
+
+def table_columns(table):
+    """Return the ordered column names of a table on the current backend."""
+    db = get_db()
+    if db.db_type == 'postgres':
+        rows = db.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name=? ORDER BY ordinal_position", (table,)).fetchall()
+        return [r['column_name'] if isinstance(r, dict) else r[0] for r in rows]
+    return [r[1] for r in db.execute(f"PRAGMA table_info({table})").fetchall()]
+
+
 # Business timezone: the operations team is Venezuela-based. Stats are
 # bucketed by local day (UTC-4, America/Caracas, no DST since 2007).
 REPORT_TZ = 'America/Caracas'
@@ -2073,7 +2138,7 @@ def init_db():
             ('webphone_daily_stats', (("answered_duration", "INTEGER NOT NULL DEFAULT 0"), ("cost", "REAL NOT NULL DEFAULT 0"))),
         ):
             try:
-                existing = {r['name'] for r in db.execute(f"PRAGMA table_info({_tbl})").fetchall()}
+                existing = set(table_columns(_tbl))
             except Exception:
                 continue
             for _col, _type in _cols:
@@ -2300,8 +2365,7 @@ def init_db():
 
         # Migration: add api_config_id to team_config
         try:
-            cursor = db.execute("PRAGMA table_info(team_config)")
-            cols = [row[1] for row in cursor.fetchall()]
+            cols = table_columns('team_config')
             if 'api_config_id' not in cols:
                 db.execute("ALTER TABLE team_config ADD COLUMN api_config_id INTEGER DEFAULT NULL REFERENCES sms_api_configs(id) ON DELETE SET NULL")
                 db.commit()
@@ -2310,8 +2374,7 @@ def init_db():
 
         # Migration: add country to team_config (pais por defecto del equipo)
         try:
-            cursor = db.execute("PRAGMA table_info(team_config)")
-            cols = [row[1] for row in cursor.fetchall()]
+            cols = table_columns('team_config')
             if 'country' not in cols:
                 db.execute("ALTER TABLE team_config ADD COLUMN country TEXT DEFAULT ''")
                 db.commit()
@@ -2320,8 +2383,7 @@ def init_db():
 
         # Migration: add global daily SMS limit to team_config
         try:
-            cursor = db.execute("PRAGMA table_info(team_config)")
-            cols = [row[1] for row in cursor.fetchall()]
+            cols = table_columns('team_config')
             if 'global_daily_sms_limit' not in cols:
                 db.execute("ALTER TABLE team_config ADD COLUMN global_daily_sms_limit INTEGER DEFAULT 0")
                 db.commit()
@@ -2330,8 +2392,7 @@ def init_db():
 
         # Migration: add daily email limits to team_config
         try:
-            cursor = db.execute("PRAGMA table_info(team_config)")
-            cols = [row[1] for row in cursor.fetchall()]
+            cols = table_columns('team_config')
             if 'daily_email_limit' not in cols:
                 db.execute("ALTER TABLE team_config ADD COLUMN daily_email_limit INTEGER DEFAULT 0")
             if 'global_daily_email_limit' not in cols:
@@ -2342,8 +2403,7 @@ def init_db():
 
         # Migration: add email to contacts
         try:
-            cursor = db.execute("PRAGMA table_info(contacts)")
-            cols = [row[1] for row in cursor.fetchall()]
+            cols = table_columns('contacts')
             if 'email' not in cols:
                 db.execute("ALTER TABLE contacts ADD COLUMN email TEXT DEFAULT ''")
                 db.commit()
@@ -2352,8 +2412,7 @@ def init_db():
 
         # Migration: add follow-up commitment fields to contacts
         try:
-            cursor = db.execute("PRAGMA table_info(contacts)")
-            cols = [row[1] for row in cursor.fetchall()]
+            cols = table_columns('contacts')
             if 'next_follow_up_at' not in cols:
                 db.execute("ALTER TABLE contacts ADD COLUMN next_follow_up_at TEXT DEFAULT NULL")
             if 'follow_up_note' not in cols:
@@ -2364,8 +2423,7 @@ def init_db():
 
         # Migration: add unit_price to sms_api_configs (precio por SMS por pais)
         try:
-            cursor = db.execute("PRAGMA table_info(sms_api_configs)")
-            cols = [row[1] for row in cursor.fetchall()]
+            cols = table_columns('sms_api_configs')
             if 'unit_price' not in cols:
                 db.execute("ALTER TABLE sms_api_configs ADD COLUMN unit_price REAL DEFAULT 0")
                 db.commit()
@@ -2375,8 +2433,7 @@ def init_db():
         # Migration: inbound client trunks dial_prefix (customer dial code stripped
         # before the whitelist/normalize stage, e.g. 821 before 52XXXXXXXXXX).
         try:
-            cursor = db.execute("PRAGMA table_info(sip_client_trunks)")
-            cols = [row[1] for row in cursor.fetchall()]
+            cols = table_columns('sip_client_trunks')
             if cols and 'dial_prefix' not in cols:
                 db.execute("ALTER TABLE sip_client_trunks ADD COLUMN dial_prefix TEXT DEFAULT ''")
                 db.commit()
@@ -2386,8 +2443,7 @@ def init_db():
         # Migration: sms_records delivery-receipt columns + allow status 'delivered'.
         # SQLite cannot ALTER a CHECK constraint, so when needed rebuild the table.
         try:
-            cursor = db.execute("PRAGMA table_info(sms_records)")
-            cols = [row[1] for row in cursor.fetchall()]
+            cols = table_columns('sms_records')
             need_cols = [c for c in ('api_config_id', 'dr_state', 'dr_checked_at', 'delivered_at') if c not in cols]
             # Detect whether the live CHECK permits 'delivered'
             sql_src = db.execute(
@@ -2441,7 +2497,7 @@ def init_db():
         # Migration: billed_segments (commercial billing parts stored at send time).
         # Plain INTEGER column -> no table rebuild needed; backfill historical rows once.
         try:
-            cols = [row[1] for row in db.execute("PRAGMA table_info(sms_records)").fetchall()]
+            cols = table_columns('sms_records')
             if 'billed_segments' not in cols:
                 db.execute("ALTER TABLE sms_records ADD COLUMN billed_segments INTEGER NOT NULL DEFAULT 1")
                 rows = db.execute("SELECT id, content FROM sms_records").fetchall()
@@ -2461,7 +2517,7 @@ def init_db():
         # created here (not in the bootstrap executescript) so they are added AFTER
         # job_id exists on pre-existing databases.
         try:
-            er_cols = [row[1] for row in db.execute("PRAGMA table_info(email_records)").fetchall()]
+            er_cols = table_columns('email_records')
             need_cols = ('job_id' not in er_cols) or ('attempts' not in er_cols) or ('from_email' not in er_cols) or ('app_name' not in er_cols)
             sql_text = ''
             if er_cols:
@@ -2505,7 +2561,7 @@ def init_db():
                 db.execute("ALTER TABLE email_records_new RENAME TO email_records")
                 db.execute("PRAGMA foreign_keys=ON")
             # Non-rebuild case: table exists but the per-sender columns are missing.
-            er_cols = [row[1] for row in db.execute("PRAGMA table_info(email_records)").fetchall()]
+            er_cols = table_columns('email_records')
             if 'from_email' not in er_cols:
                 db.execute("ALTER TABLE email_records ADD COLUMN from_email TEXT DEFAULT ''")
             if 'app_name' not in er_cols:
@@ -2521,7 +2577,7 @@ def init_db():
                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                 )''')
-            _eap_cols = [row[1] for row in db.execute("PRAGMA table_info(email_app_senders)").fetchall()]
+            _eap_cols = table_columns('email_app_senders')
             if 'team_creator_id' not in _eap_cols:
                 db.execute("ALTER TABLE email_app_senders ADD COLUMN team_creator_id INTEGER")
             # email_config: global email unit price (facturacion global, no por pais).
@@ -2550,7 +2606,7 @@ def init_db():
                     updated_by TEXT DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                 )""")
-            ec_cols = [row[1] for row in db.execute("PRAGMA table_info(email_config)").fetchall()]
+            ec_cols = table_columns('email_config')
             if 'unit_price' not in ec_cols:
                 db.execute("ALTER TABLE email_config ADD COLUMN unit_price REAL NOT NULL DEFAULT 0")
             # email_replies table (created for new DBs above; ensure it exists on old DBs too).
@@ -2572,7 +2628,7 @@ def init_db():
                     FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL,
                     FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE SET NULL
                 )''')
-            rp_cols = [row[1] for row in db.execute("PRAGMA table_info(email_replies)").fetchall()]
+            rp_cols = table_columns('email_replies')
             if 'contact_id' not in rp_cols:
                 db.execute("ALTER TABLE email_replies ADD COLUMN contact_id INTEGER")
             db.execute('''
@@ -2619,8 +2675,7 @@ def init_db():
                 if 'session_token' not in cols:
                     db.execute("ALTER TABLE users ADD COLUMN session_token TEXT DEFAULT ''")
             else:
-                cursor = db.execute("PRAGMA table_info(users)")
-                cols = [row[1] for row in cursor.fetchall()]
+                cols = table_columns('users')
                 if 'last_login_ip' not in cols:
                     db.execute("ALTER TABLE users ADD COLUMN last_login_ip TEXT DEFAULT ''")
                 if 'last_login_at' not in cols:
@@ -2633,7 +2688,7 @@ def init_db():
 
         # role_permissions: add display label (custom roles created by admin)
         try:
-            rp_cols = [row[1] for row in db.execute("PRAGMA table_info(role_permissions)").fetchall()]
+            rp_cols = table_columns('role_permissions')
             if 'label' not in rp_cols:
                 db.execute("ALTER TABLE role_permissions ADD COLUMN label TEXT NOT NULL DEFAULT ''")
                 db.commit()
@@ -2683,7 +2738,7 @@ def init_db():
                 # Recover: a previous rebuild renamed users -> users_old but failed.
                 db.execute("PRAGMA foreign_keys=OFF")
                 db.execute(USERS_DDL_NO_CHECK)
-                old_cols = [r[1] for r in db.execute("PRAGMA table_info(users_old)").fetchall()]
+                old_cols = table_columns('users_old')
                 cols = [c for c in ['id','username','password_hash','full_name','role','team_creator_id','category_id','is_active','daily_limit','permissions','extnumber','webphone_ext','country','last_login_ip','last_login_at','session_token','created_at','updated_at'] if c in old_cols]
                 sel = ','.join('"' + c + '"' if c != 'role' else "CASE WHEN role='employee' THEN 'team_member' ELSE role END" for c in cols)
                 db.execute("INSERT INTO users (" + ','.join('"' + c + '"' for c in cols) + ") SELECT " + sel + " FROM users_old")
@@ -2697,7 +2752,7 @@ def init_db():
                 db.execute("DROP TABLE IF EXISTS users_old")
                 db.execute("ALTER TABLE users RENAME TO users_old")
                 db.execute(USERS_DDL_NO_CHECK)
-                old_cols = [r[1] for r in db.execute("PRAGMA table_info(users_old)").fetchall()]
+                old_cols = table_columns('users_old')
                 cols = [c for c in ['id','username','password_hash','full_name','role','team_creator_id','category_id','is_active','daily_limit','permissions','extnumber','webphone_ext','country','last_login_ip','last_login_at','session_token','created_at','updated_at'] if c in old_cols]
                 sel = ','.join('"' + c + '"' if c != 'role' else "CASE WHEN role='employee' THEN 'team_member' ELSE role END" for c in cols)
                 db.execute("INSERT INTO users (" + ','.join('"' + c + '"' for c in cols) + ") SELECT " + sel + " FROM users_old")
@@ -4776,9 +4831,17 @@ def get_user_categories(only_active_counts=False):
         cd['is_default'] = bool(cd.get('is_default'))
         cats.append(cd)
     if only_active_counts:
+        count_rows = db.execute(
+            "SELECT category_id, COUNT(*) AS c FROM users "
+            "WHERE category_id IS NOT NULL GROUP BY category_id"
+        ).fetchall()
+        counts = {
+            (int(rg['category_id']) if isinstance(rg, dict) else int(rg[0])):
+            (int(rg['c']) if isinstance(rg, dict) else int(rg[1]))
+            for rg in count_rows
+        }
         for c in cats:
-            uc = db.execute("SELECT COUNT(*) AS c FROM users WHERE category_id=?", (c['id'],)).fetchone()
-            c['user_count'] = int((uc['c'] if isinstance(uc, dict) else uc[0]) if uc else 0)
+            c['user_count'] = counts.get(c['id'], 0)
     return cats
 
 
@@ -6893,8 +6956,7 @@ def _last_call_map(contacts) -> dict:
 @login_required
 def list_contacts():
     db = get_db()
-    page = request.args.get('page', 1, type=int)
-    per_page = request.args.get('per_page', 20, type=int)
+    page, per_page, offset = pagination_params()
     search = request.args.get('search', '').strip()
     group_id = request.args.get('group_id', '', type=str)
     # Activity filters (on aggregated SMS / call counts).
@@ -6903,7 +6965,6 @@ def list_contacts():
     calls_min = request.args.get('calls_min', default=None, type=int)
     calls_max = request.args.get('calls_max', default=None, type=int)
     sort = request.args.get('sort', 'calls_asc')  # calls_asc default
-    offset = (page - 1) * per_page
 
     # Cross-DB "last 10 digits" phone key (contacts) / record phone key.
     if get_db().db_type == 'postgres':
@@ -7080,7 +7141,7 @@ def create_contact():
 @login_required
 def import_device_contacts():
     """Bulk import contacts selected from the device address book."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     contacts = payload.get('contacts')
     group_id = payload.get('group_id')
 
@@ -7945,11 +8006,7 @@ def send_sms():
     db.commit()
     # Log the action
     log_status = 'success' if not errors else ('partial' if records else 'error')
-    db.execute(
-        "INSERT INTO send_logs (action, details, status) VALUES (?, ?, ?)",
-        ('send', json.dumps({'phones_count': len(records), 'user': g.user['username'], 'api_configured': api_configured, 'errors': errors[:5]}), log_status)
-    )
-    db.commit()
+    log_send('send', json.dumps({'phones_count': len(records), 'user': g.user['username'], 'api_configured': api_configured, 'errors': errors[:5]}), log_status)
 
     sent_count = sum(1 for r in records if r['status'] == 'sent')
     failed_count = sum(1 for r in records if r['status'] == 'failed')
@@ -8018,11 +8075,9 @@ def records_filters_api():
 @login_required
 def list_sms_records():
     db = get_db()
-    page = request.args.get('page', 1, type=int)
-    per_page = request.args.get('per_page', 20, type=int)
+    page, per_page, offset = pagination_params()
     status = request.args.get('status', '').strip()
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
     search = request.args.get('search', '').strip()
     scope = request.args.get('scope', 'auto').strip()
     offset = (page - 1) * per_page
@@ -8094,8 +8149,7 @@ def export_sms_records():
     from flask import Response
 
     status = request.args.get('status', '').strip()
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
     search = request.args.get('search', '').strip()
 
     scope = request.args.get('scope', 'auto').strip()
@@ -8219,8 +8273,7 @@ def activity_feed():
     (Consolidado) page and the employee-work-monitoring layer."""
     from datetime import datetime as _dt
     kind = request.args.get('kind', '').strip().lower()
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
     team = request.args.get('team', '').strip()
     account = request.args.get('account', '').strip()
     search = request.args.get('search', '').strip()
@@ -8441,8 +8494,7 @@ def _activity_cap():
 def sms_statistics():
     db = get_db()
     # Optional filters: date range (inclusive, YYYY-MM-DD) and single account
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
     user_id = request.args.get('user_id', '').strip()
     # Reconciliation day boundary: 'carrier' (UTC+8, matches Rileci export),
     # 'local' (Venezuela, UTC-4 — same as the operators team), or 'utc'.
@@ -8792,12 +8844,9 @@ def create_sms_config():
     sender_name = data.get('sender_name', '').strip()
     if not name:
         return jsonify({'error': 'Nombre es requerido'}), 400
-    try:
-        unit_price = round(float(data.get('unit_price') or 0), 6)
-    except (TypeError, ValueError):
-        return jsonify({'error': 'El precio por SMS debe ser un numero valido'}), 400
-    if unit_price < 0:
-        return jsonify({'error': 'El precio por SMS no puede ser negativo'}), 400
+    unit_price, price_err = parse_unit_price(data, 'por SMS')
+    if price_err:
+        return jsonify({'error': price_err}), 400
     try:
         cursor = db.execute(
             "INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name, unit_price) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -8820,12 +8869,9 @@ def update_sms_config(config_id):
     api_pwd = data.get('api_pwd', '').strip()
     sender_name = data.get('sender_name', '').strip()
     is_active = data.get('is_active', True)
-    try:
-        unit_price = round(float(data.get('unit_price') if data.get('unit_price') is not None else 0), 6)
-    except (TypeError, ValueError):
-        return jsonify({'error': 'El precio por SMS debe ser un numero valido'}), 400
-    if unit_price < 0:
-        return jsonify({'error': 'El precio por SMS no puede ser negativo'}), 400
+    unit_price, price_err = parse_unit_price(data, 'por SMS')
+    if price_err:
+        return jsonify({'error': price_err}), 400
     db.execute(
         "UPDATE sms_api_configs SET name=?, country=?, domain=?, spid=?, api_pwd=?, sender_name=?, unit_price=?, is_active=?, updated_at=datetime('now') WHERE id=?",
         (name, country, domain, spid, api_pwd, sender_name, unit_price, 1 if is_active else 0, config_id)
@@ -8857,33 +8903,25 @@ def test_sms_config():
 
     if api_code == 0:
         charset_info = result.get('data', {})
-        db.execute(
-            "INSERT INTO send_logs (action, details, status) VALUES (?, ?, ?)",
-            ('test_connection', json.dumps({
+        log_send('test_connection', json.dumps({
                 'domain': config['domain'],
                 'spid': config['spid'],
                 'charset': charset_info.get('charset', 'N/A'),
                 'result': 'success'
             }), 'success')
-        )
-        db.commit()
         return jsonify({
             'message': f'Conexion exitosa. Codificacion detectada: {charset_info.get("charset", "N/A")}. '
                        f'Longitud por SMS: {charset_info.get("single", "N/A")} caracteres.'
         })
     else:
         error_msg = SMS_STATUS_CODES.get(api_code, result.get('msg', 'Error desconocido'))
-        db.execute(
-            "INSERT INTO send_logs (action, details, status) VALUES (?, ?, ?)",
-            ('test_connection', json.dumps({
+        log_send('test_connection', json.dumps({
                 'domain': config['domain'],
                 'spid': config['spid'],
                 'error_code': api_code,
                 'error_msg': error_msg,
                 'result': 'failed'
             }), 'error')
-        )
-        db.commit()
         return jsonify({'error': f'Error de conexion (codigo {api_code}): {error_msg}'}), 400
 
 # ---------- Configuracion de facturacion ----------
@@ -8909,11 +8947,7 @@ def update_billing_settings():
         return jsonify({'error': 'El precio por SMS no puede ser negativo'}), 400
     price = round(price, 6)
     set_sms_unit_price(price, db)
-    db.execute(
-        "INSERT INTO send_logs (action, details, status) VALUES (?, ?, ?)",
-        ('billing_update', json.dumps({'sms_unit_price': price}, ensure_ascii=False), 'success')
-    )
-    db.commit()
+    log_send('billing_update', json.dumps({'sms_unit_price': price}, ensure_ascii=False), 'success')
     return jsonify({'message': 'Precio por SMS actualizado', 'sms_unit_price': price})
 
 
@@ -9011,8 +9045,7 @@ def admin_webphone_usage():
 def get_user_usage():
     """Get per-user SMS Usage statistics. System admin sees all; team admin sees own team."""
     db = get_db()
-    date_from = request.args.get('date_from', '')
-    date_to = request.args.get('date_to', '')
+    date_from, date_to = date_range_params()
     # Build date filter: sargable range form (uses the created_at index).
     # Two variants -- joined queries alias sms_records as r; the summary query
     # below is single-table (previously it reused the r.-aliased filter and
@@ -9168,8 +9201,7 @@ def get_unified_stats():
     db = get_db()
     user_id = session['user_id']
     role = session['role']
-    date_from = request.args.get('date_from', '')
-    date_to = request.args.get('date_to', '')
+    date_from, date_to = date_range_params()
     filter_user_id = request.args.get('user_id', '')  # Account filter
 
     # Build date filter. One version for single-table queries (no alias),
@@ -9704,8 +9736,7 @@ def admin_settlement():
     """
     db = get_db()
     is_pg = getattr(db, 'db_type', 'sqlite') == 'postgres'
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
 
     def _norm_date(v):
         v = (v or '').strip()
@@ -10221,8 +10252,7 @@ def export_teams_stats():
         return jsonify({'error': 'No autorizado'}), 403
 
     db = get_db()
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
     is_pg = db.db_type == 'postgres'
 
     date_filter_r = ''
@@ -10702,9 +10732,7 @@ def update_team_api_config():
 @admin_required
 def get_send_logs():
     db = get_db()
-    page = request.args.get('page', 1, type=int)
-    per_page = request.args.get('per_page', 20, type=int)
-    offset = (page - 1) * per_page
+    page, per_page, offset = pagination_params()
     total = db.execute("SELECT COUNT(*) as count FROM send_logs").fetchone()['count']
     logs = db.execute("SELECT * FROM send_logs ORDER BY created_at DESC LIMIT ? OFFSET ?", (per_page, offset)).fetchall()
     return jsonify({
@@ -11010,22 +11038,14 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
         _setting_set('auto_clear_last_run_status', 'ok')
 
         details = f"Contactos expirados eliminados segun retencion por categoria: {count}; grupos conservados; disparado por: {triggered_by}"
-        db.execute(
-            "INSERT INTO send_logs (action, status, details) VALUES (?, ?, ?)",
-            ('auto_clear_contacts', 'ok', details),
-        )
-        db.commit()
+        log_send('auto_clear_contacts', details, 'ok')
         app.logger.warning('auto_clear_contacts completed: %s', details)
         return count, details
     except Exception as exc:
         db.rollback()
         try:
             _setting_set('auto_clear_last_run_status', f'error: {str(exc)[:200]}')
-            db.execute(
-                "INSERT INTO send_logs (action, status, details) VALUES (?, ?, ?)",
-                ('auto_clear_contacts', 'error', f'Error: {str(exc)[:400]}'),
-            )
-            db.commit()
+            log_send('auto_clear_contacts', f'Error: {str(exc)[:400]}', 'error')
         except Exception:
             pass
         app.logger.exception('auto_clear_contacts failed')
@@ -11390,7 +11410,7 @@ def api_sms_dr_sync():
     many records a single run drains so the backlog can be cleared in chunks.
     """
     try:
-        data = request.get_json(silent=True) or {}
+        data = json_body()
         backfill = bool(data.get('backfill'))
         try:
             max_records = int(data.get('max_records') or 0)
@@ -11495,7 +11515,7 @@ def api_sms_recompute_billing():
     toward the corrected totals as the backfill progresses.
     """
     try:
-        data = request.get_json(silent=True) or {}
+        data = json_body()
         try:
             max_records = int(data.get('max_records') or 50000)
         except (TypeError, ValueError):
@@ -13015,14 +13035,9 @@ def voice_place_call_route():
         if status in ('failed', 'no-answer', 'busy'):
             errors.append(phone + ': ' + (res['error_msg'] or VOICE_STATUS_LABELS.get(status, status)))
     db.commit()
-    db.execute(
-        "INSERT INTO send_logs (action, details, status) VALUES (?, ?, ?)",
-        ('voice_call',
-         json.dumps({'count': len(results), 'user': g.user['username'],
+    log_send('voice_call', json.dumps({'count': len(results), 'user': g.user['username'],
                      'simulated': simulated, 'errors': errors[:5]}),
          'success' if not errors else ('partial' if results else 'error'))
-    )
-    db.commit()
     ok = sum(1 for r in results if r['status'] in ('completed', 'initiated', 'ringing', 'answered'))
     msg = f'{ok} llamada(s) iniciada(s)'
     if errors:
@@ -13036,12 +13051,10 @@ def voice_place_call_route():
 @login_required
 def voice_list_records():
     db = get_db()
-    page = request.args.get('page', 1, type=int)
-    per_page = request.args.get('per_page', 20, type=int)
+    page, per_page, offset = pagination_params()
     status = request.args.get('status', '').strip()
     search = request.args.get('search', '').strip()
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
     offset = (page - 1) * per_page
 
     where = ['1=1']
@@ -13249,7 +13262,7 @@ def webphone_record_create():
     {call_token, phone, contact_id, extnumber, outcome, duration, reason,
      initiated_at, finished_at}. Returns the saved row.
     """
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     token = (data.get('call_token') or '').strip()[:40]
     phone = (data.get('phone') or '').strip()[:50]
     extnumber = (data.get('extnumber') or '').strip()[:100]
@@ -13353,8 +13366,7 @@ def webphone_records_list():
     per_page = min(request.args.get('per_page', 20, type=int), 500)
     outcome = request.args.get('outcome', '').strip()
     search = request.args.get('search', '').strip()
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
     scope_mode = request.args.get('scope', 'auto').strip()
     offset = (page - 1) * per_page
 
@@ -13454,8 +13466,7 @@ def webphone_statistics():
         f"AND {_wp_day_expr}=?", scope_params + [today]).fetchone()['c']
 
     # Per-account aggregate rows (one row per account) — admin-oriented Datos por Cuenta.
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
     day_where = ["1=1"]
     day_params = []
     if date_from:
@@ -13593,11 +13604,7 @@ def voice_hangup_route():
     )
     db.commit()
     try:
-        db.execute(
-            "INSERT INTO send_logs (action, details, status) VALUES (?, ?, ?)",
-            ('voice_hangup', 'Colgo llamada %s ext %s' % (row['call_sid'] or row['id'], ext), 'success')
-        )
-        db.commit()
+        log_send('voice_hangup', 'Colgo llamada %s ext %s' % (row['call_sid'] or row['id'], ext), 'success')
     except Exception:
         pass
     return jsonify({'success': True, 'status': 'canceled', 'message': 'Llamada colgada'})
@@ -13711,14 +13718,8 @@ def voice_cdr_callback():
         )
         db.commit()
         try:
-            db.execute(
-                "INSERT INTO send_logs (action, details, status) VALUES (?, ?, ?)",
-                ('voice_cdr',
-                 json.dumps({'id': rid, 'status': final_status, 'billsec': billsec,
-                             'cause': hangupcause, 'uuid': provider_uuid}, ensure_ascii=False),
-                 'success')
-            )
-            db.commit()
+            log_send('voice_cdr', json.dumps({'id': rid, 'status': final_status, 'billsec': billsec,
+                             'cause': hangupcause, 'uuid': provider_uuid}, ensure_ascii=False), 'success')
         except Exception:
             pass
         return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': final_status}), 200
@@ -13937,7 +13938,7 @@ def voice_delete_config(config_id):
 @admin_required
 def voice_test_config():
     """Validate Infinity credentials for a given config id or country."""
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     pull_requested = bool(data.get('pull'))
     config_id = data.get('config_id')
     db = get_db()
@@ -14926,7 +14927,7 @@ def add_extensions():
     Duplicates (within the request or already stored) are reported and skipped.
     """
     country = normalize_country(
-        request.form.get('country') if request.files else (request.get_json(silent=True) or {}).get('country')
+        request.form.get('country') if request.files else (json_body()).get('country')
     )
     if request.files and 'file' in request.files:
         up = request.files['file']
@@ -14937,7 +14938,7 @@ def add_extensions():
         except ValueError as ve:
             return jsonify({'error': str(ve)}), 400
     else:
-        data = request.get_json(silent=True) or {}
+        data = json_body()
         raw = data.get('extensions', '')
         if isinstance(raw, list):
             candidates = [str(x) for x in raw]
@@ -15236,14 +15237,9 @@ def save_email_config_api():
     username = (data.get('username') or '').strip()
     from_email = (data.get('from_email') or '').strip()
     from_name = (data.get('from_name') or '').strip()
-    unit_price = 0.0
-    if data.get('unit_price') not in (None, ''):
-        try:
-            unit_price = round(float(data.get('unit_price')), 6)
-        except (TypeError, ValueError):
-            return jsonify({'error': 'El precio debe ser un numero valido'}), 400
-        if unit_price < 0:
-            return jsonify({'error': 'El precio no puede ser negativo'}), 400
+    unit_price, price_err = parse_unit_price(data)
+    if price_err:
+        return jsonify({'error': price_err}), 400
     is_active = bool(data.get('is_active', True))
     password = data.get('password')  # None/'' => keep existing
 
@@ -15278,7 +15274,7 @@ def test_email_config_api():
     cfg = get_email_config()
     if not cfg:
         return jsonify({'error': 'El correo no esta configurado'}), 400
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     to = (data.get('to') or cfg.get('from_email') or '').strip()
     if not EMAIL_RE.match(to or ''):
         return jsonify({'error': 'Correo de prueba invalido'}), 400
@@ -15370,7 +15366,7 @@ def email_app_senders_list():
 @app.route('/api/config/email/senders', methods=['POST'])
 @manager_required
 def email_app_senders_create():
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     app_name = (data.get('app_name') or '').strip()
     from_email = (data.get('from_email') or '').strip()
     from_name = (data.get('from_name') or '').strip()
@@ -15405,7 +15401,7 @@ def email_app_senders_create():
 @app.route('/api/config/email/senders/<int:sid>', methods=['PUT'])
 @manager_required
 def email_app_senders_update(sid):
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     db = get_db()
     own_team_id, is_admin = _sender_scope(g.user)
     row, can = _sender_can_edit(db, sid, own_team_id, is_admin)
@@ -15716,13 +15712,10 @@ def get_email_pricing():
 @app.route('/api/config/email/pricing', methods=['POST'])
 @admin_required
 def set_email_pricing():
-    data = request.get_json(silent=True) or {}
-    try:
-        unit_price = round(float(data.get('unit_price') or 0), 6)
-    except (TypeError, ValueError):
-        return jsonify({'error': 'El precio debe ser un numero valido'}), 400
-    if unit_price < 0:
-        return jsonify({'error': 'El precio no puede ser negativo'}), 400
+    data = json_body()
+    unit_price, price_err = parse_unit_price(data)
+    if price_err:
+        return jsonify({'error': price_err}), 400
     db = get_db()
     row = get_email_config_row()
     now = datetime.now()
@@ -15858,11 +15851,7 @@ def list_sms_pricing():
             "FROM sms_billing_prices ORDER BY country"
         ).fetchall()
     except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return jsonify({'error': 'Error de base de datos: ' + str(e)}), 500
+        return db_error(e)
     configs = []
     for r in rows:
         up = r['updated_at']
@@ -15881,17 +15870,14 @@ def list_sms_pricing():
 @app.route('/api/config/sms/pricing', methods=['POST'])
 @admin_required
 def add_sms_pricing():
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     country = str(data.get('country') or '').strip().upper()
     country_name = str(data.get('country_name') or '').strip()
     if not country:
         return jsonify({'error': 'Debe seleccionar un pais'}), 400
-    try:
-        unit_price = round(float(data.get('unit_price') or 0), 6)
-    except (TypeError, ValueError):
-        return jsonify({'error': 'El precio debe ser un numero valido'}), 400
-    if unit_price < 0:
-        return jsonify({'error': 'El precio no puede ser negativo'}), 400
+    unit_price, price_err = parse_unit_price(data)
+    if price_err:
+        return jsonify({'error': price_err}), 400
     try:
         _ensure_sms_pricing_table()
         db = get_db()
@@ -15899,11 +15885,7 @@ def add_sms_pricing():
             "SELECT id FROM sms_billing_prices WHERE UPPER(country)=UPPER(?)",
             (country,)).fetchone()
     except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return jsonify({'error': 'Error de base de datos: ' + str(e)}), 500
+        return db_error(e)
     if dup:
         return jsonify({'error': 'Ya existe un precio para ese pais'}), 409
     now = datetime.now()
@@ -15914,28 +15896,20 @@ def add_sms_pricing():
             (country, country_name, unit_price, True, now))
         db.commit()
     except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return jsonify({'error': 'Error de base de datos: ' + str(e)}), 500
+        return db_error(e)
     return jsonify({'message': 'Precio creado'})
 
 
 @app.route('/api/config/sms/pricing/<int:pid>', methods=['PUT'])
 @admin_required
 def update_sms_pricing(pid):
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     try:
         _ensure_sms_pricing_table()
         db = get_db()
         row = db.execute("SELECT id FROM sms_billing_prices WHERE id=?", (pid,)).fetchone()
     except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return jsonify({'error': 'Error de base de datos: ' + str(e)}), 500
+        return db_error(e)
     if not row:
         return jsonify({'error': 'No encontrado'}), 404
     if 'is_active' in data:
@@ -15944,12 +15918,9 @@ def update_sms_pricing(pid):
                    (is_active, datetime.now(), pid))
         db.commit()
         return jsonify({'message': 'Estado actualizado'})
-    try:
-        unit_price = round(float(data.get('unit_price') if data.get('unit_price') not in (None, '') else 0), 6)
-    except (TypeError, ValueError):
-        return jsonify({'error': 'El precio debe ser un numero valido'}), 400
-    if unit_price < 0:
-        return jsonify({'error': 'El precio no puede ser negativo'}), 400
+    unit_price, price_err = parse_unit_price(data)
+    if price_err:
+        return jsonify({'error': price_err}), 400
     country = str(data.get('country') or '').strip().upper()
     country_name = str(data.get('country_name') or '').strip()
     db.execute(
@@ -15967,11 +15938,7 @@ def delete_sms_pricing(pid):
         db = get_db()
         row = db.execute("SELECT id FROM sms_billing_prices WHERE id=?", (pid,)).fetchone()
     except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return jsonify({'error': 'Error de base de datos: ' + str(e)}), 500
+        return db_error(e)
     if not row:
         return jsonify({'error': 'No encontrado'}), 404
     db.execute("DELETE FROM sms_billing_prices WHERE id=?", (pid,))
@@ -15990,11 +15957,7 @@ def list_webphone_pricing():
             "FROM webphone_billing_prices ORDER BY country"
         ).fetchall()
     except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return jsonify({'error': 'Error de base de datos: ' + str(e)}), 500
+        return db_error(e)
     configs = []
     for r in rows:
         up = r['updated_at']
@@ -16010,28 +15973,21 @@ def list_webphone_pricing():
 @app.route('/api/config/webphone/pricing', methods=['POST'])
 @admin_required
 def add_webphone_pricing():
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     country = str(data.get('country') or '').strip().upper()
     country_name = str(data.get('country_name') or '').strip()
     if not country:
         return jsonify({'error': 'Debe seleccionar un pais'}), 400
-    try:
-        unit_price = round(float(data.get('unit_price') or 0), 6)
-    except (TypeError, ValueError):
-        return jsonify({'error': 'El precio debe ser un numero valido'}), 400
-    if unit_price < 0:
-        return jsonify({'error': 'El precio no puede ser negativo'}), 400
+    unit_price, price_err = parse_unit_price(data)
+    if price_err:
+        return jsonify({'error': price_err}), 400
     try:
         _ensure_webphone_pricing_table()
         db = get_db()
         dup = db.execute(
             "SELECT id FROM webphone_billing_prices WHERE UPPER(country)=UPPER(?)", (country,)).fetchone()
     except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return jsonify({'error': 'Error de base de datos: ' + str(e)}), 500
+        return db_error(e)
     if dup:
         return jsonify({'error': 'Ya existe un precio para ese pais'}), 409
     try:
@@ -16040,28 +15996,20 @@ def add_webphone_pricing():
             "VALUES (?, ?, ?, ?, ?)", (country, country_name, unit_price, True, datetime.now()))
         db.commit()
     except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return jsonify({'error': 'Error de base de datos: ' + str(e)}), 500
+        return db_error(e)
     return jsonify({'message': 'Precio creado'})
 
 
 @app.route('/api/config/webphone/pricing/<int:pid>', methods=['PUT'])
 @admin_required
 def update_webphone_pricing(pid):
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     try:
         _ensure_webphone_pricing_table()
         db = get_db()
         row = db.execute("SELECT id FROM webphone_billing_prices WHERE id=?", (pid,)).fetchone()
     except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return jsonify({'error': 'Error de base de datos: ' + str(e)}), 500
+        return db_error(e)
     if not row:
         return jsonify({'error': 'No encontrado'}), 404
     if 'is_active' in data:
@@ -16069,12 +16017,9 @@ def update_webphone_pricing(pid):
                    (1 if data.get('is_active') else 0, datetime.now(), pid))
         db.commit()
         return jsonify({'message': 'Estado actualizado'})
-    try:
-        unit_price = round(float(data.get('unit_price') if data.get('unit_price') not in (None, '') else 0), 6)
-    except (TypeError, ValueError):
-        return jsonify({'error': 'El precio debe ser un numero valido'}), 400
-    if unit_price < 0:
-        return jsonify({'error': 'El precio no puede ser negativo'}), 400
+    unit_price, price_err = parse_unit_price(data)
+    if price_err:
+        return jsonify({'error': price_err}), 400
     country = str(data.get('country') or '').strip().upper()
     country_name = str(data.get('country_name') or '').strip()
     db.execute(
@@ -16092,11 +16037,7 @@ def delete_webphone_pricing(pid):
         db = get_db()
         row = db.execute("SELECT id FROM webphone_billing_prices WHERE id=?", (pid,)).fetchone()
     except Exception as e:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return jsonify({'error': 'Error de base de datos: ' + str(e)}), 500
+        return db_error(e)
     if not row:
         return jsonify({'error': 'No encontrado'}), 404
     db.execute("DELETE FROM webphone_billing_prices WHERE id=?", (pid,))
@@ -16200,7 +16141,7 @@ def email_sender_preview():
     unmatched_apps}) so the compose page shows which mailbox each recipient
     will be mailed from and which APP names have no mapping (fall back to the
     default sender)."""
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     targets, terr = _resolve_email_send_targets(
         g.user, data.get('mode', 'contacts'), data.get('contact_ids') or [], data.get('group_id'))
     if terr:
@@ -16272,7 +16213,7 @@ def save_fixed_email_template():
     Body: {enabled: bool, subject, body}. `enabled` toggles enforcement."""
     if g.user['role'] != 'admin':
         return jsonify({'error': 'Solo el administrador puede configurar la plantilla fija'}), 403
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     enabled = bool(data.get('enabled'))
     subject = (data.get('subject') or '').strip()
     body = (data.get('body') or '').strip()
@@ -16304,7 +16245,7 @@ def send_email():
     """Enqueue a bulk email job. The actual SMTP delivery happens in the
     background worker (email_queue_loop) so the HTTP request returns at once
     even for tens of thousands of recipients."""
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     mode = data.get('mode', 'contacts')
     contact_ids = data.get('contact_ids') or []
     group_id = data.get('group_id')
@@ -16844,7 +16785,7 @@ def email_suppressions_list():
 @app.route('/api/email/suppressions', methods=['POST'])
 @admin_required
 def email_suppressions_add():
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     email = (data.get('email') or '').strip().lower()
     if not EMAIL_RE.match(email or ''):
         return jsonify({'error': 'Correo invalido'}), 400
@@ -17229,7 +17170,7 @@ def email_reply_mark_read(reply_id):
         [reply_id] + params).fetchone()
     if not allowed:
         return jsonify({'error': 'No autorizado'}), 403
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     new_val = bool(body.get('read', True))
     db.execute("UPDATE email_replies SET is_read=? WHERE id=?", (new_val, reply_id))
     db.commit()
@@ -17290,7 +17231,7 @@ def email_reply_link_contact(reply_id):
         db.execute("UPDATE email_replies SET contact_id=NULL WHERE id=?", (reply_id,))
         db.commit()
         return jsonify({'message': 'ok', 'contact_id': None})
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     contact_id = body.get('contact_id')
     if contact_id in (None, ''):
         return jsonify({'error': 'contact_id requerido'}), 400
@@ -17395,8 +17336,7 @@ def email_records_api():
     per_page = min(200, max(1, int(request.args.get('per_page', 20))))
     search = request.args.get('search', '').strip()
     status = request.args.get('status', '').strip()
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
     scope = request.args.get('scope', 'auto').strip()
     mode = scope if scope in ('own', 'team') else 'auto'
     where, params = _email_scope_where(user, 'r', mode)
@@ -17442,8 +17382,7 @@ def email_statistics_api():
     db = get_db()
     user = g.user
     where, params = _email_scope_where(user)
-    date_from = request.args.get('date_from', '').strip()
-    date_to = request.args.get('date_to', '').strip()
+    date_from, date_to = date_range_params()
     # Venezuela business timezone (UTC-4, no DST): daily buckets use local day.
     _day_expr = tz_date_expr('r.created_at', -4)
     _offset_now = datetime.now() - timedelta(hours=4)
