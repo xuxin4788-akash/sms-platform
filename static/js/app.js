@@ -7247,8 +7247,8 @@ async function renderEmailSend(container) {
                 (fixedTpl.updated_by ? ' Configurada por ' + escapeHtml(fixedTpl.updated_by) + '.' : '') +
                 '</div>';
         }
-        var subjectAttr = fixedEnabled ? ' readonly style="background:#F1F5F9;color:#334155;"' : '';
-        var bodyAttr = fixedEnabled ? ' readonly style="background:#F1F5F9;color:#334155;"' : '';
+        var subjectAttr = fixedEnabled ? ' disabled readonly aria-readonly="true" style="background:#F1F5F9;color:#334155;cursor:not-allowed;"' : '';
+        var bodyAttr = fixedEnabled ? ' disabled readonly aria-readonly="true" style="background:#F1F5F9;color:#334155;cursor:not-allowed;"' : '';
         var fixedSubject = fixedEnabled ? escapeHtml(fixedTpl.subject || '') : '';
         var fixedBody = fixedEnabled ? escapeHtml(fixedTpl.body || '') : '';
         var chipsHtml = fixedEnabled ? '' : variableChips('email-body');
@@ -7476,8 +7476,14 @@ async function handleSendEmail() {
     try {
         var res = await api('/api/email/send', { method: 'POST', body: payload });
         state.emailSend.selected.clear();
-        document.getElementById('email-subject').value = '';
-        document.getElementById('email-body').value = '';
+        if (fixedEnabled) {
+            // Fixed template is read-only and never cleared between sends.
+            document.getElementById('email-subject').value = fixedTpl.subject || '';
+            document.getElementById('email-body').value = fixedTpl.body || '';
+        } else {
+            document.getElementById('email-subject').value = '';
+            document.getElementById('email-body').value = '';
+        }
         renderEmailContactList();
         await refreshMyQuota();
         refreshEmailQuotaUI();
