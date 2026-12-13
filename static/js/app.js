@@ -6070,6 +6070,13 @@ function _voiceConfigCardHtml(c) {
             '<span style="margin-left:auto;">' + statusBadge + '</span>' +
           '</div>' +
           '<div class="card-body">' +
+            '<div class="alert alert-info" style="margin-top:0;font-size:13px;">' +
+              '<strong>URL de callback CDR (registro de llamadas)</strong> — config&#250;rela en Infinity para este pa&#237;s. Cada pa&#237;s tiene su propia direcci&#243;n:' +
+              '<div style="display:flex;gap:8px;align-items:center;margin-top:6px;">' +
+                '<code style="flex:1;word-break:break-all;font-size:12px;">' + escapeHtml(c.callback_url || '') + '</code>' +
+                '<button type="button" class="btn btn-outline" style="padding:2px 10px;font-size:12px;flex-shrink:0;white-space:nowrap;" onclick="copySmsContent(\'' + (c.callback_url || '') + '\', this)">Copiar</button>' +
+              '</div>' +
+            '</div>' +
             '<form onsubmit="saveVoiceConfig(event, ' + c.id + ')">' +
               '<div class="form-grid">' +
                 '<div class="form-group"><label>URL de la API</label><input type="text" name="api_domain" value="' + escapeHtml(c.api_domain || '') + '" placeholder="host:puerto (ej: mex.infin8link.com:4434)"></div>' +
