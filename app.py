@@ -11646,6 +11646,27 @@ def voice_cdr_countries():
     return out
 
 
+def _voice_cdr_callback_url(country=''):
+    """Public per-country CDR callback URL.
+
+    Each Infinity account (one row per country) gets its own callback address
+    so the provider can be configured per account; the endpoint reads the
+    ?country= query for correlation/validation.
+    """
+    base = os.environ.get('COZE_PROJECT_DOMAIN_DEFAULT', '').strip().rstrip('/')
+    if not base:
+        try:
+            base = request.host_url.rstrip('/')
+        except RuntimeError:
+            base = ''
+    if base and not base.startswith(('http://', 'https://')):
+        base = 'https://' + base
+    cc = normalize_country(country)
+    if cc:
+        return '%s/api/voice/cdr?country=%s' % (base, cc)
+    return '%s/api/voice/cdr' % base
+
+
 def list_voice_configs():
     """Return all voice config rows (one per country) for the admin UI."""
     db = get_db()
@@ -11665,6 +11686,7 @@ def list_voice_configs():
             'voice_scheme': (d.get('voice_scheme') or 'https').strip().lower() or 'https',
             'has_accesskey': bool(d.get('voice_accesskey')),
             'is_active': bool(d.get('is_active')),
+            'callback_url': _voice_cdr_callback_url(d.get('country') or ''),
             'configured': bool(
                 (d.get('provider') or '').strip().lower() == 'infin8linx'
                 and (d.get('api_domain') or '') and (d.get('voice_appid') or '')
@@ -13678,6 +13700,13 @@ def voice_cdr_callback():
             app.logger.warning('[voice-cdr] rejected callback from %s (not in allow-list)', _peer)
             return jsonify({'ok': False, 'error': 'forbidden'}), 403
     try:
+        # Per-country callback address: the provider configures a different URL
+        # per Infinity account (?country=mx|co|pe|ar).
+        cb_country = normalize_country(
+            request.args.get('country', '')
+            or (cdr.get('country') if isinstance(cdr, dict) else '')
+            or (request.form.get('country', '') if request.form else '')
+        )
         customuuid = str(cdr.get('customuuid') or '').strip()
         # Infinity may echo customuuid as "0" when it was not set/accepted; treat
         # such placeholder values as "absent" so we fall back to dest+ext matching.
@@ -13706,40 +13735,63 @@ def voice_cdr_callback():
             final_status = status
 
         db = get_db()
+        if cb_country:
+            _has = db.execute(
+                "SELECT 1 FROM voice_configs WHERE country=? LIMIT 1", (cb_country,)
+            ).fetchone()
+            if not _has:
+                app.logger.warning(
+                    '[voice-cdr] country=%s has no voice_configs row; continuing (ref=%s)',
+                    cb_country, customuuid or dest or provider_uuid)
         row = None
         if customuuid:
             row = db.execute(
-                "SELECT id FROM voice_records WHERE customuuid=? ORDER BY id DESC LIMIT 1",
+                "SELECT id, country FROM voice_records WHERE customuuid=? ORDER BY id DESC LIMIT 1",
                 (customuuid,)
             ).fetchone()
         if row is None and dest:
+            _cutoff = (datetime.utcnow() - timedelta(days=3)).strftime('%Y-%m-%d %H:%M:%S')
+            like = '%' + dest[-10:]
+            # Prefer the callback's country, then fall back to any recent record.
             if ext:
-                row = db.execute(
-                    "SELECT id FROM voice_records WHERE phone LIKE ? AND extnumber=? "
-                    "AND status IN ('pending','initiated','ringing') ORDER BY id DESC LIMIT 1",
-                    ('%' + dest[-10:], ext)
-                ).fetchone()
+                if cb_country:
+                    row = db.execute(
+                        "SELECT id, country FROM voice_records WHERE phone LIKE ? AND extnumber=? "
+                        "AND status IN ('pending','initiated','ringing') AND initiated_at >= ? AND country=? "
+                        "ORDER BY id DESC LIMIT 1", (like, ext, _cutoff, cb_country)).fetchone()
+                if row is None:
+                    row = db.execute(
+                        "SELECT id, country FROM voice_records WHERE phone LIKE ? AND extnumber=? "
+                        "AND status IN ('pending','initiated','ringing') AND initiated_at >= ? "
+                        "ORDER BY id DESC LIMIT 1", (like, ext, _cutoff)).fetchone()
             if row is None:
-                # dest-only fallback: the official schema may push an empty
-                # extnumber, so also match the recent non-terminal record.
-                _cutoff = (datetime.utcnow() - timedelta(days=3)).strftime('%Y-%m-%d %H:%M:%S')
-                row = db.execute(
-                    "SELECT id FROM voice_records WHERE phone LIKE ? "
-                    "AND status IN ('pending','initiated','ringing') "
-                    "AND initiated_at >= ? ORDER BY id DESC LIMIT 1",
-                    ('%' + dest[-10:], _cutoff)
-                ).fetchone()
+                if cb_country:
+                    row = db.execute(
+                        "SELECT id, country FROM voice_records WHERE phone LIKE ? "
+                        "AND status IN ('pending','initiated','ringing') AND initiated_at >= ? AND country=? "
+                        "ORDER BY id DESC LIMIT 1", (like, _cutoff, cb_country)).fetchone()
+                if row is None:
+                    # dest-only fallback: the official schema may push an
+                    # empty extnumber, so also match the recent non-terminal row.
+                    row = db.execute(
+                        "SELECT id, country FROM voice_records WHERE phone LIKE ? "
+                        "AND status IN ('pending','initiated','ringing') AND initiated_at >= ? "
+                        "ORDER BY id DESC LIMIT 1", (like, _cutoff)).fetchone()
         if row is None and provider_uuid:
             row = db.execute(
-                "SELECT id FROM voice_records WHERE provider_uuid=? ORDER BY id DESC LIMIT 1",
+                "SELECT id, country FROM voice_records WHERE provider_uuid=? ORDER BY id DESC LIMIT 1",
                 (provider_uuid,)
             ).fetchone()
 
         if row is None:
-            app.logger.warning('[voice-cdr] no matching record for %s', customuuid or dest)
+            app.logger.warning('[voice-cdr] no matching record for %s (country=%s)',
+                               customuuid or dest or provider_uuid, cb_country or '-')
             return jsonify({'ok': True, 'matched': False}), 200
 
         rid = row['id']
+        record_country = normalize_country(
+            row['country'] if ('country' in row.keys() and row['country']) else '')
+        need_country = bool(cb_country and not record_country)
         # Store talk time only. Official schema: billsec = phone-in duration,
         # duration = ring/wait time. Downstream sums ``duration`` as call time
         # (status='completed'), so never persist the wait time in that column.
@@ -13749,35 +13801,48 @@ def voice_cdr_callback():
         if current_status in ('completed', 'failed', 'no-answer', 'busy', 'canceled'):
             # Duplicate/terminal push: keep the first terminal result; only
             # fill provider metadata that is still missing.
+            _extra = ''
+            _params = []
+            if need_country:
+                _extra = ', country=?'
+                _params = [cb_country]
             db.execute(
                 "UPDATE voice_records SET provider_uuid=COALESCE(NULLIF(?, ''), provider_uuid), "
                 "record_file=COALESCE(NULLIF(?, ''), record_file), "
-                "hangupcause=COALESCE(NULLIF(?, 0), hangupcause) WHERE id=?",
-                (provider_uuid, record_file, hangupcause, rid)
+                "hangupcause=COALESCE(NULLIF(?, 0), hangupcause)" + _extra + " WHERE id=?",
+                _params + [provider_uuid, record_file, hangupcause, rid]
             )
             db.commit()
             try:
                 log_send('voice_cdr', json.dumps({'id': rid, 'status': current_status, 'deduped': True,
-                                 'cause': hangupcause, 'uuid': provider_uuid}, ensure_ascii=False), 'success')
+                                 'cause': hangupcause, 'uuid': provider_uuid, 'country': cb_country}, ensure_ascii=False), 'success')
             except Exception:
                 pass
-            return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': current_status, 'deduped': True}), 200
+            return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': current_status,
+                            'deduped': True, 'country': cb_country or record_country}), 200
 
+        _upd_params = [final_status, talk_secs, provider_uuid, record_file,
+                       hangupcause, answer_at, endtime]
+        if need_country:
+            _upd_params.append(cb_country)
+        _upd_params.append(rid)
         db.execute(
             "UPDATE voice_records SET status=?, duration=?, provider_uuid=COALESCE(NULLIF(?, ''), provider_uuid), "
             "record_file=COALESCE(NULLIF(?, ''), record_file), hangupcause=?, "
             "answer_at=COALESCE(?, answer_at), "
-            "finished_at=COALESCE(?, datetime('now')) WHERE id=?",
-            (final_status, talk_secs, provider_uuid, record_file,
-             hangupcause, answer_at, endtime, rid)
+            "finished_at=COALESCE(?, datetime('now'))"
+            + (", country=?" if need_country else "")
+            + " WHERE id=?",
+            _upd_params
         )
         db.commit()
         try:
             log_send('voice_cdr', json.dumps({'id': rid, 'status': final_status, 'billsec': billsec,
-                             'cause': hangupcause, 'uuid': provider_uuid}, ensure_ascii=False), 'success')
+                             'cause': hangupcause, 'uuid': provider_uuid, 'country': cb_country}, ensure_ascii=False), 'success')
         except Exception:
             pass
-        return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': final_status}), 200
+        return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': final_status,
+                        'country': cb_country or record_country}), 200
     except Exception as exc:
         app.logger.exception('[voice-cdr] processing failed')
         # Always 200 so Infinity does not retry-storm; log the error instead.
