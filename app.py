@@ -13028,6 +13028,9 @@ def voice_place_call_route():
              res['duration'], res['price'], res['error_msg'],
              status, g.user['id'])
         )
+        # Commit each call immediately: a fast Infinity CDR callback may arrive
+        # before the whole batch finishes, and a late commit would drop it.
+        db.commit()
         results.append({'phone': phone, 'status': status, 'call_sid': res['call_sid'],
                         'extnumber': res.get('extnumber', ''),
                         'customuuid': res.get('customuuid', ''),
@@ -13626,8 +13629,20 @@ def _map_infinity_cdr_status(cdr):
         return 'answered'
     if answer:
         return 'busy'
-    # No answer / failed / canceled. hangupcause is provider-specific; we keep
-    # it generic and store the code for reference.
+    # No answer / failed / canceled. Use the official Infinity hangupcause
+    # codes when present: 10001 ok / 10002 cancel / 10003 rejected /
+    # 10004 carrier failure / 10005 timeout / 10006 busy; keep generic
+    # no-answer otherwise.
+    try:
+        cause = int(cdr.get('hangupcause') or 0)
+    except (TypeError, ValueError):
+        cause = 0
+    if cause == 10002:
+        return 'canceled'
+    if cause == 10004:
+        return 'failed'
+    if cause == 10006:
+        return 'busy'
     return 'no-answer'
 
 
@@ -13652,6 +13667,16 @@ def voice_cdr_callback():
     """
     cdr = request.get_json(silent=True) or request.form.to_dict() or {}
     app.logger.warning('[voice-cdr] received raw: %s', json.dumps(cdr, ensure_ascii=False)[:1200])
+    # The official Infinity callback protocol has no signature. As optional
+    # hardening, operators set INFINITY_CALLBACK_IPS (comma separated) to the
+    # provider's known egress IPs; empty = allow any source (official default).
+    _allow_ips = {s.strip() for s in os.environ.get('INFINITY_CALLBACK_IPS', '').split(',') if s.strip()}
+    if _allow_ips:
+        _peer = (request.headers.get('X-Forwarded-For', '').split(',')[0].strip()
+                 or (request.remote_addr or ''))
+        if _peer not in _allow_ips:
+            app.logger.warning('[voice-cdr] rejected callback from %s (not in allow-list)', _peer)
+            return jsonify({'ok': False, 'error': 'forbidden'}), 403
     try:
         customuuid = str(cdr.get('customuuid') or '').strip()
         # Infinity may echo customuuid as "0" when it was not set/accepted; treat
@@ -13670,10 +13695,6 @@ def voice_cdr_callback():
             billsec = int(cdr.get('billsec') or 0)
         except (TypeError, ValueError):
             billsec = 0
-        try:
-            duration = int(cdr.get('duration') or 0)
-        except (TypeError, ValueError):
-            duration = 0
         answer_at = _parse_cdr_datetime(cdr.get('answertime'))
         endtime = _parse_cdr_datetime(cdr.get('endtime'))
         status = _map_infinity_cdr_status(cdr)
@@ -13691,12 +13712,23 @@ def voice_cdr_callback():
                 "SELECT id FROM voice_records WHERE customuuid=? ORDER BY id DESC LIMIT 1",
                 (customuuid,)
             ).fetchone()
-        if row is None and dest and ext:
-            row = db.execute(
-                "SELECT id FROM voice_records WHERE phone LIKE ? AND extnumber=? "
-                "AND status IN ('pending','initiated','ringing') ORDER BY id DESC LIMIT 1",
-                ('%' + dest[-10:], ext)
-            ).fetchone()
+        if row is None and dest:
+            if ext:
+                row = db.execute(
+                    "SELECT id FROM voice_records WHERE phone LIKE ? AND extnumber=? "
+                    "AND status IN ('pending','initiated','ringing') ORDER BY id DESC LIMIT 1",
+                    ('%' + dest[-10:], ext)
+                ).fetchone()
+            if row is None:
+                # dest-only fallback: the official schema may push an empty
+                # extnumber, so also match the recent non-terminal record.
+                _cutoff = (datetime.utcnow() - timedelta(days=3)).strftime('%Y-%m-%d %H:%M:%S')
+                row = db.execute(
+                    "SELECT id FROM voice_records WHERE phone LIKE ? "
+                    "AND status IN ('pending','initiated','ringing') "
+                    "AND initiated_at >= ? ORDER BY id DESC LIMIT 1",
+                    ('%' + dest[-10:], _cutoff)
+                ).fetchone()
         if row is None and provider_uuid:
             row = db.execute(
                 "SELECT id FROM voice_records WHERE provider_uuid=? ORDER BY id DESC LIMIT 1",
@@ -13708,12 +13740,35 @@ def voice_cdr_callback():
             return jsonify({'ok': True, 'matched': False}), 200
 
         rid = row['id']
+        # Store talk time only. Official schema: billsec = phone-in duration,
+        # duration = ring/wait time. Downstream sums ``duration`` as call time
+        # (status='completed'), so never persist the wait time in that column.
+        talk_secs = billsec if billsec > 0 else 0
+        cur = db.execute("SELECT status FROM voice_records WHERE id=?", (rid,)).fetchone()
+        current_status = (cur['status'] if cur else '') or ''
+        if current_status in ('completed', 'failed', 'no-answer', 'busy', 'canceled'):
+            # Duplicate/terminal push: keep the first terminal result; only
+            # fill provider metadata that is still missing.
+            db.execute(
+                "UPDATE voice_records SET provider_uuid=COALESCE(NULLIF(?, ''), provider_uuid), "
+                "record_file=COALESCE(NULLIF(?, ''), record_file), "
+                "hangupcause=COALESCE(NULLIF(?, 0), hangupcause) WHERE id=?",
+                (provider_uuid, record_file, hangupcause, rid)
+            )
+            db.commit()
+            try:
+                log_send('voice_cdr', json.dumps({'id': rid, 'status': current_status, 'deduped': True,
+                                 'cause': hangupcause, 'uuid': provider_uuid}, ensure_ascii=False), 'success')
+            except Exception:
+                pass
+            return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': current_status, 'deduped': True}), 200
+
         db.execute(
             "UPDATE voice_records SET status=?, duration=?, provider_uuid=COALESCE(NULLIF(?, ''), provider_uuid), "
             "record_file=COALESCE(NULLIF(?, ''), record_file), hangupcause=?, "
             "answer_at=COALESCE(?, answer_at), "
             "finished_at=COALESCE(?, datetime('now')) WHERE id=?",
-            (final_status, billsec or duration, provider_uuid, record_file,
+            (final_status, talk_secs, provider_uuid, record_file,
              hangupcause, answer_at, endtime, rid)
         )
         db.commit()
