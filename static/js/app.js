@@ -743,6 +743,7 @@ function navigateTo(page) {
         case 'retention':
             if (state.user.role !== 'admin' && state.user.role !== 'team_admin') { renderAccessDenied(content); break; }
             renderRetention(content); break;
+        case 'ai-assist': renderAiAssist(content); break;
         case 'content-search': renderContentSearch(content); break;
         case 'users': renderUsers(content); break;
         case 'my-account': renderMyAccount(content); break;
@@ -8355,6 +8356,186 @@ async function handleTestEmailConfig() {
         });
         msg.innerHTML = '<div class="alert alert-success">' + escapeHtml(res.message || 'Prueba enviada') + '</div>';
     } catch (err) { msg.innerHTML = '<div class="alert alert-error">' + escapeHtml(err.message) + '</div>'; }
+}
+
+// ============================================================
+// AI Assist panel (#/ai-assist) — streams ChatGPT answers via SSE.
+// The server relay (/api/ai/assist) returns text/event-stream; we read it
+// with a Reader loop and render the tokens progressively (typewriter).
+// ============================================================
+var _aiStreamCtrl = null;
+var _aiHistory = [];
+
+function renderAiAssist(container) {
+    container.innerHTML =
+        '<h1 class="mb-4" style="font-size:22px;font-weight:700;">Asistente IA (ChatGPT)</h1>' +
+        '<div class="card mb-4"><div class="card-body">' +
+            '<p class="text-secondary text-sm" style="margin-bottom:10px;">Pega codigo o describe una tarea y el asistente (GPT) respondera en tiempo real. ' +
+            'La clave se lee del entorno del servidor (<code>OPENAI_API_KEY</code>); nada se guarda en la base de datos.</p>' +
+            '<div class="form-group"><label>Instruccion</label>' +
+                '<select id="ai-role" class="mb-2" style="width:100%;max-width:420px;">' +
+                    '<option value="review">Revisar codigo (buscar bugs, riesgos y mejoras)</option>' +
+                    '<option value="refactor">Sugerir refactorizacion / simplificacion</option>' +
+                    '<option value="explain">Explicar que hace este codigo</option>' +
+                    '<option value="test">Escribir casos de prueba</option>' +
+                    '<option value="free">Consulta libre</option>' +
+                '</select></div>' +
+            '<div class="form-group"><label>Prompt / codigo</label>' +
+                '<textarea id="ai-prompt" rows="9" placeholder="Pega aqui el codigo o describe tu pregunta..."></textarea></div>' +
+            '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
+                '<button class="btn btn-primary" id="ai-send-btn" onclick="handleAiSend()">Consultar</button>' +
+                '<button class="btn btn-secondary" style="display:none;" id="ai-stop-btn" onclick="handleAiStop()">Detener</button>' +
+                '<span id="ai-status" class="text-secondary text-sm"></span>' +
+            '</div>' +
+        '</div></div>' +
+        '<div class="card"><div class="card-header" style="display:flex;justify-content:space-between;align-items:center;"><h2>Respuesta</h2>' +
+            '<div><button class="btn btn-secondary btn-sm" onclick="aiCopyResponse()">Copiar</button> <button class="btn btn-secondary btn-sm" onclick="aiClearResponse()">Limpiar</button></div></div>' +
+            '<div class="card-body"><div id="ai-output" class="ai-output" style="white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.6;max-height:560px;overflow:auto;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:14px 16px;color:#1E293B;">' +
+                '<span class="text-secondary">La respuesta aparece aqui...</span></div></div></div>';
+    appendAiStatus(); // show config status (key present or missing)
+}
+
+function appendAiStatus() {
+    var el = document.getElementById('ai-status');
+    if (!el) return;
+    api('/api/ai/status').catch(function() { return { configured: false }; }).then(function(d) {
+        if (!el) return;
+        el.innerHTML = d.configured
+            ? '<span style="color:#15803D;">OpenAI configurado ✓</span>'
+            : '<span style="color:#B45309;">OpenAI NO configurado (OPENAI_API_KEY ausente)</span>';
+    }).catch(function() {});
+}
+
+function aiRoleSystem() {
+    var role = (document.getElementById('ai-role') || {}).value || 'free';
+    var map = {
+        review: 'Eres un revisor senior de codigo para una plataforma SMS/email marketing (Python Flask + JS SPA). ' +
+                'Analiza bugs, problemas de seguridad, SQL/inyeccion, concurrencia y rendimiento. Responde en espanol, ' +
+                'estructura la salida como: 1) Problemas (gravedad, ubicacion archivo:linea), 2) Riesgos, 3) Sugerencias concretas.',
+        refactor: 'Eres un experto en refactorizacion. Propone simplificaciones concretas (helpers reutilizables, eliminacion ' +
+                 'de duplicados, mejoras de legibilidad) manteniendo el comportamiento. Responde en espanol con ejemplos de codigo.',
+        explain: 'Explica que hace este codigo paso a paso, en espanol, de forma clara y didactica, senalando partes clave.',
+        test: 'Escribe casos de prueba concretos (pytest para Python / casos manuales para frontend) cubriendo casos limite. ' +
+              'Responde en espanol con codigo listo para usar.',
+        free: ''
+    };
+    return map[role] || '';
+}
+
+async function handleAiSend() {
+    var prompt = (document.getElementById('ai-prompt') || {}).value || '';
+    if (!prompt.trim()) { showToast('Escribe un prompt primero', 'error'); return; }
+    var out = document.getElementById('ai-output');
+    var status = document.getElementById('ai-status');
+    var sendBtn = document.getElementById('ai-send-btn');
+    var stopBtn = document.getElementById('ai-stop-btn');
+    // Abort any previous stream first.
+    if (_aiStreamCtrl) { try { _aiStreamCtrl.abort(); } catch (e) {} _aiStreamCtrl = null; }
+    var ctrl = new AbortController();
+    _aiStreamCtrl = ctrl;
+    out.innerHTML = '<span class="text-secondary">Conectando...</span>';
+    if (sendBtn) sendBtn.disabled = true;
+    if (stopBtn) stopBtn.style.display = 'inline-block';
+    if (status) status.textContent = '';
+    try {
+        var res = await fetch('/api/ai/assist', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            signal: ctrl.signal,
+            body: JSON.stringify({
+                role: (document.getElementById('ai-role') || {}).value || 'free',
+                prompt: prompt,
+                system: aiRoleSystem()
+            })
+        });
+        var ct = res.headers.get('Content-Type') || '';
+        if (ct.indexOf('application/json') !== -1 || !ct) {
+            var errData = {};
+            try { errData = await res.json(); } catch (e) {}
+            if (res.status === 401) { handleSessionExpiry(errData.error); }
+            throw new Error(errData.error || ('HTTP ' + res.status));
+        }
+        out.innerHTML = '<span class="text-secondary">Analizando...</span>';
+        var reader = res.body.getReader();
+        var decoder = new TextDecoder();
+        var buf = '';
+        var fullText = '';
+        var started = false;
+        while (true) {
+            var r = await reader.read();
+            if (r.done) break;
+            buf += decoder.decode(r.value, { stream: true });
+            // Server sends "data: ...\n\nNEEDLE\n" per token; split on that marker.
+            var parts = buf.split('\nNEEDLE\n');
+            buf = parts.pop();
+            for (var i = 0; i < parts.length; i++) {
+                var frame = parts[i];
+                var dline = frame.split('\n').filter(function(l) { return l.indexOf('data: ') === 0; });
+                for (var j = 0; j < dline.length; j++) {
+                    var payload = dline[j].substring(6).trim();
+                    if (payload === '[DONE]') continue;
+                    try {
+                        var obj = JSON.parse(payload);
+                    } catch (e) { continue; }
+                    if (obj && obj.text) {
+                        if (!started) { out.innerHTML = ''; started = true; }
+                        fullText += obj.text;
+                        out.textContent = fullText;
+                        out.scrollTop = out.scrollHeight;
+                    }
+                }
+            }
+        }
+        if (!started) {
+            out.innerHTML = '<span class="text-secondary">(sin contenido recibido)</span>';
+        } else if (fullText.trim()) {
+            _aiHistory.push({ role: 'assistant', text: fullText });
+            appendAiStatus();
+        }
+    } catch (err) {
+        if (err.name === 'AbortError') {
+            out.innerHTML += '\n\n<span class="text-secondary">[Generacion detenida]</span>';
+        } else {
+            out.innerHTML = '<span style="color:#DC2626;">' + escapeHtml(err.message || 'Error') + '</span>';
+            appendAiStatus();
+        }
+    } finally {
+        if (sendBtn) sendBtn.disabled = false;
+        if (stopBtn) stopBtn.style.display = 'none';
+        if (status) status.textContent = '';
+        _aiStreamCtrl = null;
+    }
+}
+
+function handleAiStop() {
+    if (_aiStreamCtrl) {
+        try { _aiStreamCtrl.abort(); } catch (e) {}
+        _aiStreamCtrl = null;
+    }
+}
+
+function aiCopyResponse() {
+    var out = document.getElementById('ai-output');
+    if (!out) return;
+    var txt = out.textContent || '';
+    if (!txt) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(function() { showToast('Copiado al portapapeles', 'success'); })
+            .catch(function() { fallbackCopyAi(txt); });
+    } else { fallbackCopyAi(txt); }
+}
+
+function fallbackCopyAi(txt) {
+    var ta = document.createElement('textarea');
+    ta.value = txt; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); showToast('Copiado', 'success'); } catch (e) {}
+    document.body.removeChild(ta);
+}
+
+function aiClearResponse() {
+    var out = document.getElementById('ai-output');
+    if (out) out.innerHTML = '<span class="text-secondary">La respuesta aparece aqui...</span>';
 }
 
 // ============================================================
