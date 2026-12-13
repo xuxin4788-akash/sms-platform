@@ -13700,6 +13700,19 @@ def voice_cdr_callback():
             app.logger.warning('[voice-cdr] rejected callback from %s (not in allow-list)', _peer)
             return jsonify({'ok': False, 'error': 'forbidden'}), 403
     try:
+        # Defensive: Infin8linx also offers a real-time STATUS callback
+        # (ring/answer/hangup, docs page e3698) that carries NO CDR fields.
+        # If an operator accidentally points that URL here, ignore it instead
+        # of overwriting the pending record (which would turn the later final
+        # CDR push into a no-op dedup and lose the bill). Only the final CDR
+        # push (docs page 36660) is consumed here.
+        _st = str(cdr.get('status') or '').strip().lower() if isinstance(cdr, dict) else ''
+        _cdr_like = isinstance(cdr, dict) and any(
+            k in cdr for k in ('billsec', 'hangupcause', 'answertime', 'endtime', 'recordfilename')
+        )
+        if _st in ('ring', 'answer', 'hangup') and not _cdr_like:
+            app.logger.warning('[voice-cdr] ignoring realtime status callback (status=%s)', _st)
+            return jsonify({'ok': True, 'matched': False, 'kind': 'status_callback', 'ignored': True}), 200
         # Per-country callback address: the provider configures a different URL
         # per Infinity account (?country=mx|co|pe|ar).
         cb_country = normalize_country(
