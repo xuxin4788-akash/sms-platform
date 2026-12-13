@@ -7232,11 +7232,13 @@ async function renderEmailSend(container) {
     // handleSendEmail then failed with "Selecciona un grupo.".
     state.emailSend = { mode: 'contacts', contactList: [], filtered: [], selected: new Set(), search: '' };
     try {
-        var [stats, groupsData] = await Promise.all([
+        var [stats, groupsData, fixedData] = await Promise.all([
             api('/api/email/statistics'),
             api('/api/groups'),
+            api('/api/email/fixed-template').catch(function() { return { exists: false, enabled: false, subject: '', body: '' }; }),
             refreshMyQuota()
         ]);
+        window._emailFixedTemplate = fixedData || { exists: false, enabled: false, subject: '', body: '' };
         window._emailGroups = groupsData.groups || [];
         var groupOpts = window._emailGroups.map(function(g) {
             return '<option value="' + g.id + '">' + escapeHtml(g.name) + ' (' + g.contact_count + ')</option>';
@@ -7246,9 +7248,25 @@ async function renderEmailSend(container) {
             : '<div class="alert alert-warning" style="margin-bottom:16px;">El servidor SMTP no esta configurado. Los correos se registraran en <strong>modo simulacion</strong>.' +
               (state.user.role === 'admin' ? ' Configurelo en <a href="#/email-config" style="color:inherit;text-decoration:underline;">Configuracion de Correo</a>.' : ' Pida al administrador que configure el correo empresarial.') + '</div>';
 
+        var fixedTpl = window._emailFixedTemplate || {};
+        var fixedEnabled = !!(fixedTpl.enabled);
+        var fixedBanner = '';
+        if (fixedEnabled) {
+            fixedBanner = '<div class="alert alert-info" style="margin-bottom:16px;border-color:#93C5FD;background:#EFF6FF;color:#1E3A8A;">' +
+                '<strong>Plantilla fija activada.</strong> El asunto y el mensaje no se pueden editar: todos los correos se envian con el texto aprobado por el administrador. (Variables de contacto como {nombre} si se completan por cada destinatario.)' +
+                (fixedTpl.updated_by ? ' Configurada por ' + escapeHtml(fixedTpl.updated_by) + '.' : '') +
+                '</div>';
+        }
+        var subjectAttr = fixedEnabled ? ' readonly style="background:#F1F5F9;color:#334155;"' : '';
+        var bodyAttr = fixedEnabled ? ' readonly style="background:#F1F5F9;color:#334155;"' : '';
+        var fixedSubject = fixedEnabled ? escapeHtml(fixedTpl.subject || '') : '';
+        var fixedBody = fixedEnabled ? escapeHtml(fixedTpl.body || '') : '';
+        var chipsHtml = fixedEnabled ? '' : variableChips('email-body');
+
         container.innerHTML =
             '<h1 class="mb-4" style="font-size:22px;font-weight:700;">Correo Electronico</h1>' +
             simBanner +
+            fixedBanner +
             '<div class="stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));margin-bottom:20px;">' +
                 '<div class="stat-card"><div class="stat-icon blue"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg></div><div class="stat-label">Total enviados</div><div class="stat-value" style="font-size:22px;">' + stats.total + '</div></div>' +
                 '<div class="stat-card"><div class="stat-icon green"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg></div><div class="stat-label">Entregados</div><div class="stat-value" style="font-size:22px;">' + stats.sent + '</div></div>' +
@@ -7270,8 +7288,8 @@ async function renderEmailSend(container) {
                 '</div>' +
                 '<div id="email-group" class="form-group" style="display:none;"><label>Grupo</label><select id="email-group-select" onchange="refreshEmailQuotaUI();refreshEmailSenderPreview()"><option value="">-- Seleccione --</option>' + groupOpts + '</select><small class="text-secondary">Se enviara a todos los contactos del grupo que tengan correo registrado.</small></div>' +
                 '<div id="email-sender-preview" style="margin:4px 0 16px;"></div>' +
-                '<div class="form-group mt-3"><label>Asunto *</label><input type="text" id="email-subject" maxlength="500" placeholder="Ej: Tu estado de cuenta / Recordatorio de pago"></div>' +
-                '<div class="form-group"><label>Mensaje *</label><textarea id="email-body" rows="8" placeholder="Estimado {nombre}, le recordamos que..."></textarea><div class="var-chips">' + variableChips('email-body') + '</div><small class="text-secondary">Variables por contacto: {nombre}, {telefono}, {app_name}, {amount}, {discount}, {payment_link}. Los saltos de linea se conservan.</small></div>' +
+                '<div class="form-group mt-3"><label>Asunto *' + (fixedEnabled ? ' <span style="font-weight:400;color:#1D4ED8;">(plantilla fija)</span>' : '') + '</label><input type="text" id="email-subject" maxlength="500"' + subjectAttr + ' value="' + fixedSubject + '" placeholder="Ej: Tu estado de cuenta / Recordatorio de pago"></div>' +
+                '<div class="form-group"><label>Mensaje *' + (fixedEnabled ? ' <span style="font-weight:400;color:#1D4ED8;">(plantilla fija)</span>' : '') + '</label><textarea id="email-body" rows="8"' + bodyAttr + ' placeholder="Estimado {nombre}, le recordamos que...">' + fixedBody + '</textarea><div class="var-chips">' + chipsHtml + '</div><small class="text-secondary">Variables por contacto: {nombre}, {telefono}, {app_name}, {amount}, {discount}, {payment_link}. Los saltos de linea se conservan.' + (fixedEnabled ? ' La reduccion de enlaces y el texto fijo los aplica el servidor.' : '') + '</small></div>' +
                 '<div id="email-error" class="alert alert-error" style="display:none;"></div>' +
                 '<div style="display:flex;gap:8px;margin-top:8px;align-items:center;"><button class="btn btn-primary" id="email-send-btn" onclick="handleSendEmail()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg> Enviar Correo(s)</button><span id="email-send-hint" class="text-secondary text-sm"></span></div>' +
             '</div></div>';
@@ -7432,8 +7450,10 @@ async function doEmailSenderPreview() {
 }
 
 async function handleSendEmail() {
-    var subject = (document.getElementById('email-subject') || {}).value || '';
-    var body = (document.getElementById('email-body') || {}).value || '';
+    var fixedTpl = window._emailFixedTemplate || {};
+    var fixedEnabled = !!(fixedTpl.enabled) && !!(fixedTpl.subject) && !!(fixedTpl.body);
+    var subject = fixedEnabled ? fixedTpl.subject : ((document.getElementById('email-subject') || {}).value || '');
+    var body = fixedEnabled ? fixedTpl.body : ((document.getElementById('email-body') || {}).value || '');
     var errEl = document.getElementById('email-error');
     errEl.style.display = 'none';
     if (!subject.trim() || !body.trim()) {
@@ -7483,6 +7503,26 @@ async function handleSendEmail() {
     } finally {
         btn.disabled = false; btn.innerHTML = originalHTML;
         refreshEmailQuotaUI();
+    }
+}
+
+async function handleSaveFixedTemplate() {
+    var errEl = document.getElementById('ft-msg');
+    var subject = (document.getElementById('ft-subject') || {}).value || '';
+    var body = (document.getElementById('ft-body') || {}).value || '';
+    var enabled = !!((document.getElementById('ft-enabled') || {}).checked);
+    errEl.innerHTML = '';
+    if (enabled && (!subject.trim() || !body.trim())) {
+        errEl.innerHTML = '<div class="alert alert-error">Asunto y mensaje son obligatorios para activar la plantilla fija.</div>';
+        return;
+    }
+    errEl.innerHTML = '<div class="text-secondary text-sm">Guardando...</div>';
+    try {
+        var res = await api('/api/email/fixed-template', { method: 'POST', body: { enabled: enabled, subject: subject, body: body } });
+        window._emailFixedTemplate = { enabled: enabled, subject: subject, body: body, updated_by: (window._emailFixedTemplate || {}).updated_by || '' };
+        errEl.innerHTML = '<div class="alert alert-success">' + escapeHtml(res.message || 'Guardado') + '</div>';
+    } catch (e) {
+        errEl.innerHTML = '<div class="alert alert-error">' + escapeHtml(e.message || 'Error al guardar') + '</div>';
     }
 }
 
@@ -7771,11 +7811,13 @@ async function renderEmailConfig(container) {
         var results = await Promise.all([
             api('/api/config/email/providers'),
             api('/api/config/email').catch(function() { return { configured: false }; }),
-            api('/api/config/email/senders').catch(function() { return { senders: [] }; })
+            api('/api/config/email/senders').catch(function() { return { senders: [] }; }),
+            api('/api/email/fixed-template').catch(function() { return { exists: false, enabled: false, subject: '', body: '', updated_by: '' }; })
         ]);
-        var prov = results[0], cfg = results[1] || {}, sendersData = results[2] || {};
+        var prov = results[0], cfg = results[1] || {}, sendersData = results[2] || {}, ft = results[3] || {};
         window._emailProviders = prov.providers || [];
         cfg = cfg || {};
+        window._emailFixedTemplate = ft;
         var appTestOpts = ((sendersData.senders || []).filter(function(s) { return s.is_active !== false; })).map(function(s) {
             return '<option value="' + escapeHtml(s.app_name) + '">' + escapeHtml(s.app_name) + ' (' + escapeHtml(s.from_email) + ')</option>';
         }).join('');
@@ -7812,6 +7854,15 @@ async function renderEmailConfig(container) {
               '</form>' +
             '</div></div>' +
             '<div class="card"><div class="card-body"><h3 style="margin-bottom:8px;">Proveedores soportados</h3><p class="text-secondary text-sm" style="margin-bottom:8px;">Microsoft 365 / Google Workspace usan autenticacion de aplicacion: en Google activa la verificacion en 2 pasos y crea una "contrasena de aplicacion"; en Microsoft usa una cuenta con SMTP AUTH habilitado. Amazon SES, Mailgun y SendGrid generan credenciales SMTP dedicadas en su consola.</p></div></div>' +
+            '<div class="card mb-4"><div class="card-header"><h2 style="margin:0;">Plantilla fija (obligatoria)</h2></div><div class="card-body">' +
+              '<p class="text-secondary text-sm" style="margin-bottom:10px;">Al activarla, <strong>ningun usuario podra redactar correos libres</strong>: el servidor fuerza este asunto y mensaje en todos los envios (asi se evitan textos de cobro agresivos que disparan quejas y el reinicio de la probation de SES). Las variables de contacto (por ej. {nombre}, {payment_link}) se siguen completando por destinatario.</p>' +
+              '<div id="ft-msg"></div>' +
+              '<div class="form-group"><label>Asunto fijo</label><input type="text" id="ft-subject" maxlength="500" value="' + escapeHtml(ft.subject || '') + '" placeholder="Ej: Estado de su cuenta"></div>' +
+              '<div class="form-group"><label>Mensaje fijo</label><textarea id="ft-body" rows="7" placeholder="Estimado {nombre}, en {app_name} tenemos un saldo pendiente de {amount}. Si ya realizo el pago, ignore este correo. Cualquier duda, responda a este mensaje. Saludos cordiales.">' + escapeHtml(ft.body || '') + '</textarea><div class="var-chips">' + variableChips('ft-body') + '</div><small class="text-secondary">Variables disponibles: {nombre}, {telefono}, {app_name}, {amount}, {discount}, {payment_link}. Respete las llaves tal cual.</small></div>' +
+              '<div class="form-group"><label class="text-secondary text-sm" style="display:flex;align-items:center;gap:8px;font-weight:400;"><input type="checkbox" id="ft-enabled"' + (ft.enabled ? ' checked' : '') + '> Activar plantilla fija (bloquea la edicion libre del mensaje)</label></div>' +
+              '<div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="btn btn-primary" onclick="handleSaveFixedTemplate()">Guardar plantilla fija</button></div>' +
+              (ft.updated_by ? '<p class="text-secondary text-sm" style="margin-top:8px;">Ultima actualizacion por ' + escapeHtml(ft.updated_by) + '.</p>' : '') +
+            '</div></div>' +
             '<div class="card mb-4"><div class="card-body flex-between"><div><h3 style="margin-bottom:4px;">Direcciones de envio por APP</h3><p class="text-secondary text-sm">Cada APP puede enviar desde su propio correo remitente. Se gestiona en su propia pagina.</p></div><a href="#/email-senders" class="btn btn-primary btn-sm" onclick="navigateTo(\'email-senders\');return false;">Gestionar direcciones por APP</a></div></div>';
     } catch (e) {
         container.innerHTML = '<div class="empty-state"><p>' + escapeHtml(e.message) + '</p></div>';

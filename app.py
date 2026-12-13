@@ -672,6 +672,15 @@ def init_db():
                 updated_at TIMESTAMP NOT NULL DEFAULT NOW()
             );
 
+            CREATE TABLE IF NOT EXISTS email_fixed_template (
+                id INTEGER PRIMARY KEY,
+                subject VARCHAR(500) NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                updated_by VARCHAR(255) DEFAULT '',
+                updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+            );
+
             CREATE TABLE IF NOT EXISTS sms_billing_prices (
                 id SERIAL PRIMARY KEY,
                 country VARCHAR(20) NOT NULL UNIQUE,
@@ -1582,6 +1591,15 @@ def init_db():
                 from_name TEXT DEFAULT '',
                 unit_price REAL NOT NULL DEFAULT 0,
                 is_active INTEGER DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS email_fixed_template (
+                id INTEGER PRIMARY KEY,
+                subject TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 0,
+                updated_by TEXT DEFAULT '',
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -2521,6 +2539,15 @@ def init_db():
                     from_name TEXT DEFAULT '',
                     unit_price REAL NOT NULL DEFAULT 0,
                     is_active INTEGER DEFAULT 1,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )""")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS email_fixed_template (
+                    id INTEGER PRIMARY KEY,
+                    subject TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    updated_by TEXT DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                 )""")
             ec_cols = [row[1] for row in db.execute("PRAGMA table_info(email_config)").fetchall()]
@@ -14999,6 +15026,20 @@ def get_email_config():
     return dict(row)
 
 
+def get_email_fixed_template_row():
+    """Single-row fixed-email-template config (id=1). Returns None when the
+    row has never been written (no fixed template configured yet)."""
+    db = get_db()
+    return db.execute("SELECT * FROM email_fixed_template WHERE id=1").fetchone()
+
+
+def get_email_fixed_template():
+    row = get_email_fixed_template_row()
+    if not row:
+        return None
+    return dict(row)
+
+
 def is_email_configured():
     cfg = get_email_config()
     return bool(cfg and cfg.get('host') and cfg.get('username') and cfg.get('password')
@@ -16206,6 +16247,57 @@ def email_sender_preview():
     })
 
 
+@app.route('/api/email/fixed-template', methods=['GET'])
+@login_required
+def get_fixed_email_template():
+    """Return the fixed (locked) email template state. When enabled, bulk email
+    sends ONLY use this copy — free-form subject/body from the client are
+    discarded server-side (see /api/email/send)."""
+    fixed = get_email_fixed_template()
+    if not fixed:
+        return jsonify({'exists': False, 'enabled': False, 'subject': '', 'body': '', 'updated_by': ''})
+    return jsonify({
+        'exists': True,
+        'enabled': bool(fixed.get('enabled')),
+        'subject': fixed.get('subject') or '',
+        'body': fixed.get('body') or '',
+        'updated_by': fixed.get('updated_by') or '',
+    })
+
+
+@app.route('/api/email/fixed-template', methods=['POST'])
+@login_required
+def save_fixed_email_template():
+    """Admin-only: save the fixed email template (upsert single row id=1).
+    Body: {enabled: bool, subject, body}. `enabled` toggles enforcement."""
+    if g.user['role'] != 'admin':
+        return jsonify({'error': 'Solo el administrador puede configurar la plantilla fija'}), 403
+    data = request.get_json(silent=True) or {}
+    enabled = bool(data.get('enabled'))
+    subject = (data.get('subject') or '').strip()
+    body = (data.get('body') or '').strip()
+    if enabled and (not subject or not body):
+        return jsonify({'error': 'Asunto y mensaje son obligatorios al activar la plantilla fija'}), 400
+    db = get_db()
+    now = datetime.now()
+    updater = (g.user.get('full_name') or g.user['username'])
+    row = db.execute("SELECT id FROM email_fixed_template WHERE id=1").fetchone()
+    if row:
+        db.execute(
+            "UPDATE email_fixed_template SET subject=?, body=?, enabled=?, updated_by=?, updated_at=? WHERE id=1",
+            (subject, body, bool(enabled), updater, now)
+        )
+    else:
+        db.execute(
+            "INSERT INTO email_fixed_template (id, subject, body, enabled, updated_by, updated_at) VALUES (1,?,?,?,?,?)",
+            (subject, body, bool(enabled), updater, now)
+        )
+    db.commit()
+    return jsonify({'ok': True, 'enabled': enabled, 'message':
+                    'Plantilla fija activada: todos los correos usaran este texto' if enabled
+                    else 'Plantilla fija desactivada: se vuelve al modo libre'})
+
+
 @app.route('/api/email/send', methods=['POST'])
 @login_required
 def send_email():
@@ -16216,8 +16308,19 @@ def send_email():
     mode = data.get('mode', 'contacts')
     contact_ids = data.get('contact_ids') or []
     group_id = data.get('group_id')
-    subject_tpl = (data.get('subject') or '').strip()
-    body_tpl = (data.get('body') or '').strip()
+    # Fixed (locked) email template: when enabled, the server IGNORES any
+    # free-form subject/body sent by the client and forces the single approved
+    # copy. This makes the lock tamper-proof (raw API calls are also covered).
+    fixed_tpl = get_email_fixed_template()
+    fixed_used = bool(fixed_tpl and fixed_tpl.get('enabled')
+                     and (fixed_tpl.get('subject') or '').strip()
+                     and (fixed_tpl.get('body') or '').strip())
+    if fixed_used:
+        subject_tpl = (fixed_tpl['subject'] or '').strip()
+        body_tpl = (fixed_tpl['body'] or '').strip()
+    else:
+        subject_tpl = (data.get('subject') or '').strip()
+        body_tpl = (data.get('body') or '').strip()
     if not subject_tpl or not body_tpl:
         return jsonify({'error': 'Asunto y mensaje son requeridos'}), 400
 
@@ -16326,10 +16429,13 @@ def send_email():
     db.commit()
     msg = (f'{queued} correo(s) encolado(s)' if not simulated
            else f'{queued} correo(s) simulado(s) (SMTP no configurado)')
+    if fixed_used:
+        msg += ' · Plantilla fija'
     return jsonify({
         'message': msg + (f'; {suppressed_count} omitido(s) por lista de supresion' if suppressed_count else ''),
         'job_id': job_id, 'queued': queued, 'suppressed': suppressed_count,
         'total': total, 'simulated': simulated,
+        'fixed_template_used': fixed_used,
     })
 
 
