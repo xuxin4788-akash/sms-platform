@@ -81,17 +81,24 @@ def totals(rows,prices):
 
 
 def reconcile(before,after,prices,uid,days,sign):
-    check(prices[uid]==prices[None]==0.004, 'Pool and archive prices must both be 0.004')
+    reconcile_transfers(before,after,prices,{uid:days},sign)
+
+
+def reconcile_transfers(before,after,prices,transfers,sign):
+    """Simultaneous archive transfers. Verify each archive and the shared pool."""
+    check(None not in transfers and sign in (-1,1), 'Invalid transfer')
+    check(all(prices[u]==0.004 for u in [None,*transfers]), 'Pool and archive prices must both be 0.004')
     expected = before.copy()
-    for d,(qty,seg) in days.items():
-        for owner,factor in ((uid,sign),(None,-sign)):
-            n,s = before.get((d,owner),(0,0))
-            n,s = n+factor*qty,s+factor*seg
-            check(s>=n>=0 and (n>0 or s==0), 'Invalid owner balance')
-            if n:
-                expected[d,owner] = (n,s)
-            else:
-                expected.pop((d,owner),None)
+    for uid,days in transfers.items():
+        for d,(qty,seg) in days.items():
+            for owner,factor in ((uid,sign),(None,-sign)):
+                n,s = expected.get((d,owner),(0,0))
+                n,s = n+factor*qty,s+factor*seg
+                check(s>=n>=0 and (n>0 or s==0), 'Invalid owner balance')
+                if n:
+                    expected[d,owner] = (n,s)
+                else:
+                    expected.pop((d,owner),None)
     check(expected==after,'Unexpected account/day SMS or segment change')
 
     def verify(label, include, verbose=True):
@@ -99,10 +106,12 @@ def reconcile(before,after,prices,uid,days,sign):
         original = totals(old,prices)
         final = totals(new,prices)
         check(original==final, f'Platform SMS, segments or cost changed: {label}')
-        for owner,factor in ((uid,sign),(None,-sign)):
+        changes = {uid:sign*sum(s for d,(n,s) in days.items() if include(d))*RATE
+                   for uid,days in transfers.items()}
+        changes[None] = -sum(changes.values())
+        for owner,delta in changes.items():
             a,b = [totals({k:v for k,v in view.items() if k[1]==owner},prices)[2]
                    for view in (old,new)]
-            delta = factor*sum(s for d,(n,s) in days.items() if include(d))*RATE
             check(b-a==delta, f'Owner rounding difference: {label}')
         if verbose:
             print(label,'platform SMS/segments/USD',original,'->',final)
