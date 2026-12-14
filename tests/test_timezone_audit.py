@@ -1,6 +1,11 @@
 """Timezone unification regression tests (batch 2026-12):
-ensure every Python-side "VE today" base derives from utcnow (not server-local),
-storage writes use UTC, and the module-level helpers behave deterministically.
+- every Python-side "VE today" base derives from utcnow (not server-local),
+- storage writes use UTC,
+- daily quotas use UTC half-open windows (never date(created_at)=VE-today),
+- SMS `delivered` keeps consuming the daily quota (no release on DR),
+- email send locks the account row BEFORE reading the counter,
+- PG date-typed rows are str()-normalized before use as dict keys,
+- auto-clear persists its last-success VE date in the DB.
 
 Run: python tests/test_timezone_audit.py
 """
@@ -13,6 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 APP_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'app.py')
 _SRC = open(APP_PATH, encoding='utf-8').read()
+_SPEC = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'DATA_SPEC.md'),
+             encoding='utf-8').read()
 
 
 class TimezoneAuditTest(unittest.TestCase):
@@ -70,6 +77,90 @@ class TimezoneAuditTest(unittest.TestCase):
         self.assertIn('cur.execute("SET TIME ZONE \'UTC\'")', _SRC)
         # Dedicated streaming-export connection.
         self.assertIn('conn.cursor().execute("SET TIME ZONE \'UTC\'")', _SRC)
+
+    # ---- P0-01: daily quotas MUST use UTC half-open day windows ----
+    def test_daily_quota_uses_utc_halfopen_window(self):
+        """count_today_sms/count_today_emails must aggregate on _today_range_sql
+        (>= VE-today 04:00 UTC AND < VE-tomorrow 04:00 UTC) and must NEVER use
+        `date(created_at) = ve_today_expr` (UTC date col vs VE date breaks the
+        20:00-23:59 VE window)."""
+        self.assertIn("_today_range_sql('created_at', db)", _SRC)
+        # The old (broken) pattern must be gone from the quota counters: search
+        # for `date(` applied to created_at in the same statement as a quota.
+        for m in re.finditer(r"date\((?:r\.)?created_at\)\s*=\s*ve_today_expr", _SRC):
+            line = _SRC[:m.start()].count('\n') + 1
+            self.fail(f"UTC-date vs VE-date quota bug still present at line {line}")
+
+    def test_sms_quota_counts_delivered(self):
+        """P0-02: `delivered` (DR received) must keep consuming the daily quota;
+        count_today_sms filters must include it."""
+        self.assertIn("status IN ('sent','pending','delivered')", _SRC)
+
+    def test_email_send_locks_before_counter(self):
+        """P0-03: send_email must row-lock the account BEFORE reading the daily
+        counter; the lock must NOT live in the read-only config endpoint."""
+        # Lock acquisition inside the send path.
+        self.assertIn("lock_user_row(db, user['id'])", _SRC)
+        # The comment asserting the anti-TOCTOU lock placement.
+        self.assertIn("Lock anti-TOCTOU ANTES de leer el contador diario", _SRC)
+        # COUNT occurs AFTER the lock inside send_email.
+        m = re.search(r"lock_user_row\(db, user\['id'\]\).{0,2000}?count_today_emails\(db, user\['id'\]\)",
+                      _SRC, re.S)
+        self.assertTrue(m, "send_email must read the counter only after taking the row lock")
+        # The GET config endpoint must NOT lock (it only reads configuration).
+        self.assertIn("el lock de fila (lock_user_row) NO va aqui", _SRC)
+
+    # ---- P1-01: PG team stats dict keys ----
+    def test_pg_team_stats_str_date_keys(self):
+        """PG returns datetime.date for tz_date_expr columns; the code must
+        str()-normalize before using them as dict keys or PG shows 0."""
+        self.assertIn("stats[str(row['day'])]", _SRC)
+        self.assertIn("daily_stats[str(dr['day'])]", _SRC)
+
+    # ---- P1-02: inclusive-to-exclusive end of day ----
+    def test_date_bounds_exclusive_upper(self):
+        """P1-02: filters must use `< next-day-04:00 UTC` (exclusive) so a row
+        at 23:59:59.500 still belongs to the local day."""
+        self.assertIn("query += \" AND r.created_at < ?\"", _SRC)
+        self.assertIn("where += \" AND r.created_at < ?\"", _SRC)
+        # ve_day_utc_bounds upper bound: same-day + 4h + 1 day (exclusive).
+        self.assertIn("+ timedelta(hours=4)\n              + timedelta(days=1)",
+                      _SRC)
+        # The explanatory docstring about 23:59:59.500 must stay.
+        self.assertIn("23:59:59.500", _SRC)
+
+    # ---- P1-03: auto-clear persisted last-success date ----
+    def test_auto_clear_persists_last_success(self):
+        """auto-clear must persist its last successful VE date in the DB so a
+        restart / second worker within the same VE day cannot run it again."""
+        self.assertIn("_setting_get('auto_clear_last_success_ve_date', '')", _SRC)
+        self.assertIn("_setting_set('auto_clear_last_success_ve_date', ve_today)", _SRC)
+        # The guard runs AFTER acquiring the cross-worker lock.
+        self.assertIn("if not lock_acquired:\n            return 0, 'Ya se esta ejecutando una limpieza'", _SRC)
+        self.assertIn("if last_done == ve_today:\n                return 0, 'Ya se ejecuto hoy (fecha persistida); se omite'", _SRC)
+
+    # ---- P1-04: Infinity connectivity test uses operator-local time ----
+    def test_infinity_test_uses_operator_time(self):
+        """The Infinity pull probe must express 'now' in the operator's timezone
+        (+8 default), exactly like cdr/active queries, or the 7-day window
+        misses recent calls."""
+        self.assertIn("_op_now = datetime.utcnow() + timedelta(hours=_voice_server_tz_hours())", _SRC)
+        self.assertIn("w_end = (_op_now + timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')", _SRC)
+
+    # ---- P1-05: personal SMS quota participates ----
+    def test_effective_sms_limit_includes_personal(self):
+        """effective_daily_sms_limit must include users.daily_limit (personal),
+        min(positive) of team/global/personal."""
+        self.assertIn("personal = int(user.get('daily_limit') or 0)", _SRC)
+        self.assertIn("if personal > 0:\n        limits.append(personal)", _SRC)
+
+    # ---- DATA_SPEC sync ----
+    def test_data_spec_quota_semantics_synced(self):
+        """DATA_SPEC must document the new quota semantics (delivered included,
+        half-open UTC window, personal limit participates)."""
+        for needle in ["含 delivered", "_today_range_sql('created_at')",
+                       "`users.daily_limit`（已参与计算，2026 修复）"]:
+            self.assertIn(needle, _SPEC)
 
 
 if __name__ == '__main__':

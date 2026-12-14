@@ -241,13 +241,13 @@
   |------|-----|------|
   | 团队限额 | `team_config.daily_sms_limit` | `team_config.daily_email_limit` |
   | 全局限额 | `team_config.global_daily_sms_limit` | `team_config.global_daily_email_limit` |
-  | 用户限额 | `users.daily_limit` | （同 users.daily_limit 语义，邮件仅取团队/全局） |
+  | 用户限额 | `users.daily_limit`（已参与计算，2026 修复） | （用户限额不参与邮件计算） |
 - **适用角色**：
   - SMS：`role == 'team_member'`（自定义角色目前不在 SMS 拦截内）。
   - 邮件：`role not in ('admin','team_admin')`（team_member + 自定义角色）。
   - 成员须有有效 `team_creator_id`，否则团队限额不匹配 = 实际无限制（属配置问题）。
-- **计数口径（当天已用）**：按**委内瑞拉本地日**（SQLite `date(created_at,'-4 hours')`；PG `(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' + INTERVAL '-4 hours')::date`，即 `ve_today_expr()`）。
-  - SMS 计 `status IN ('sent','pending')`（含 simulated，因其也写 sent）；
+- **计数口径（当天已用）**：按**委内瑞拉本地日**，用 `_today_range_sql('created_at')` 生成 **naive-UTC 半开区间** `[VE今日00:00, VE次日00:00)` 即 `[当日04:00 UTC, 次日04:00 UTC)`（SQLite/PG 同构），**不再**用 `date(created_at) = ve_today_expr()`（左边 UTC 日期、右边 VE 日期，20:00–23:59 VE 的记录会漏算/错算当日额度）。
+  - SMS 计 `status IN ('sent','pending','delivered')`（**含 delivered**：已受理短信号在回执送达后不得释放当日额度；含 simulated，因其也写 sent）；
   - 邮件计 `status IN ('sent','simulated','pending')`，退订/投诉名单地址不占额度。
 - **判定**：`used + 本批数量 > limit` → HTTP **429**，整批拒绝（不会部分发送）。单批另有限制：SMS ≤ 500 号码/次。
 - **并发安全（防 TOCTOU）**：多 Gunicorn worker 下，先 `SELECT id FROM users WHERE id=? FOR UPDATE` 取该账户行锁（提交时释放），再读计数，使同一账户的并发发送串行，避免两个请求同时看到"未满额"而合计超限。SQLite 无需锁（单 writer）。

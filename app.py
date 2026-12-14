@@ -165,8 +165,14 @@ REPORT_TZ = 'America/Caracas'
 
 
 def ve_today_expr(db_type=None):
-    """SQL expression for Venezuela's current calendar day (UTC-4). Used by
-    daily-quota counters (count_today_sms/emails) and admin today stats."""
+    """SQL expression for Venezuela's current calendar day (UTC-4).
+
+    NOTA: los contadores de cupo diario (count_today_sms/count_today_emails)
+    usan _today_range_sql() (intervalo UTC semiabierto sobre la columna
+    created_at) y NO esta expresion — `date(created_at) = VE hoy` compararia
+    la fecha UTC de la columna con la fecha local de Venezuela y romperia el
+    conteo entre 20:00-23:59 VE (ver timezone architecture en AGENTS.md).
+    Se mantiene solo para queries administrativas heredadas."""
     is_pg = (db_type or get_db_type()) == 'postgres'
     if is_pg:
         return "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' + INTERVAL '-4 hours')::date"
@@ -176,8 +182,12 @@ def ve_today_expr(db_type=None):
 def ve_day_utc_bounds(date_from, date_to):
     """Convert a Venezuela calendar-day range (YYYY-MM-DD) into naive-UTC
     timestamp bounds that cover exactly that local day. Because Venezuela is
-    UTC-4, local 00:00 == UTC 04:00 and local 23:59:59 == next UTC 03:59:59.
-    Used by record lists whose storage is naive UTC (string comparison)."""
+    UTC-4, local 00:00 == UTC 04:00 and local day END = next-day UTC 04:00.
+    Used by record lists whose storage is naive UTC (string comparison).
+
+    The upper bound is EXCLUSIVE (`<`), never `<= '23:59:59'`: a record stored
+    at 23:59:59.500 (microseconds, PG timestamp) must still belong to the local
+    day, while `<= 23:59:59` would silently drop it."""
     if not date_from and not date_to:
         return None, None
     lo = None
@@ -187,8 +197,7 @@ def ve_day_utc_bounds(date_from, date_to):
               ).strftime('%Y-%m-%d %H:%M:%S')
     if date_to:
         hi = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(hours=4)
-              + timedelta(hours=23, minutes=59, seconds=59)
-              ).strftime('%Y-%m-%d %H:%M:%S')
+              + timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S')
     return lo, hi
 
 
@@ -7746,7 +7755,8 @@ def set_global_daily_sms_limit(db, limit):
 
 def effective_daily_sms_limit(db, user):
     """Limite diario efectivo para un miembro: el mas estricto (menor positivo)
-    entre el limite de su equipo y el limite global. 0 = sin limite.
+    entre el limite de su equipo, el limite global y su limite PERSONAL
+    (users.daily_limit, DATA_SPEC seccion 9). 0 = sin limite.
     Solo aplica a team_member."""
     limits = []
     # Limite del equipo del miembro
@@ -7757,17 +7767,30 @@ def effective_daily_sms_limit(db, user):
     g_limit = get_global_daily_sms_limit(db)
     if g_limit > 0:
         limits.append(g_limit)
+    # Limite personal del usuario (users.daily_limit)
+    try:
+        personal = int(user.get('daily_limit') or 0)
+    except (TypeError, ValueError):
+        personal = 0
+    if personal > 0:
+        limits.append(personal)
     return min(limits) if limits else 0
 
 
 def count_today_sms(db, user_id):
-    """SMS contabilizados hoy para un usuario (enviados + pendientes)."""
-    # created_at se almacena en UTC naive (SQLite datetime('now') / PG now()).
-    # El cupo diario se computa contra el dia calendario de Venezuela (UTC-4).
-    today_expr = ve_today_expr(db.db_type)
+    """SMS contabilizados hoy para un usuario (enviados + pendientes + entregados).
+
+    created_at se almacena en UTC naive (SQLite datetime('now') / PG now()). El
+    cupo diario se computa contra el dia calendario de Venezuela (UTC-4), usando
+    un intervalo UTC semiabierto [VE hoy 00:00, VE mañana 00:00) convertido a
+    UTC (04:00 -> 28:00) — NUNCA `date(created_at)=VE hoy`, que compara la fecha
+    UTC con la fecha local y rompe el conteo entre 20:00-23:59 VE. Incluye
+    'delivered': la entrega posterior NO libera el cupo ya consumido (evita que
+    los acuses de la operadora reseteen el limite diario)."""
     row = db.execute(
         "SELECT COUNT(*) as cnt FROM sms_records "
-        "WHERE created_by=? AND date(created_at)=%s AND status IN ('sent','pending')" % today_expr,
+        "WHERE created_by=? AND " + _today_range_sql('created_at', db) +
+        " AND status IN ('sent','pending','delivered')",
         (user_id,)
     ).fetchone()
     return int(row['cnt']) if row and row['cnt'] else 0
@@ -7846,11 +7869,12 @@ def count_today_emails(db, user_id):
     intentara entregar (sent/simulated/pending); se excluyen supresiones y
     fallos terminales para no contar destinatarios que no consumen envio."""
     # created_at se almacena en UTC naive; el cupo diario usa el dia local de
-    # Venezuela (UTC-4) comparando contra la misma base UTC.
-    today_expr = ve_today_expr(db.db_type)
+    # Venezuela (UTC-4) con intervalo UTC semiabierto (igual que SMS: fecha UTC
+    # vs fecha local romperia el conteo 20:00-23:59 VE).
     row = db.execute(
         "SELECT COUNT(*) as cnt FROM email_records "
-        "WHERE created_by=? AND date(created_at)=%s AND status IN ('sent','simulated','pending')" % today_expr,
+        "WHERE created_by=? AND " + _today_range_sql('created_at', db) +
+        " AND status IN ('sent','simulated','pending')",
         (user_id,)
     ).fetchone()
     return int(row['cnt']) if row and row['cnt'] else 0
@@ -8139,8 +8163,8 @@ def list_sms_records():
             count_query += " AND created_at >= ?"
             params.append(_lo)
         if _hi:
-            query += " AND r.created_at <= ?"
-            count_query += " AND created_at <= ?"
+            query += " AND r.created_at < ?"
+            count_query += " AND created_at < ?"
             params.append(_hi)
     if search:
         query += " AND (r.phone LIKE ? OR r.contact_name LIKE ? OR r.content LIKE ? OR u.username LIKE ?)"
@@ -8196,7 +8220,7 @@ def export_sms_records():
             where += " AND r.created_at >= ?"
             params.append(_lo_ex)
         if _hi_ex:
-            where += " AND r.created_at <= ?"
+            where += " AND r.created_at < ?"
             params.append(_hi_ex)
     if search:
         where += (" AND (r.phone LIKE ? OR r.contact_name LIKE ? "
@@ -8343,7 +8367,7 @@ def activity_feed():
             if _alo:
                 sql += " AND COALESCE(v.initiated_at, v.created_at) >= ?"; prm.append(_alo)
             if _ahi:
-                sql += " AND COALESCE(v.initiated_at, v.created_at) <= ?"; prm.append(_ahi)
+                sql += " AND COALESCE(v.initiated_at, v.created_at) < ?"; prm.append(_ahi)
         if search:
             sql += (" AND (v.phone LIKE ? OR v.contact_name LIKE ? OR v.status LIKE ?)")
             prm.extend(['%' + search + '%'] * 3)
@@ -8364,7 +8388,7 @@ def activity_feed():
             if _alo:
                 sql += " AND COALESCE(r.sent_at, r.created_at) >= ?"; prm.append(_alo)
             if _ahi:
-                sql += " AND COALESCE(r.sent_at, r.created_at) <= ?"; prm.append(_ahi)
+                sql += " AND COALESCE(r.sent_at, r.created_at) < ?"; prm.append(_ahi)
         if search:
             sql += (" AND (r.phone LIKE ? OR r.contact_name LIKE ? OR r.content LIKE ? OR r.status LIKE ?)")
             prm.extend(['%' + search + '%'] * 4)
@@ -8387,7 +8411,7 @@ def activity_feed():
             if _alo:
                 sql += " AND COALESCE(e.sent_at, e.created_at) >= ?"; prm.append(_alo)
             if _ahi:
-                sql += " AND COALESCE(e.sent_at, e.created_at) <= ?"; prm.append(_ahi)
+                sql += " AND COALESCE(e.sent_at, e.created_at) < ?"; prm.append(_ahi)
         if search:
             sql += (" AND (e.recipient_email LIKE ? OR e.contact_name LIKE ? OR e.subject LIKE ? OR e.status LIKE ? OR e.app_name LIKE ?)")
             prm.extend(['%' + search + '%'] * 5)
@@ -9781,13 +9805,14 @@ def admin_settlement():
 
     def _date_cond(alias, col='created_at'):
         """Return (sql, params) filtering expr on the tr's alias + column,
-        using the Venezuela local day (UTC-4) converted to naive-UTC bounds."""
+        using the Venezuela local day (UTC-4) converted to naive-UTC bounds
+        (half-open [start, next_start), so 23:59:59.999 still counts)."""
         cond, params = '', []
         _lo_st, _hi_st = ve_day_utc_bounds(date_from, date_to)
         if _lo_st:
             cond += f" AND {alias}.{col} >= ?"; params.append(_lo_st)
         if _hi_st:
-            cond += f" AND {alias}.{col} <= ?"; params.append(_hi_st)
+            cond += f" AND {alias}.{col} < ?"; params.append(_hi_st)
         return cond, params
 
     # team_map: user_id -> team_admin user_id (or themselves for admin/team_admin with no parent)
@@ -10056,8 +10081,9 @@ def admin_work_quality():
         if not _lo_w:
             _lo_w = date_from + ' 00:00:00'
         if not _hi_w:
-            _hi_w = date_to + ' 23:59:59'
-        return (f" AND {table_alias}.created_at >= ? AND {table_alias}.created_at <= ?",
+            _hi_w = (datetime.strptime(date_to, '%Y-%m-%d')
+                     + timedelta(hours=4) + timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S')
+        return (f" AND {table_alias}.created_at >= ? AND {table_alias}.created_at < ?",
                 [_lo_w, _hi_w])
 
     # ---- last real touch per phone-key (last 10 digits), bounded to 180 days ----
@@ -10334,8 +10360,6 @@ def export_teams_stats():
         c.font = header_font
         c.alignment = Alignment(horizontal="center")
 
-    today_expr = ve_today_expr()
-
     for tr in team_rows:
         team_total = tr['total'] or 0
         team_sent = tr['sent'] or 0
@@ -10375,7 +10399,7 @@ def export_teams_stats():
                 UNION
                 SELECT id FROM users WHERE team_creator_id = ?
             )
-            AND date(created_at) = {today_expr}
+            AND {_today_range_sql('created_at', db)}
         """, (unit_id, unit_id)).fetchone()
         team_today = today_row['cnt'] if today_row else 0
         if tr['unit_role'] == 'admin':
@@ -10452,9 +10476,13 @@ def get_team_daily_stats():
     """, [_cutoff] + list(params)).fetchall()
 
     # Fill in missing days with zeros
+    # PG returns `day` as a date object while SQLite returns a str; the lookup
+    # keys below are always 'YYYY-MM-DD' strings, so normalize the dict key via
+    # str() to keep both backends identical (PG: date -> 'YYYY-MM-DD'; SQLite:
+    # str of str is idempotent).
     stats = {}
     for row in rows:
-        stats[row['day']] = {'total': row['total'], 'sent': row['sent'], 'failed': row['failed']}
+        stats[str(row['day'])] = {'total': row['total'], 'sent': row['sent'], 'failed': row['failed']}
 
     _base_ve = datetime.utcnow() - timedelta(hours=4)
     _now_ve = _base_ve.strftime('%Y-%m-%d')
@@ -10542,7 +10570,8 @@ def get_team_stats():
 
         daily_stats = {}
         for dr in daily_rows:
-            daily_stats[dr['day']] = {'total': dr['total'], 'sent': dr['sent']}
+            # Normalize key to 'YYYY-MM-DD' str (PG returns date objects).
+            daily_stats[str(dr['day'])] = {'total': dr['total'], 'sent': dr['sent']}
 
         _base_ve = datetime.utcnow() - timedelta(hours=4)
         chart_data = []
@@ -10601,10 +10630,10 @@ def get_daily_limit():
     ?type=email devuelve solo el limite de correo; por defecto SMS."""
     db = get_db()
     user = g.user
-    # Lock de fila sobre la cuenta antes de leer el contador: serializa los
-    # encolados concurrentes de una misma cuenta para no rebasar el tope
-    # diario por TOCTOU (igual que en el envio de SMS).
-    lock_user_row(db, user['id'])
+    # NOTA: el lock de fila (lock_user_row) NO va aqui — este endpoint solo LEE
+    # configuracion. El lock anti-TOCTOU vive en el envio real (send_sms /
+    # send_email), donde se adquiere ANTES de leer el contador diario y se
+    # mantiene hasta el COMMIT de la transaccion de encolado.
     is_email = request.args.get('type', 'sms') == 'email'
     g_limit = get_global_daily_email_limit(db) if is_email else get_global_daily_sms_limit(db)
     if user['role'] == 'admin':
@@ -10985,6 +11014,19 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
         if not lock_acquired:
             return 0, 'Ya se esta ejecutando una limpieza'
 
+        # ---- Persistencia del ultimo exito (P1): reinicio / multi-worker ----
+        # El loop de scheduler comprueba aqui, ya TRAS adquirir el lock de la
+        # DB, si el dia calendario de Venezuela ya se completo con exito. Asi,
+        # al reiniciar la app (o con varios workers Gunicorn) dentro del mismo
+        # dia, la limpieza NO se repite: el estado vive en system_settings, no
+        # solo en memoria. Los disparos manuales (admin) siempre se ejecutan.
+        is_manual = str(triggered_by or '').startswith('admin')
+        ve_today = (datetime.utcnow() - timedelta(hours=4)).date().isoformat()
+        if not is_manual:
+            last_done = _setting_get('auto_clear_last_success_ve_date', '')
+            if last_done == ve_today:
+                return 0, 'Ya se ejecuto hoy (fecha persistida); se omite'
+
         is_pg = get_db_type() == 'postgres'
         uncat_days = str(UNCATEGORIZED_RETENTION_DAYS)
         if is_pg:
@@ -11065,6 +11107,10 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
         _setting_set('auto_clear_last_run_at', now)
         _setting_set('auto_clear_last_run_count', str(count))
         _setting_set('auto_clear_last_run_status', 'ok')
+        # Solo los disparos automaticos bloquean la re-ejecucion del mismo dia
+        # calendario VE (los manuales quedan registrados aparte y no bloquean).
+        if not is_manual:
+            _setting_set('auto_clear_last_success_ve_date', ve_today)
 
         details = f"Contactos expirados eliminados segun retencion por categoria: {count}; grupos conservados; disparado por: {triggered_by}"
         log_send('auto_clear_contacts', details, 'ok')
@@ -11094,7 +11140,6 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
 def _auto_clear_loop():
     app.logger.info('[auto-clear] background loop started')
     time.sleep(15)
-    last_run_date = None
     while True:
         try:
             with app.app_context():
@@ -11105,12 +11150,14 @@ def _auto_clear_loop():
                 if cfg['enabled']:
                     h, m = _parse_hhmm(cfg['time']) or (3, 0)
                     today = now.date().isoformat()
-                    if (now.hour > h or (now.hour == h and now.minute >= m)) and last_run_date != today:
+                    # Dont fire twice the same VE calendar day even when the
+                    # process restarted / another worker already ran it: the
+                    # guard lives in run_auto_clear_contacts (persisted date).
+                    if (now.hour > h or (now.hour == h and now.minute >= m)):
                         try:
                             run_auto_clear_contacts(triggered_by='scheduler')
                         except Exception as exc:
                             app.logger.warning('[auto-clear] run failed: %s', exc)
-                        last_run_date = today
         except Exception as exc:
             app.logger.warning('[auto-clear] loop error: %s', exc)
         time.sleep(30)
@@ -14815,9 +14862,14 @@ def voice_test_config():
                 fresh = db.execute(
                     "SELECT * FROM voice_configs WHERE id=?", (cfg['id'],)).fetchone()
                 fresh_cfg = dict(fresh) if fresh else cfg
-                now = datetime.utcnow()
-                w_start = (now - timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S')
-                w_end = (now + timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
+                # Infinity interpreta starttime/endtime en SU zona horaria local
+                # (_voice_server_tz_hours, default +8) — igual que en cdr/consulta
+                # activa. Enviar UTC crudo desplazaria la ventana 8h y el probe
+                # podria no ver llamadas recientes; aqui expresamos "ahora" en la
+                # hora del operador.
+                _op_now = datetime.utcnow() + timedelta(hours=_voice_server_tz_hours())
+                w_start = (_op_now - timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S')
+                w_end = (_op_now + timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
                 bills, total, berr = infin8linx_get_records(
                     fresh_cfg, w_start, w_end, page=1, perpage=3,
                     syncflag=3, direction=3, callmethod=3)
@@ -17088,6 +17140,13 @@ def send_email():
 
     db = get_db()
     user = g.user
+    # ---- Lock anti-TOCTOU ANTES de leer el contador diario ----
+    # Adquirido sobre la cuenta (users row lock, PG FOR UPDATE) y sostenido
+    # hasta el COMMIT de la transaccion de encolado (al final de este request).
+    # Asi dos envios concurrentes de la misma cuenta se serializan y no pueden
+    # ambos pasar el chequeo del tope diario (igual que en send_sms). SQLite no
+    # aplica (un unico writer, dev mode).
+    lock_user_row(db, user['id'])
     # Resolve target contacts (must have an email) — shared with sender-preview.
     targets, terr = _resolve_email_send_targets(user, mode, contact_ids, group_id)
     if terr:
@@ -18179,7 +18238,7 @@ def email_records_api():
             where += " AND r.created_at >= ?"
             params.append(_lo_em)
         if _hi_em:
-            where += " AND r.created_at <= ?"
+            where += " AND r.created_at < ?"
             params.append(_hi_em)
     total = db.execute(f"SELECT COUNT(*) AS total FROM email_records r WHERE {where}", params).fetchone()['total']
     offset = (page - 1) * per_page
