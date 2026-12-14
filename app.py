@@ -1286,6 +1286,8 @@ def init_db():
             cur.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT DEFAULT NULL")
         if not pg_column_exists('users', 'session_token'):
             cur.execute("ALTER TABLE users ADD COLUMN session_token TEXT DEFAULT ''")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_by INTEGER")
         # role_permissions: add display label (custom roles created by admin)
         if not pg_column_exists('role_permissions', 'label'):
             cur.execute("ALTER TABLE role_permissions ADD COLUMN label VARCHAR(120) NOT NULL DEFAULT ''")
@@ -1517,7 +1519,7 @@ def init_db():
             cur.execute("""
                 UPDATE users SET country = tc.country
                 FROM users tc
-                WHERE users.team_creator_id = tc.id
+                WHERE users.team_creator_id = tc.id AND users.deleted_at IS NULL
                   AND tc.role = 'team_admin'
                   AND users.role <> 'admin'
                   AND users.role <> 'team_admin'
@@ -2656,6 +2658,14 @@ def init_db():
             except Exception:
                 pass
 
+        # Apply after the legacy users rebuild, including on upgraded databases.
+        user_cols = {r[1] for r in db.execute("PRAGMA table_info(users)").fetchall()}
+        if 'deleted_at' not in user_cols:
+            db.execute("ALTER TABLE users ADD COLUMN deleted_at TIMESTAMP")
+        if 'deleted_by' not in user_cols:
+            db.execute("ALTER TABLE users ADD COLUMN deleted_by INTEGER")
+        db.commit()
+
         # Self-healing: a failed users rebuild from an older migration could
         # leave several tables' FKs pointing at the dropped `users_old` table
         # (voice_records, extensions, email_jobs, email_replies, email_records,
@@ -2728,7 +2738,7 @@ def init_db():
                 SET country = (SELECT tc.country FROM users tc
                                WHERE tc.id = users.team_creator_id
                                  AND tc.role = 'team_admin')
-                WHERE team_creator_id IS NOT NULL
+                WHERE team_creator_id IS NOT NULL AND deleted_at IS NULL
                   AND role != 'admin'
                   AND role != 'team_admin'
                   AND (
@@ -3085,7 +3095,7 @@ def login_required(f):
     def decorated(*args, **kwargs):
         if 'user_id' not in session:
             return jsonify({'error': 'No autorizado'}), 401
-        user_row = get_db().execute("SELECT * FROM users WHERE id=? AND is_active=1", (session['user_id'],)).fetchone()
+        user_row = get_db().execute("SELECT * FROM users WHERE id=? AND is_active=1 AND deleted_at IS NULL", (session['user_id'],)).fetchone()
         if not user_row:
             session.clear()
             return jsonify({'error': 'Sesion expirada'}), 401
@@ -3104,7 +3114,7 @@ def admin_required(f):
     def decorated(*args, **kwargs):
         if 'user_id' not in session:
             return jsonify({'error': 'No autorizado'}), 401
-        user_row = get_db().execute("SELECT * FROM users WHERE id=? AND is_active=1", (session['user_id'],)).fetchone()
+        user_row = get_db().execute("SELECT * FROM users WHERE id=? AND is_active=1 AND deleted_at IS NULL", (session['user_id'],)).fetchone()
         if not user_row:
             session.clear()
             return jsonify({'error': 'Sesion expirada'}), 401
@@ -3124,7 +3134,7 @@ def manager_required(f):
     def decorated(*args, **kwargs):
         if 'user_id' not in session:
             return jsonify({'error': 'No autorizado'}), 401
-        user_row = get_db().execute("SELECT * FROM users WHERE id=? AND is_active=1", (session['user_id'],)).fetchone()
+        user_row = get_db().execute("SELECT * FROM users WHERE id=? AND is_active=1 AND deleted_at IS NULL", (session['user_id'],)).fetchone()
         if not user_row:
             session.clear()
             return jsonify({'error': 'Sesion expirada'}), 401
@@ -4240,7 +4250,7 @@ def login():
     if not username or not password:
         return jsonify({'error': 'Usuario y contrasena son requeridos'}), 400
     db = get_db()
-    user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    user = db.execute("SELECT * FROM users WHERE username=? AND deleted_at IS NULL", (username,)).fetchone()
     if not user or user['password_hash'] != hash_password(password):
         return jsonify({'error': 'Credenciales invalidas'}), 401
     if not user['is_active']:
@@ -4255,10 +4265,13 @@ def login():
 
     # Record login IP and rotate session token
     login_ip = request.headers.get('X-Forwarded-For', request.remote_addr or '').split(',')[0].strip()
-    db.execute(
-        "UPDATE users SET last_login_ip=?, last_login_at=datetime('now'), session_token=? WHERE id=?",
+    changed = db.execute(
+        "UPDATE users SET last_login_ip=?, last_login_at=datetime('now'), session_token=? WHERE id=? AND deleted_at IS NULL",
         (login_ip, session_token, user['id'])
     )
+    if not changed.rowcount:
+        session.clear()
+        return jsonify({'error': 'Credenciales invalidas'}), 401
     db.commit()
     return jsonify({
         'user': {
@@ -4473,7 +4486,7 @@ def get_user_categories(only_active_counts=False):
     if only_active_counts:
         count_rows = db.execute(
             "SELECT category_id, COUNT(*) AS c FROM users "
-            "WHERE category_id IS NOT NULL GROUP BY category_id"
+            "WHERE deleted_at IS NULL AND category_id IS NOT NULL GROUP BY category_id"
         ).fetchall()
         counts = {
             (int(rg['category_id']) if isinstance(rg, dict) else int(rg[0])):
@@ -4670,7 +4683,7 @@ def list_users():
     """
 
     if current['role'] == 'admin':
-        where_clauses = ["u.id != ?"]
+        where_clauses = ["u.deleted_at IS NULL", "u.id != ?"]
         params = [current['id']]
         if role_filter:
             where_clauses.append("u.role = ?")
@@ -4682,7 +4695,7 @@ def list_users():
         users = db.execute(base_select + where_sql + " ORDER BY u.created_at DESC", params).fetchall()
     else:
         # Team admin sees all team members (team_creator_id = current['id'] OR same team)
-        where_clauses = ["(u.team_creator_id = ? OR (u.team_creator_id IN (SELECT team_creator_id FROM users WHERE id = ?) AND u.team_creator_id IS NOT NULL))"]
+        where_clauses = ["u.deleted_at IS NULL", "(u.team_creator_id = ? OR (u.team_creator_id IN (SELECT team_creator_id FROM users WHERE id = ?) AND u.team_creator_id IS NOT NULL))"]
         params = [current['id'], current['id']]
         if role_filter:
             where_clauses.append("u.role = ?")
@@ -4729,6 +4742,13 @@ def list_users():
         result.append(ud)
     return jsonify({'users': result})
 
+def _team_available_for_assignment(db, leader_id):
+    # Serialize new memberships with the last-member check during archival.
+    lock_user_row(db, leader_id)
+    return db.execute("SELECT id FROM users WHERE id=? AND role='team_admin' AND deleted_at IS NULL",
+                      (leader_id,)).fetchone() is not None
+
+
 @app.route('/api/users', methods=['POST'])
 @manager_required
 def create_user():
@@ -4770,9 +4790,6 @@ def create_user():
         else:
             # team_member / custom role: optionally attach to a real team.
             if requested_team_id:
-                leader = db.execute("SELECT id FROM users WHERE id=? AND role='team_admin'", (requested_team_id,)).fetchone()
-                if not leader:
-                    return jsonify({'error': 'El equipo seleccionado no existe'}), 400
                 team_creator_id = requested_team_id
             else:
                 team_creator_id = None
@@ -4810,6 +4827,8 @@ def create_user():
     category_id = resolve_category_id(data.get('category_id'))
     if category_id is None and not (data.get('category_id') is not None and str(data.get('category_id')).strip() != ''):
         category_id = get_default_category_id()
+    if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
+        return jsonify({'error': 'El equipo seleccionado no existe'}), 400
     # Pais del agente. Regla estricta:
     #   - team_admin: se toma de la seleccion del usuario (obligatorio).
     #   - Miembro de Equipo / rol personalizado (data agent): se hereda SIEMPRE
@@ -4852,7 +4871,8 @@ def update_user(user_id):
     data = request.get_json()
     current = g.user
     db = get_db()
-    user = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    lock_user_row(db, user_id)
+    user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
     if not user:
         return jsonify({'error': 'Usuario no encontrado'}), 404
     # Permission checks
@@ -4886,6 +4906,9 @@ def update_user(user_id):
             return jsonify({'error': 'El rol no existe'}), 400
         updates.append("role=?")
         params.append(new_role)
+    if user['role'] == 'team_admin' and data.get('role', user['role']) != 'team_admin':
+        if db.execute("SELECT id FROM users WHERE team_creator_id=? LIMIT 1", (user_id,)).fetchone():
+            return jsonify({'error': 'El equipo tiene miembros actuales o archivados.'}), 400
     # System admin can (re)assign a team_member / custom-role account to a team
     # (team_creator_id), or detach it (equipo_id='' / null). team_admin rows are
     # never attached to another team.
@@ -4895,8 +4918,7 @@ def update_user(user_id):
             new_team = None
         elif str(raw_team).strip().isdigit():
             new_team = int(raw_team)
-            leader = db.execute("SELECT id FROM users WHERE id=? AND role='team_admin'", (new_team,)).fetchone()
-            if not leader:
+            if not _team_available_for_assignment(db, new_team):
                 return jsonify({'error': 'El equipo seleccionado no existe'}), 400
         else:
             new_team = None
@@ -4982,7 +5004,8 @@ def update_user(user_id):
             updates.append("extnumber=?")
             params.append(new_ext)
     params.append(user_id)
-    db.execute(f"UPDATE users SET {', '.join(updates)} WHERE id=?", params)
+    if not db.execute(f"UPDATE users SET {', '.join(updates)} WHERE id=? AND deleted_at IS NULL", params).rowcount:
+        return jsonify({'error': 'Usuario no encontrado'}), 404
     db.commit()
     if released_ext:
         _extensions_release(released_ext)
@@ -4995,9 +5018,19 @@ def update_user(user_id):
         old_country = user['country'] if 'country' in user.keys() else None
         new_leader_country = normalize_country(data.get('country')) if 'country' in data else None
         if new_leader_country and new_leader_country != old_country:
-            db.execute("UPDATE users SET country=? WHERE team_creator_id=?", (new_leader_country, user_id))
+            db.execute("UPDATE users SET country=? WHERE team_creator_id=? AND deleted_at IS NULL", (new_leader_country, user_id))
             db.commit()
     return jsonify({'message': 'Usuario actualizado'})
+
+def _archive_user(db, uid, actor_id):
+    # Caller locks and authorizes the row. Keep the id, username and team for
+    # historical joins. Release only extensions still owned by this account.
+    db.execute("""UPDATE users SET deleted_at=CURRENT_TIMESTAMP, deleted_by=?,
+                  updated_at=CURRENT_TIMESTAMP, is_active=0, session_token=NULL, extnumber=NULL
+                  WHERE id=? AND deleted_at IS NULL""", (actor_id, uid))
+    db.execute("UPDATE extensions SET assigned_to=NULL WHERE assigned_to=?", (uid,))
+    EXPORTABLE_PASSWORDS.pop(uid, None)
+
 
 @app.route('/api/users/<int:user_id>', methods=['DELETE'])
 @manager_required
@@ -5006,7 +5039,8 @@ def delete_user(user_id):
     db = get_db()
     if user_id == current['id']:
         return jsonify({'error': 'No puede eliminar su propia cuenta'}), 400
-    user = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    lock_user_row(db, user_id)
+    user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
     if not user:
         return jsonify({'error': 'Usuario no encontrado'}), 404
     # Permission checks
@@ -5025,18 +5059,16 @@ def delete_user(user_id):
     # Protection: cannot delete a team_admin who still has members under them
     if user['role'] == 'team_admin':
         member_count = db.execute(
-            "SELECT COUNT(*) as cnt FROM users WHERE team_creator_id=?",
+            "SELECT COUNT(*) as cnt FROM users WHERE team_creator_id=? AND deleted_at IS NULL",
             (user_id,)
         ).fetchone()
         if member_count and member_count['cnt'] > 0:
             return jsonify({
                 'error': f"Este Administrador de Equipo tiene {member_count['cnt']} miembro(s) a cargo. Elimine o reasigne los miembros primero."
             }), 400
-    deleted_ext = _normalize_extnumber(user['extnumber'] if 'extnumber' in user.keys() else None)
-    db.execute("DELETE FROM users WHERE id=?", (user_id,))
+    _archive_user(db, user_id, current['id'])
     db.commit()
-    if deleted_ext:
-        _extensions_release(deleted_ext)
+    invalidate_stats_cache()
     return jsonify({'message': 'Usuario eliminado'})
 
 def _bulk_create_users_core(current_user, users, default_api_config_id, default_password=None, assign_extensions=False, default_country=None, default_category_id=None):
@@ -5162,6 +5194,9 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             row_cat = resolve_category_id(u.get('category_id'))
             if row_cat is None:
                 row_cat = bulk_category_id
+            if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
+                errors.append({'index': idx, 'username': username, 'error': 'El equipo ya no existe'})
+                continue
             db.execute(
                 "INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, country, category_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (username, hash_password(password), full_name, role, team_creator_id, extnumber, country or None, row_cat)
@@ -5397,7 +5432,7 @@ def bulk_update_passwords():
             continue
         new_password = generate_password(10)
 
-        row = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        row = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (uid,)).fetchone()
         if not row:
             errors.append({'index': idx, 'id': uid, 'error': 'Usuario no encontrado'})
             continue
@@ -5414,7 +5449,7 @@ def bulk_update_passwords():
                 continue
 
         try:
-            db.execute("UPDATE users SET password_hash=?, session_token=NULL WHERE id=?", (hash_password(new_password), uid))
+            db.execute("UPDATE users SET password_hash=?, session_token=NULL WHERE id=? AND deleted_at IS NULL", (hash_password(new_password), uid))
             updated.append({'id': uid, 'username': row['username'], 'password': new_password})
             EXPORTABLE_PASSWORDS[int(uid)] = new_password
         except Exception as e:
@@ -5443,6 +5478,7 @@ def _users_for_export(current_user):
             LEFT JOIN users c ON u.team_creator_id = c.id
             LEFT JOIN team_config tc ON u.id = tc.team_admin_id
             LEFT JOIN sms_api_configs sac ON tc.api_config_id = sac.id
+            WHERE u.deleted_at IS NULL
             ORDER BY u.id
         """).fetchall()
     elif current_user['role'] == 'team_admin':
@@ -5450,7 +5486,7 @@ def _users_for_export(current_user):
             SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
                    u.team_creator_id, u.last_login_ip, u.last_login_at, u.extnumber
             FROM users u
-            WHERE u.id=? OR u.team_creator_id=?
+            WHERE u.deleted_at IS NULL AND (u.id=? OR u.team_creator_id=?)
             ORDER BY u.id
         """, (current_user['id'], current_user['id'])).fetchall()
     else:
@@ -5709,7 +5745,8 @@ def bulk_delete_users():
         if uid == current['id']:
             errors.append({'id': uid, 'error': 'No puede eliminar su propia cuenta'})
             continue
-        user = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        lock_user_row(db, uid)
+        user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (uid,)).fetchone()
         if not user:
             errors.append({'id': uid, 'error': 'Usuario no encontrado'})
             continue
@@ -5731,7 +5768,7 @@ def bulk_delete_users():
         # Protection: cannot delete a team_admin who still has members under them
         if user['role'] == 'team_admin':
             member_count = db.execute(
-                "SELECT COUNT(*) as cnt FROM users WHERE team_creator_id=?",
+                "SELECT COUNT(*) as cnt FROM users WHERE team_creator_id=? AND deleted_at IS NULL",
                 (uid,)
             ).fetchone()
             if member_count and member_count['cnt'] > 0:
@@ -5741,10 +5778,12 @@ def bulk_delete_users():
                     'error': f"Tiene {member_count['cnt']} miembro(s) a cargo. Elimínelos o reasígnelos primero."
                 })
                 continue
-        db.execute("DELETE FROM users WHERE id=?", (uid,))
+        _archive_user(db, uid, current['id'])
         deleted.append({'id': uid, 'username': user['username']})
 
     db.commit()
+    if deleted:
+        invalidate_stats_cache()
     return jsonify({
         'message': 'Eliminacion masiva completada',
         'deleted_count': len(deleted),
@@ -5957,7 +5996,7 @@ def get_permissions():
     db = get_db()
     users = db.execute("""
         SELECT id, username, full_name, role, permissions
-        FROM users
+        FROM users WHERE deleted_at IS NULL
         ORDER BY role, username
     """).fetchall()
 
@@ -5997,7 +6036,7 @@ def update_permissions(user_id):
     db = get_db()
 
     # Cannot modify admin permissions
-    target = db.execute("SELECT id, role FROM users WHERE id=?", (user_id,)).fetchone()
+    target = db.execute("SELECT id, role FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
     if not target:
         return jsonify({'error': 'Usuario no encontrado'}), 404
     if target['role'] == 'admin':
@@ -6012,7 +6051,7 @@ def update_permissions(user_id):
     # Non-admin accounts can never be granted system-admin-only pages.
     permissions = [p for p in permissions if p not in ADMIN_ONLY_PAGES]
 
-    db.execute("UPDATE users SET permissions=?, updated_at=datetime('now') WHERE id=?",
+    db.execute("UPDATE users SET permissions=?, updated_at=datetime('now') WHERE id=? AND deleted_at IS NULL",
                (_json.dumps(permissions), user_id))
     db.commit()
 
@@ -8984,7 +9023,7 @@ def get_user_usage():
             u.username,
             u.full_name,
             u.role,
-            u.is_active,
+            u.is_active, u.deleted_at,
             u.team_creator_id,
             COALESCE(SUM(CASE WHEN r.status IN ('sent','delivered') THEN 1 ELSE 0 END), 0) as sent,
             COALESCE(SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END), 0) as failed,
@@ -9030,6 +9069,7 @@ def get_user_usage():
             'role': row['role'],
             'role_label': ROLE_LABELS.get(row['role'], row['role']),
             'is_active': bool(row['is_active']),
+            'archived': row['deleted_at'] is not None,
             'team_affiliation': team_affiliation,
             'sent': sent,
             'failed': row['failed'],
@@ -9052,7 +9092,6 @@ def get_user_usage():
         summary_params.extend([g.user['id'], g.user['id']])
     summary = db.execute(f"""
         SELECT
-            COUNT(*) as total_users,
             COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END), 0) as total_sent,
             COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), 0) as total_failed,
             COALESCE(COUNT(id), 0) as total_all
@@ -9079,7 +9118,7 @@ def get_user_usage():
             team_summary.append({
                 'team_name': ta['full_name'] or ta['username'],
                 'team_admin': ta['username'],
-                'member_count': len(members) + 1,
+                'member_count': sum(r['deleted_at'] is None for r in [ta, *members]),
                 'total': t_total,
                 'sent': t_sent,
                 'failed': t_failed,
@@ -9088,14 +9127,13 @@ def get_user_usage():
         team_summary.sort(key=lambda t: t['total'], reverse=True)
     elif g.user['role'] == 'team_admin':
         # rows are already scoped to self + own members by user_filter.
-        members = [r for r in rows if r['team_creator_id'] == g.user['id']]
         t_total = sum((r['total'] or 0) for r in rows)
         t_sent = sum((r['sent'] or 0) for r in rows)
         t_failed = sum((r['failed'] or 0) for r in rows)
         team_summary.append({
             'team_name': g.user['full_name'] or g.user['username'],
             'team_admin': g.user['username'],
-            'member_count': len(members) + 1,
+            'member_count': sum(r['deleted_at'] is None for r in rows),
             'total': t_total,
             'sent': t_sent,
             'failed': t_failed,
@@ -9105,7 +9143,7 @@ def get_user_usage():
     return jsonify({
         'users': users,
         'summary': {
-            'total_users': summary['total_users'] if summary else 0,
+            'total_users': sum(r['deleted_at'] is None for r in rows),
             'total_sent': summary['total_sent'] if summary else 0,
             'total_failed': summary['total_failed'] if summary else 0,
             'total_all': summary['total_all'] if summary else 0
@@ -9148,6 +9186,8 @@ def get_unified_stats():
             vis_ids).fetchall()
     scope_ids = {r['id'] for r in scope_rows}
 
+    # Report scopes intentionally retain archived users for historical amounts.
+    archived = {r['id'] for r in db.execute("SELECT id FROM users WHERE deleted_at IS NOT NULL").fetchall()}
     filter_uid = None
     if filter_user_id and str(filter_user_id).isdigit():
         cand = int(filter_user_id)
@@ -9320,7 +9360,7 @@ def get_unified_stats():
                 m_answered = (v['answered'] if v else 0) or 0
                 m_talk = (v['talk'] if v else 0) or 0
                 members.append({
-                    'id': m['id'],
+                    'id': m['id'], 'archived': m['id'] in archived,
                     'username': m['username'],
                     'full_name': m['full_name'] or '',
                     'role': m['role'],
@@ -9351,7 +9391,7 @@ def get_unified_stats():
 
             my_team_data = {
                 'team_name': team_name,
-                'member_count': len(agg_ids),
+                'member_count': len(set(agg_ids) - archived),
                 'total': team_stats['total'],
                 'sent': team_stats['sent'],
                 'failed': team_stats['failed'],
@@ -9456,7 +9496,7 @@ def get_unified_stats():
                 'admin_username': label,
                 'team_admin_username': label,
                 'team_admin': label,
-                'member_count': len(user_ids or []),
+                'member_count': len(set(user_ids or []) - archived),
                 'total': t_total,
                 'sent': t_sent,
                 'failed': t_failed,
@@ -9502,8 +9542,8 @@ def get_unified_stats():
                 ad['username'], [ad['id']], unit_role='admin'
             ))
 
-        # (c) Unassigned SMS (created_by IS NULL): real provider sends recorded
-        # without an owner account (bulk import path). They were invisible in
+        # (c) Unassigned SMS (created_by IS NULL), including legacy imports.
+        # Archiving a user preserves created_by. These rows were invisible in
         # the panel, which is exactly the gap vs the operator report. Show them
         # as their own "Sin asignar" row (report-only, NO data change) and fold
         # them into the grand totals so the summary cards match the provider.
@@ -9659,7 +9699,7 @@ def admin_settlement():
 
     # ---- all users (admin sees everyone) ----
     users = db.execute(
-        "SELECT id, username, full_name, role, team_creator_id, country FROM users ORDER BY id"
+        "SELECT id, username, full_name, role, team_creator_id, country, deleted_at FROM users ORDER BY id"
     ).fetchall()
 
     def _date_cond(alias, col='created_at'):
@@ -9684,6 +9724,7 @@ def admin_settlement():
         acc[u['id']] = {
             'user_id': u['id'], 'username': u['username'], 'full_name': u['full_name'],
             'role': u['role'], 'country': (u['country'] or '') if 'country' in u.keys() else '',
+            'archived': u['deleted_at'] is not None,
             'team_creator_id': u['team_creator_id'], 'team_id': _team_of(u),
             'sms_total': 0, 'sms_sent': 0, 'sms_segments': 0, 'sms_segments_sent': 0, 'sms_cost': 0.0,
             'voice_total': 0, 'voice_completed': 0, 'voice_duration': 0, 'voice_cost': 0.0,
@@ -9799,7 +9840,7 @@ def admin_settlement():
             'team_id': ta_id,
             'team_name': (ta_row['full_name'] or ta_row['username']) if ta_row else '',
             'team_username': ta_row['username'] if ta_row else '',
-            'member_count': len(members),
+            'member_count': sum(not m['archived'] for m in members),
             'sms_total': sum(m['sms_total'] for m in members),
             'sms_segments': sum(m['sms_segments'] for m in members),
             'sms_segments_sent': sum(m['sms_segments_sent'] for m in members),
@@ -9842,7 +9883,7 @@ def admin_settlement():
 
     # ---- summary ----
     summary = {
-        'member_count': len(acc),
+        'member_count': sum(not a['archived'] for a in acc.values()),
         'sms_total': sum(a['sms_total'] for a in acc.values()),
         'sms_segments': sum(a['sms_segments'] for a in acc.values()),
         'sms_segments_sent': sum(a['sms_segments_sent'] for a in acc.values()),
@@ -10191,7 +10232,7 @@ def export_teams_stats():
             u.username as unit_username,
             u.full_name as unit_name,
             u.role as unit_role,
-            COUNT(DISTINCT m.id) as member_count,
+            COUNT(DISTINCT CASE WHEN m.deleted_at IS NULL THEN m.id END) as member_count,
             COALESCE(SUM(CASE WHEN r.status IN ('sent','delivered') THEN 1 ELSE 0 END), 0) as sent,
             COALESCE(SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END), 0) as failed,
             COALESCE(COUNT(r.id), 0) as total
@@ -10377,8 +10418,8 @@ def get_team_stats():
 
     # Get all team admins with their team info
     team_admins = db.execute("""
-        SELECT u.id, u.username, u.full_name, u.is_active, u.created_at,
-               (SELECT COUNT(*) FROM users WHERE team_creator_id = u.id) as member_count,
+        SELECT u.id, u.username, u.full_name, u.is_active, u.created_at, u.deleted_at,
+               (SELECT COUNT(*) FROM users WHERE team_creator_id = u.id AND deleted_at IS NULL) as member_count,
                (SELECT daily_sms_limit FROM team_config WHERE team_admin_id = u.id) as daily_limit
         FROM users u
         WHERE u.role = 'team_admin'
@@ -10466,7 +10507,7 @@ def get_team_stats():
     grand_total = sum(t['total_sms'] for t in teams)
     grand_sent = sum(t['sent_sms'] for t in teams)
     grand_today = sum(t['today_sms'] for t in teams)
-    grand_members = sum(t['member_count'] for t in teams) + len(teams)
+    grand_members = sum(t['member_count'] for t in teams) + sum(t['deleted_at'] is None for t in team_admins)
 
     return jsonify({
         'teams': teams,
@@ -10565,7 +10606,7 @@ def get_team_api_configs():
                u.country as admin_country
         FROM team_config tc
         JOIN users u ON tc.team_admin_id = u.id
-        WHERE u.role = 'team_admin'
+        WHERE u.role = 'team_admin' AND u.deleted_at IS NULL
         ORDER BY u.username
     ''').fetchall()
     team_list = []
@@ -10618,6 +10659,9 @@ def update_team_api_config():
     if daily_email_limit is not None:
         if not isinstance(daily_email_limit, int) or daily_email_limit < 0:
             return jsonify({'error': 'daily_email_limit debe ser un entero no negativo (0 = sin limite)'}), 400
+    if not db.execute("SELECT id FROM users WHERE id=? AND role='team_admin' AND deleted_at IS NULL",
+                      (team_admin_id,)).fetchone():
+        return jsonify({'error': 'Equipo no encontrado'}), 404
     existing = db.execute(
         "SELECT id FROM team_config WHERE team_admin_id=?",
         (team_admin_id,)
