@@ -78,18 +78,28 @@ def test_callback_parameter_order_and_backfill():
                           '2026-12-14 20:06:00', 'ar', 42],
           'got %r' % _upd_params)
 
-    # P0-04: COALESCE(NULLIF(?, ''), col) never writes a fake now() and only
-    # fills missing real values. Check the SQL snippet exists in the route.
+    # P0-01/P0-04 (PG type-safe + old-value-first): the terminal branch MUST use
+    # COALESCE(col, ?) (never COALESCE(NULLIF(?, ''), col), which PG rejects with
+    # "COALESCE types text and timestamp cannot be matched") and must never write
+    # fake now() fallbacks. Old-value-first = already-confirmed UUID/time/duration
+    # is never overwritten by a duplicate push.
     route_src = A.voice_cdr_callback.__code__.co_consts
     src = ' '.join(str(x) for x in route_src if isinstance(x, str))
-    check('terminal branch uses COALESCE(NULLIF answer_at)',
-          'answer_at=COALESCE(NULLIF(?, \'\'), answer_at)' in src)
-    check('terminal branch uses COALESCE(NULLIF finished_at)',
-          'finished_at=COALESCE(NULLIF(?, \'\'), finished_at)' in src)
+    check('terminal branch keeps answer_at via COALESCE(answer_at, ?) (PG-safe)',
+          'answer_at=COALESCE(answer_at, ?)' in src)
+    check('terminal branch keeps finished_at via COALESCE(finished_at, ?) (PG-safe)',
+          'finished_at=COALESCE(finished_at, ?)' in src)
+    check('no legacy type-mismatched COALESCE(NULLIF(?, \'\'), time col)',
+          'answer_at=COALESCE(NULLIF(?, \'\'), answer_at)' not in src)
     check('no datetime(now) fallback in terminal branch',
           "datetime('now')" not in src and 'COALESCE(?, datetime(\'now\'))' not in src)
     check('callback_received_at stored separately',
           'callback_received_at' in src)
+    # provider_uuid/record_file old-value-first (P0-04): NULLIF(col,'') wins.
+    check('provider_uuid old-value-first COALESCE(NULLIF(provider_uuid,\'\'), ...)',
+          "provider_uuid=COALESCE(NULLIF(provider_uuid, ''), NULLIF(?, ''))" in src)
+    check('hangupcause old-value-first COALESCE(NULLIF(col,0), ..., 0)',
+          'hangupcause=COALESCE(NULLIF(hangupcause, 0), NULLIF(?, 0), 0)' in src)
     # migration/DDL have the new column (app.py source positions)
     py_src = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), 'app.py'), encoding='utf-8').read()

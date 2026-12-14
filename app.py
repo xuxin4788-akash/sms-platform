@@ -12350,42 +12350,74 @@ _VOICE_CDR_MAX_ROWS = 50000
 # re-pull thousands of rows. A callback (/api/voice/cdr POST) invalidates the
 # matching country's cache.
 _voice_cdr_cache = {}
+_voice_cdr_cache_lock = threading.Lock()
 VOICE_CDR_CACHE_TTL = 30  # seconds; hit TTL kept short so refreshes stay fresh
-# Bound the in-process cache: distinct (country, window, ext) walks accumulate
-# as agents query many slices; evicting keeps 1M+ row walks from leaking memory
-# across a long-running Gunicorn worker. Production can swap in Redis.
+# Bound the in-process cache by BOTH entry count and total raw-row count:
+# VOICE_CDR_CACHE_MAX limits distinct (country, window, ext) keys, while
+# VOICE_CDR_CACHE_ROWS_MAX caps aggregate memory (64 entries × 50k rows would
+# otherwise reach 3.2M bills in-process). Extra-large walks are never cached at
+# all (VOICE_CDR_CACHE_SKIP_ROWS) so a single huge window cannot monopolise the
+# cap. Production can swap in Redis for cross-worker consistency.
 VOICE_CDR_CACHE_MAX = 64
+VOICE_CDR_CACHE_ROWS_MAX = 200000      # aggregate raw-bill rows across entries
+VOICE_CDR_CACHE_SKIP_ROWS = 20000      # single walk bigger than this → no cache
 _last_cache_gc = time.time()
 
 
+def _voice_cache_total_rows():
+    return sum(len(v['bills']) for v in _voice_cdr_cache.values())
+
+
 def _voice_cache_set(cache_key, now, bills, total, truncated):
-    """Insert a cache entry under a hard capacity cap; evict expired entries
-    opportunistically (once per 10s) and drop the oldest when over the cap."""
+    """Insert a cache entry under BOTH capacity caps with thread safety.
+    Evicts expired entries opportunistically (once per 10s), then drops the
+    oldest when the entry-count cap is hit and the row-count cap when the new
+    aggregate would exceed VOICE_CDR_CACHE_ROWS_MAX."""
     global _last_cache_gc
-    if time.time() - _last_cache_gc >= 10:
-        expired = [k for k, v in _voice_cdr_cache.items() if (now - v['ts']) >= VOICE_CDR_CACHE_TTL]
-        for k in expired:
-            _voice_cdr_cache.pop(k, None)
-        _last_cache_gc = time.time()
-    if len(_voice_cdr_cache) >= VOICE_CDR_CACHE_MAX:
-        oldest = min(_voice_cdr_cache.items(), key=lambda kv: kv[1]['ts'])[0]
-        _voice_cdr_cache.pop(oldest, None)
-    _voice_cdr_cache[cache_key] = {'ts': now, 'bills': bills, 'total': total, 'truncated': truncated}
+    bills = list(bills or [])
+    # 超大查询结果不入缓存：单次 walk 已有 2 万行时，缓存收益低而内存代价高，
+    # 直接跳过（页面仍可正常返回，只是下一次同窗口会重新拉取）。
+    if len(bills) > VOICE_CDR_CACHE_SKIP_ROWS:
+        return
+    with _voice_cdr_cache_lock:
+        if time.time() - _last_cache_gc >= 10:
+            expired = [k for k, v in _voice_cdr_cache.items() if (now - v['ts']) >= VOICE_CDR_CACHE_TTL]
+            for k in expired:
+                _voice_cdr_cache.pop(k, None)
+            _last_cache_gc = time.time()
+        if len(_voice_cdr_cache) >= VOICE_CDR_CACHE_MAX:
+            oldest = min(_voice_cdr_cache.items(), key=lambda kv: kv[1]['ts'])[0]
+            _voice_cdr_cache.pop(oldest, None)
+        # Row-count cap: evict the largest entry (not just the oldest) so a few
+        # fat windows cannot starve the whole cache.
+        while _voice_cdr_cache and _voice_cache_total_rows() + len(bills) > VOICE_CDR_CACHE_ROWS_MAX:
+            biggest = max(_voice_cdr_cache.items(), key=lambda kv: len(kv[1]['bills']))[0]
+            _voice_cdr_cache.pop(biggest, None)
+        _voice_cdr_cache[cache_key] = {'ts': now, 'bills': bills, 'total': total, 'truncated': truncated}
+
+
+def _voice_cache_get(cache_key, now):
+    with _voice_cdr_cache_lock:
+        hit = _voice_cdr_cache.get(cache_key)
+        if hit and (now - hit['ts']) < VOICE_CDR_CACHE_TTL:
+            return hit
+    return None
 
 
 def _voice_invalidate_cdr_cache(country=None):
     """Drop cached GetBill walks for a country (or all when country is None).
     Called by the CDR callback so a pushed record surfaces immediately."""
-    if country is None:
-        _voice_cdr_cache.clear()
-        return
-    cc = normalize_country(country)
-    if not cc or not hasattr(cc, 'lower'):
-        _voice_cdr_cache.clear()
-        return
-    cc = cc.lower()
-    for k in [k for k in _voice_cdr_cache if k[0] == cc]:
-        _voice_cdr_cache.pop(k, None)
+    with _voice_cdr_cache_lock:
+        if country is None:
+            _voice_cdr_cache.clear()
+            return
+        cc = normalize_country(country)
+        if not cc or not hasattr(cc, 'lower'):
+            _voice_cdr_cache.clear()
+            return
+        cc = cc.lower()
+        for k in [k for k in _voice_cdr_cache if k[0] == cc]:
+            _voice_cdr_cache.pop(k, None)
 
 
 def _infinity_walk_records(config, start, end, extnumber='', force_refresh=False):
@@ -12400,8 +12432,8 @@ def _infinity_walk_records(config, start, end, extnumber='', force_refresh=False
     cache_key = (normalize_country((config or {}).get('country')), str(cfg_key), start, end, extnumber)
     now = time.time()
     if not force_refresh:
-        hit = _voice_cdr_cache.get(cache_key)
-        if hit and (now - hit['ts']) < VOICE_CDR_CACHE_TTL:
+        hit = _voice_cache_get(cache_key, now)
+        if hit is not None:
             return hit['bills'], '', {'total': hit['total'], 'fetched': len(hit['bills']),
                                       'truncated': hit['truncated'], 'cached': True}
     bills, total, err = infin8linx_get_records(
@@ -12410,8 +12442,13 @@ def _infinity_walk_records(config, start, end, extnumber='', force_refresh=False
     if err:
         return [], err, {}
     if not bills or total <= 0:
-        meta = {'total': int(total or 0), 'fetched': len(bills or []), 'truncated': False, 'cached': False}
-        _voice_cache_set(cache_key, now, bills or [], int(total or 0), False)
+        # provider_total>0 但首个分页为空（运营商异常返回）→ 数据不完整，必须
+        # 标记 truncated=true（P1-01：此前固定写 False，2/0 场景被误判为完整）。
+        provider_total = int(total or 0)
+        fetched = len(bills or [])
+        truncated = bool(provider_total > 0 and fetched < provider_total)
+        meta = {'total': provider_total, 'fetched': fetched, 'truncated': truncated, 'cached': False}
+        _voice_cache_set(cache_key, now, bills or [], provider_total, truncated)
         return bills or [], '', meta
     items = list(bills or [])
     page = 1
@@ -13225,10 +13262,11 @@ def voice_query_status(call_sid, config=None):
         try:
             db = get_db()
             rec = db.execute(
-                "SELECT customuuid, extnumber, initiated_at, phone, country "
+                "SELECT customuuid, provider_uuid, extnumber, initiated_at, phone, country "
                 "FROM voice_records WHERE call_sid=? LIMIT 1", (call_sid,)
             ).fetchone()
             if not rec or not (rec['initiated_at'] or ''):
+                app.logger.warning('[voice-query-status] no DB record or missing initiated_at for call_sid=%s', call_sid)
                 return None
             vcfg = resolve_voice_config(rec['country'] or None)
             if not vcfg:
@@ -13251,6 +13289,9 @@ def voice_query_status(call_sid, config=None):
                 extnumber=str(rec['extnumber'] or ''),
                 customuuid=str(rec['customuuid'] or ''))
             if err or not bills:
+                # 运营商异常（接口报错或未返回任何话单）→ 明确提示，不误报零数据。
+                app.logger.warning('[voice-query-status] provider error/empty for call_sid=%s: %s',
+                                   call_sid, (str(err) or 'sin registros')[:200])
                 return None
             cu = str(rec['customuuid'] or '').strip()
             puv = str(rec['provider_uuid'] or '').strip()
@@ -13270,8 +13311,22 @@ def voice_query_status(call_sid, config=None):
                         bill = b
                         break
             # Match priority 3: single trustworthy candidate matched on
-            # (dest + ext + call-window); multiple candidates → ambiguous,
-            # keep the record untouched and let a later CDR settle it.
+            # dest + ext + CALL TIME; the candidate's own start/answer/end
+            # time must fall within the record's ±12h window (the GetBill
+            # pull window is t0±6h, so this is defence-in-depth). Multiple
+            # candidates → ambiguous, keep the record untouched and let a
+            # later CDR settle it (review P0-03).
+            def _b_ts(b):
+                for k in ('starttime', 'answertime', 'endtime'):
+                    v = b.get(k)
+                    if v:
+                        try:
+                            dt = parse_infinity_time(v)
+                            if dt is not None:
+                                return dt.replace(tzinfo=None)
+                        except Exception:
+                            continue
+                return None
             if bill is None and dst:
                 _cands = []
                 for b in bills:
@@ -13281,12 +13336,22 @@ def voice_query_status(call_sid, config=None):
                     if bdst_ok:
                         if ext and bext and bext != ext:
                             continue
+                        bt = _b_ts(b)
+                        if bt is None or abs((bt - t0_utc.replace(tzinfo=None)).total_seconds()) > 12 * 3600:
+                            continue
                         _cands.append(b)
                 if len(_cands) == 1:
                     bill = _cands[0]
+                elif len(_cands) > 1:
+                    app.logger.warning(
+                        '[voice-query-status] ambiguous provider bills (%d) for call_sid=%s dest=%s ext=%s',
+                        len(_cands), call_sid, dst[-10:], ext or '-')
             # No bill / ambiguous → do NOT fabricate a status (no bills[0]
             # fallback): keep the pending record and wait for the CDR push.
             if bill is None:
+                app.logger.warning('[voice-query-status] no trustworthy bill for call_sid=%s '
+                                   '(uuid=%s dest=%s ext=%s, %d bills returned)',
+                                   call_sid, puv or cu or '-', dst[-10:] or '-', ext or '-', len(bills or []))
                 return None
             status = _map_infinity_cdr_status(bill)
             final_status = 'completed' if status == 'answered' else status
@@ -13305,6 +13370,10 @@ def voice_query_status(call_sid, config=None):
             return {'status': final_status, 'duration': duration, 'price': 0.0,
                     'hangupcause': cause, 'finished_at_utc': finished_at_utc}
         except Exception:
+            # 程序异常（DB 字段缺失/类型错误等）必须留痕，避免被外层静默吞掉
+            # 而表现成"查询不到话单"（P0-02：曾因 SELECT 缺 provider_uuid 导致
+            # 两条取回链路同时失效）。
+            app.logger.exception('[voice-query-status] program error for call_sid=%s', call_sid)
             return None
     return None
 
@@ -13972,6 +14041,107 @@ def voice_hangup_route():
     return jsonify({'success': True, 'status': 'canceled', 'message': 'Llamada colgada'})
 
 
+def _voice_find_record(customuuid='', provider_uuid='', dest='', ext='', country='',
+                       ref_ts_utc=None, log_tag='voice-cdr'):
+    """Locate the SINGLE trustworthy voice_records row for an inbound callback.
+
+    All three ingestion paths (final CDR push, realtime status callback,
+    active query) share this strict correlation rule so the same call can
+    never be attributed to two different local records:
+
+      1. customuuid exact (unique per call placed by the platform).
+      2. provider_uuid exact (operator UUID from the bill).
+      3. composite — (country when explicit) + (ext when explicit) + dest tail
+         + call-time window — but ONLY when exactly ONE candidate survives;
+         multiple candidates must NOT be resolved by "newest row" (that was the
+         ticket bug: two identical dest+ext calls → callback attached to the
+         newer one and clobbered the older record).
+
+    Rules enforced here (review P0-03):
+      - a meaningful UUID is never downgraded to number matching;
+      - an explicit country never falls back across countries;
+      - an explicit extnumber never gets ignored;
+      - ambiguous candidates keep the record untouched (no newest-wins).
+
+    ref_ts_utc is a naive UTC 'YYYY-MM-DD HH:MM:SS' string (call END time from
+    the final CDR, or START time from the realtime packet) used to bound the
+    call-time window: candidate initiated_at must be <= ref and >= ref - 24h.
+
+    Returns (row_dict_or_None, reason) — reason in
+    ('customuuid','provider_uuid','dest_ext_time','none','ambiguous','no_dest')."""
+    db = get_db()
+    cu = str(customuuid or '').strip()
+    puv = str(provider_uuid or '').strip()
+    dst = ''.join(ch for ch in str(dest or '') if ch.isdigit())
+    ext_s = str(ext or '').strip()
+    cc = normalize_country(country)
+
+    # 1) customuuid exact (the platform sends this on MakeCall; unique).
+    if cu:
+        row = db.execute(
+            "SELECT id, country FROM voice_records WHERE customuuid=? ORDER BY id DESC LIMIT 1",
+            (cu,)).fetchone()
+        if row:
+            return row, 'customuuid'
+
+    # 2) provider_uuid exact (operator's UUID from the bill).
+    if puv:
+        row = db.execute(
+            "SELECT id, country FROM voice_records WHERE provider_uuid=? ORDER BY id DESC LIMIT 1",
+            (puv,)).fetchone()
+        if row:
+            return row, 'provider_uuid'
+
+    # 3) composite — country(if explicit) + ext(if explicit) + dest + window.
+    if not dst:
+        return None, 'no_dest'
+    like = '%' + dst[-10:]
+    _cutoff = (datetime.utcnow() - timedelta(days=3)).strftime('%Y-%m-%d %H:%M:%S')
+    q = ("SELECT id, country, initiated_at FROM voice_records WHERE phone LIKE ? "
+         "AND status IN ('pending','initiated','ringing','answered') AND initiated_at >= ?")
+    args = [like, _cutoff]
+    if ext_s:
+        q += " AND extnumber=?"
+        args.append(ext_s)
+    if cc:
+        q += " AND country=?"
+        args.append(cc)
+    cands = db.execute(q, args).fetchall()
+    # Call-time window: a candidate must have been initiated before the call
+    # ended (ref) and not more than 24h before it — prevents a stale record
+    # from the previous day from stealing this call's ending status.
+    def _ts_s(v):
+        # Normalize a DB value (str 'YYYY-MM-DD HH:MM:SS' on SQLite, datetime
+        # on PostgreSQL) to a comparable naive string.
+        if v is None:
+            return ''
+        if isinstance(v, str):
+            return v[:19]
+        if hasattr(v, 'strftime'):
+            return v.strftime('%Y-%m-%d %H:%M:%S')
+        return str(v)[:19]
+    if ref_ts_utc:
+        ref_s = str(ref_ts_utc)[:19]
+        try:
+            ref_dt = datetime.strptime(ref_s, '%Y-%m-%d %H:%M:%S')
+        except (ValueError, TypeError):
+            ref_dt = None
+        if ref_dt is not None:
+            lo = (ref_dt - timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S')
+            cands = [c for c in cands
+                     if _ts_s(c['initiated_at']) <= ref_s
+                     and _ts_s(c['initiated_at']) >= lo]
+    if len(cands) == 1:
+        return cands[0], 'dest_ext_time'
+    n = len(cands)
+    if n > 1:
+        app.logger.warning(
+            '[%s] ambiguous dest+ext+w time match (%d candidates) dest=%s ext=%s country=%s ref=%s → record left untouched',
+            log_tag, n, dst[-10:], ext_s or '-', cc or '-', ref_ts_utc or '-')
+        return None, 'ambiguous'
+    return None, 'none'
+
+
 def _map_infinity_cdr_status(cdr):
     """Map an Infinity CDR payload to a local voice_records status.
 
@@ -14006,18 +14176,36 @@ def _map_infinity_cdr_status(cdr):
 
 
 def _parse_cdr_datetime(value):
-    """Store a callback timestamp as naive UTC 'YYYY-MM-DD HH:MM:SS'.
+    """Parse a callback timestamp into a naive UTC datetime.
 
     Infinity pushes times in ITS server-local timezone (INFINITY_CDR_TZ_HOURS,
     default +8, may be a Z / +00:00 / T format). ``parse_infinity_time``
-    identifies that source tz and converts to UTC; the DB keeps naive UTC and
-    every display path converts to Venezuela time (``_utc_to_ve``). Matches
-    the GetBill query path so the same call shows the same time everywhere.
-    Returns None when the value cannot be parsed."""
+    identifies that source tz and converts to UTC; we strip the tzinfo so the
+    value binds cleanly to a PostgreSQL TIMESTAMP column (a tz-aware offset
+    would raise a psycopg2 error on naive timestamp columns). Returns None
+    when the value cannot be parsed.
+
+    Callers must pass the result through ``_voice_db_dt`` before binding to a
+    SQL parameter so SQLite receives the canonical 'YYYY-MM-DD HH:MM:SS'
+    string while PostgreSQL keeps the native datetime object."""
     dt = parse_infinity_time(value)
     if dt is None:
         return None
-    return dt.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _voice_db_dt(value):
+    """Adapt a naive UTC datetime (or None) to the active DB's parameter type.
+
+    PostgreSQL: keep the datetime object (TIMESTAMP column, no implicit cast
+    needed). SQLite: canonical 'YYYY-MM-DD HH:MM:SS' string, matching the
+    storage format used by every other writer so string comparisons and the
+    display converter (``_utc_to_ve``) keep working."""
+    if value is None:
+        return None
+    if get_db_type() == 'postgres':
+        return value
+    return value.strftime('%Y-%m-%d %H:%M:%S')
 
 
 @app.route('/api/voice/cdr', methods=['POST'])
@@ -14097,49 +14285,19 @@ def voice_cdr_callback():
                 app.logger.warning(
                     '[voice-cdr] country=%s has no voice_configs row; continuing (ref=%s)',
                     cb_country, customuuid or dest or provider_uuid)
-        row = None
-        if customuuid:
-            row = db.execute(
-                "SELECT id, country FROM voice_records WHERE customuuid=? ORDER BY id DESC LIMIT 1",
-                (customuuid,)
-            ).fetchone()
-        if row is None and dest:
-            _cutoff = (datetime.utcnow() - timedelta(days=3)).strftime('%Y-%m-%d %H:%M:%S')
-            like = '%' + dest[-10:]
-            # Prefer the callback's country, then fall back to any recent record.
-            if ext:
-                if cb_country:
-                    row = db.execute(
-                        "SELECT id, country FROM voice_records WHERE phone LIKE ? AND extnumber=? "
-                        "AND status IN ('pending','initiated','ringing') AND initiated_at >= ? AND country=? "
-                        "ORDER BY id DESC LIMIT 1", (like, ext, _cutoff, cb_country)).fetchone()
-                if row is None:
-                    row = db.execute(
-                        "SELECT id, country FROM voice_records WHERE phone LIKE ? AND extnumber=? "
-                        "AND status IN ('pending','initiated','ringing') AND initiated_at >= ? "
-                        "ORDER BY id DESC LIMIT 1", (like, ext, _cutoff)).fetchone()
-            if row is None:
-                if cb_country:
-                    row = db.execute(
-                        "SELECT id, country FROM voice_records WHERE phone LIKE ? "
-                        "AND status IN ('pending','initiated','ringing') AND initiated_at >= ? AND country=? "
-                        "ORDER BY id DESC LIMIT 1", (like, _cutoff, cb_country)).fetchone()
-                if row is None:
-                    # dest-only fallback: the official schema may push an
-                    # empty extnumber, so also match the recent non-terminal row.
-                    row = db.execute(
-                        "SELECT id, country FROM voice_records WHERE phone LIKE ? "
-                        "AND status IN ('pending','initiated','ringing') AND initiated_at >= ? "
-                        "ORDER BY id DESC LIMIT 1", (like, _cutoff)).fetchone()
-        if row is None and provider_uuid:
-            row = db.execute(
-                "SELECT id, country FROM voice_records WHERE provider_uuid=? ORDER BY id DESC LIMIT 1",
-                (provider_uuid,)
-            ).fetchone()
+        row, _reason = _voice_find_record(
+            customuuid=customuuid,
+            provider_uuid=provider_uuid,
+            dest=dest,
+            ext=ext,
+            country=cb_country,
+            ref_ts_utc=_voice_db_dt(endtime or answer_at or None),
+            log_tag='voice-cdr')
 
         if row is None:
-            app.logger.warning('[voice-cdr] no matching record for %s (country=%s)',
-                               customuuid or dest or provider_uuid, cb_country or '-')
+            app.logger.warning('[voice-cdr] no unique record for %s (country=%s, reason=%s, end=%s)',
+                               customuuid or dest or provider_uuid, cb_country or '-',
+                               _reason, (endtime or answer_at or '-'))
             return jsonify({'ok': True, 'matched': False}), 200
 
         # A final CDR arrived → invalidate the GetBill short cache for this
@@ -14157,13 +14315,27 @@ def voice_cdr_callback():
         # duration = ring/wait time. Downstream sums ``duration`` as call time
         # (status='completed'), so never persist the wait time in that column.
         talk_secs = billsec if billsec > 0 else 0
+        # Adapt parsed (naive UTC) datetimes to the active DB parameter type:
+        # PostgreSQL gets the datetime object (TIMESTAMP column), SQLite gets
+        # the canonical 'YYYY-MM-DD HH:MM:SS' string. Binding a string into a
+        # PG TIMESTAMP column inside COALESCE(NULLIF(?, ''), col) raised
+        # "COALESCE types text and timestamp cannot be matched" → fixed by
+        # passing a real datetime/None and using COALESCE(col, ?) (old-first).
+        answer_at_db = _voice_db_dt(answer_at)
+        endtime_db = _voice_db_dt(endtime)
         cur = db.execute("SELECT status FROM voice_records WHERE id=?", (rid,)).fetchone()
         current_status = (cur['status'] if cur else '') or ''
         if current_status in ('completed', 'failed', 'no-answer', 'busy', 'canceled'):
             # Duplicate/terminal push: keep the first terminal result; only
-            # fill provider metadata / real answer-finish times that are still
-            # missing (COALESCE + NULLIF never overwrite confirmed values).
-            _params = [provider_uuid, record_file, hangupcause, answer_at, endtime,
+            # fill metadata / real answer-finish times that are still missing.
+            # SQL 使用旧值优先（已有有效值不被新推送覆盖）：
+            #   provider_uuid/record_file: NULLIF(col,'') 优先回旧值，仅旧值为空
+            #     且新值非空时才补录；
+            #   hangupcause: 旧值非 0 保留，否则用新值（再兜底 0）；
+            #   answer_at/finished_at: COALESCE(col, ?) —— 列已有值则保留，
+            #     为 NULL 时用本次回调的真实时间补录（绝不 datetime('now')）。
+            _params = [provider_uuid, record_file, hangupcause,
+                       answer_at_db, endtime_db,
                        datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')]
             _extra = ''
             if need_country:
@@ -14171,15 +14343,25 @@ def voice_cdr_callback():
                 _params.append(cb_country)
             _params.append(rid)
             db.execute(
-                "UPDATE voice_records SET provider_uuid=COALESCE(NULLIF(?, ''), provider_uuid), "
-                "record_file=COALESCE(NULLIF(?, ''), record_file), "
-                "hangupcause=COALESCE(NULLIF(?, 0), hangupcause), "
-                "answer_at=COALESCE(NULLIF(?, ''), answer_at), "
-                "finished_at=COALESCE(NULLIF(?, ''), finished_at), "
+                "UPDATE voice_records SET provider_uuid=COALESCE(NULLIF(provider_uuid, ''), NULLIF(?, '')), "
+                "record_file=COALESCE(NULLIF(record_file, ''), NULLIF(?, '')), "
+                "hangupcause=COALESCE(NULLIF(hangupcause, 0), NULLIF(?, 0), 0), "
+                "answer_at=COALESCE(answer_at, ?), "
+                "finished_at=COALESCE(finished_at, ?), "
                 "callback_received_at=?" + _extra + " WHERE id=?",
                 _params
             )
             db.commit()
+            # 冲突数据（新推送的 UUID 与已确认的不同）记日志供人工核对：
+            if provider_uuid and current_status:
+                _prev = db.execute(
+                    "SELECT provider_uuid FROM voice_records WHERE id=?", (rid,)
+                ).fetchone()
+                prev_uuid = (_prev['provider_uuid'] if _prev else '') or ''
+                if prev_uuid and prev_uuid != provider_uuid:
+                    app.logger.warning(
+                        '[voice-cdr] provider_uuid conflict on record %s: kept %s (pushed %s)',
+                        rid, prev_uuid, provider_uuid)
             try:
                 log_send('voice_cdr', json.dumps({'id': rid, 'status': current_status, 'deduped': True,
                                  'cause': hangupcause, 'uuid': provider_uuid, 'country': cb_country}, ensure_ascii=False), 'success')
@@ -14189,16 +14371,18 @@ def voice_cdr_callback():
                             'deduped': True, 'country': cb_country or record_country}), 200
 
         _upd_params = [final_status, talk_secs, provider_uuid, record_file,
-                       hangupcause, answer_at, endtime,
+                       hangupcause, answer_at_db, endtime_db,
                        datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')]
         if need_country:
             _upd_params.append(cb_country)
         _upd_params.append(rid)
         db.execute(
-            "UPDATE voice_records SET status=?, duration=?, provider_uuid=COALESCE(NULLIF(?, ''), provider_uuid), "
-            "record_file=COALESCE(NULLIF(?, ''), record_file), hangupcause=?, "
-            "answer_at=COALESCE(NULLIF(?, ''), answer_at), "
-            "finished_at=COALESCE(NULLIF(?, ''), finished_at), "
+            "UPDATE voice_records SET status=?, duration=?, "
+            "provider_uuid=COALESCE(NULLIF(provider_uuid, ''), NULLIF(?, '')), "
+            "record_file=COALESCE(NULLIF(record_file, ''), NULLIF(?, '')), "
+            "hangupcause=COALESCE(NULLIF(hangupcause, 0), NULLIF(?, 0), 0), "
+            "answer_at=COALESCE(answer_at, ?), "
+            "finished_at=COALESCE(finished_at, ?), "
             "callback_received_at=?"
             + (", country=?" if need_country else "")
             + " WHERE id=?",
@@ -14266,34 +14450,22 @@ def voice_cdr_status_callback():
         _ORDER = {'initiated': 0, 'ringing': 1, 'answered': 2, 'pending': 3}
 
         db = get_db()
-        row = None
-        if cust:
-            row = db.execute(
-                "SELECT id FROM voice_records WHERE customuuid=? ORDER BY id DESC LIMIT 1",
-                (cust,)).fetchone()
-        if row is None and provider_uuid:
-            row = db.execute(
-                "SELECT id FROM voice_records WHERE provider_uuid=? ORDER BY id DESC LIMIT 1",
-                (provider_uuid,)).fetchone()
-        if row is None and dest:
-            like = '%' + dest[-10:]
-            _cutoff = (datetime.utcnow() - timedelta(days=3)).strftime('%Y-%m-%d %H:%M:%S')
-            if ext:
-                _tpl = ("SELECT id FROM voice_records WHERE phone LIKE ? AND extnumber=? "
-                        "AND status IN ('pending','initiated','ringing','answered') AND initiated_at >= ? ")
-                _args = [like, ext, _cutoff]
-            else:
-                _tpl = ("SELECT id FROM voice_records WHERE phone LIKE ? "
-                        "AND status IN ('pending','initiated','ringing','answered') AND initiated_at >= ? ")
-                _args = [like, _cutoff]
-            if cb_country:
-                row = db.execute(_tpl + "AND country=? ORDER BY id DESC LIMIT 1",
-                                 _args + [cb_country]).fetchone()
-            if row is None:
-                row = db.execute(_tpl + "ORDER BY id DESC LIMIT 1", _args).fetchone()
+        # The realtime packet carries starttime (operator local, +8 default) →
+        # same parse chain as the CDR; used as the call-time window anchor so a
+        # late/duplicate realtime event can never drift onto another identical
+        # dest+ext call (review P0-03).
+        _start_utc = _parse_cdr_datetime(st.get('starttime'))
+        row, _reason = _voice_find_record(
+            customuuid=cust,
+            provider_uuid=provider_uuid,
+            dest=dest,
+            ext=ext,
+            country=cb_country,
+            ref_ts_utc=_voice_db_dt(_start_utc or None),
+            log_tag='voice-cdr-status')
         if row is None:
-            app.logger.warning('[voice-cdr-status] no matching record for %s (country=%s)',
-                               cust or provider_uuid or dest, cb_country or '-')
+            app.logger.warning('[voice-cdr-status] no unique record for %s (country=%s, reason=%s)',
+                               cust or provider_uuid or dest, cb_country or '-', _reason)
             return jsonify({'ok': True, 'matched': False, 'country': cb_country or ''}), 200
 
         rid = row['id']

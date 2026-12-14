@@ -4259,6 +4259,41 @@ function voiceCdrExtUrl() {
     return params.toString();
 }
 
+// Shared CSV download for CDR exports: carries the server's truncation signal
+// (X-Export-Truncated header + Content-Disposition with the _INCOMPLETO_ marker)
+// into the final file name and surfaces a blocking-quality notice, so an
+// incomplete reconciliation report can never be mistaken for the full one
+// (review P1-01 — the front used to overwrite the server file name and lost
+// the truncation marker entirely).
+async function downloadCsvExport(url, fallbackName) {
+    var response = await fetch(url, { credentials: 'include' });
+    if (!response.ok) {
+        var dataE = await response.json().catch(function () { return {}; });
+        throw new Error(dataE.error || 'Error al exportar');
+    }
+    var truncated = response.headers.get('X-Export-Truncated') === '1';
+    var fileName = fallbackName;
+    var cd = response.headers.get('Content-Disposition') || '';
+    var m = /filename="?([^";]+)"?/.exec(cd);
+    if (m && m[1]) fileName = m[1];
+    var blob = await response.blob();
+    var url2 = window.URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url2;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.URL.revokeObjectURL(url2);
+    if (truncated) {
+        var total = response.headers.get('X-Provider-Total') || '-';
+        var got = response.headers.get('X-Exported-Rows') || '-';
+        showToast('Datos INCOMPLETOS (' + got + '/' + total + '). Reduzca el rango de fechas.', 'error');
+    } else {
+        showToast('Exportacion completada', 'success');
+    }
+}
+
 async function voiceCdrExport() {
     var btn = document.getElementById('voice-cdr-export-btn');
     var defaultHtml = btn ? btn.innerHTML : '';
@@ -4275,21 +4310,8 @@ async function voiceCdrExport() {
         if (st.direccion) qs.set('direccion', st.direccion);
         if (st.metodo) qs.set('metodo', st.metodo);
         qs.set('export', '1');
-        var response = await fetch('/api/voice/cdr?' + qs.toString(), { credentials: 'include' });
-        if (!response.ok) {
-            var dataE = await response.json().catch(function () { return {}; });
-            throw new Error(dataE.error || 'Error al exportar');
-        }
-        var blob = await response.blob();
-        var url = window.URL.createObjectURL(blob);
-        var a = document.createElement('a');
-        a.href = url;
-        a.download = 'cdr_voice_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url);
-        showToast('Exportacion CDR completada', 'success');
+        await downloadCsvExport('/api/voice/cdr?' + qs.toString(),
+            'cdr_voice_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv');
     } catch (err) {
         showToast(err.message, 'error');
     } finally {
@@ -4521,21 +4543,8 @@ async function voiceCdrStatsExport() {
         if (st.dateTo) qs.set('date_to', st.dateTo);
         if (st.ext) qs.set('ext', st.ext.trim());
         qs.set('export', '1');
-        var response = await fetch('/api/voice/extension-stats?' + qs.toString(), { credentials: 'include' });
-        if (!response.ok) {
-            var dataE = await response.json().catch(function () { return {}; });
-            throw new Error(dataE.error || 'Error al exportar');
-        }
-        var blob = await response.blob();
-        var url = window.URL.createObjectURL(blob);
-        var a = document.createElement('a');
-        a.href = url;
-        a.download = 'estadisticas_extensiones_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url);
-        showToast('Exportacion de estadisticas completada', 'success');
+        await downloadCsvExport('/api/voice/extension-stats?' + qs.toString(),
+            'estadisticas_extensiones_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv');
     } catch (err) {
         showToast(err.message, 'error');
     } finally {
