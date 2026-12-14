@@ -137,12 +137,37 @@ def check_teams(cur):
     cur.execute("""SELECT id,username FROM users WHERE id IN (2,17)
                    AND role='team_admin' AND lower(country)='mx' AND deleted_at IS NULL""")
     require(dict(cur.fetchall()) == {v:k for k,v in teams.items()}, 'Team identity mismatch')
-    cur.execute("""SELECT lower(country) FROM sms_api_configs WHERE id=1""")
-    require(cur.fetchone()==('mx',), 'Provider country mismatch')
-    cur.execute("""SELECT coalesce(
-      (SELECT unit_price FROM sms_billing_prices WHERE lower(country)='mx' AND is_active ORDER BY id LIMIT 1),
-      (SELECT unit_price FROM sms_api_configs WHERE lower(country)='mx' ORDER BY id LIMIT 1))""")
-    require(cur.fetchone()[0] == Decimal('0.004'), 'Check current MX unit price')
+    # Mirror app.py's _unassigned_sms_price and _make_sms_price_resolver.
+    # Historical provider 1 may have been removed. Its absence does not
+    # establish geography: the approved logins and both team IDs still gate
+    # attribution. Never change provider settings to make a check pass.
+    cur.execute("SELECT country FROM sms_api_configs WHERE id=1")
+    provider = cur.fetchone()
+    country = (provider[0] or '').strip().upper() if provider else ''
+    cur.execute("SELECT value FROM system_settings WHERE key='sms_unit_price'")
+    setting = cur.fetchone()
+    default_price = round(Decimal(setting[0] or '0'), 6) if setting else Decimal(0)
+
+    def effective_price(code):
+        if code:
+            cur.execute("""SELECT coalesce(
+                (SELECT unit_price FROM sms_billing_prices
+                 WHERE upper(country)=%s AND is_active ORDER BY id LIMIT 1),
+                (SELECT unit_price FROM sms_api_configs
+                 WHERE upper(country)=%s ORDER BY id LIMIT 1))""", (code, code))
+            price = cur.fetchone()[0]
+            if price is not None and price > 0:
+                return round(Decimal(str(price)), 6)
+        return default_price
+
+    pool_price = effective_price(country)
+    team_price = effective_price('MX')
+    print('Provider 1 country:', repr(provider[0]) if provider else 'missing',
+          'unassigned:', pool_price, 'MX:', team_price, 'global:', default_price, flush=True)
+    require(country in ('', 'MX', 'MEX', 'MÉX', 'MEXICO', 'MÉXICO'),
+            'Provider 1 country conflicts with MX or is unknown; review historical configuration')
+    require(pool_price == team_price == Decimal('0.004'),
+            'Unassigned and MX rates must both be 0.004; recovery stopped')
 
 def execute(cur):
     cur.execute("SET LOCAL lock_timeout='5s'")
