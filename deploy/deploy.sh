@@ -37,6 +37,7 @@ docker-compose build
 # 重启服务（零停机）
 log "重启服务..."
 docker-compose up -d
+bash "$DEPLOY_DIR/deploy/retire-gateway.sh"
 
 # 清理旧容器
 log "清理旧容器..."

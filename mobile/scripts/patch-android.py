@@ -20,7 +20,7 @@ except Exception:
 text = manifest.read_text(encoding="utf-8")
 
 # Package visibility (Android 11+) so the app can launch Zoiper / dialer via
-# custom schemes (zoiper:, tel:, sip:). Injected idempotently.
+# custom schemes (zoiper:, tel:). Injected idempotently.
 queries_block = """    <queries>
         <package android:name="com.zoiper.softphone.android" />
         <intent>
@@ -31,10 +31,6 @@ queries_block = """    <queries>
             <action android:name="android.intent.action.DIAL" />
             <data android:scheme="tel" />
         </intent>
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <data android:scheme="sip" />
-        </intent>
     </queries>
 """
 if "<queries>" not in text:
@@ -43,8 +39,6 @@ if "<queries>" not in text:
 permissions = [
     '<uses-permission android:name="android.permission.INTERNET" />',
     '<uses-permission android:name="android.permission.READ_CONTACTS" />',
-    '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
-    '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
     '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
 ]
 for perm in permissions:

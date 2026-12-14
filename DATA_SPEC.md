@@ -48,7 +48,7 @@
 
 > **全系统时区统一（2026-12 起）**：`report_tz` 默认 `local`；`REPORT_TZ = 'America/Caracas'`；“今日”配额计数、SMS/邮件记录列表日期过滤（`ve_day_utc_bounds`：委内瑞拉日历日 ↔ naive UTC 边界，本地 00:00 = UTC 04:00）、结算/活动/团队统计/语音/网络电话等全部以委内瑞拉当地日分界；前端时间渲染固定 `APP_TZ='America/Caracas'`，不再依赖浏览器时区。存储列仍为 naive UTC。
 
-> **Python 侧时区硬规则（2026-12 全量整改）**：**存储/写库一律 naive UTC**（SQL 用 `datetime('now')`/`CURRENT_TIMESTAMP`，Python 用 `datetime.utcnow()`）；**“VE 今日/近 7 天”基准一律 `datetime.utcnow() - timedelta(hours=4)`**；**禁止 `datetime.now()`** 在业务基准或写库中使用（它取服务器本地时间，随部署区域漂移：UTC+8 服务器上 `datetime.now()-4h` 实为 UTC+4，与 VE(UTC-4) 差 8 小时、造成跨日错乱）。已修复：仪表盘 KPI/趋势（`datetime.now()+_py_offset`→utcnow）、员工业绩统计 cutoff/30 天窗口、`_today_range_sql`、DR 轮询窗口、auto-clear 定时（按 VE 日运行）、email 入队/suppression/config updated_at、webphone 记录存储。回归护栏：`tests/test_timezone_audit.py` 扫描模块源码，发现 `datetime.now()` 用于写库或统计基准即失败。
+> **Python 侧时区硬规则（2026-12 全量整改）**：**存储/写库一律 naive UTC**（SQL 用 `datetime('now')`/`CURRENT_TIMESTAMP`，Python 用 `datetime.utcnow()`）；**“VE 今日/近 7 天”基准一律 `datetime.utcnow() - timedelta(hours=4)`**；**禁止 `datetime.now()`** 在业务基准或写库中使用（它取服务器本地时间，随部署区域漂移：UTC+8 服务器上 `datetime.now()-4h` 实为 UTC+4，与 VE(UTC-4) 差 8 小时、造成跨日错乱）。已修复：仪表盘 KPI/趋势（`datetime.now()+_py_offset`→utcnow）、员工业绩统计 cutoff/30 天窗口、`_today_range_sql`、DR 轮询窗口、auto-clear 定时（按 VE 日运行）、email 入队/suppression/config updated_at。回归护栏：`tests/test_timezone_audit.py` 扫描模块源码，发现 `datetime.now()` 用于写库或统计基准即失败。
 
 ### 1.3 顶部 KPI 与"今日发送"
 - 有日期/账号过滤 → 直接取对账块数字。
@@ -125,16 +125,9 @@
 
 ---
 
-## 3. 网页电话 Webphone（SIP 软电话）
+## 3. 历史费用
 
-| 指标 | 口径 |
-|------|------|
-| `account_total` / 各渠道计数 | 来自 `webphone_records` 生命周期事件（answered/terminated/failed/rejected/no-answer/busy/canceled/unknown） |
-| `answered` 分钟 | 每次呼叫时长按 **ceil(秒/60)** 向上取整（≥1 分钟），仅 duration>0 计入 |
-| `total_cost` | `price/分钟 × 分钟`，按账号国家（`webphone_billing_prices`）取单价 |
-| 日聚合 | `webphone_daily_stats` 每账号每天一行，由工作日线程重算 upsert |
-
-**作用域**：与 SMS/voice 相同（member 自己 / team 团队 / admin 全系统）。
+旧库保留原始记录、价格、历史分机及录音卷。结算按委内瑞拉日期筛选，按账号汇总原网页电话已接通记录的 cost。合计不大于零时沿用旧算法，按总接通秒数向上取整到分钟，乘以账号国家对应的历史单价。结果计入 `legacy_cost` 和总额。新库该项为零。历史记录不计入当前质检和动作次数。
 
 ---
 
@@ -202,9 +195,10 @@
 |------|---------|---------|---------|
 | SMS | 国家价 > 国家 api 配置 > 全局默认 | `SUM(sms_attempts.billed_segments)` | 每号码每次实际提交，含拒绝、超时、实际重试 |
 | 邮件 | `email_config.unit_price`（全局） | 1 封 = 1 单位 | 仅 `sent` |
-| 电话 / Webphone | 账号国家 `webphone_billing_prices`（/分钟） | ceil(秒/60) 分钟 | 已接通且 duration>0 |
+| Infinity | 运营商话单 price | 每通 | completed |
+| 历史费用 | 见第 3 节 | 按账号汇总 | 只读 |
 
-- 短信/电话按**国家**分开配置与计价；邮件按**全局单值**计价（`#/email-pricing` 为统一计费页）。
+- 短信按**国家**分开配置与计价；邮件按**全局单值**计价（`#/email-pricing` 为统一计费页）。
 - 所有只读统计必须用列名（PG RealDictCursor），禁止整数索引。
 
 ---
@@ -218,7 +212,7 @@
   - `follow_up_note`：承诺备注（≤500 字符）。
   - 两字段由联系人 create/update 读写，card/list 返回；前端编辑弹窗有"Promesa de proximo seguimiento"入口。
 - **实际最近触达 `last_touch`（按联系人）**：
-  - 取以下四类记录的最大时间：`sms_records` / `voice_records` / `webphone_records`（均按电话**尾 10 位**匹配）+ `email_records`（按**小写邮箱**匹配）。
+  - 取以下三类记录的最大时间：`sms_records` / `voice_records`（均按电话**尾 10 位**匹配）+ `email_records`（按**小写邮箱**匹配）。
   - 全部限制在 **180 天**窗口内（与第 6 节一致），无任何记录则视为未触达。
 - **承诺分桶**（只看承诺时间与 `last_touch`，与活动窗口无关）：
   | 分桶 | 条件 |
@@ -228,7 +222,7 @@
   | `upcoming` 待到期 | 承诺时间在未来 |
   | `no_promise` 无承诺 | `next_follow_up_at` 为空 |
   - `promised = promised_done + overdue + upcoming`；`overdue_rate = overdue / promised`。
-- **活动窗口（只影响动作计数与"是否 inactivo"）**：`date_from`/`date_to`，默认**最近 60 天**。窗口内四类动作之和为 0 → `inactive=true`。
+- **活动窗口（只影响动作计数与"是否 inactivo"）**：`date_from`/`date_to`，默认**最近 60 天**。窗口内三类动作之和为 0 → `inactive=true`。
 - **联系人停滞 `stale`**：在 `stale_days`（默认 7，可配）内无任何触达的联系人数；`stale_rate = stale / total_contacts`。
 - **风险定级（账户）**：
   - 红：窗口内 `inactive`，或 `overdue_rate ≥ 0.30`，或 `stale_rate ≥ 0.50`。
@@ -396,7 +390,7 @@
 1. **少用分组、多用明细**：任何"按账户/按团队发了多少"的结论，最终都要能反向落到 10.1–10.3 的具体行为上（可追查、可对账）。
 2. 回答任何"发了多少/成本多少/送达率多少"前，**先明确角色作用域**（这是可见范围前提）。
 3. SMS 对账/送达率口径 = **送达/受理**（排除 in_flight 与 simulado）；不要混淆"发送总数"与"送达数"。
-4. 计费**只算实际成功**；SMS 分片、邮件逐封、电话按分钟向上取整。
+4. 短信按实际提交次数和分段计费，邮件按已发送封数计费，Infinity 按接通话单价格结算。
 5. 需要"和运营商日报一致"时，务必用默认 `report_tz=carrier`（UTC+8）。
 6. 联系人维度统计一律 180 天窗口 + 尾10位/小写邮箱匹配。
 7. 数据出现矛盾时：以本文件定义核对代码，更新文档而非猜测数字。

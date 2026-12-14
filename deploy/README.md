@@ -60,3 +60,15 @@ tail -f /var/log/sms-platform/deploy.log
 ```
 
 详细文档：`WEBHOOK_SETUP.md`
+
+### 旧电话网关停用核验
+
+首次升级时，正在运行的 webhook 可能仍使用旧脚本。如果实际入口是独立的 `/opt/sms-platform/deploy.sh`，也需核对它是否调用了仓库内的停用步骤。新版应用启动后，在项目目录执行以下幂等检查。
+
+```bash
+bash deploy/retire-gateway.sh
+docker ps --filter name=sms-platform-asterisk
+docker exec sms-platform-nginx nginx -T 2>&1 | grep 'location /ws'
+```
+
+旧网关不应出现在运行列表，最后一条应无匹配。脚本只停用与应用属于同一 Compose 项目的旧网关，并关闭自动重启。保留容器及历史录音卷，勿清理卷。确认原 UDP 5060 和 10000–10800 已无该网关监听。

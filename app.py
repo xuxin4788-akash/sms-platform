@@ -154,7 +154,7 @@ def table_columns(table):
     if db.db_type == 'postgres':
         rows = db.execute(
             "SELECT column_name FROM information_schema.columns "
-            "WHERE table_name=? ORDER BY ordinal_position", (table,)).fetchall()
+            "WHERE table_schema=current_schema() AND table_name=? ORDER BY ordinal_position", (table,)).fetchall()
         return [r['column_name'] if isinstance(r, dict) else r[0] for r in rows]
     return [r[1] for r in db.execute(f"PRAGMA table_info({table})").fetchall()]
 
@@ -866,15 +866,6 @@ def init_db():
                 updated_at TIMESTAMP NOT NULL DEFAULT NOW()
             );
 
-            CREATE TABLE IF NOT EXISTS webphone_billing_prices (
-                id SERIAL PRIMARY KEY,
-                country VARCHAR(20) NOT NULL UNIQUE,
-                country_name VARCHAR(40) DEFAULT '',
-                unit_price NUMERIC(14,4) NOT NULL DEFAULT 0,
-                is_active BOOLEAN DEFAULT TRUE,
-                updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-            );
-
             CREATE TABLE IF NOT EXISTS email_records (
                 id SERIAL PRIMARY KEY,
                 recipient_email VARCHAR(255) NOT NULL,
@@ -1091,55 +1082,6 @@ def init_db():
             );
         """)
 
-        # ---- Carrier SIP IP trunks (managed online, rendered to Asterisk) ----
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS sip_trunks (
-                id SERIAL PRIMARY KEY,
-                name VARCHAR(100) NOT NULL UNIQUE,
-                host VARCHAR(255) NOT NULL,
-                port INTEGER NOT NULL DEFAULT 5060,
-                codecs VARCHAR(100) NOT NULL DEFAULT 'alaw,ulaw',
-                dial_prefix VARCHAR(20) NOT NULL DEFAULT '',
-                match_prefix VARCHAR(100) NOT NULL DEFAULT '',
-                sort_order INTEGER NOT NULL DEFAULT 100,
-                is_active BOOLEAN DEFAULT TRUE,
-                note VARCHAR(255) DEFAULT '',
-                created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-            );
-        """)
-
-        # ---- Simple key/value settings for the SIP trunk module (e.g. the
-        # VOS3000 static fallback on/off switch shown on #/sip-trunks) ----
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS sip_settings (
-                key VARCHAR(50) PRIMARY KEY,
-                value VARCHAR(200) NOT NULL DEFAULT ''
-            );
-        """)
-
-        # ---- Inbound client SIP trunks: WE terminate/resell lines to external
-        # PBX/call-center customers. They authenticate by static source IP
-        # (PJSIP identify, no registration); their calls land in [from-customer-*]
-        # which enforces a destination-prefix whitelist before re-originating via
-        # the shared [out] router. Managed online, rendered to Asterisk. ----
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS sip_client_trunks (
-                id SERIAL PRIMARY KEY,
-                name VARCHAR(100) NOT NULL UNIQUE,
-                ip_whitelist VARCHAR(500) NOT NULL DEFAULT '',
-                codecs VARCHAR(100) NOT NULL DEFAULT 'alaw,ulaw',
-                allow_prefix VARCHAR(200) NOT NULL DEFAULT '52',
-                dial_prefix VARCHAR(200) NOT NULL DEFAULT '',
-                caller_id VARCHAR(100) NOT NULL DEFAULT '',
-                max_channels INTEGER NOT NULL DEFAULT 0,
-                sort_order INTEGER NOT NULL DEFAULT 100,
-                is_active BOOLEAN DEFAULT TRUE,
-                note VARCHAR(255) DEFAULT '',
-                created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-            );
-        """)
         # extensions catalog (per-country extension numbers)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS extensions (
@@ -1151,50 +1093,6 @@ def init_db():
                 UNIQUE(extnumber, country)
             );
         """)
-
-        # ---- Web phone (SIP.js / Telefono Web) call records ----
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS webphone_records (
-                id SERIAL PRIMARY KEY,
-                call_token VARCHAR(40) NOT NULL DEFAULT '',
-                phone VARCHAR(50) NOT NULL DEFAULT '',
-                contact_id INTEGER REFERENCES contacts(id) ON DELETE SET NULL,
-                contact_name VARCHAR(255) NOT NULL DEFAULT '',
-                extnumber VARCHAR(100) NOT NULL DEFAULT '',
-                outcome VARCHAR(20) NOT NULL DEFAULT 'unknown'
-                    CHECK(outcome IN ('answered','terminated','failed','rejected',
-                                     'no-answer','busy','canceled','unknown')),
-                duration INTEGER NOT NULL DEFAULT 0,
-                price NUMERIC(14,6) NOT NULL DEFAULT 0,
-                cost NUMERIC(14,6) NOT NULL DEFAULT 0,
-                reason VARCHAR(255) NOT NULL DEFAULT '',
-                record_file VARCHAR(255) DEFAULT '',
-                initiated_at TIMESTAMP,
-                finished_at TIMESTAMP,
-                created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-                created_at TIMESTAMP NOT NULL DEFAULT NOW()
-            );
-        """)
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_webphone_records_creator ON webphone_records(created_by, created_at);
-            CREATE INDEX IF NOT EXISTS idx_webphone_records_outcome ON webphone_records(outcome);
-            CREATE TABLE IF NOT EXISTS webphone_daily_stats (
-                id SERIAL PRIMARY KEY,
-                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                stat_date DATE NOT NULL,
-                total_calls INTEGER NOT NULL DEFAULT 0,
-                answered INTEGER NOT NULL DEFAULT 0,
-                terminated INTEGER NOT NULL DEFAULT 0,
-                failed INTEGER NOT NULL DEFAULT 0,
-                total_duration INTEGER NOT NULL DEFAULT 0,
-                answered_duration INTEGER NOT NULL DEFAULT 0,
-                cost NUMERIC(14,6) NOT NULL DEFAULT 0,
-                updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                UNIQUE(user_id, stat_date)
-            );
-            CREATE INDEX IF NOT EXISTS idx_webphone_daily_user ON webphone_daily_stats(user_id, stat_date);
-        """)
-
 
         # Migrations for existing databases - add missing columns
         def pg_column_exists(table, column):
@@ -1219,36 +1117,8 @@ def init_db():
                     updated_at TIMESTAMP NOT NULL DEFAULT NOW()
                 )
             """)
-        if not pg_column_exists('sip_client_trunks', 'dial_prefix'):
-            cur.execute(
-                "ALTER TABLE sip_client_trunks ADD COLUMN dial_prefix VARCHAR(200) NOT NULL DEFAULT ''")
-
         if not pg_column_exists('users', 'category_id'):
             cur.execute("ALTER TABLE users ADD COLUMN category_id INTEGER REFERENCES user_categories(id) ON DELETE SET NULL")
-
-        # webphone billing price columns + migration on existing databases
-        if pg_table_exists('webphone_records'):
-            for col in ('price', 'cost'):
-                if not pg_column_exists('webphone_records', col):
-                    cur.execute("ALTER TABLE webphone_records ADD COLUMN %s NUMERIC(14,6) NOT NULL DEFAULT 0" % col)
-            if not pg_column_exists('webphone_records', 'record_file'):
-                cur.execute("ALTER TABLE webphone_records ADD COLUMN record_file VARCHAR(255) DEFAULT ''")
-        if pg_table_exists('webphone_daily_stats'):
-            for col_sql in ('answered_duration INTEGER NOT NULL DEFAULT 0', 'cost NUMERIC(14,6) NOT NULL DEFAULT 0'):
-                col = col_sql.split(' ')[0]
-                if not pg_column_exists('webphone_daily_stats', col):
-                    cur.execute("ALTER TABLE webphone_daily_stats ADD COLUMN %s" % col_sql)
-        if not pg_table_exists('webphone_billing_prices'):
-            cur.execute("""
-                CREATE TABLE webphone_billing_prices (
-                    id SERIAL PRIMARY KEY,
-                    country VARCHAR(20) NOT NULL UNIQUE,
-                    country_name VARCHAR(40) DEFAULT '',
-                    unit_price NUMERIC(14,4) NOT NULL DEFAULT 0,
-                    is_active BOOLEAN DEFAULT TRUE,
-                    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-                )
-            """)
 
         # email queue: job linkage + attempt counter; queue/jobs/suppression tables
         if not pg_column_exists('email_records', 'job_id'):
@@ -1528,8 +1398,6 @@ def init_db():
         # users: per-user fixed extension (asignacion de telefono/ext fija)
         if not pg_column_exists('users', 'extnumber'):
             cur.execute("ALTER TABLE users ADD COLUMN extnumber VARCHAR(50) DEFAULT NULL")
-        if not pg_column_exists('users', 'webphone_ext'):
-            cur.execute("ALTER TABLE users ADD COLUMN webphone_ext VARCHAR(20) DEFAULT NULL")
         if not pg_column_exists('users', 'country'):
             cur.execute("ALTER TABLE users ADD COLUMN country VARCHAR(5) DEFAULT NULL")
         if not pg_column_exists('users', 'category_id'):
@@ -1731,7 +1599,6 @@ def init_db():
                 daily_limit INTEGER DEFAULT 0,
                 session_token TEXT DEFAULT '',
                 extnumber TEXT DEFAULT NULL,
-                webphone_ext TEXT DEFAULT NULL,
                 country TEXT DEFAULT NULL,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -2000,42 +1867,6 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_voice_records_created_at ON voice_records(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_voice_records_status_created_at ON voice_records(status, created_at DESC);
 
-            CREATE TABLE IF NOT EXISTS sip_trunks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
-                host TEXT NOT NULL,
-                port INTEGER NOT NULL DEFAULT 5060,
-                codecs TEXT NOT NULL DEFAULT 'alaw,ulaw',
-                dial_prefix TEXT NOT NULL DEFAULT '',
-                match_prefix TEXT NOT NULL DEFAULT '',
-                sort_order INTEGER NOT NULL DEFAULT 100,
-                is_active INTEGER DEFAULT 1,
-                note TEXT DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-
-            CREATE TABLE IF NOT EXISTS sip_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL DEFAULT ''
-            );
-
-            CREATE TABLE IF NOT EXISTS sip_client_trunks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
-                ip_whitelist TEXT NOT NULL DEFAULT '',
-                codecs TEXT NOT NULL DEFAULT 'alaw,ulaw',
-                allow_prefix TEXT NOT NULL DEFAULT '52',
-                dial_prefix TEXT NOT NULL DEFAULT '',
-                caller_id TEXT NOT NULL DEFAULT '',
-                max_channels INTEGER NOT NULL DEFAULT 0,
-                sort_order INTEGER NOT NULL DEFAULT 100,
-                is_active INTEGER DEFAULT 1,
-                note TEXT DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-
             CREATE TABLE IF NOT EXISTS extensions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 extnumber TEXT NOT NULL,
@@ -2044,60 +1875,6 @@ def init_db():
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 UNIQUE(extnumber, country),
                 FOREIGN KEY (assigned_to) REFERENCES users(id) ON DELETE SET NULL
-            );
-
-            -- Web phone (SIP.js / Telefono Web) call records
-            CREATE TABLE IF NOT EXISTS webphone_records (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                call_token TEXT NOT NULL DEFAULT '',
-                phone TEXT NOT NULL DEFAULT '',
-                contact_id INTEGER,
-                contact_name TEXT NOT NULL DEFAULT '',
-                extnumber TEXT NOT NULL DEFAULT '',
-                outcome TEXT NOT NULL DEFAULT 'unknown'
-                    CHECK(outcome IN ('answered','terminated','failed','rejected',
-                                     'no-answer','busy','canceled','unknown')),
-                duration INTEGER NOT NULL DEFAULT 0,
-                price REAL NOT NULL DEFAULT 0,
-                cost REAL NOT NULL DEFAULT 0,
-                reason TEXT NOT NULL DEFAULT '',
-                record_file TEXT DEFAULT '',
-                initiated_at TEXT,
-                finished_at TEXT,
-                created_by INTEGER,
-                created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                FOREIGN KEY (contact_id) REFERENCES contacts(id) ON DELETE SET NULL,
-                FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_webphone_records_creator ON webphone_records(created_by, created_at);
-            CREATE INDEX IF NOT EXISTS idx_webphone_records_outcome ON webphone_records(outcome);
-
-            -- Web phone daily aggregate: one row per account per day
-            CREATE TABLE IF NOT EXISTS webphone_daily_stats (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                stat_date TEXT NOT NULL,
-                total_calls INTEGER NOT NULL DEFAULT 0,
-                answered INTEGER NOT NULL DEFAULT 0,
-                terminated INTEGER NOT NULL DEFAULT 0,
-                failed INTEGER NOT NULL DEFAULT 0,
-                total_duration INTEGER NOT NULL DEFAULT 0,
-                answered_duration INTEGER NOT NULL DEFAULT 0,
-                cost REAL NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-                UNIQUE(user_id, stat_date),
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS idx_webphone_daily_user ON webphone_daily_stats(user_id, stat_date);
-
-            -- Web phone billing prices per country
-            CREATE TABLE IF NOT EXISTS webphone_billing_prices (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                country TEXT NOT NULL UNIQUE,
-                country_name TEXT NOT NULL DEFAULT '',
-                unit_price REAL NOT NULL DEFAULT 0,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
         ''')
@@ -2256,33 +2033,6 @@ def init_db():
             db.commit()
         except Exception:
             pass
-        # Web phone billing columns
-        for _tbl, _cols in (
-            ('webphone_records', (("price", "REAL NOT NULL DEFAULT 0"), ("cost", "REAL NOT NULL DEFAULT 0"), ("record_file", "TEXT DEFAULT ''"))),
-            ('webphone_daily_stats', (("answered_duration", "INTEGER NOT NULL DEFAULT 0"), ("cost", "REAL NOT NULL DEFAULT 0"))),
-        ):
-            try:
-                existing = set(table_columns(_tbl))
-            except Exception:
-                continue
-            for _col, _type in _cols:
-                if _col not in existing:
-                    try:
-                        db.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_col} {_type}")
-                        db.commit()
-                    except Exception:
-                        pass
-        # Seed default webphone pricing rows (mx/co/pe/ar) if present
-        try:
-            n = db.execute("SELECT COUNT(*) c FROM webphone_billing_prices").fetchone()['c']
-            if n == 0:
-                for _iso, _name in (('mx', 'Mexico'), ('co', 'Colombia'), ('pe', 'Peru'), ('ar', 'Argentina')):
-                    db.execute(
-                        "INSERT INTO webphone_billing_prices (country, country_name, unit_price, is_active) VALUES (?,?,?,1)",
-                        (_iso, _name, 0))
-                db.commit()
-        except Exception:
-            pass
         try:
             db.execute("ALTER TABLE voice_records ADD COLUMN country TEXT DEFAULT ''")
             db.commit()
@@ -2346,12 +2096,6 @@ def init_db():
         # Migration: add extnumber (fixed phone/extension) to users if not exists
         try:
             db.execute("ALTER TABLE users ADD COLUMN extnumber TEXT DEFAULT NULL")
-            db.commit()
-        except Exception:
-            pass
-        # Migration: add webphone_ext (Asterisk local WebRTC peer) to users
-        try:
-            db.execute("ALTER TABLE users ADD COLUMN webphone_ext TEXT DEFAULT NULL")
             db.commit()
         except Exception:
             pass
@@ -2552,16 +2296,6 @@ def init_db():
             cols = table_columns('sms_api_configs')
             if 'unit_price' not in cols:
                 db.execute("ALTER TABLE sms_api_configs ADD COLUMN unit_price REAL DEFAULT 0")
-                db.commit()
-        except Exception:
-            pass
-
-        # Migration: inbound client trunks dial_prefix (customer dial code stripped
-        # before the whitelist/normalize stage, e.g. 821 before 52XXXXXXXXXX).
-        try:
-            cols = table_columns('sip_client_trunks')
-            if cols and 'dial_prefix' not in cols:
-                db.execute("ALTER TABLE sip_client_trunks ADD COLUMN dial_prefix TEXT DEFAULT ''")
                 db.commit()
         except Exception:
             pass
@@ -2862,36 +2596,37 @@ def init_db():
             except Exception:
                 return False
 
-        USERS_DDL_NO_CHECK = (
-            'CREATE TABLE users ('
-            'id INTEGER PRIMARY KEY AUTOINCREMENT,'
-            'username TEXT UNIQUE NOT NULL,'
-            'password_hash TEXT NOT NULL,'
-            'full_name TEXT NOT NULL DEFAULT \'\','
-            'role TEXT NOT NULL DEFAULT \'team_member\','
-            'team_creator_id INTEGER,'
-            'category_id INTEGER,'
-            'is_active INTEGER NOT NULL DEFAULT 1,'
-            'daily_limit INTEGER DEFAULT 0,'
-            'permissions TEXT DEFAULT \'\','
-            'extnumber TEXT DEFAULT NULL,'
-            'webphone_ext TEXT DEFAULT NULL,'
-            'country TEXT DEFAULT NULL,'
-            'last_login_ip TEXT DEFAULT \'\','
-            'last_login_at TEXT DEFAULT NULL,'
-            'session_token TEXT DEFAULT \'\','
-            'created_at TEXT NOT NULL DEFAULT (datetime(\'now\')),'
-            'updated_at TEXT NOT NULL DEFAULT (datetime(\'now\')),'
-            'FOREIGN KEY (team_creator_id) REFERENCES users(id) ON DELETE SET NULL,'
-            'FOREIGN KEY (category_id) REFERENCES user_categories(id) ON DELETE SET NULL'
-            ')'
-        )
+        def users_ddl_no_check():
+            return (
+                'CREATE TABLE users ('
+                'id INTEGER PRIMARY KEY AUTOINCREMENT,'
+                'username TEXT UNIQUE NOT NULL,'
+                'password_hash TEXT NOT NULL,'
+                'full_name TEXT NOT NULL DEFAULT \'\','
+                'role TEXT NOT NULL DEFAULT \'team_member\','
+                'team_creator_id INTEGER,'
+                'category_id INTEGER,'
+                'is_active INTEGER NOT NULL DEFAULT 1,'
+                'daily_limit INTEGER DEFAULT 0,'
+                'permissions TEXT DEFAULT \'\','
+                'extnumber TEXT DEFAULT NULL,'
+                + ('webphone_ext TEXT DEFAULT NULL,' if 'webphone_ext' in table_columns('users_old') else '') +
+                'country TEXT DEFAULT NULL,'
+                'last_login_ip TEXT DEFAULT \'\','
+                'last_login_at TEXT DEFAULT NULL,'
+                'session_token TEXT DEFAULT \'\','
+                'created_at TEXT NOT NULL DEFAULT (datetime(\'now\')),'
+                'updated_at TEXT NOT NULL DEFAULT (datetime(\'now\')),'
+                'FOREIGN KEY (team_creator_id) REFERENCES users(id) ON DELETE SET NULL,'
+                'FOREIGN KEY (category_id) REFERENCES user_categories(id) ON DELETE SET NULL'
+                ')'
+            )
         try:
             has_users = any(r[0] == 'users' for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall())
             if not has_users:
                 # Recover: a previous rebuild renamed users -> users_old but failed.
                 db.execute("PRAGMA foreign_keys=OFF")
-                db.execute(USERS_DDL_NO_CHECK)
+                db.execute(users_ddl_no_check())
                 old_cols = table_columns('users_old')
                 cols = [c for c in ['id','username','password_hash','full_name','role','team_creator_id','category_id','is_active','daily_limit','permissions','extnumber','webphone_ext','country','last_login_ip','last_login_at','session_token','created_at','updated_at'] if c in old_cols]
                 sel = ','.join('"' + c + '"' if c != 'role' else "CASE WHEN role='employee' THEN 'team_member' ELSE role END" for c in cols)
@@ -2905,7 +2640,7 @@ def init_db():
                 db.execute("PRAGMA foreign_keys=OFF")
                 db.execute("DROP TABLE IF EXISTS users_old")
                 db.execute("ALTER TABLE users RENAME TO users_old")
-                db.execute(USERS_DDL_NO_CHECK)
+                db.execute(users_ddl_no_check())
                 old_cols = table_columns('users_old')
                 cols = [c for c in ['id','username','password_hash','full_name','role','team_creator_id','category_id','is_active','daily_limit','permissions','extnumber','webphone_ext','country','last_login_ip','last_login_at','session_token','created_at','updated_at'] if c in old_cols]
                 sel = ','.join('"' + c + '"' if c != 'role' else "CASE WHEN role='employee' THEN 'team_member' ELSE role END" for c in cols)
@@ -3131,118 +2866,6 @@ def get_sms_unit_price_for(user_id, db=None):
     if price > 0:
         return price
     return get_sms_unit_price(db=db)
-
-_WEBPHONE_COUNTRIES = (('mx', 'Mexico'), ('co', 'Colombia'), ('pe', 'Peru'), ('ar', 'Argentina'))
-
-def get_webphone_unit_price(country, db=None):
-    """Precio por minuto de llamada web de un pais (webphone_billing_prices).
-    0 si el pais no esta configurado."""
-    if not country:
-        return 0.0
-    own = db is None
-    if own:
-        db = get_db()
-    row = db.execute(
-        "SELECT unit_price FROM webphone_billing_prices WHERE UPPER(country)=UPPER(?) "
-        "AND is_active=1 ORDER BY id LIMIT 1", (str(country),)
-    ).fetchone()
-    if row and row['unit_price'] is not None:
-        try:
-            return round(float(row['unit_price']), 6)
-        except (ValueError, TypeError):
-            return 0.0
-    return 0.0
-
-def get_webphone_unit_price_for(user_id, db=None):
-    """Precio/minuto de llamada web para una cuenta (por pais del agente)."""
-    own = db is None
-    if own:
-        db = get_db()
-    return get_webphone_unit_price(get_effective_sms_country(user_id, db=db), db=db)
-
-def webphone_answered_minutes(duration_seconds):
-    """Minutos facturables de una llamada contestada (redondeo hacia arriba).
-    Solo cuenta si duration > 0; 0 si no hubo conversacion."""
-    try:
-        d = max(0, int(duration_seconds or 0))
-    except (TypeError, ValueError):
-        d = 0
-    if d <= 0:
-        return 0
-    return max(1, -(-d // 60))  # ceil(d/60)
-
-def webphone_call_cost(unit_price, duration_seconds):
-    """Coste de una llamada: price/minuto x minutos (redondeo hacia arriba)."""
-    mins = webphone_answered_minutes(duration_seconds)
-    try:
-        return round(float(unit_price or 0) * mins, 6)
-    except (TypeError, ValueError):
-        return 0.0
-
-def _webphone_record_dir():
-    """Directory where Asterisk MixMonitor writes phone-<ext>-<ts>.wav files.
-    In the container it is /recordings (shared volume); overridable for tests."""
-    return os.environ.get('WEBPHONE_RECORD_DIR') or '/recordings'
-
-def webphone_resolve_record_file(extnumber, initiated_at=None):
-    """Match a phone-<EXT>-<YYMMDDHHMMSS>.wav recording on disk for a webphone
-    call, using the agent extension and (optionally) the call start time.
-
-    Returns the file path if a matching recording exists, else None.
-    """
-    if not extnumber:
-        return None
-    ext = str(extnumber).strip()
-    rec_dir = _webphone_record_dir()
-    try:
-        if not os.path.isdir(rec_dir):
-            return None
-        ts_hint = ''
-        if initiated_at:
-            hint = str(initiated_at).strip()
-            # accept 'YYYY-MM-DD HH:MM:SS' and 'YYYY-MM-DDTHH:MM:SS'
-            hint = hint.replace('T', ' ')
-            if ' ' in hint:
-                hint = hint[:19]
-            digits = ''.join(ch for ch in hint if ch.isdigit())
-            if len(digits) >= 14:
-                ts_hint = digits[:14]  # YYYYMMDDHHMMSS
-            elif len(digits) >= 8:
-                ts_hint = digits[:14].ljust(14, '0')
-        # candidate files: phone-<ext>-<ts>.wav ; try exact-time match first
-        prefix = 'phone-' + ext + '-'
-        candidates = []
-        try:
-            with os.scandir(rec_dir) as it:
-                for e in it:
-                    if not e.is_file(): continue
-                    name = e.name
-                    if not name.startswith(prefix): continue
-                    if not name.endswith('.wav'): continue
-                    candidates.append((name, e.path))
-        except OSError:
-            return None
-        if not candidates:
-            return None
-        candidates.sort()
-        # closest-timestamp heuristic (fall back to newest for that extension)
-        if ts_hint:
-            best, best_dist = None, None
-            for _name, path in candidates:
-                ts = ''.join(ch for ch in _name[len(prefix):len(prefix)+14] if ch.isdigit())
-                if len(ts) == 14:
-                    try:
-                        dist = abs(int(ts) - int(ts_hint))
-                    except ValueError:
-                        dist = None
-                    if dist is not None and (best_dist is None or dist < best_dist):
-                        best, best_dist = path, dist
-            if best:
-                return best
-        # fallback: newest file for that extension within the same-ish window
-        return candidates[-1][1] if candidates else None
-    except Exception:
-        return None
 
 def sms_segments_for_scope(where, params, db=None, group=False):
     """Total billable SMS segments for a scope. Reads the stored
@@ -3568,7 +3191,7 @@ def _resolve_user_permissions(user):
         else:
             permissions = list(DEFAULT_ROLE_PERMISSIONS.get(role, []))
     # Mirror get_me: strip admin-only, auto-grant roll-out pages.
-    permissions = [p for p in permissions if p not in ADMIN_ONLY_PAGES]
+    permissions = [p for p in permissions if p not in RETIRED_PAGE_IDS and p not in ADMIN_ONLY_PAGES]
     for p in AUTO_GRANT_PAGES:
         if p not in permissions:
             permissions.append(p)
@@ -4021,119 +3644,6 @@ def allocate_extension(exclude_id=None, country=None):
     if not free:
         return ''
     return _random.choice(free)
-
-
-# ---------------------------------------------------------------------------
-# Webphone (browser SIP.js -> Asterisk gateway) local peer allocation.
-#
-# This is a DIFFERENT number space from `extensions`/`users.extnumber`:
-#   * users.extnumber = VOS3000 large number, used by the Infinity voice
-#     click-to-call feature (provider-side SIP).
-#   * users.webphone_ext = a local Asterisk WebRTC endpoint from the numeric
-#     peer range (default 1001-1200, mirrors the asterisk container's
-#     PEER_START..PEER_END). The browser registers this over WSS; Asterisk
-#     then routes the call out through its VOS3000 trunk.
-# All local peers authenticate with the single shared PHONE_PEER_SECRET.
-# ---------------------------------------------------------------------------
-
-def _webphone_peer_range():
-    """Return (start, end) local Asterisk peer numbers from the environment.
-
-    Defaults mirror the asterisk container entrypoint (1001-1150).
-    """
-    def _int(name, default):
-        try:
-            v = int(os.environ.get(name, ''))
-            return v if v > 0 else default
-        except (TypeError, ValueError):
-            return default
-    start = _int('PHONE_PEER_START', 1001)
-    end = _int('PHONE_PEER_END', 1200)
-    if end < start:
-        end = start
-    return start, end
-
-
-def _normalize_webphone_peer(value):
-    """Normalize to a 4-digit local peer string, or '' if not a plain number."""
-    d = ''.join(ch for ch in str(value or '') if ch.isdigit())
-    return d.lstrip('0') and str(int(d)).zfill(4) or ''
-
-
-def allocate_webphone_peer(exclude_id=None):
-    """Pick a free local Asterisk WebRTC peer and persist it on the user.
-
-    Selects the lowest free peer in PHONE_PEER_START..PHONE_PEER_END that is
-    not already held by another ACTIVE account, then writes it to
-    users.webphone_ext. Returns the 4-digit peer string, or '' when the whole
-    range is in use. The exclusion id is the caller's own row so its current
-    peer is reused rather than treated as taken. Inactive accounts do not
-    consume a peer; if such an account is later reactivated it is simply
-    allocated the next free number.
-    """
-    db = get_db()
-    start, end = _webphone_peer_range()
-    taken = set()
-    rows = db.execute(
-        "SELECT webphone_ext FROM users "
-        "WHERE is_active = 1 "
-        "AND webphone_ext IS NOT NULL AND TRIM(webphone_ext) <> ''"
-    ).fetchall()
-    for row in rows:
-        val = row['webphone_ext'] if not isinstance(row, tuple) else row[0]
-        p = _normalize_webphone_peer(val)
-        if p and p.isdigit():
-            taken.add(int(p))
-    if exclude_id:
-        own = db.execute(
-            "SELECT webphone_ext FROM users WHERE id=?", (exclude_id,)
-        ).fetchone()
-        ownv = own['webphone_ext'] if own and not isinstance(own, tuple) else (own[0] if own else '')
-        ownp = _normalize_webphone_peer(ownv)
-        if ownp and ownp.isdigit():
-            taken.discard(int(ownp))
-    for n in range(start, end + 1):
-        if n not in taken:
-            peer = str(n).zfill(4)
-            # A disabled account may still show this peer as stale data; clear
-            # it so a peer is never stored on two rows at once.
-            db.execute(
-                "UPDATE users SET webphone_ext=NULL "
-                "WHERE is_active = 0 AND webphone_ext = ?",
-                (peer,)
-            )
-            return peer
-    return ''
-
-
-def ensure_webphone_peer(user_id):
-    """Make sure one account holds a valid local webphone peer; allocate and
-    persist one when it has none. Returns the peer string or '' if the whole
-    range is exhausted. Safe to call repeatedly (idempotent).
-    """
-    db = get_db()
-    row = db.execute(
-        "SELECT webphone_ext FROM users WHERE id=?", (user_id,)
-    ).fetchone()
-    if not row:
-        return ''
-    val = row['webphone_ext'] if not isinstance(row, tuple) else row[0]
-    peer = _normalize_webphone_peer(val)
-    start, end = _webphone_peer_range()
-    if peer and peer.isdigit() and start <= int(peer) <= end:
-        return peer
-    picked = allocate_webphone_peer(exclude_id=user_id)
-    if not picked:
-        return ''
-    try:
-        db.execute(
-            "UPDATE users SET webphone_ext=? WHERE id=?", (picked, user_id)
-        )
-        db.commit()
-    except Exception:
-        db.rollback()
-        return ''
-    return picked
 
 
 # ---------------------------------------------------------------------------
@@ -4896,11 +4406,9 @@ def get_me():
             'full_name': g.user['full_name'],
             'role': g.user['role'],
             'role_label': ROLE_LABELS.get(g.user['role'], g.user['role']),
-            'permissions': permissions,
+            'permissions': [p for p in permissions if p not in RETIRED_PAGE_IDS],
             'permsConfigured': perms_configured,
             'extnumber': g.user['extnumber'] if 'extnumber' in g.user.keys() else None,
-            'webphone_ext': g.user['webphone_ext'] if 'webphone_ext' in g.user.keys() else None,
-            'webphone_configured': bool(os.environ.get('PHONE_PEER_SECRET', '')),
             'country': normalize_country(g.user['country']) if 'country' in g.user.keys() else '',
             'country_label': COUNTRY_LABELS.get(normalize_country(g.user['country'])) if 'country' in g.user.keys() else '',
             'category_id': category_id,
@@ -4943,149 +4451,6 @@ def my_send_quota():
         'role': role,
         'sms': _block(sms_used, sms_limit, sms_enforced),
         'email': _block(mail_used, mail_limit, mail_enforced),
-    })
-
-
-@app.route('/api/my/webphone-credential', methods=['GET'])
-@login_required
-def my_webphone_credential():
-    """Return the current user's local Asterisk peer + shared peer secret so
-    the embedded webphone auto-registers without a prior manual login on the
-    standalone phone page.
-
-    The registered account is users.webphone_ext (a numeric local WebRTC peer
-    in PHONE_PEER_START..PHONE_PEER_END), NOT users.extnumber (which is the
-    VOS3000 large number used by Infinity voice calls). A free peer is auto-
-    allocated on first use.
-    """
-    db = get_db()
-    uid = g.user['id']
-    ext = _normalize_webphone_peer(g.user.get('webphone_ext') or '')
-    start, end = _webphone_peer_range()
-
-    if not ext or not (start <= int(ext) <= end):
-        picked = allocate_webphone_peer(exclude_id=uid)
-        if not picked:
-            return jsonify({
-                'configured': False,
-                'reason': 'no_extension',
-                'message': 'Todas las extensiones del telefono web (' + str(start) + '-' + str(end) + ') estan en uso; pida al administrador que amplie el rango.',
-            }), 409
-        ext = picked
-        try:
-            db.execute(
-                "UPDATE users SET webphone_ext=? WHERE id=?",
-                (ext, uid),
-            )
-            db.commit()
-        except Exception:
-            db.rollback()
-
-    secret = os.environ.get('PHONE_PEER_SECRET', '') or ''
-    if not secret:
-        return jsonify({
-            'configured': False,
-            'reason': 'no_secret',
-            'extension': ext,
-            'message': 'El servidor no tiene configurado el secreto SIP (PHONE_PEER_SECRET).',
-        }), 503
-
-    return jsonify({
-        'configured': True,
-        'extension': ext,
-        'secret': secret,
-    })
-
-
-def _normalize_outbound_destination(raw):
-    """Mirror of the Asterisk [normalize] dialplan (extensions.conf):
-
-    filter digits -> if it starts with 52 and is longer than 10 digits, strip
-    the country code -> if an 11-digit number starting with 1 remains, drop it.
-    Returns the local (10-digit) number that [out] routes on.
-    """
-    num = ''.join(ch for ch in str(raw or '') if ch.isdigit())
-    local = num
-    if local[:2] == '52' and len(local) > 10:
-        local = local[2:]
-    if local[:1] == '1' and len(local) == 11:
-        local = local[1:]
-    return num, local
-
-
-@app.route('/api/my/webphone-route-trace', methods=['GET'])
-@login_required
-def my_webphone_route_trace():
-    """Predict which outbound SIP trunk a dialed number will use, applying the
-    SAME logic as the generated [trunks-route] dialplan (sort_order ASC, first
-    match_prefix wins, empty match_prefix = catch-all; otherwise the static
-    VOS3000 fallback or Hangup(34) when that switch is off).
-
-    Powers the WebPhone debug card so the agent sees the line + the exact
-    destination string sent to the carrier at dial time.
-    Query: ?to=<number>
-    """
-    raw = request.args.get('to', '')
-    raw_num, local = _normalize_outbound_destination(raw)
-    trunks = list_sip_trunks(active_only=True)
-
-    matched = None
-    matched_prefix = None
-    is_catchall = False
-    for t in trunks:
-        prefixes = [p for p in (t.get('match_prefix') or '').split(',') if p]
-        if not prefixes:
-            matched = t
-            is_catchall = True
-            break
-        hit = next((p for p in prefixes if local.startswith(p)), None)
-        if hit:
-            matched = t
-            matched_prefix = hit
-            break
-
-    if matched:
-        dest = (matched.get('dial_prefix') or '') + local
-        return jsonify({
-            'input': raw,
-            'normalized': local,
-            'route': 'managed',
-            'trunk_id': matched['id'],
-            'trunk_name': matched['name'],
-            'endpoint': _trunk_endpoint_name(matched['name']),
-            'host': matched['host'],
-            'port': int(matched['port'] or 5060),
-            'match_prefix': matched_prefix or '',
-            'catch_all': is_catchall,
-            'dial_prefix': matched.get('dial_prefix') or '',
-            'destination': dest,
-            'dial_string': 'PJSIP/%s/sip:%s@%s:%d' % (
-                _trunk_endpoint_name(matched['name']), dest, matched['host'],
-                int(matched['port'] or 5060)),
-        })
-
-    if get_vos3000_fallback_enabled():
-        return jsonify({
-            'input': raw,
-            'normalized': local,
-            'route': 'vos3000_static',
-            'trunk_name': 'VOS3000 (respaldo estatico)',
-            'endpoint': 'trunk-vos3000',
-            'host': os.environ.get('VOS3000_HOST', ''),
-            'port': int(os.environ.get('VOS3000_PORT') or 5060),
-            'destination': local,
-            'dial_string': 'PJSIP/trunk-vos3000/%s' % local,
-        })
-
-    return jsonify({
-        'input': raw,
-        'normalized': local,
-        'route': 'rejected',
-        'trunk_name': None,
-        'cause_code': 34,
-        'destination': None,
-        'dial_string': None,
-        'message': 'Ninguna linea coincide y el respaldo VOS3000 esta desactivado (Hangup 34).',
     })
 
 
@@ -5294,7 +4659,7 @@ def list_users():
     base_select = """
         SELECT u.id, u.username, u.full_name, u.role, u.permissions, u.team_creator_id,
                u.is_active, u.created_at, u.updated_at,
-               u.last_login_ip, u.last_login_at, u.extnumber, u.webphone_ext, u.country,
+               u.last_login_ip, u.last_login_at, u.extnumber, u.country,
                u.category_id,
                c.name AS category_name, c.retention_days AS category_retention_days,
                tc.username AS team_creator_name, tc.full_name AS team_creator_fullname,
@@ -5345,6 +4710,7 @@ def list_users():
         perms_raw = ud.get('permissions', '') or ''
         try:
             ud['permissions'] = _json.loads(perms_raw) if perms_raw else []
+            ud["permissions"] = [p for p in ud["permissions"] if p not in RETIRED_PAGE_IDS]
         except Exception:
             ud['permissions'] = []
         # Admin always has all permissions
@@ -5459,13 +4825,9 @@ def create_user():
         if not extnumber:
             label = {'mx': 'Mexico', 'co': 'Colombia', 'pe': 'Peru', 'ar': 'Argentina'}.get(country, 'el pool')
             return jsonify({'error': f'No hay extensiones disponibles para {label}. Pida al administrador del sistema que agregue mas extensiones en Configuracion de Voz.'}), 409
-    # Pre-allocate a local webphone peer so every new account is immediately
-    # able to register the embedded phone. A full range leaves webphone_ext
-    # NULL (the admin backfill or lazy credential endpoint fills it later).
-    webphone_peer = allocate_webphone_peer() or None
     cur = db.execute(
-        "INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, webphone_ext, country, category_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (username, hash_password(password), full_name, role, team_creator_id, extnumber, webphone_peer, country or None, category_id)
+        "INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, country, category_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (username, hash_password(password), full_name, role, team_creator_id, extnumber, country or None, category_id)
     )
     new_user_id = cur.lastrowid
     EXPORTABLE_PASSWORDS[int(new_user_id)] = password
@@ -5622,23 +4984,6 @@ def update_user(user_id):
     params.append(user_id)
     db.execute(f"UPDATE users SET {', '.join(updates)} WHERE id=?", params)
     db.commit()
-    # If the account was just reactivated and its (now stale) peer was reused
-    # by another active account while it was inactive, clear it and allocate a
-    # fresh free one so two peers never collide.
-    became_active = int(is_active) if is_active in (0, 1, True, False) else int(user['is_active'] or 0)
-    if became_active == 1 and not int(user['is_active'] or 0):
-        old_peer = _normalize_webphone_peer(user['webphone_ext'] if 'webphone_ext' in user.keys() else None)
-        conflict = False
-        if old_peer:
-            clash = db.execute(
-                "SELECT id FROM users WHERE id <> ? AND is_active = 1 AND webphone_ext = ?",
-                (user_id, old_peer)
-            ).fetchone()
-            conflict = bool(clash)
-        if old_peer and conflict:
-            db.execute("UPDATE users SET webphone_ext=NULL WHERE id=?", (user_id,))
-            db.commit()
-        ensure_webphone_peer(user_id)
     if released_ext:
         _extensions_release(released_ext)
     if new_ext:
@@ -5817,12 +5162,9 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             row_cat = resolve_category_id(u.get('category_id'))
             if row_cat is None:
                 row_cat = bulk_category_id
-            # Every bulk-created account also gets a local webphone peer when
-            # the range still has free ones (NULL once exhausted).
-            webphone_peer = allocate_webphone_peer() or None
             db.execute(
-                "INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, webphone_ext, country, category_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (username, hash_password(password), full_name, role, team_creator_id, extnumber, webphone_peer, country or None, row_cat)
+                "INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, country, category_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (username, hash_password(password), full_name, role, team_creator_id, extnumber, country or None, row_cat)
             )
             new_user_row = db.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
             new_user_id = new_user_row['id']
@@ -6424,7 +5766,6 @@ AVAILABLE_PAGES = [
     {'id': 'send', 'label': 'Enviar SMS', 'icon': 'send'},
     {'id': 'records', 'label': 'Registros SMS', 'icon': 'activity'},
     {'id': 'calls', 'label': 'Llamadas', 'icon': 'phone'},
-    {'id': 'webphone-stats', 'label': 'Telefono Web', 'icon': 'phone'},
     {'id': 'email', 'label': 'Correos', 'icon': 'mail'},
     {'id': 'email-records', 'label': 'Registros de Correo', 'icon': 'activity'},
     {'id': 'email-records-team', 'label': 'Correos del Equipo', 'icon': 'activity'},
@@ -6437,7 +5778,6 @@ AVAILABLE_PAGES = [
     {'id': 'api-config', 'label': 'Configuracion de APIs', 'icon': 'settings'},
     {'id': 'email-senders', 'label': 'Envios por APP', 'icon': 'mail'},
     {'id': 'extensions', 'label': 'Extensiones', 'icon': 'phone'},
-    {'id': 'sip-trunks', 'label': 'Lineas de Operador', 'icon': 'server'},
     {'id': 'retention', 'label': 'Retencion de Contactos', 'icon': 'shield'},
     {'id': 'email-pricing', 'label': 'Facturacion', 'icon': 'mail'},
 ]
@@ -6453,7 +5793,7 @@ AVAILABLE_PAGES = [
 # (NULL team) mappings read-only as fallback. It must therefore NOT be in
 # ADMIN_ONLY_PAGES, so it can be granted to team_admin. The remaining pages
 # stay system-admin exclusive.
-ADMIN_ONLY_PAGES = {'api-config', 'extensions', 'sip-trunks',
+ADMIN_ONLY_PAGES = {'api-config', 'extensions',
                     'email-pricing', 'email-config', 'voice-config',
                     'role-permissions', 'team-api-select'}
 
@@ -6465,12 +5805,12 @@ DEFAULT_ROLE_PERMISSIONS = {
     'admin': [p['id'] for p in AVAILABLE_PAGES] + ['role-permissions'],
     'team_admin': [
         'dashboard', 'contacts', 'groups', 'templates', 'send', 'records',
-        'calls', 'webphone-stats', 'email', 'email-records', 'email-records-team', 'email-replies', 'content-search', 'users',
+        'calls', 'email', 'email-records', 'email-records-team', 'email-replies', 'content-search', 'users',
         'my-account', 'my-team', 'all-teams', 'retention', 'email-senders',
     ],
     'team_member': [
         'dashboard', 'contacts', 'groups', 'templates', 'send', 'records',
-        'calls', 'webphone-stats', 'email', 'email-records', 'email-replies', 'my-account',
+        'calls', 'email', 'email-records', 'email-replies', 'my-account',
     ],
 }
 
@@ -6479,7 +5819,9 @@ DEFAULT_ROLE_PERMISSIONS = {
 # features without forcing an admin to re-check permissions for existing teams.
 # Admin-only pages (e.g. email-config) must never be added here.
 AUTO_GRANT_PAGES = {'email', 'email-records', 'email-records-team', 'email-replies',
-                    'email-senders', 'webphone-stats'}
+                    'email-senders'}
+# Older role and user overrides may still contain these menu IDs.
+RETIRED_PAGE_IDS = ('webphone-stats', 'sip-trunks', 'client-trunks')
 
 @app.route('/api/role-permissions', methods=['GET'])
 @admin_required
@@ -6511,7 +5853,7 @@ def get_role_permissions():
             'role_label': ROLE_LABELS.get(r['role'], label or r['role']),
             'is_builtin': r['role'] in ('admin', 'team_admin', 'team_member'),
             'label': label,
-            'permissions': perms
+            'permissions': [p for p in perms if p not in RETIRED_PAGE_IDS]
         })
 
     return jsonify({
@@ -6639,7 +5981,7 @@ def get_permissions():
             'full_name': u['full_name'],
             'role': u['role'],
             'role_label': ROLE_LABELS.get(u['role'], u['role']),
-            'permissions': perms
+            'permissions': [p for p in perms if p not in RETIRED_PAGE_IDS]
         })
 
     return jsonify({
@@ -7159,7 +6501,7 @@ def _call_ts(row, *cols) -> str:
 
 def _last_call_map(contacts) -> dict:
     """For each contact (matched by last-10 phone digits), return the single most
-    recent call across BOTH voice_records (电呼) and webphone_records (Telefono Web).
+    recent Infinity voice call.
     Same role scope as SMS/voice records.
     Returns {phone_key: {result, status, at, duration, channel}}.
     """
@@ -7213,15 +6555,6 @@ def _last_call_map(contacts) -> dict:
             "FROM voice_records WHERE (" + like_clause + ")" + scope,
             like_params + sparams).fetchall()
         _consider(rows, 'voice')
-    except Exception:
-        pass
-    # 软电话 (Telefono Web)
-    try:
-        rows = get_db().execute(
-            "SELECT phone, outcome AS status, duration, initiated_at, finished_at, created_at "
-            "FROM webphone_records WHERE (" + like_clause + ")" + scope,
-            like_params + sparams).fetchall()
-        _consider(rows, 'webphone')
     except Exception:
         pass
     return out
@@ -9627,94 +8960,6 @@ def update_billing_settings():
     return jsonify({'message': 'Precio por SMS actualizado', 'sms_unit_price': price})
 
 
-@app.route('/api/admin/webphone-backfill', methods=['POST'])
-@admin_required
-def admin_webphone_backfill():
-    """Provision a local webphone peer for every existing account that lacks
-    one. Returns counts so the admin can see how many remain unassigned (when
-    the peer range is exhausted). Idempotent: accounts that already hold a
-    valid in-range peer are untouched.
-    """
-    db = get_db()
-    start, end = _webphone_peer_range()
-    rows = db.execute(
-        "SELECT id, webphone_ext FROM users WHERE is_active = 1 ORDER BY id"
-    ).fetchall()
-    assigned = 0
-    already = 0
-    failed = 0
-    failed_ids = []
-    for row in rows:
-        uid = row['id'] if not isinstance(row, tuple) else row[0]
-        val = row['webphone_ext'] if not isinstance(row, tuple) else row[1]
-        peer = _normalize_webphone_peer(val)
-        if peer and peer.isdigit() and start <= int(peer) <= end:
-            already += 1
-            continue
-        picked = ensure_webphone_peer(uid)
-        if picked:
-            assigned += 1
-        else:
-            failed += 1
-            failed_ids.append(uid)
-    return jsonify({
-        'message': 'Asignacion de extensiones de telefono web completada',
-        'total': len(rows),
-        'already_assigned': already,
-        'newly_assigned': assigned,
-        'unassigned': failed,
-        'unassigned_user_ids': failed_ids,
-        'peer_range': {'start': start, 'end': end},
-    })
-
-
-@app.route('/api/admin/webphone-usage', methods=['GET'])
-@admin_required
-def admin_webphone_usage():
-    """Show local Asterisk peer utilization so an admin can tell whether the
-    PHONE_PEER_START..PHONE_PEER_END range must be enlarged.
-    """
-    db = get_db()
-    start, end = _webphone_peer_range()
-    capacity = end - start + 1
-    active_rows = db.execute(
-        "SELECT id, username, full_name, webphone_ext FROM users "
-        "WHERE is_active = 1 AND webphone_ext IS NOT NULL AND TRIM(webphone_ext) <> '' "
-        "ORDER BY CAST(webphone_ext AS INTEGER)"
-    ).fetchall()
-    inactive_rows = db.execute(
-        "SELECT id, username, full_name, webphone_ext FROM users "
-        "WHERE is_active = 0 AND webphone_ext IS NOT NULL AND TRIM(webphone_ext) <> '' "
-        "ORDER BY CAST(webphone_ext AS INTEGER)"
-    ).fetchall()
-
-    def _pack(rows):
-        out = []
-        for r in rows:
-            out.append({
-                'id': r['id'],
-                'username': r['username'],
-                'full_name': r['full_name'],
-                'peer': r['webphone_ext'],
-            })
-        return out
-
-    active = _pack(active_rows)
-    inactive = _pack(inactive_rows)
-    used_peers = {int(_normalize_webphone_peer(a['peer'])) for a in active}
-    used_peers = {n for n in used_peers if start <= n <= end}
-    free = capacity - len(used_peers)
-    return jsonify({
-        'peer_range': {'start': start, 'end': end},
-        'capacity': capacity,
-        'active_assigned': len(active),
-        'free': free,
-        'inactive_holding_peer': len(inactive),
-        'active_accounts': active,
-        'inactive_accounts': inactive,
-    })
-
-
 @app.route('/api/admin/user-usage', methods=['GET'])
 @manager_required
 @stats_cache_namespace('user_usage')
@@ -10392,13 +9637,12 @@ def get_unified_stats():
 @admin_required
 def admin_settlement():
     """Panel de liquidacion: consumo y facturacion por EQUIPO y por CUENTA,
-    cruzando los 4 canales (SMS segmentado, voz, telefono web, correo) junto a
+    cruzando los 3 canales (SMS segmentado, voz, correo) y cargos historicos junto a
     estadisticas de acciones por cuenta. Solo administrador.
 
     Coste SMS = segmentos facturables x precio del pais de la cuenta
       (cada intento real por destinatario, incluso rechazos y tiempos de espera).
     Coste voz  = SUM(voice_records.price) para llamadas 'completed'.
-    Coste web  = SUM(webphone_records.cost) de llamadas 'answered'.
     Coste mail = correos 'sent' x precio global de correo.
     """
     db = get_db()
@@ -10444,7 +9688,7 @@ def admin_settlement():
             'team_creator_id': u['team_creator_id'], 'team_id': _team_of(u),
             'sms_total': 0, 'sms_sent': 0, 'sms_segments': 0, 'sms_segments_sent': 0, 'sms_cost': 0.0,
             'voice_total': 0, 'voice_completed': 0, 'voice_duration': 0, 'voice_cost': 0.0,
-            'web_total': 0, 'web_answered': 0, 'web_minutes': 0, 'web_cost': 0.0,
+            'legacy_cost': 0.0,
             'mail_total': 0, 'mail_sent': 0, 'mail_cost': 0.0, 'total_cost': 0.0,
         }
 
@@ -10498,31 +9742,30 @@ def admin_settlement():
         a['voice_duration'] = int(r['dur'] or 0)
         a['voice_cost'] = round(float(r['price'] or 0), 2)
 
-    # ---- Web phone by account (sum cost on answered, minutes billed) ----
-    wc, wp = _date_cond('wr')
-    web_rows = db.execute(f"""
-        SELECT created_by,
-               COUNT(*) AS total,
-               COALESCE(SUM(CASE WHEN outcome='answered' THEN 1 ELSE 0 END),0) AS answered,
-               COALESCE(SUM(CASE WHEN outcome='answered' THEN duration ELSE 0 END),0) AS dur,
-               COALESCE(SUM(CASE WHEN outcome='answered' THEN cost ELSE 0 END),0) AS cost
-        FROM webphone_records wr
-        WHERE 1=1 {wc}
-        GROUP BY created_by
-    """, wp).fetchall()
-    for r in web_rows:
-        a = acc.get(r['created_by'])
-        if not a:
-            continue
-        a['web_total'] = int(r['total'] or 0)
-        a['web_answered'] = int(r['answered'] or 0)
-        a['web_minutes'] = webphone_answered_minutes(int(r['dur'] or 0))
-        billed_cost = float(r['cost'] or 0)
-        # Floor on the authoritative local per-minute price when the provider cost
-        # column was never written (simulation / pre-billing states).
-        if billed_cost <= 0:
-            billed_cost = a['web_minutes'] * get_webphone_unit_price_for(r['created_by'], db=db)
-        a['web_cost'] = round(billed_cost, 2)
+    # Read retired charges only on upgraded databases. Keep the original
+    # per-account rounding and fallback for records predating stored costs.
+    if {'created_by', 'duration', 'cost', 'created_at', 'outcome'} <= set(table_columns('webphone_records')):
+        wc, wp = _date_cond('wr')
+        rows = db.execute(f"""
+            SELECT created_by, SUM(duration) AS dur, SUM(cost) AS cost
+            FROM webphone_records wr
+            WHERE outcome='answered' {wc}
+            GROUP BY created_by
+        """, wp).fetchall()
+        prices = {}
+        if rows and {'country', 'unit_price', 'is_active', 'id'} <= set(table_columns('webphone_billing_prices')):
+            for price in db.execute("SELECT country, unit_price FROM webphone_billing_prices WHERE is_active ORDER BY id").fetchall():
+                prices.setdefault(price['country'].lower(), round(float(price['unit_price'] or 0), 6))
+        for row in rows:
+            a = acc.get(row['created_by'])
+            if not a:
+                continue
+            cost = float(row['cost'] or 0)
+            if cost <= 0:
+                country = get_effective_sms_country(row['created_by'], db=db)
+                minutes = (max(0, int(row['dur'] or 0)) + 59) // 60
+                cost = minutes * prices.get((country or '').lower(), 0)
+            a['legacy_cost'] = round(cost, 2)
 
     # ---- Email by account (sent only billed) ----
     ec, ep = _date_cond('er')
@@ -10545,7 +9788,7 @@ def admin_settlement():
 
     # ---- total per account ----
     for a in acc.values():
-        a['total_cost'] = round(a['sms_cost'] + a['voice_cost'] + a['web_cost'] + a['mail_cost'], 2)
+        a['total_cost'] = round(a['sms_cost'] + a['voice_cost'] + a['legacy_cost'] + a['mail_cost'], 2)
 
     # ---- group accounts by team ----
     team_admin_ids = [u['id'] for u in users if u['role'] == 'team_admin']
@@ -10565,9 +9808,7 @@ def admin_settlement():
             'voice_completed': sum(m['voice_completed'] for m in members),
             'voice_duration': sum(m['voice_duration'] for m in members),
             'voice_cost': round(sum(m['voice_cost'] for m in members), 2),
-            'web_answered': sum(m['web_answered'] for m in members),
-            'web_minutes': sum(m['web_minutes'] for m in members),
-            'web_cost': round(sum(m['web_cost'] for m in members), 2),
+            'legacy_cost': round(sum(m['legacy_cost'] for m in members), 2),
             'mail_sent': sum(m['mail_sent'] for m in members),
             'mail_cost': round(sum(m['mail_cost'] for m in members), 2),
             'total_cost': round(sum(m['total_cost'] for m in members), 2),
@@ -10576,7 +9817,7 @@ def admin_settlement():
 
     # ---- action stats per account (counts of performed actions) ----
     # templates are shared platform-wide (no created_by, no owner), so template
-    # creation is intentionally NOT counted. "Send-side" actions (sms/voice/web/
+    # creation is intentionally NOT counted. "Send-side" actions (sms/voice/
     # mail) come from those records; group creation is counted via contact_groups
     # (which has created_by).
     def _counts_by_owner(table, alias, cond, params):
@@ -10593,7 +9834,6 @@ def admin_settlement():
             'role': a['role'], 'team_id': a['team_id'],
             'sms_sends': a['sms_total'],
             'voice_calls': a['voice_total'],
-            'web_calls': a['web_total'],
             'email_sends': a['mail_total'],
             'groups_created': group_counts.get(a['user_id'], 0),
             'total_cost': a['total_cost'],
@@ -10611,9 +9851,7 @@ def admin_settlement():
         'voice_completed': sum(a['voice_completed'] for a in acc.values()),
         'voice_duration': sum(a['voice_duration'] for a in acc.values()),
         'voice_cost': round(sum(a['voice_cost'] for a in acc.values()), 2),
-        'web_answered': sum(a['web_answered'] for a in acc.values()),
-        'web_minutes': sum(a['web_minutes'] for a in acc.values()),
-        'web_cost': round(sum(a['web_cost'] for a in acc.values()), 2),
+        'legacy_cost': round(sum(a['legacy_cost'] for a in acc.values()), 2),
         'mail_sent': sum(a['mail_sent'] for a in acc.values()),
         'mail_cost': round(sum(a['mail_cost'] for a in acc.values()), 2),
         'total_cost': round(sum(a['total_cost'] for a in acc.values()), 2),
@@ -10639,7 +9877,7 @@ def admin_work_quality():
     insuficiente y promesas de seguimiento vencidas. Solo administrador.
 
     Por cada contacto propio de la cuenta se calcula el ultimo contacto real
-    (MAX entre sms_records / voice_records / webphone_records por la COLA de 10
+    (MAX entre sms_records / voice_records por la COLA de 10
     digitos del telefono, y email_records por correo) y se compara con la
     promesa contacts.next_follow_up_at:
       - promised_done   : promesa <= ahora y ult. contacto >= promesa
@@ -10744,7 +9982,6 @@ def admin_work_quality():
 
     last_sms = _last_touch('sms_records', 'sr')
     last_voice = _last_touch('voice_records', 'vr')
-    last_web = _last_touch('webphone_records', 'wr')
 
     # last email touch keyed by lowercased address (180-day window)
     if is_pg:
@@ -10767,7 +10004,7 @@ def admin_work_quality():
     def _max_touch(cd):
         cands = []
         if cd['_key']:
-            cands += [last_sms.get(cd['_key']), last_voice.get(cd['_key']), last_web.get(cd['_key'])]
+            cands += [last_sms.get(cd['_key']), last_voice.get(cd['_key'])]
         if cd['_email']:
             cands.append(last_email.get(cd['_email']))
         cands = [x for x in cands if x]
@@ -10782,7 +10019,6 @@ def admin_work_quality():
 
     sms_act = _window_counts('sms_records', 'sr', "AND COALESCE(sr.api_msg,'') NOT LIKE '%simulado%'")
     voice_act = _window_counts('voice_records', 'vr')
-    web_act = _window_counts('webphone_records', 'wr')
     mail_act = _window_counts('email_records', 'er')
 
     # ---- per-account aggregation ----
@@ -10834,9 +10070,8 @@ def admin_work_quality():
         stale_rate = round(stale / total_contacts, 4) if total_contacts else 0.0
         n_sms = sms_act.get(uid, 0)
         n_voice = voice_act.get(uid, 0)
-        n_web = web_act.get(uid, 0)
         n_mail = mail_act.get(uid, 0)
-        actions_total = n_sms + n_voice + n_web + n_mail
+        actions_total = n_sms + n_voice + n_mail
         inactive = actions_total == 0
 
         # ---- risk grading ----
@@ -10855,7 +10090,7 @@ def admin_work_quality():
             'overdue': overdue, 'upcoming': upcoming, 'no_promise': no_promise,
             'overdue_rate': overdue_rate, 'overdue_days_max': overdue_days_max,
             'stale_contacts': stale, 'touched_recent': touched_recent, 'stale_rate': stale_rate,
-            'sms_actions': n_sms, 'voice_actions': n_voice, 'web_actions': n_web,
+            'sms_actions': n_sms, 'voice_actions': n_voice,
             'mail_actions': n_mail, 'actions_total': actions_total, 'inactive': inactive,
             'last_touch': last_touch_overall,
             'risk': risk, 'overdue_list': overdue_list,
@@ -14371,380 +13606,6 @@ def voice_statistics():
     })
 
 
-# ---------------------------------------------------------------------------
-# Web phone (SIP.js / Telefono Web) call records + statistics
-# ---------------------------------------------------------------------------
-# The in-page softphone (static/phone iframe) reports call lifecycle events to
-# the SPA; the SPA posts them here so each web call is recorded and metered.
-# Call records use the same role scope as SMS/voice.
-
-WEBPHONE_OUTCOMES = {
-    'answered', 'terminated', 'failed', 'rejected',
-    'no-answer', 'busy', 'canceled', 'unknown',
-}
-
-
-def _sync_webphone_daily(user_id, stat_date):
-    """Recompute + upsert the daily aggregate row for (account, date).
-
-    Keeps webphone_daily_stats consistent with webphone_records so each account
-    has exactly one row per day. Works on both SQLite and PostgreSQL.
-    """
-    db = get_db()
-    agg = db.execute(
-        "SELECT COUNT(*) AS total, "
-        "COALESCE(SUM(CASE WHEN outcome='answered' THEN 1 ELSE 0 END),0) AS answered, "
-        "COALESCE(SUM(CASE WHEN outcome='terminated' THEN 1 ELSE 0 END),0) AS terminated, "
-        "COALESCE(SUM(CASE WHEN outcome IN ('failed','rejected','no-answer','busy','canceled') "
-        "                 THEN 1 ELSE 0 END),0) AS failed, "
-        "COALESCE(SUM(CASE WHEN outcome='answered' THEN duration ELSE 0 END),0) AS dur "
-        "FROM webphone_records WHERE created_by=? AND "
-        f"{tz_date_expr('initiated_at', -4)}=?",
-        (user_id, stat_date)).fetchone()
-    # Billing: only answered calls are charged, per caller country price/minute,
-    # each answered call rounded up to its own minute so short calls still bill 1min.
-    ans_dur = 0
-    day_cost = 0.0
-    uprice = get_webphone_unit_price_for(user_id, db=db)
-    try:
-        rows = db.execute(
-            f"SELECT outcome, duration FROM webphone_records "
-            f"WHERE created_by=? AND {tz_date_expr('initiated_at', -4)}=?",
-            (user_id, stat_date)).fetchall()
-        for r in rows:
-            if r['outcome'] == 'answered':
-                d = max(0, int(r['duration'] or 0))
-                ans_dur += d
-                day_cost += webphone_call_cost(uprice, d)
-    except Exception:
-        pass
-    total = int(agg['total'] or 0)
-    answered = int(agg['answered'] or 0)
-    terminated = int(agg['terminated'] or 0)
-    failed = int(agg['failed'] or 0)
-    dur = int(agg['dur'] or 0)
-    pg = (db.db_type == 'postgres')
-    if pg:
-        db.execute(
-            "INSERT INTO webphone_daily_stats (user_id, stat_date, total_calls, answered, "
-            "terminated, failed, total_duration, answered_duration, cost, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW()) "
-            "ON CONFLICT (user_id, stat_date) DO UPDATE SET "
-            "total_calls=EXCLUDED.total_calls, answered=EXCLUDED.answered, "
-            "terminated=EXCLUDED.terminated, failed=EXCLUDED.failed, "
-            "total_duration=EXCLUDED.total_duration, "
-            "answered_duration=EXCLUDED.answered_duration, cost=EXCLUDED.cost, updated_at=NOW()",
-            (user_id, stat_date, total, answered, terminated, failed, dur, ans_dur, day_cost))
-    else:
-        db.execute("""
-            INSERT INTO webphone_daily_stats (user_id, stat_date, total_calls, answered,
-              terminated, failed, total_duration, answered_duration, cost, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-            ON CONFLICT (user_id, stat_date) DO UPDATE SET
-              total_calls=excluded.total_calls, answered=excluded.answered,
-              terminated=excluded.terminated, failed=excluded.failed,
-              total_duration=excluded.total_duration,
-              answered_duration=excluded.answered_duration, cost=excluded.cost,
-              updated_at=datetime('now')""",
-            (user_id, stat_date, total, answered, terminated, failed, dur, ans_dur, day_cost))
-    db.commit()
-    return stat_date
-
-
-@app.route('/api/webphone/records', methods=['POST'])
-@login_required
-def webphone_record_create():
-    """Persist a web-phone call event.
-
-    A call is created once with a client-generated ``call_token``; subsequent
-    events with the same token update the same row (answer -> finished). Body:
-    {call_token, phone, contact_id, extnumber, outcome, duration, reason,
-     initiated_at, finished_at}. Returns the saved row.
-    """
-    data = json_body()
-    token = (data.get('call_token') or '').strip()[:40]
-    phone = (data.get('phone') or '').strip()[:50]
-    extnumber = (data.get('extnumber') or '').strip()[:100]
-    outcome = (data.get('outcome') or 'unknown').strip()
-    if outcome not in WEBPHONE_OUTCOMES:
-        outcome = 'unknown'
-    reason = (data.get('reason') or '').strip()[:255]
-    try:
-        duration = max(0, int(data.get('duration') or 0))
-    except (TypeError, ValueError):
-        duration = 0
-    contact_id = data.get('contact_id') or None
-    contact_name = (data.get('contact_name') or '').strip()[:255]
-    now_ts = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
-    initiated_at = data.get('initiated_at') or now_ts
-    finished_at = data.get('finished_at') or (now_ts if outcome in ('answered', 'failed', 'rejected', 'no-answer', 'busy', 'canceled') else None)
-
-    db = get_db()
-    uid = g.user['id']
-    uprice = get_webphone_unit_price_for(uid, db=db)
-    call_price = uprice
-    call_cost = webphone_call_cost(uprice, duration) if outcome == 'answered' else 0.0
-    existing = None
-    if token:
-        existing = db.execute(
-            "SELECT * FROM webphone_records WHERE call_token=? AND created_by=? LIMIT 1",
-            (token, uid)).fetchone()
-
-    if existing:
-        # Merge: never downgrade an answered outcome, keep the earliest
-        # initiated_at, take the larger duration.
-        old = existing
-        new_outcome = old['outcome']
-        if outcome == 'answered' or (new_outcome != 'answered' and outcome != 'unknown'):
-            new_outcome = outcome
-        new_duration = max(int(old['duration'] or 0), duration)
-        new_initiated = old['initiated_at'] or initiated_at
-        new_finished = finished_at or old['finished_at']
-        new_cost = webphone_call_cost(uprice, new_duration) if new_outcome == 'answered' else (old['cost'] or 0.0)
-        db.execute(
-            "UPDATE webphone_records SET phone=?, extnumber=?, outcome=?, duration=?, "
-            "price=?, cost=?, reason=?, contact_id=COALESCE(?, contact_id), contact_name=?, "
-            "initiated_at=?, finished_at=? WHERE id=?",
-            (phone or old['phone'], extnumber or old['extnumber'], new_outcome,
-             new_duration, uprice, new_cost, reason or old['reason'], contact_id,
-             contact_name or old['contact_name'], new_initiated, new_finished,
-             old['id']))
-        db.commit()
-        row = db.execute("SELECT * FROM webphone_records WHERE id=?", (old['id'],)).fetchone()
-    else:
-        if not token:
-            token = 'WP' + uuid.uuid4().hex[:16]
-        cur = db.execute(
-            "INSERT INTO webphone_records (call_token, phone, contact_id, contact_name, "
-            "extnumber, outcome, duration, price, cost, reason, initiated_at, finished_at, created_by) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (token, phone, contact_id, contact_name, extnumber, outcome, duration,
-             call_price, call_cost, reason, initiated_at, finished_at, uid))
-        db.commit()
-        row = db.execute("SELECT * FROM webphone_records WHERE id=?", (cur.lastrowid,)).fetchone()
-    # Correlate any Asterisk server-side recording (phone-<ext>-<ts>.wav) for
-    # this call and store just the file name (a small basename) on the row so
-    # the records list can later hand out an authenticated stream URL.
-    try:
-        disk = webphone_resolve_record_file(row['extnumber'], row['initiated_at'])
-        if disk:
-            fname = os.path.basename(disk)
-            cur2 = db.execute("UPDATE webphone_records SET record_file=? WHERE id=?",
-                              (fname, row['id']))
-            db.commit()
-            row = db.execute("SELECT * FROM webphone_records WHERE id=?", (row['id'],)).fetchone()
-        elif row['record_file']:
-            cur2 = db.execute("UPDATE webphone_records SET record_file='' WHERE id=?", (row['id'],))
-            db.commit()
-            row = db.execute("SELECT * FROM webphone_records WHERE id=?", (row['id'],)).fetchone()
-    except Exception:
-        pass
-    # Keep the per-account per-day aggregate in sync.
-    # NB: initiated_at is a datetime when read back from PostgreSQL (not a str as
-    # in SQLite), so normalise to 'YYYY-MM-DD' before slicing. Bucket by the
-    # Venezuela local day (UTC-4) so daily aggregates match the panel.
-    raws = row['initiated_at'] or now_ts
-    if hasattr(raws, 'strftime'):
-        init_dt = raws if raws.tzinfo is None else raws.replace(tzinfo=None)
-    else:
-        init_dt = datetime.strptime(str(raws)[:19], '%Y-%m-%d %H:%M:%S')
-    day = (init_dt - timedelta(hours=4)).strftime('%Y-%m-%d')
-    try:
-        _sync_webphone_daily(uid, day)
-    except Exception:
-        pass
-    return jsonify({'record': dict(row)})
-
-
-@app.route('/api/webphone/records', methods=['GET'])
-@login_required
-def webphone_records_list():
-    """List web-phone call records with role-based scope and filters."""
-    db = get_db()
-    page = request.args.get('page', 1, type=int)
-    per_page = min(request.args.get('per_page', 20, type=int), 500)
-    outcome = request.args.get('outcome', '').strip()
-    search = request.args.get('search', '').strip()
-    date_from, date_to = date_range_params()
-    scope_mode = request.args.get('scope', 'auto').strip()
-    offset = (page - 1) * per_page
-
-    where = ['1=1']
-    params = []
-    sw, sp = _scope_where('r', g.user['id'], g.user['role'], scope_mode)
-    where.append(sw)
-    params.extend(sp)
-    if outcome:
-        where.append('r.outcome = ?')
-        params.append(outcome)
-    if search:
-        where.append('(r.phone LIKE ? OR r.contact_name LIKE ? OR r.extnumber LIKE ?)')
-        like = f'%{search}%'
-        params.extend([like, like, like])
-    if date_from:
-        where.append(f"{tz_date_expr('r.initiated_at', -4)} >= date(?)")
-        params.append(date_from)
-    if date_to:
-        where.append(f"{tz_date_expr('r.initiated_at', -4)} <= date(?)")
-        params.append(date_to)
-    where_sql = ' AND '.join(where)
-
-    total = db.execute(
-        f"SELECT COUNT(*) AS c FROM webphone_records r WHERE {where_sql}", params
-    ).fetchone()['c']
-    rows = db.execute(
-        f"SELECT r.*, u.username AS sender_username, u.full_name AS sender_full_name "
-        f"FROM webphone_records r LEFT JOIN users u ON u.id=r.created_by "
-        f"WHERE {where_sql} ORDER BY r.id DESC LIMIT ? OFFSET ?",
-        params + [per_page, offset]).fetchall()
-    items = [_row_with_dates(dict(r), ('initiated_at', 'finished_at', 'created_at'))
-             for r in rows]
-    return jsonify({'records': items, 'total': total, 'page': page, 'per_page': per_page})
-
-
-@app.route('/api/webphone/recording', methods=['GET'])
-@login_required
-def webphone_recording():
-    """Stream a web-phone call recording (Asterisk MixMonitor, shared volume).
-    The row is resolved by record id and the caller must be allowed to see it
-    via the same role scope as the records list."""
-    rid = request.args.get('id', type=int)
-    if not rid:
-        return jsonify({'error': 'Falta el id del registro'}), 400
-    db = get_db()
-    sw, sp = _scope_where('r', g.user['id'], g.user['role'], 'auto')
-    row = db.execute(
-        f"SELECT r.* FROM webphone_records r WHERE r.id=? AND {sw}", [rid] + list(sp)
-    ).fetchone()
-    if not row:
-        return jsonify({'error': 'Registro no encontrado'}), 404
-    fname = (row['record_file'] if 'record_file' in row.keys() else '') or ''
-    if not fname:
-        return jsonify({'error': 'Sin grabacion para esta llamada'}), 404
-    if os.path.basename(fname) != fname:
-        return jsonify({'error': 'Nombre de grabacion invalido'}), 400
-    path = os.path.join(_webphone_record_dir(), fname)
-    if not os.path.isfile(path):
-        return jsonify({'error': 'No existe el archivo de grabacion'}), 404
-    return send_file(path, mimetype='audio/wav', as_attachment=False,
-                     download_name=fname, conditional=True)
-
-
-@app.route('/api/webphone/statistics', methods=['GET'])
-@login_required
-@stats_cache_namespace('webphone_stats')
-def webphone_statistics():
-    """Aggregate web-phone call stats within the caller's role scope."""
-    db = get_db()
-    scope_mode = request.args.get('scope', 'auto').strip()
-    sw, sp = _scope_where('r', g.user['id'], g.user['role'], scope_mode)
-    where_sql = '1=1 AND ' + sw
-    scope_params = list(sp)
-
-    total = db.execute(
-        f"SELECT COUNT(*) AS c FROM webphone_records r WHERE {where_sql}", scope_params
-    ).fetchone()['c']
-    answered = db.execute(
-        f"SELECT COUNT(*) AS c FROM webphone_records r WHERE {where_sql} "
-        "AND r.outcome='answered'", scope_params).fetchone()['c']
-    failed = db.execute(
-        f"SELECT COUNT(*) AS c FROM webphone_records r WHERE {where_sql} "
-        "AND r.outcome IN ('failed','rejected','no-answer','busy','canceled')",
-        scope_params).fetchone()['c']
-    terminated = db.execute(
-        f"SELECT COUNT(*) AS c FROM webphone_records r WHERE {where_sql} "
-        "AND r.outcome='terminated'", scope_params).fetchone()['c']
-    total_duration = db.execute(
-        f"SELECT COALESCE(SUM(duration),0) AS s FROM webphone_records r "
-        f"WHERE {where_sql} AND r.outcome='answered'", scope_params).fetchone()['s'] or 0
-
-    today = (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
-    _wp_day_expr = tz_date_expr('r.initiated_at', -4)
-    today_calls = db.execute(
-        f"SELECT COUNT(*) AS c FROM webphone_records r WHERE {where_sql} "
-        f"AND {_wp_day_expr}=?", scope_params + [today]).fetchone()['c']
-
-    # Per-account aggregate rows (one row per account) — admin-oriented Datos por Cuenta.
-    date_from, date_to = date_range_params()
-    day_where = ["1=1"]
-    day_params = []
-    if date_from:
-        day_where.append(f"{_wp_day_expr} >= date(?)")
-        day_params.append(date_from)
-    if date_to:
-        day_where.append(f"{_wp_day_expr} <= date(?)")
-        day_params.append(date_to)
-    inner_sql = (f"SELECT r.created_by AS user_id, u.id AS uid, u.username, u.full_name, "
-                 f"u.role AS role, "
-                 f"COALESCE(rp.label, u.role) AS role_label, "
-                 f"COUNT(*) AS total_calls, "
-                 f"COALESCE(SUM(CASE WHEN r.outcome='answered' THEN 1 ELSE 0 END),0) AS answered, "
-                 f"COALESCE(SUM(CASE WHEN r.outcome='terminated' THEN 1 ELSE 0 END),0) AS terminated, "
-                 f"COALESCE(SUM(CASE WHEN r.outcome IN ('failed','rejected','no-answer','busy','canceled') "
-                 f"THEN 1 ELSE 0 END),0) AS failed, "
-                 f"COALESCE(SUM(CASE WHEN r.outcome='answered' THEN r.duration ELSE 0 END),0) AS total_duration, "
-                 f"COALESCE(SUM(r.cost),0) AS cost, "
-                 f"MAX(CASE WHEN r.outcome='answered' THEN COALESCE(r.price, 0.0) ELSE 0.0 END) AS unit_price, "
-                 f"MAX(r.initiated_at) AS last_active_at "
-                 f"FROM webphone_records r LEFT JOIN users u ON u.id=r.created_by "
-                 f"LEFT JOIN role_permissions rp ON rp.role=u.role "
-                 f"WHERE {where_sql} AND ({(' AND '.join(day_where))}) "
-                 f"GROUP BY r.created_by, u.id, u.username, u.full_name, u.role, rp.label")
-    full_params = list(scope_params) + day_params
-    # filter date inside the grouped query (on the underlying r rows)
-    account_total_sql = f"SELECT COUNT(*) AS c FROM ({inner_sql}) d"
-    account_total = db.execute(account_total_sql, full_params).fetchone()['c']
-
-    page = request.args.get('page', 1, type=int)
-    per_page = min(request.args.get('per_page', 25, type=int), 200)
-    offset = (page - 1) * per_page
-    rows_sql = (f"SELECT * FROM ({inner_sql}) d "
-                f"ORDER BY d.total_calls DESC, d.user_id ASC LIMIT ? OFFSET ?")
-    rows = db.execute(rows_sql, full_params + [per_page, offset]).fetchall()
-    total_cost = db.execute(
-        f"SELECT COALESCE(SUM(cost),0) AS s FROM webphone_records r WHERE {where_sql}",
-        scope_params).fetchone()['s'] or 0
-
-    items = []
-    for row in rows:
-        it = dict(row)
-        it['answer_rate'] = round((it['answered'] / it['total_calls'] * 100)
-                                  if it['total_calls'] else 0, 1)
-        try:
-            it['cost'] = round(float(it['cost'] or 0), 6)
-        except (TypeError, ValueError):
-            it['cost'] = 0
-        try:
-            it['unit_price'] = round(float(it['unit_price'] or 0), 6)
-        except (TypeError, ValueError):
-            it['unit_price'] = 0
-        items.append(it)
-
-    last7 = []
-    _base_ve = datetime.utcnow() - timedelta(hours=4)
-    for i in range(6, -1, -1):
-        day = (_base_ve - timedelta(days=i)).strftime('%Y-%m-%d')
-        c = db.execute(
-            f"SELECT COUNT(*) AS c FROM webphone_records r WHERE {where_sql} "
-            f"AND {tz_date_expr('r.initiated_at', -4)}=?", scope_params + [day]).fetchone()['c']
-        last7.append({'date': day, 'count': c})
-
-    answer_rate = (answered / total * 100) if total else 0
-    avg_duration = (total_duration / answered) if answered else 0
-    return {
-        'today_calls': today_calls, 'total': total, 'answered': answered,
-        'failed': failed, 'terminated': terminated,
-        'pending_outcome': max(0, total - answered - failed - terminated),
-        'total_duration': int(total_duration),
-        'avg_duration': round(avg_duration, 1),
-        'answer_rate': round(answer_rate, 1),
-        'total_cost': round(float(total_cost), 6),
-        'last_7_days': last7,
-        'account_rows': items, 'account_total': account_total,
-        'page': page, 'per_page': per_page,
-    }
-
-
 @app.route('/api/voice/hangup', methods=['POST'])
 @login_required
 def voice_hangup_route():
@@ -15638,723 +14499,6 @@ def voice_test_config():
                         'scheme': scheme,
                         'token_preview': (token[:6] + '...' + token[-4:]) if len(token) > 12 else 'OK'})
     return jsonify({'error': 'Proveedor no soportado'}), 400
-
-
-# ---------------------------------------------------------------------------
-# Carrier SIP IP trunks (online-managed, rendered to Asterisk dynamic files)
-# ---------------------------------------------------------------------------
-
-# Shared volume mounted in BOTH the app container and the asterisk container.
-# The app writes generated pjsip/dialplan fragments here; the asterisk
-# entrypoint watches the files and runs `pjsip reload` when they change.
-SIP_TRUNK_CONFIG_DIR = os.environ.get('SIP_TRUNK_CONFIG_DIR', '/var/lib/sip-trunks')
-SIP_TRUNK_PJSIP_FILE = os.path.join(SIP_TRUNK_CONFIG_DIR, 'pjsip-trunks.conf')
-SIP_TRUNK_DIAL_FILE = os.path.join(SIP_TRUNK_CONFIG_DIR, 'dial-trunks.conf')
-# Inbound CLIENT trunks (we resell/terminate lines to external systems).
-SIP_CLIENT_PJSIP_FILE = os.path.join(SIP_TRUNK_CONFIG_DIR, 'pjsip-inbound.conf')
-SIP_CLIENT_DIAL_FILE = os.path.join(SIP_TRUNK_CONFIG_DIR, 'dial-inbound.conf')
-
-_ALLOWED_CODEC_ORDER = ['opus', 'alaw', 'ulaw']
-_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,40}$')
-_HOST_RE = re.compile(
-    r'^(?=.{1,253}$)(?:(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)\.?)+$|^\d{1,3}(?:\.\d{1,3}){3}$')
-
-
-def _normalize_codecs(raw):
-    """Return a cleaned, ordered, unique comma list of allowed codecs."""
-    parts = [p.strip().lower() for p in re.split(r'[,\s]+', str(raw or '')) if p.strip()]
-    seen = []
-    for p in parts:
-        if p in _ALLOWED_CODEC_ORDER and p not in seen:
-            seen.append(p)
-    if not seen:
-        seen = ['alaw', 'ulaw']
-    seen.sort(key=lambda c: _ALLOWED_CODEC_ORDER.index(c))
-    return ','.join(seen)
-
-
-def _normalize_prefix_list(raw):
-    """Split match_prefix on comma/space/newline; keep digit-only tokens."""
-    parts = [p.strip() for p in re.split(r'[,\s]+', str(raw or '')) if p.strip()]
-    out = []
-    for p in parts:
-        p = ''.join(ch for ch in p if ch.isdigit())
-        if p and p not in out:
-            out.append(p)
-    return ','.join(out)
-
-
-def _digits_only(raw):
-    return ''.join(ch for ch in str(raw or '') if ch.isdigit())
-
-
-def list_sip_trunks(active_only=False):
-    """Return all carrier trunks (dicts) ordered for routing."""
-    db = get_db()
-    sql = "SELECT * FROM sip_trunks"
-    if active_only:
-        sql += " WHERE is_active=1"
-    sql += " ORDER BY sort_order ASC, id ASC"
-    rows = db.execute(sql).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        out.append({
-            'id': d.get('id'),
-            'name': d.get('name') or '',
-            'host': d.get('host') or '',
-            'port': int(d.get('port') or 5060),
-            'codecs': d.get('codecs') or 'alaw,ulaw',
-            'dial_prefix': d.get('dial_prefix') or '',
-            'match_prefix': d.get('match_prefix') or '',
-            'sort_order': int(d.get('sort_order') or 100),
-            'is_active': bool(d.get('is_active')),
-            'note': d.get('note') or '',
-            'updated_at': d.get('updated_at'),
-        })
-    return out
-
-
-def _trunk_endpoint_name(name):
-    return 'trunk-' + re.sub(r'[^A-Za-z0-9_-]', '-', name).strip('-').lower()
-
-
-def get_vos3000_fallback_enabled():
-    """Whether unmatched outbound calls may fall back to the static VOS3000
-    trunk ([out] priority 3). Default True = legacy behavior."""
-    try:
-        db = get_db()
-        row = db.execute("SELECT value FROM sip_settings WHERE key='vos3000_fallback'").fetchone()
-        if not row:
-            return True
-        v = (row['value'] if isinstance(row, dict) else row[0])
-        return str(v).strip().lower() not in ('0', 'false', 'off', 'no', '')
-    except Exception:
-        return True
-
-
-def set_vos3000_fallback_enabled(enabled):
-    db = get_db()
-    val = '1' if enabled else '0'
-    cur = db.execute("UPDATE sip_settings SET value=? WHERE key='vos3000_fallback'", (val,))
-    if cur.rowcount == 0:
-        db.execute("INSERT INTO sip_settings (key, value) VALUES ('vos3000_fallback', ?)", (val,))
-    db.commit()
-
-
-def render_sip_trunk_pjsip(trunks):
-    """Build the pjsip endpoint/aor/identify blocks for all active trunks."""
-    lines = [
-        "; AUTO-GENERATED by app.py - do not edit by hand.",
-        "; Active carrier SIP trunks managed from #/sip-trunks.",
-        "",
-    ]
-    for t in trunks:
-        ep = _trunk_endpoint_name(t['name'])
-        codecs = t['codecs']
-        host = t['host']
-        port = int(t['port'] or 5060)
-        lines += [
-            "[%s]" % ep,
-            "type=endpoint",
-            "context=from-trunks",
-            "disallow=all",
-        ]
-        for c in codecs.split(','):
-            if c:
-                lines.append("allow=%s" % c)
-        lines += [
-            "direct_media=no",
-            "rtp_symmetric=yes",
-            "force_rport=yes",
-            "rewrite_contact=yes",
-            "dtmf_mode=rfc4733",
-            # NOTE: no jitterbuffer/jb_* here — those are chan_sip-era params;
-            # res_pjsip REJECTS the whole endpoint on unknown options.
-            "aors=%s" % ep,
-            "",
-            "[%s]" % ep,
-            "type=aor",
-            "contact=sip:%s:%d" % (host, port),
-            "qualify_frequency=30",
-            "",
-            "[%s]" % ep,
-            "type=identify",
-            "endpoint=%s" % ep,
-            "match=%s" % host,
-            "",
-        ]
-    return "\n".join(lines) + "\n"
-
-
-def render_sip_trunk_dial(trunks):
-    """Build the routing jumps + per-trunk outbound dial contexts.
-
-    Called from [out] BEFORE the static fallback. First matching match_prefix
-    (by sort order) wins. A trunk with an EMPTY match_prefix is the catch-all
-    default route: every call goes through it (and trunks listed after it are
-    unreachable), so put catch-all trunks last (highest sort_order). If no
-    prefix matches and no catch-all exists, we return to [out] priority 3
-    (static rules, trunk-vos3000 fallback).
-    """
-    lines = [
-        "; AUTO-GENERATED by app.py - do not edit by hand.",
-        "; Routed to from [out] priority 2. Prefix matches jump to the trunk",
-        "; context. A trunk WITHOUT match_prefix is the catch-all default route",
-        "; (all calls). If none match: VOS3000 fallback (if enabled) else reject.",
-        "",
-        "[trunks-route]",
-        "exten => _X.,1,NoOp(Evaluar lineas gestionadas para ${EXTEN})",
-    ]
-    prio = 2
-    hit_catchall = False
-    for t in trunks:
-        ep = _trunk_endpoint_name(t['name'])
-        prefixes = [p for p in (t.get('match_prefix') or '').split(',') if p]
-        if not prefixes:
-            # Catch-all default route: everything goes through this trunk.
-            # Trunks after it in sort order are unreachable, so stop here.
-            lines.append('same => n,Goto(%s,${EXTEN},1)' % ep)
-            hit_catchall = True
-            break
-        for p in prefixes:
-            lines.append(
-                'same => n,GotoIf($["${EXTEN:0:%d}" = "%s"]?%s,${EXTEN},1)' % (len(p), p, ep))
-            prio += 1
-    if not hit_catchall:
-        if get_vos3000_fallback_enabled():
-            lines.append("same => n,Goto(out,${EXTEN},3)")
-        else:
-            lines.append('same => n,Verbose(2,Respaldo VOS3000 desactivado; se rechaza ${EXTEN})')
-            lines.append('same => n,Hangup(34)')
-    lines.append("")
-    for t in trunks:
-        ep = _trunk_endpoint_name(t['name'])
-        host = t['host']
-        port = int(t['port'] or 5060)
-        prefix = t.get('dial_prefix') or ''
-        lines += [
-            "[%s]" % ep,
-            "exten => _X.,1,NoOp(${EXTEN} via %s)" % t['name'],
-            "same => n,Set(dest=%s${EXTEN})" % prefix,
-            "same => n,Verbose(2,Dialing %s/${dest} (raw=${EXTEN}))" % ep,
-            "same => n,Dial(PJSIP/%s/sip:${dest}@%s:%d,60,g)" % (ep, host, port),
-            "same => n,Hangup()",
-            "exten => i,1,Hangup(34)",
-            "exten => s,1,Hangup(34)",
-            "",
-        ]
-    return "\n".join(lines) + "\n"
-
-
-def publish_sip_trunk_configs():
-    """Render current active trunks and atomically write both config files."""
-    trunks = list_sip_trunks(active_only=True)
-    pjsip_text = render_sip_trunk_pjsip(trunks)
-    dial_text = render_sip_trunk_dial(trunks)
-    os.makedirs(SIP_TRUNK_CONFIG_DIR, exist_ok=True)
-
-    def _atomic_write(path, text):
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-
-    _atomic_write(SIP_TRUNK_PJSIP_FILE, pjsip_text)
-    _atomic_write(SIP_TRUNK_DIAL_FILE, dial_text)
-    return {'trunks': len(trunks),
-            'pjsip_file': SIP_TRUNK_PJSIP_FILE,
-            'dial_file': SIP_TRUNK_DIAL_FILE}
-
-
-def _probe_sip_trunk(host, port, timeout=2.0):
-    """UDP-probe a carrier by sending a SIP OPTIONS and awaiting any reply.
-
-    Returns (reachable, detail). A reply (even an error) proves host:port is
-    reachable; silence means packets were dropped or nothing is listening.
-    """
-    import socket as _socket
-    branch = 'z9hG4bK%032x' % int.from_bytes(os.urandom(16), 'little')
-    cid = ''.join('0123456789abcdef'[b % 16] for b in os.urandom(16))
-    sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
-    sock.settimeout(timeout)
-    try:
-        sock.connect((host, int(port)))
-        laddr, lport = sock.getsockname()
-        msg = (
-            "OPTIONS sip:{host}:{port} SIP/2.0\r\n"
-            "Via: SIP/2.0/UDP {laddr}:{lport};branch={branch};rport\r\n"
-            "Max-Forwards: 70\r\n"
-            "From: <sip:probe@pagoserve.com>;tag=probe\r\n"
-            "To: <sip:{host}:{port}>\r\n"
-            "Call-ID: {cid}@pagoserve.com\r\n"
-            "CSeq: 1 OPTIONS\r\n"
-            "User-Agent: pagoserve-trunk-probe\r\n"
-            "Content-Length: 0\r\n\r\n"
-        )
-        payload = msg.format(host=host, port=port, laddr=laddr, lport=lport,
-                             branch=branch, cid=cid)
-        sock.sendall(payload.encode('utf-8'))
-        data, _ = sock.recvfrom(2048)
-        first = data.decode('utf-8', 'ignore').splitlines()[0] if data else ''
-        return True, (first or 'Respuesta recibida')
-    except Exception as exc:
-        return False, str(exc)
-    finally:
-        sock.close()
-
-
-@app.route('/api/config/sip-trunks', methods=['GET'])
-@admin_required
-def sip_trunks_list():
-    return jsonify({'trunks': list_sip_trunks(),
-                    'vos3000_fallback': get_vos3000_fallback_enabled(),
-                    'vos3000': {'host': os.environ.get('VOS3000_HOST', ''),
-                                'port': int(os.environ.get('VOS3000_PORT') or 5060)}})
-
-
-@app.route('/api/config/sip-trunks/vos3000-fallback', methods=['POST'])
-@admin_required
-def sip_trunks_vos3000_fallback():
-    """Toggle the static VOS3000 fallback route on/off. When off, outbound
-    calls that match no managed trunk (and no catch-all exists) are rejected
-    with Hangup(34) instead of falling through to the static VOS3000 rules."""
-    data = request.get_json() or {}
-    enabled = bool(data.get('enabled', True))
-    set_vos3000_fallback_enabled(enabled)
-    info = publish_sip_trunk_configs()
-    return jsonify({'message': ('Respaldo VOS3000 activado' if enabled
-                                else 'Respaldo VOS3000 desactivado: las llamadas sin linea se rechazan'),
-                    'enabled': enabled, 'config': info})
-
-
-@app.route('/api/config/sip-trunks', methods=['POST'])
-@admin_required
-def sip_trunks_create():
-    data = request.get_json() or {}
-    name = (data.get('name') or '').strip()
-    host = (data.get('host') or '').strip()
-    if not _NAME_RE.match(name):
-        return jsonify({'error': 'Nombre: solo letras, numeros, guion y subrayado (1-40)'}), 400
-    if not host or not _HOST_RE.match(host):
-        return jsonify({'error': 'Host/IP invalido'}), 400
-    try:
-        port = int(data.get('port') or 5060)
-        if not (1 <= port <= 65535):
-            raise ValueError
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Puerto invalido (1-65535)'}), 400
-    db = get_db()
-    dup = db.execute("SELECT id FROM sip_trunks WHERE lower(name)=lower(?)", (name,)).fetchone()
-    if dup:
-        return jsonify({'error': 'Ya existe una linea con ese nombre'}), 409
-    cur = db.execute(
-        "INSERT INTO sip_trunks (name, host, port, codecs, dial_prefix, match_prefix, "
-        "sort_order, is_active, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (name, host, port, _normalize_codecs(data.get('codecs')),
-         _digits_only(data.get('dial_prefix')), _normalize_prefix_list(data.get('match_prefix')),
-         int(data.get('sort_order') or 100),
-         bool(data.get('is_active', True)),
-         (data.get('note') or '').strip()[:255])
-    )
-    db.commit()
-    info = publish_sip_trunk_configs()
-    return jsonify({'message': 'Linea creada', 'id': cur.lastrowid, 'config': info}), 201
-
-
-@app.route('/api/config/sip-trunks/<int:trunk_id>', methods=['PUT'])
-@admin_required
-def sip_trunks_update(trunk_id):
-    data = request.get_json() or {}
-    db = get_db()
-    row = db.execute("SELECT * FROM sip_trunks WHERE id=?", (trunk_id,)).fetchone()
-    if not row:
-        return jsonify({'error': 'Linea no encontrada'}), 404
-    row = dict(row)
-    name = (data.get('name', row.get('name')) or '').strip()
-    host = (data.get('host', row.get('host')) or '').strip()
-    if not _NAME_RE.match(name):
-        return jsonify({'error': 'Nombre: solo letras, numeros, guion y subrayado (1-40)'}), 400
-    if not host or not _HOST_RE.match(host):
-        return jsonify({'error': 'Host/IP invalido'}), 400
-    try:
-        port = int(data.get('port', row.get('port')) or 5060)
-        if not (1 <= port <= 65535):
-            raise ValueError
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Puerto invalido (1-65535)'}), 400
-    dup = db.execute("SELECT id FROM sip_trunks WHERE lower(name)=lower(?) AND id<>?",
-                     (name, trunk_id)).fetchone()
-    if dup:
-        return jsonify({'error': 'Ya existe otra linea con ese nombre'}), 409
-    db.execute(
-        "UPDATE sip_trunks SET name=?, host=?, port=?, codecs=?, dial_prefix=?, "
-        "match_prefix=?, sort_order=?, is_active=?, note=?, updated_at=datetime('now') "
-        "WHERE id=?",
-        (name, host, port, _normalize_codecs(data.get('codecs', row.get('codecs'))),
-         _digits_only(data.get('dial_prefix', row.get('dial_prefix'))),
-         _normalize_prefix_list(data.get('match_prefix', row.get('match_prefix'))),
-         int(data.get('sort_order', row.get('sort_order')) or 100),
-         bool(data.get('is_active', bool(row.get('is_active')))),
-         (data.get('note', row.get('note')) or '').strip()[:255], trunk_id)
-    )
-    db.commit()
-    info = publish_sip_trunk_configs()
-    return jsonify({'message': 'Linea actualizada', 'config': info})
-
-
-@app.route('/api/config/sip-trunks/<int:trunk_id>', methods=['DELETE'])
-@admin_required
-def sip_trunks_delete(trunk_id):
-    db = get_db()
-    row = db.execute("SELECT id FROM sip_trunks WHERE id=?", (trunk_id,)).fetchone()
-    if not row:
-        return jsonify({'error': 'Linea no encontrada'}), 404
-    db.execute("DELETE FROM sip_trunks WHERE id=?", (trunk_id,))
-    db.commit()
-    info = publish_sip_trunk_configs()
-    return jsonify({'message': 'Linea eliminada', 'config': info})
-
-
-@app.route('/api/config/sip-trunks/<int:trunk_id>/test', methods=['POST'])
-@admin_required
-def sip_trunks_test(trunk_id):
-    db = get_db()
-    row = db.execute("SELECT * FROM sip_trunks WHERE id=?", (trunk_id,)).fetchone()
-    if not row:
-        return jsonify({'error': 'Linea no encontrada'}), 404
-    row = dict(row)
-    ok, detail = _probe_sip_trunk(row['host'], int(row['port'] or 5060))
-    if ok:
-        return jsonify({'success': True, 'message': 'Alcanzable: %s' % detail[:160]})
-    return jsonify({'success': False,
-                    'error': 'Sin respuesta en %s:%s (%s). Revise que el operador '
-                             'acepte trafico desde esta IP y que el firewall de salida '
-                             'UDP este abierto.'
-                             % (row['host'], row['port'], detail[:120])}), 200
-
-
-@app.route('/api/config/sip-trunks/reload', methods=['POST'])
-@admin_required
-def sip_trunks_reload():
-    """Re-render files from DB and report; the asterisk watcher auto-reloads."""
-    info = publish_sip_trunk_configs()
-    return jsonify({'message': 'Configuracion publicada; Asterisk recargara en unos segundos',
-                    'config': info})
-
-
-# ---------------------------------------------------------------------------
-# Inbound CLIENT SIP trunks (we provide/terminate IP lines to external systems)
-# ---------------------------------------------------------------------------
-# An external customer PBX/call-center authenticates by its static source IP
-# (PJSIP identify, no registration). Its INVITE lands in a dedicated
-# [from-customer-<name>] context that enforces a destination-prefix whitelist
-# (default: only Mexico 52) and an optional per-customer channel cap, then re-
-# originates the call through the shared [out] router (VOS3000 / managed trunks).
-
-_IP_OR_CIDR_RE = re.compile(r'^\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?$')
-
-
-def _normalize_ip_list(raw):
-    """Split an IP whitelist on comma/space/newline; validate IPv4 or CIDR."""
-    parts = [p.strip() for p in str(raw or '').replace('\n', ',').split(',') if p.strip()]
-    out = []
-    for p in parts:
-        p = p.replace(' ', '')
-        if not _IP_OR_CIDR_RE.match(p):
-            raise ValueError('IP invalida (use IPv4 o CIDR, ej. 203.0.113.4 o 198.51.100.0/24): %s' % p)
-        if '/' in p:
-            network, bits = p.split('/')
-            if not (0 <= int(bits) <= 32) or any(not (0 <= int(o) <= 255) for o in network.split('.')):
-                raise ValueError('CIDR invalida: %s' % p)
-        elif any(not (0 <= int(o) <= 255) for o in p.split('.')):
-            raise ValueError('IP invalida: %s' % p)
-        if p not in out:
-            out.append(p)
-    return ','.join(out)
-
-
-def _client_endpoint_name(name):
-    return 'cust-' + re.sub(r'[^A-Za-z0-9_-]', '-', name).strip('-').lower()
-
-
-def list_sip_client_trunks(active_only=False):
-    """Return all inbound client trunks (dicts)."""
-    db = get_db()
-    sql = "SELECT * FROM sip_client_trunks"
-    if active_only:
-        sql += " WHERE is_active=1"
-    sql += " ORDER BY sort_order ASC, id ASC"
-    rows = db.execute(sql).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        out.append({
-            'id': d.get('id'),
-            'name': d.get('name') or '',
-            'ip_whitelist': d.get('ip_whitelist') or '',
-            'codecs': d.get('codecs') or 'alaw,ulaw',
-            'allow_prefix': d.get('allow_prefix') or '52',
-            'dial_prefix': d.get('dial_prefix') or '',
-            'caller_id': d.get('caller_id') or '',
-            'max_channels': int(d.get('max_channels') or 0),
-            'sort_order': int(d.get('sort_order') or 100),
-            'is_active': bool(d.get('is_active')),
-            'note': d.get('note') or '',
-            'updated_at': d.get('updated_at'),
-        })
-    return out
-
-
-def render_sip_client_pjsip(clients):
-    """Build inbound endpoint + identify blocks for active client trunks.
-
-    Inbound-only endpoints need no AOR: the identify block matches the source
-    IP and maps the INVITE to the endpoint (same model as a static-IP carrier).
-    """
-    lines = [
-        "; AUTO-GENERATED by app.py - do not edit by hand.",
-        "; Inbound CLIENT trunks (we provide/terminate lines). IP whitelist auth.",
-        "",
-    ]
-    for c in clients:
-        ep = _client_endpoint_name(c['name'])
-        ips = [p for p in (c.get('ip_whitelist') or '').split(',') if p]
-        if not ips:
-            continue
-        lines += [
-            "[%s]" % ep,
-            "type=endpoint",
-            "transport=transport-udp",
-            "context=from-customer-%s" % ep,
-            "disallow=all",
-        ]
-        for codec in c['codecs'].split(','):
-            if codec:
-                lines.append("allow=%s" % codec)
-        lines += [
-            "direct_media=no",
-            "rtp_symmetric=yes",
-            "force_rport=yes",
-            "rewrite_contact=yes",
-            "dtmf_mode=rfc4733",
-            "trust_id_inbound=no",
-            "",
-        ]
-        for ip in ips:
-            lines += [
-                "[%s]" % ep,
-                "type=identify",
-                "endpoint=%s" % ep,
-                "match=%s" % ip,
-                "",
-            ]
-    return "\n".join(lines) + "\n"
-
-
-def render_sip_client_dial(clients):
-    """Build the per-customer inbound contexts with whitelist + channel cap.
-
-    Only destinations whose leading digits match the customer's allow_prefix
-    list are accepted; everything else is rejected (anti-toll-fraud). Accepted
-    calls are normalized and routed via the shared [out] router.
-    """
-    lines = [
-        "; AUTO-GENERATED by app.py - do not edit by hand.",
-        "; Inbound CLIENT trunks: prefix whitelist + per-customer channel cap,",
-        "; then Goto(normalize) -> [out] (VOS3000 / managed carrier trunks).",
-        "",
-    ]
-    for c in clients:
-        ep = _client_endpoint_name(c['name'])
-        ips = [p for p in (c.get('ip_whitelist') or '').split(',') if p]
-        if not ips:
-            continue
-        prefixes = [p for p in (c.get('allow_prefix') or '52').split(',') if p]
-        # Customer dial code(s) stripped BEFORE the whitelist, e.g. dial 821 + 52XXXX
-        # -> strip 821 -> 52XXXX -> whitelist 52 -> normalize. Longest first so a
-        # code that is a prefix of another matches correctly.
-        dial_codes = sorted(
-            {p for p in (c.get('dial_prefix') or '').replace(';', ',').split(',') if p.isdigit()},
-            key=len, reverse=True)
-        max_ch = int(c.get('max_channels') or 0)
-        cid = (c.get('caller_id') or '').strip()
-        lines += [
-            "[from-customer-%s]" % ep,
-            # Strip a leading '+' (E.164) right away so one chain handles both
-            # "+52..." and "52..."/digits; then continue at priority 2.
-            "exten => _+X.,1,Goto(${CONTEXT},${FILTER(0-9,${EXTEN:1})},2)",
-            "exten => _X.,1,NoOp(Cliente %s entrante de ${CHANNEL(recvip)} -> ${EXTEN})" % c['name'],
-        ]
-        if cid.isdigit():
-            lines.append("same => n,Set(CALLERID(num)=%s)" % cid)
-        if max_ch > 0:
-            # Count live channels tagged for this customer; reject when at cap.
-            lines.append("same => n,Set(GROUP()=%s)" % ep)
-            lines.append('same => n,GotoIf($[${GROUP_COUNT(%s@)}>=%d]?rechazar,1)' % (ep, max_ch))
-        # Default the working destination to the dialed number, then strip the first
-        # (longest) matching customer dial code. Each strip label jumps to the
-        # whitelist; with no dial code the number passes through unchanged.
-        lines.append("same => n,Set(dest=${EXTEN})")
-        if dial_codes:
-            for i, code in enumerate(dial_codes, start=1):
-                lines.append(
-                    'same => n,GotoIf($["${EXTEN:0:%d}" = "%s"]?strip%d,1)' % (len(code), code, i))
-        lines.append("same => n,Goto(wl,1)")
-        for i, code in enumerate(dial_codes, start=1):
-            lines.append("exten => strip%d,1,Set(dest=${EXTEN:%d})" % (i, len(code)))
-            lines.append("same => n,NoOp(Cliente %s: quite prefijo %s -> ${dest})" % (c['name'], code))
-            lines.append("same => n,Goto(wl,1)")
-        # Whitelist on the STRIPPED destination: empty or non-whitelisted is rejected.
-        lines.append("exten => wl,1,NoOp(Validando destino cliente %s: ${dest})" % c['name'])
-        lines.append('same => n,GotoIf($[${LEN(dest)}=0]?rechazar,1)')
-        for p in prefixes:
-            lines.append(
-                'same => n,GotoIf($["${dest:0:%d}" = "%s"]?permitido,1)' % (len(p), p))
-        lines.append("same => n,Verbose(1,Rechazado por lista blanca cliente %s: ${EXTEN} -> ${dest})" % c['name'])
-        lines.append("same => n,Hangup(57)")  # 57 = bearer capability not authorized
-        lines.append("exten => permitido,1,NoOp(Destino permitido, normalizando ${dest})")
-        lines.append("same => n,Goto(normalize,${dest},1)")
-        lines.append("exten => rechazar,1,Playtones(congestion)")
-        lines.append("same => n,Hangup(34)")
-        lines.append("")
-    return "\n".join(lines) + "\n"
-
-
-def publish_sip_client_configs():
-    """Render active client trunks and atomically write both inbound files."""
-    clients = list_sip_client_trunks(active_only=True)
-    pjsip_text = render_sip_client_pjsip(clients)
-    dial_text = render_sip_client_dial(clients)
-    os.makedirs(SIP_TRUNK_CONFIG_DIR, exist_ok=True)
-
-    def _atomic_write(path, text):
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-
-    _atomic_write(SIP_CLIENT_PJSIP_FILE, pjsip_text)
-    _atomic_write(SIP_CLIENT_DIAL_FILE, dial_text)
-    return {'clients': len(clients),
-            'pjsip_file': SIP_CLIENT_PJSIP_FILE,
-            'dial_file': SIP_CLIENT_DIAL_FILE}
-
-
-@app.route('/api/config/client-trunks', methods=['GET'])
-@admin_required
-def client_trunks_list():
-    return jsonify({'trunks': list_sip_client_trunks()})
-
-
-@app.route('/api/config/client-trunks', methods=['POST'])
-@admin_required
-def client_trunks_create():
-    data = request.get_json() or {}
-    name = (data.get('name') or '').strip()
-    if not _NAME_RE.match(name):
-        return jsonify({'error': 'Nombre: solo letras, numeros, guion y subrayado (1-40)'}), 400
-    try:
-        ip_whitelist = _normalize_ip_list(data.get('ip_whitelist'))
-    except ValueError as exc:
-        return jsonify({'error': str(exc)}), 400
-    if not ip_whitelist:
-        return jsonify({'error': 'Indique al menos una IP/CIDR en la lista blanca'}), 400
-    allow_prefix = _normalize_prefix_list(data.get('allow_prefix') or '52') or '52'
-    dial_prefix = _normalize_prefix_list(data.get('dial_prefix') or '')
-    try:
-        max_channels = int(data.get('max_channels') or 0)
-        if max_channels < 0 or max_channels > 100000:
-            raise ValueError
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Limite de canales invalido (0 = sin limite)'}), 400
-    caller_id = _digits_only(data.get('caller_id'))
-    db = get_db()
-    dup = db.execute("SELECT id FROM sip_client_trunks WHERE lower(name)=lower(?)", (name,)).fetchone()
-    if dup:
-        return jsonify({'error': 'Ya existe un cliente con ese nombre'}), 409
-    cur = db.execute(
-        "INSERT INTO sip_client_trunks (name, ip_whitelist, codecs, allow_prefix, dial_prefix, "
-        "caller_id, max_channels, sort_order, is_active, note) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (name, ip_whitelist, _normalize_codecs(data.get('codecs')), allow_prefix, dial_prefix,
-         caller_id, max_channels, int(data.get('sort_order') or 100),
-         bool(data.get('is_active', True)),
-         (data.get('note') or '').strip()[:255])
-    )
-    db.commit()
-    info = publish_sip_client_configs()
-    return jsonify({'message': 'Cliente creado', 'id': cur.lastrowid, 'config': info}), 201
-
-
-@app.route('/api/config/client-trunks/<int:trunk_id>', methods=['PUT'])
-@admin_required
-def client_trunks_update(trunk_id):
-    data = request.get_json() or {}
-    db = get_db()
-    row = db.execute("SELECT * FROM sip_client_trunks WHERE id=?", (trunk_id,)).fetchone()
-    if not row:
-        return jsonify({'error': 'Cliente no encontrado'}), 404
-    row = dict(row)
-    name = (data.get('name', row.get('name')) or '').strip()
-    if not _NAME_RE.match(name):
-        return jsonify({'error': 'Nombre: solo letras, numeros, guion y subrayado (1-40)'}), 400
-    try:
-        ip_whitelist = _normalize_ip_list(data.get('ip_whitelist', row.get('ip_whitelist')))
-    except ValueError as exc:
-        return jsonify({'error': str(exc)}), 400
-    if not ip_whitelist:
-        return jsonify({'error': 'Indique al menos una IP/CIDR en la lista blanca'}), 400
-    allow_prefix = _normalize_prefix_list(
-        data.get('allow_prefix', row.get('allow_prefix')) or '52') or '52'
-    dial_prefix = _normalize_prefix_list(
-        data.get('dial_prefix', row.get('dial_prefix')) or '')
-    try:
-        max_channels = int(data.get('max_channels', row.get('max_channels')) or 0)
-        if max_channels < 0 or max_channels > 100000:
-            raise ValueError
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Limite de canales invalido (0 = sin limite)'}), 400
-    caller_id = _digits_only(data.get('caller_id', row.get('caller_id')))
-    dup = db.execute("SELECT id FROM sip_client_trunks WHERE lower(name)=lower(?) AND id<>?",
-                     (name, trunk_id)).fetchone()
-    if dup:
-        return jsonify({'error': 'Ya existe otro cliente con ese nombre'}), 409
-    db.execute(
-        "UPDATE sip_client_trunks SET name=?, ip_whitelist=?, codecs=?, allow_prefix=?, "
-        "dial_prefix=?, caller_id=?, max_channels=?, sort_order=?, is_active=?, note=?, "
-        "updated_at=datetime('now') WHERE id=?",
-        (name, ip_whitelist, _normalize_codecs(data.get('codecs', row.get('codecs'))),
-         allow_prefix, dial_prefix, caller_id, max_channels,
-         int(data.get('sort_order', row.get('sort_order')) or 100),
-         bool(data.get('is_active', bool(row.get('is_active')))),
-         (data.get('note', row.get('note')) or '').strip()[:255], trunk_id)
-    )
-    db.commit()
-    info = publish_sip_client_configs()
-    return jsonify({'message': 'Cliente actualizado', 'config': info})
-
-
-@app.route('/api/config/client-trunks/<int:trunk_id>', methods=['DELETE'])
-@admin_required
-def client_trunks_delete(trunk_id):
-    db = get_db()
-    row = db.execute("SELECT id FROM sip_client_trunks WHERE id=?", (trunk_id,)).fetchone()
-    if not row:
-        return jsonify({'error': 'Cliente no encontrado'}), 404
-    db.execute("DELETE FROM sip_client_trunks WHERE id=?", (trunk_id,))
-    db.commit()
-    info = publish_sip_client_configs()
-    return jsonify({'message': 'Cliente eliminado', 'config': info})
-
-
-@app.route('/api/config/client-trunks/reload', methods=['POST'])
-@admin_required
-def client_trunks_reload():
-    """Re-render inbound files from DB; the asterisk watcher auto-reloads."""
-    info = publish_sip_client_configs()
-    return jsonify({'message': 'Configuracion de clientes publicada; Asterisk recargara en unos segundos',
-                    'config': info})
 
 
 # ---------------------------------------------------------------------------
@@ -17388,58 +15532,6 @@ def _ensure_sms_pricing_table():
         return False
 
 
-def _ensure_webphone_pricing_table():
-    """Self-healing guard: (re)create webphone_billing_prices if missing so the
-    Telefono Web pricing UI works even if the container predates the feature."""
-    db = get_db()
-    try:
-        db.execute("SELECT 1 FROM webphone_billing_prices LIMIT 1").fetchone()
-        return True
-    except Exception as e:
-        msg = str(e).lower()
-        if 'does not exist' not in msg and 'no such table' not in msg and 'undefinedtable' not in msg:
-            return False
-    if get_db_type() == 'postgres':
-        try:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS webphone_billing_prices (
-                    id SERIAL PRIMARY KEY,
-                    country VARCHAR(20) NOT NULL UNIQUE,
-                    country_name VARCHAR(40) DEFAULT '',
-                    unit_price NUMERIC(14,4) NOT NULL DEFAULT 0,
-                    is_active BOOLEAN DEFAULT TRUE,
-                    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-                )
-            """)
-            db.commit()
-            return True
-        except Exception:
-            try:
-                db.rollback()
-            except Exception:
-                pass
-            return False
-    try:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS webphone_billing_prices (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                country TEXT NOT NULL UNIQUE,
-                country_name TEXT DEFAULT '',
-                unit_price REAL NOT NULL DEFAULT 0,
-                is_active INTEGER DEFAULT 1,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-        """)
-        db.commit()
-        return True
-    except Exception:
-        try:
-            db.rollback()
-        except Exception:
-            pass
-        return False
-
-
 @app.route('/api/config/sms/pricing', methods=['GET'])
 @admin_required
 def list_sms_pricing():
@@ -17542,105 +15634,6 @@ def delete_sms_pricing(pid):
     if not row:
         return jsonify({'error': 'No encontrado'}), 404
     db.execute("DELETE FROM sms_billing_prices WHERE id=?", (pid,))
-    db.commit()
-    return jsonify({'message': 'Precio eliminado'})
-
-
-@app.route('/api/config/webphone/pricing', methods=['GET'])
-@admin_required
-def list_webphone_pricing():
-    try:
-        _ensure_webphone_pricing_table()
-        db = get_db()
-        rows = db.execute(
-            "SELECT id, country, country_name, unit_price, is_active, updated_at "
-            "FROM webphone_billing_prices ORDER BY country"
-        ).fetchall()
-    except Exception as e:
-        return db_error(e)
-    configs = []
-    for r in rows:
-        up = r['updated_at']
-        upd = up.strftime('%Y-%m-%d %H:%M:%S') if hasattr(up, 'strftime') else str(up or '')
-        configs.append({
-            'id': r['id'], 'country': r['country'], 'country_name': r['country_name'] or '',
-            'unit_price': float(r['unit_price'] or 0), 'is_active': bool(r['is_active']),
-            'updated_at': upd
-        })
-    return jsonify({'configs': configs})
-
-
-@app.route('/api/config/webphone/pricing', methods=['POST'])
-@admin_required
-def add_webphone_pricing():
-    data = json_body()
-    country = str(data.get('country') or '').strip().upper()
-    country_name = str(data.get('country_name') or '').strip()
-    if not country:
-        return jsonify({'error': 'Debe seleccionar un pais'}), 400
-    unit_price, price_err = parse_unit_price(data)
-    if price_err:
-        return jsonify({'error': price_err}), 400
-    try:
-        _ensure_webphone_pricing_table()
-        db = get_db()
-        dup = db.execute(
-            "SELECT id FROM webphone_billing_prices WHERE UPPER(country)=UPPER(?)", (country,)).fetchone()
-    except Exception as e:
-        return db_error(e)
-    if dup:
-        return jsonify({'error': 'Ya existe un precio para ese pais'}), 409
-    try:
-        db.execute(
-            "INSERT INTO webphone_billing_prices (country, country_name, unit_price, is_active, updated_at) "
-            "VALUES (?, ?, ?, ?, ?)", (country, country_name, unit_price, True, datetime.utcnow()))
-        db.commit()
-    except Exception as e:
-        return db_error(e)
-    return jsonify({'message': 'Precio creado'})
-
-
-@app.route('/api/config/webphone/pricing/<int:pid>', methods=['PUT'])
-@admin_required
-def update_webphone_pricing(pid):
-    data = json_body()
-    try:
-        _ensure_webphone_pricing_table()
-        db = get_db()
-        row = db.execute("SELECT id FROM webphone_billing_prices WHERE id=?", (pid,)).fetchone()
-    except Exception as e:
-        return db_error(e)
-    if not row:
-        return jsonify({'error': 'No encontrado'}), 404
-    if 'is_active' in data:
-        db.execute("UPDATE webphone_billing_prices SET is_active=?, updated_at=? WHERE id=?",
-                   (1 if data.get('is_active') else 0, datetime.utcnow(), pid))
-        db.commit()
-        return jsonify({'message': 'Estado actualizado'})
-    unit_price, price_err = parse_unit_price(data)
-    if price_err:
-        return jsonify({'error': price_err}), 400
-    country = str(data.get('country') or '').strip().upper()
-    country_name = str(data.get('country_name') or '').strip()
-    db.execute(
-        "UPDATE webphone_billing_prices SET unit_price=?, country_name=?, updated_at=? WHERE id=?",
-        (unit_price, country_name, datetime.utcnow(), pid))
-    db.commit()
-    return jsonify({'message': 'Precio actualizado'})
-
-
-@app.route('/api/config/webphone/pricing/<int:pid>', methods=['DELETE'])
-@admin_required
-def delete_webphone_pricing(pid):
-    try:
-        _ensure_webphone_pricing_table()
-        db = get_db()
-        row = db.execute("SELECT id FROM webphone_billing_prices WHERE id=?", (pid,)).fetchone()
-    except Exception as e:
-        return db_error(e)
-    if not row:
-        return jsonify({'error': 'No encontrado'}), 404
-    db.execute("DELETE FROM webphone_billing_prices WHERE id=?", (pid,))
     db.commit()
     return jsonify({'message': 'Precio eliminado'})
 

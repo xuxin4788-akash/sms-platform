@@ -47,21 +47,6 @@ services:
       # Base public URL for payment short links (e.g. https://test.pagoserve.com).
       # Falls back to the request host when empty.
       - SHORT_LINK_BASE_URL=${SHORT_LINK_BASE_URL:-}
-      # Shared SIP peer secret so the webphone can auto-register without a
-      # manual login (served to the softphone via /api/my/webphone-credential).
-      - PHONE_PEER_SECRET=${PHONE_PEER_SECRET:-}
-      # Asterisk-generated peer range; the credential endpoint must only serve
-      # extensions that actually exist as Asterisk peers (defaults 1001-1200,
-      # i.e. 200 local phone extensions).
-      - PHONE_PEER_START=${PHONE_PEER_START:-1001}
-      - PHONE_PEER_END=${PHONE_PEER_END:-1200}
-      # Directory where managed carrier-trunk fragments are written (shared
-      # with the asterisk container, which watches and reloads on change).
-      - SIP_TRUNK_CONFIG_DIR=/var/lib/sip-trunks
-      # Static VOS3000 fallback destination, shown read-only on #/sip-trunks
-      # next to the on/off switch (the trunk itself stays defined in asterisk).
-      - VOS3000_HOST=${VOS3000_HOST:-43.112.27.24}
-      - VOS3000_PORT=${VOS3000_PORT:-5060}
       # SES configuration set name; when sending via SES SMTP, bulk emails carry
       # X-SES-CONFIGURATION-SET so Bounce/Complaint SNS events reach our
       # /api/email/sns/callback (auto-suppression of bad addresses).
@@ -74,69 +59,21 @@ services:
       - OPENAI_MODEL=${OPENAI_MODEL:-}
     volumes:
       - app-logs:/app/logs
-      - recordings:/recordings:ro
-      - sip-trunks:/var/lib/sip-trunks
     deploy:
       resources:
         limits:
           memory: 2G
           cpus: '2.0'
 
-  # Asterisk WebRTC <-> VOS3000 gateway (softphone at /static/phone)
-  asterisk:
-    build: ./asterisk
-    container_name: sms-platform-asterisk
-    restart: unless-stopped
-    environment:
-      - HTTP_PORT=8089
-      # RTP media ports must cover the peak number of concurrent calls. With
-      # 200 local extensions we publish an 800-port range (10000-10800), ample
-      # headroom above the configured peer count.
-      - RTP_START=10000
-      - RTP_END=10800
-      - STUN_SERVER=${STUN_SERVER:-stun.l.google.com:19302}
-      - EXTERNAL_IP=${PHONE_EXTERNAL_IP:-47.87.38.52}
-      - LOCAL_NET=${PHONE_LOCAL_NET:-172.16.0.0/12}
-      - TRUNK_HOST=${VOS3000_HOST:-43.112.27.24}
-      - TRUNK_PORT=${VOS3000_PORT:-5060}
-      # Provider dial prefix: 52 / 0052 / empty (confirm with the line vendor)
-      - OUTBOUND_PREFIX=${VOS3000_PREFIX:-}
-      # Optional second IP trunk (LAN #2). TRUNK2_HOST empty = feature off.
-      - TRUNK2_HOST=${TRUNK2_HOST:-}
-      - TRUNK2_PORT=${TRUNK2_PORT:-5060}
-      - TRUNK2_PREFIX=${TRUNK2_PREFIX:-}
-      - TRUNK2_OUTBOUND_PREFIX=${TRUNK2_OUTBOUND_PREFIX:-}
-      # WebRTC peer/extension range (must match PHONE_PEER_START/END in .env).
-      - PEER_START=${PHONE_PEER_START:-1001}
-      - PEER_END=${PHONE_PEER_END:-1200}
-      # Shared initial secret for the web peers (set in .env)
-      - PEER_SECRET=${PHONE_PEER_SECRET:-}
-      - RECORD_DIR=/recordings
-      # Web-managed carrier trunk fragments (shared with the app container).
-      - SIP_TRUNK_CONFIG_DIR=/var/lib/sip-trunks
-    volumes:
-      - recordings:/recordings
-      - sip-trunks:/var/lib/sip-trunks
-    ports:
-      # Browser <-> Asterisk media (published; opened in the cloud firewall).
-      # 800 ports (10000-10800) for up to ~200 concurrent WebRTC calls.
-      - "10000-10800:10000-10800/udp"
-      # SIP trunk signaling/media toward VOS3000 (outbound + inbound RTP)
-      - "5060:5060/udp"
-    deploy:
-      resources:
-        limits:
-          memory: 512M
-          cpus: '1.0'
-
   # Nginx Reverse Proxy
   nginx:
     image: nginx:alpine
     container_name: sms-platform-nginx
     restart: unless-stopped
+    labels:
+      - "nginx.template.version=2"
     depends_on:
       - app
-      - asterisk
     environment:
       # Public domain served by nginx (used for server_name + cert paths).
       # Test: test.pagoserve.com  |  Production: pagoserve.com
@@ -168,8 +105,4 @@ volumes:
   postgres-data:
     driver: local
   app-logs:
-    driver: local
-  recordings:
-    driver: local
-  sip-trunks:
     driver: local

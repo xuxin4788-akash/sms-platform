@@ -39,10 +39,9 @@ def main() -> int:
     r = s.get(f"{BASE}/api/auth/me", timeout=15)
     check("GET /api/auth/me 200", r.status_code == 200, f"HTTP {r.status_code}")
     body = r.json()
-    # get_me 的 user 子对象应包含 webphone 相关字段（可能为 null 值，但结构存在）
     u = body.get("user", {}) if isinstance(body, dict) else {}
-    check("/me.user contains webphone keys",
-          "webphone_ext" in u or "webphone_configured" in u,
+    check("/me.user exposes Infinity extension only",
+          "extnumber" in u and not any(k.startswith("webphone") for k in u),
           f"user keys: {list(u.keys())[:14]}")
 
     # 3. voice records (team scope) - 空库也可能返回 200/[]，不可能是 500

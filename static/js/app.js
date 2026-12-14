@@ -365,8 +365,7 @@ function smsSegmentsCell(r) {
     return '<span style="font-weight:600;color:#1E293B;">' + parts + '</span>';
 }
 
-// Compact marker for the contact's most recent call result (unified across
-// 电呼/voice and Telefono Web). Color encodes the outcome.
+// Latest Infinity call result.
 function lastCallCell(lc) {
     if (!lc || !lc.result) return '';
     var palette = {
@@ -383,7 +382,7 @@ function lastCallCell(lc) {
     };
     var p = palette[lc.result] || palette['Desconocido'];
     var when = lc.at ? formatShortDateTime(lc.at) : '';
-    var via = lc.channel === 'webphone' ? 'Telefono Web' : 'Llamada';
+    var via = 'Llamada';
     var dur = (lc.result === 'Contestada' && lc.duration) ? ' (' + formatDuration(lc.duration) + ')' : '';
     var title = 'Ultima llamada (' + via + '): ' + lc.result + dur + (when ? ' · ' + when : '');
     return '<span class="last-call-badge" title="' + escapeHtml(title) + '" ' +
@@ -715,13 +714,6 @@ function showMainApp() {
     });
     navigateTo(state.currentPage || 'dashboard');
     syncSystemBubble();
-    // The softphone iframe is static in index.html and loads BEFORE login, so
-    // its first credential fetch returns 401. After login, tell it to retry;
-    // also ensure the frame reference is initialized.
-    setTimeout(function () {
-        webphoneFrame();
-        webphonePost({ source: 'app', type: 'webphone-login' });
-    }, 600);
 }
 
 async function logout() {
@@ -805,7 +797,6 @@ function navigateTo(page) {
         case 'send': renderSendSMS(content); break;
         case 'records': renderRecords(content); break;
         case 'calls': renderCalls(content); break;
-        case 'webphone-stats': renderWebphoneStats(content); break;
         case 'email':
             renderEmailSend(content); break;
         case 'email-records':
@@ -835,12 +826,6 @@ function navigateTo(page) {
             renderExtensions(content); break;
         case 'extension-stats':
             renderExtensionStats(content); break;
-        case 'sip-trunks':
-            if (!requireAdmin(content)) break;
-            renderSipTrunks(content); break;
-        case 'client-trunks':
-            if (!requireAdmin(content)) break;
-            renderClientTrunks(content); break;
         case 'retention':
             if (state.user.role !== 'admin' && state.user.role !== 'team_admin') { renderAccessDenied(content); break; }
             renderRetention(content); break;
@@ -1301,7 +1286,7 @@ async function renderContacts(container) {
                 var linkCell = c.payment_link
                     ? '<a href="' + escapeHtml(normalizePaymentLink(c.payment_link)) + '" target="_blank" rel="noopener" class="btn btn-ghost btn-sm btn-icon" title="' + escapeHtml(c.payment_link) + '" style="color:var(--primary);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg></a>'
                     : '<span class="text-secondary text-sm">-</span>';
-                return '<tr><td>' + nameCell + '</td><td>' + escapeHtml(c.phone) + '</td><td class="text-secondary text-sm">' + escapeHtml(c.email || '-') + '</td><td>' + (c.group_name ? '<span class="badge badge-blue">' + escapeHtml(c.group_name) + '</span>' : '<span class="text-secondary text-sm">Sin grupo</span>') + '</td><td>' + remarkBadge + '</td><td class="text-secondary text-sm" style="white-space:nowrap;">' + escapeHtml(c.owner_name || '-') + '</td><td>' + activityCell + '</td><td>' + amountCell + '</td><td class="text-secondary text-sm">' + escapeHtml(c.notes || '-') + '</td><td>' + linkCell + '</td><td><button class="btn btn-ghost btn-sm btn-icon web-phone-btn" data-phone="' + escapeHtml(String(c.phone).replace(/'/g, '')) + '" onclick="webphoneCall(this, \'' + escapeHtml(String(c.name || '').replace(/'/g, '')) + '\')" title="Llamar (Web)" style="color:#6366F1;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect><line x1="12" y1="18" x2="12.01" y2="18"></line></svg></button><button class="btn btn-ghost btn-sm btn-icon" onclick="dialZoiper(\'' + escapeHtml(String(c.phone).replace(/'/g, '')) + '\',\'' + escapeHtml(String(c.name || '').replace(/'/g, '')) + '\')" title="Llamar (suena en Zoiper)" style="color:#10B981;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"></path></svg></button><button class="btn btn-ghost btn-sm btn-icon" onclick="showEditContactModal(' + c.id + ')" title="Editar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg></button><button class="btn btn-ghost btn-sm btn-icon" onclick="deleteContact(' + c.id + ')" title="Eliminar" style="color:var(--danger);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button></td></tr>';
+                return '<tr><td>' + nameCell + '</td><td>' + escapeHtml(c.phone) + '</td><td class="text-secondary text-sm">' + escapeHtml(c.email || '-') + '</td><td>' + (c.group_name ? '<span class="badge badge-blue">' + escapeHtml(c.group_name) + '</span>' : '<span class="text-secondary text-sm">Sin grupo</span>') + '</td><td>' + remarkBadge + '</td><td class="text-secondary text-sm" style="white-space:nowrap;">' + escapeHtml(c.owner_name || '-') + '</td><td>' + activityCell + '</td><td>' + amountCell + '</td><td class="text-secondary text-sm">' + escapeHtml(c.notes || '-') + '</td><td>' + linkCell + '</td><td><button class="btn btn-ghost btn-sm btn-icon" onclick="dialZoiper(\'' + escapeHtml(String(c.phone).replace(/'/g, '')) + '\',\'' + escapeHtml(String(c.name || '').replace(/'/g, '')) + '\')" title="Llamar (suena en Zoiper)" style="color:#10B981;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"></path></svg></button><button class="btn btn-ghost btn-sm btn-icon" onclick="showEditContactModal(' + c.id + ')" title="Editar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg></button><button class="btn btn-ghost btn-sm btn-icon" onclick="deleteContact(' + c.id + ')" title="Eliminar" style="color:var(--danger);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button></td></tr>';
             }).join('');
 
         var initialHtml =
@@ -1616,318 +1601,6 @@ async function dialZoiper(phone, name) {
             showToast(msg || 'Error al iniciar la llamada', 'error');
         }
     }
-}
-
-// ============================================================
-// Web phone (WebRTC softphone) — click-to-call from Contacts
-// ============================================================
-// The SPA embeds /static/phone/ in an off-screen iframe. That page
-// auto-registers the current extension (same-origin localStorage) and we
-// drive it via postMessage. Voice audio plays inside the iframe, so a call
-// can run while the user browses any page of the SPA.
-function webphoneFrame() {
-    var f = document.getElementById('webphone-frame');
-    if (f) {
-      if (!f.__wpLoadHooked) {
-        f.__wpLoadHooked = true;
-        f.addEventListener('load', webphoneOnFrameLoaded);
-        // The static iframe (index.html) begins loading with the page, so its
-        // 'load' may have fired before this listener is attached. Detect an
-        // already-finished document and run the handler immediately, otherwise
-        // _webphoneLoaded stays false forever (queued call, loaded=false).
-        try {
-          var cw = f.contentWindow;
-          var d = cw && cw.document;
-          if (d && d.readyState === 'complete') {
-            // Defer so this stays async like a real load event.
-            setTimeout(webphoneOnFrameLoaded, 0);
-          }
-        } catch (e) { /* cross-origin: rely on the load listener */ }
-      }
-      return f;
-    }
-    // The iframe lives in index.html (inside the app image), but to avoid
-    // depending on an image rebuild we create it here on demand. Static
-    // assets are served directly by nginx from the host ./static mount.
-    try {
-      f = document.createElement('iframe');
-      f.id = 'webphone-frame';
-      f.src = '/static/phone/index.html';
-      f.setAttribute('allow', 'microphone; autoplay; clipboard-write');
-      f.setAttribute('allowtransparency', 'true');
-      f.title = 'Teléfono Web';
-      f.setAttribute('aria-hidden', 'true');
-      f.style.cssText = 'position:fixed; left:-9999px; top:0; width:1px; height:1px; border:0; opacity:0; pointer-events:none;';
-      f.__wpLoadHooked = true;
-      f.addEventListener('load', webphoneOnFrameLoaded);
-      document.body.appendChild(f);
-    } catch (e) { return null; }
-    return f;
-}
-var _webphoneActiveBtn = null;
-var _webphoneReady = false;
-var _webphonePending = [];
-var _webphoneContactId = '';
-var _webphoneLoaded = false;
-
-// ---- Floating diagnostic card (hidden) ----------------------------------
-// Diagnostic handshake log is disabled: keep the call sites (no-op) so the
-// floating "WebPhone debug" panel is never created on screen.
-function webphoneEnsureDebug() {
-    return null;
-}
-function dbg(msg) {
-    // no-op: WebPhone diagnostic panel intentionally hidden.
-    void msg;
-}
-
-function webphoneSetBtn(btn, active) {
-    if (!btn) { return; }
-    btn.style.color = active ? '#F59E0B' : '#6366F1';
-    btn.title = active ? 'Colgar (Web)' : 'Llamar (Web)';
-}
-function webphonePost(msg) {
-    var frame = webphoneFrame();
-    if (!frame || !frame.contentWindow) { dbg('post FALLO: sin iframe'); showToast('Telefono Web no disponible', 'error'); return false; }
-    frame.contentWindow.postMessage(msg, '*');
-    dbg('-> envio ' + msg.type + (msg.number ? (' ' + msg.number) : ''));
-    return true;
-}
-function webphoneFlushPending() {
-    if (!_webphoneReady) { return; }
-    var q = _webphonePending; _webphonePending = [];
-    q.forEach(function (n) {
-        webphonePost({ source: 'app', type: 'webphone-dial', number: n });
-        setCardStatusText('Llamando...');
-        showToast('Teléfono Web listo, marcando ' + n + '...', 'info');
-    });
-}
-function webphoneNormalize(raw) {
-    var num = String(raw == null ? '' : raw).replace(/[^0-9]/g, '');
-    var local = num;
-    // Strip Mexico country code: +52XXXXXXXXXX -> XXXXXXXXXX
-    if (/^52/.test(num) && num.length > 10) { local = num.slice(2); }
-    // Legacy +521XXXXXXXXXX mobile format -> XXXXXXXXXX
-    if (/^1/.test(local) && local.length === 11) { local = local.slice(1); }
-    return local;
-}
-function webphoneTraceRoute(localNum) {
-    // Ask the backend which outbound trunk this number will use (same logic as
-    // the [trunks-route] dialplan) and print it to the debug card. Fire-and-
-    // forget; never blocks the actual dial.
-    if (!localNum) { return; }
-    dbg('rastreo de linea...');
-    api('/api/my/webphone-route-trace?to=' + encodeURIComponent(localNum))
-        .then(function (r) {
-            if (r.route === 'managed') {
-                dbg('LINEA: ' + r.trunk_name + ' (' + r.endpoint + ') -> ' + r.host + ':' + r.port);
-                dbg((r.catch_all ? 'regla: TODAS (catch-all)' : ('regla: prefijo "' + r.match_prefix + '"')));
-                dbg('destino real: ' + r.destination);
-            } else if (r.route === 'vos3000_static') {
-                dbg('LINEA: respaldo VOS3000 estatico -> ' + (r.host || '?') + ':' + (r.port || 5060));
-                dbg('destino real: ' + r.destination);
-            } else if (r.route === 'rejected') {
-                dbg('SIN LINEA: ninguna coincide y respaldo VOS3000 apagado (Hangup 34)');
-            }
-        })
-        .catch(function (e) { dbg('rastreo fallo: ' + (e && e.message ? e.message : e)); });
-}
-function webphoneCall(btn, name) {
-    var rawPhone = btn ? String(btn.getAttribute('data-phone') || '') : (String(name || '').trim());
-    var phone = webphoneNormalize(rawPhone);
-    dbg('click boton, numero="' + rawPhone + '" -> "' + phone + '"');
-    if (!phone) { showToast('Numero invalido', 'error'); dbg('numero invalido'); return; }
-    webphoneTraceRoute(phone);
-    _webphoneContactId = btn ? (btn.getAttribute('data-contact-id') || '') : '';
-    // Toggle only applies to real on-page buttons (btn != null): if that specific
-    // button is mid-call, hang up instead of dialling again. Programmatic calls
-    // use webphoneCall(null, phone), so btn is null — it must ALWAYS dial.
-    if (btn !== null && _webphoneActiveBtn === btn) {
-        dbg('toggle -> colgar');
-        webphoneHangup();
-        return;
-    }
-    if (btn !== null && _webphoneActiveBtn) { showToast('Ya hay una llamada en curso (colgala antes)', 'error'); dbg('rechazado: ya hay llamada'); return; }
-    var frame = webphoneFrame();
-    if (!frame) { showToast('Telefono Web no disponible', 'error'); dbg('no se pudo crear iframe'); return; }
-    if (btn !== null) _webphoneActiveBtn = btn;
-    if (btn !== null) webphoneSetBtn(btn, true);
-    webphoneShowCard(rawPhone || phone);
-    if (_webphoneReady) {
-        showToast('Llamando por Teléfono Web...', 'info');
-        webphonePost({ source: 'app', type: 'webphone-dial', number: phone });
-    } else {
-        showToast('Teléfono Web registrando... se marcará al estar listo', 'info');
-        _webphonePending.push(phone);
-        dbg('no listo; encolado y consulto estado (loaded=' + _webphoneLoaded + ')');
-        webphonePost({ source: 'app', type: 'webphone-status' });
-    }
-    // Fallback: if the iframe never answers, reset button after 2 min.
-    setTimeout(function () { if (_webphoneActiveBtn === btn) { _webphoneActiveBtn = null; webphoneSetBtn(btn, false); } }, 120000);
-}
-function webphoneHangup() {
-    _webphonePending = [];
-    webphonePost({ source: 'app', type: 'webphone-hangup' });
-    if (_webphoneActiveBtn) { webphoneSetBtn(_webphoneActiveBtn, false); _webphoneActiveBtn = null; }
-}
-function webphoneReset() {
-    var hadPending = _webphonePending.length > 0;
-    _webphonePending = [];
-    if (_webphoneActiveBtn) { webphoneSetBtn(_webphoneActiveBtn, false); _webphoneActiveBtn = null; }
-    _webphoneContactId = '';
-    return hadPending;
-}
-
-async function reportWebphoneRecord(d) {
-    var payload = {
-        outcome: d.outcome || 'no-answer',
-        phone: d.number || '',
-        extnumber: d.extension || '',
-        duration: Number(d.duration || 0),
-        reason: d.reason || '',
-        contact_id: _webphoneContactId || ''
-    };
-    if (!payload.phone) { return; }
-    try {
-        await api('/api/webphone/records', { method: 'POST', body: payload });
-        dbg('registro webphone reportado: ' + payload.outcome + ' ' + payload.duration + 's');
-    } catch (e) {
-        dbg('fallo reporte webphone: ' + (e && e.message ? e.message : e));
-    }
-}
-
-// ---- Floating call window ----------------------------------------------
-// A small draggable card shown while a WebRTC call is active: contact, call
-// state, elapsed timer, an audio-unlock button (autoplay may silence the
-// off-screen iframe) and a hang-up button.
-var _webphoneCard;            // DOM element
-var _webphoneCardTimer = null;
-var _webphoneCardElapsed = 0;
-var _webphoneCardNumber = '';
-function webphoneEnsureCard() {
-    if (_webphoneCard) { return _webphoneCard; }
-    try {
-        var c = document.createElement('div');
-        c.id = 'webphone-card';
-        c.style.cssText = 'position:fixed; right:16px; bottom:16px; z-index:99997; width:280px; background:#fff; border:1px solid #E2E8F0; border-radius:12px; box-shadow:0 12px 32px rgba(15,23,42,.18); font-family:inherit; overflow:hidden;';
-        c.innerHTML =
-            '<div id="webphone-card-head" style="display:flex;align-items:center;justify-content:space-between;background:#4F46E5;color:#fff;padding:8px 12px;cursor:move;user-select:none;">' +
-            '<span style="font-weight:600;font-size:13px;">&#128222; Llamando</span>' +
-            '<span id="webphone-card-status" style="font-size:11px;background:rgba(255,255,255,.22);padding:2px 8px;border-radius:20px;">--:--</span>' +
-            '</div>' +
-            '<div style="padding:12px;">' +
-            '<div id="webphone-card-number" style="font-size:15px;font-weight:600;color:#0F172A;word-break:break-all;"></div>' +
-            '<div id="webphone-card-state" style="font-size:12px;color:#64748B;margin-top:2px;">Conectando...</div>' +
-            '<div style="display:flex;gap:8px;margin-top:12px;">' +
-            '<button id="webphone-card-sound" style="flex:1;cursor:pointer;border:1px solid #CBD5E1;background:#F8FAFC;color:#0F172A;border-radius:8px;padding:8px;font-size:12px;font-weight:600;">Activar sonido</button>' +
-            '<button id="webphone-card-hangup" style="flex:1;cursor:pointer;border:0;background:#EF4444;color:#fff;border-radius:8px;padding:8px;font-size:12px;font-weight:600;">Colgar</button>' +
-            '</div></div>';
-        document.body.appendChild(c);
-        var head = c.querySelector('#webphone-card-head');
-        var dragging = false, dx = 0, dy = 0;
-        head.addEventListener('mousedown', function (ev) { dragging = true; dx = ev.clientX - c.offsetLeft; dy = ev.clientY - c.offsetTop; ev.preventDefault(); });
-        document.addEventListener('mousemove', function (ev) { if (!dragging) { return; } c.style.left = (ev.clientX - dx) + 'px'; c.style.top = (ev.clientY - dy) + 'px'; });
-        document.addEventListener('mouseup', function () { dragging = false; });
-        c.querySelector('#webphone-card-sound').addEventListener('click', function () { webphonePost({ source: 'app', type: 'webphone-resume' }); });
-        c.querySelector('#webphone-card-hangup').addEventListener('click', function () { webphoneHangup(); webphoneHideCard(); });
-        _webphoneCard = c;
-        c.style.display = 'none';
-    } catch (e) { _webphoneCard = null; }
-    return _webphoneCard;
-}
-function webphoneShowCard(number) {
-    var c = webphoneEnsureCard();
-    if (!c) { return; }
-    _webphoneCardNumber = number || '';
-    c.style.display = 'block';
-    c.querySelector('#webphone-card-number').textContent = _webphoneCardNumber;
-    c.querySelector('#webphone-card-state').textContent = 'Llamando...';
-    setCardStatusText('');
-    _webphoneCardElapsed = 0;
-    updateCardTimer();
-    clearInterval(_webphoneCardTimer);
-    _webphoneCardTimer = setInterval(updateCardTimer, 1000);
-}
-function webphoneHideCard() {
-    clearInterval(_webphoneCardTimer);
-    _webphoneCardTimer = null;
-    if (_webphoneCard) { _webphoneCard.style.display = 'none'; }
-}
-function updateCardTimer() {
-    var m = String(Math.floor(_webphoneCardElapsed / 60)).padStart(2, '0');
-    var s = String(_webphoneCardElapsed % 60).padStart(2, '0');
-    _webphoneCardElapsed++;
-    var el = _webphoneCard && _webphoneCard.querySelector('#webphone-card-status');
-    if (el) { el.textContent = m + ':' + s; }
-}
-function setCardStatusText(t) {
-    if (!_webphoneCard) { return; }
-    var el = _webphoneCard.querySelector('#webphone-card-state');
-    if (el) { el.textContent = t; }
-}
-if (window.addEventListener) {
-    window.addEventListener('message', function (ev) {
-        var d = ev.data;
-        if (!d || d.source !== 'webphone') { return; }
-        dbg('<- recibo ' + d.type + (d.registered !== undefined ? (' registered=' + d.registered) : '') + (d.cause ? (' cause=' + d.cause) : ''));
-        if (d.type === 'webphone-registered') {
-            _webphoneReady = true;
-            webphoneFlushPending();
-        }
-        else if (d.type === 'webphone-debug') {
-            dbg('[iframe] ' + (d.message || ''));
-        }
-        else if (d.type === 'webphone-status') {
-            _webphoneReady = !!d.registered;
-            if (_webphoneReady) { webphoneFlushPending(); }
-        }
-        else if (d.type === 'webphone-dialing') {
-            setCardStatusText('Llamando...');
-        }
-        else if (d.type === 'webphone-answer') {
-            setCardStatusText('En llamada');
-        }
-        else if (d.type === 'webphone-session-ended') {
-            dbg('fin de llamada: ' + d.outcome + (d.reason ? (' razon=' + d.reason) : ''));
-            reportWebphoneRecord(d);
-            if (d.reason && (d.outcome === 'failed' || d.outcome === 'rejected')) {
-                showToast('Llamada ' + d.outcome + ': ' + d.reason, 'error');
-            }
-            setCardStatusText('Finalizada (' + (d.reason || d.outcome) + ')');
-            setTimeout(function () { if (!_webphoneActiveBtn) { webphoneHideCard(); } }, 2500);
-        }
-        else if (d.type === 'webphone-idle') {
-            webphoneReset();
-            webphoneHideCard();
-        }
-        else if (d.type === 'webphone-registration-failed') {
-            var rp = webphoneReset();
-            showToast('No se pudo registrar el Teléfono Web (' + (d.cause || 'error') + '). Inicia sesion en /static/phone/index.html.' + (rp ? ' La llamada en cola se canceló.' : ''), 'error');
-        }
-        else if (d.type === 'webphone-disconnected' || d.type === 'webphone-unregistered') {
-            _webphoneReady = false;
-        }
-        else if (d.type === 'webphone-not-registered') {
-            var rn = webphoneReset();
-            showToast('Telefono Web no registrado. Abre /static/phone/index.html e inicia sesion una vez.' + (rn ? ' La llamada en cola se canceló.' : ''), 'error');
-        }
-        else if (d.type === 'webphone-toast') {
-            showToast(d.message || '', d.level === 'error' ? 'error' : (d.level === 'info' ? 'info' : 'success'));
-        }
-    });
-}
-
-// Probe registration state shortly after the iframe finishes loading, and
-// retry a few times (the phone page auto-registers asynchronously).
-function webphoneOnFrameLoaded() {
-    _webphoneLoaded = true;
-    dbg('iframe cargado');
-    var tries = 0;
-    var iv = setInterval(function () {
-        tries++;
-        webphonePost({ source: 'app', type: 'webphone-status' });
-        if (_webphoneReady || tries >= 8) { clearInterval(iv); }
-    }, 700);
 }
 
 // ============================================================
@@ -2688,8 +2361,7 @@ async function renderUsers(container) {
             var roleBtn = (myRole === 'admin' && u.role !== 'admin') ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="showPermModal(' + u.id + ')" title="Asignar Permisos" style="color:var(--primary);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg></button>' : '';
             var deleteBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="deleteUser(' + u.id + ')" title="Eliminar" style="color:var(--danger);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button>' : '';
             var teamCell = u.team_affiliation ? '<span class="text-sm">' + escapeHtml(u.team_affiliation) + '</span>' : '<span class="text-sm text-secondary">-</span>';
-            var extCell = u.extnumber ? '<span class="badge badge-blue" title="Numero VOS3000 / extension de voz">' + escapeHtml(u.extnumber) + '</span>' : '<span class="text-sm text-secondary">-</span>';
-            var webphoneCell = u.webphone_ext ? '<span class="badge badge-green" title="Par local del telefono web (Asterisk)">' + escapeHtml(u.webphone_ext) + '</span>' : '<span class="text-sm text-secondary" title="Sin telefono web">-</span>';
+            var extCell = u.extnumber ? '<span class="badge badge-blue" title="Extension de voz Infinity">' + escapeHtml(u.extnumber) + '</span>' : '<span class="text-sm text-secondary">-</span>';
             var countryLabels = {mx: 'Mexico', co: 'Colombia', pe: 'Peru', ar: 'Argentina'};
             var countryCell = u.country ? '<span class="text-sm">' + escapeHtml(countryLabels[u.country] || u.country) + '</span>' : '<span class="text-sm text-secondary">-</span>';
             var categoryCell = '<span class="text-sm text-secondary">-</span>';
@@ -2700,7 +2372,7 @@ async function renderUsers(container) {
                     categoryCell = '<span class="text-sm text-secondary">Por defecto</span>';
                 }
             }
-            return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + webphoneCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + editBtn + roleBtn + deleteBtn + '</td></tr>';
+            return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + editBtn + roleBtn + deleteBtn + '</td></tr>';
         }).join('');
 
         // Role filter options based on current user role
@@ -2713,28 +2385,12 @@ async function renderUsers(container) {
             roleOptions += '<option value="team_member">Miembro de Equipo</option>';
         }
 
-        var userCols = (myRole === 'admin' || myRole === 'team_admin') ? 12 : 11;
-        container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + (myRole === 'admin' ? '<button class="btn btn-secondary btn-sm" onclick="backfillWebphonePeers()" title="Asignar una extension local de telefono web a cada cuenta que no tenga"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"></path></svg> Tel. Web</button>' : '') + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkImportModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg> Importar Excel</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Eliminar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th><th>Extension</th><th>Tel. Web</th><th>Pais</th>' + (userCols === 12 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
+        var userCols = (myRole === 'admin' || myRole === 'team_admin') ? 11 : 10;
+        container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkImportModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg> Importar Excel</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Eliminar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th><th>Extension</th><th>Pais</th>' + (userCols === 11 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
         window._users = data.users;
         // Restore role filter selection
         if (roleFilterVal) { var sel = document.getElementById('user-role-filter'); if (sel) sel.value = roleFilterVal; }
     } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
-}
-
-async function backfillWebphonePeers() {
-    if (!confirm('Asignar una extension local del telefono web a cada cuenta que no tenga?')) { return; }
-    try {
-        var r = await api('/api/admin/webphone-backfill', { method: 'POST' });
-        var msg = 'Listo: ' + r.newly_assigned + ' asignada(s), ' + r.already_assigned + ' ya tenian, ' + r.total + ' total.';
-        if (r.unassigned > 0) {
-            showToast(msg + ' ' + r.unassigned + ' sin asignar (rango agotado); amplie PHONE_PEER_END.', 'error');
-        } else {
-            showToast(msg, 'success');
-        }
-        renderUsers(document.getElementById('page-content'));
-    } catch (e) {
-        showToast('Error: ' + (e && e.message ? e.message : e), 'error');
-    }
 }
 
 var _userSearchTimer = null;
@@ -3693,7 +3349,7 @@ async function renderMyTeam(container) {
                         '<td class="text-secondary text-sm">' + (mem.last_activity ? timeAgo(mem.last_activity) : 'Sin actividad') + '</td>' +
                         '</tr>';
                 }).join('');
-            // Phone (telefono web) per-account rows: dialed, connected, duration.
+            // Phone (Infinity) per-account rows: dialed, connected, duration.
             var phoneRows = members.length === 0
                 ? '<tr><td colspan="8" class="text-center text-secondary" style="padding:24px;">Sin cuentas</td></tr>'
                 : members.map(function(mem) {
@@ -3721,11 +3377,10 @@ async function renderMyTeam(container) {
             html += '<div class="card mb-4"><div class="card-header card-header-wrap"><h3 style="margin:0;">Datos por Cuenta</h3><span class="badge badge-blue header-badge">' + members.length + ' cuentas</span>' +
                 '<div style="margin-left:auto;display:flex;gap:8px;">' +
                     '<button class="' + smsTabBtn + '" onclick="setMyTeamTab(1)">SMS</button>' +
-                    '<button class="' + phTabBtn + '" onclick="setMyTeamTab(2)">Telefono Web</button>' +
+                    '<button class="' + phTabBtn + '" onclick="setMyTeamTab(2)">Voz Infinity</button>' +
                 '</div></div>' +
                 (state.myTeam.tab === 'phone'
-                    ? '<div class="table-container"><table><thead><tr><th>Cuenta</th><th>Rol</th><th style="text-align:right;">Llamadas</th><th style="text-align:right;">Conectadas</th><th style="text-align:right;">Tiempo</th><th style="text-align:right;">Exito</th><th style="text-align:right;">Extension</th><th style="text-align:right;">Conect/Llam</th></tr></thead><tbody>' + phoneRows + '</tbody></table></div>' +
-                      '<div id="myteam-wp-calls" class="mt-3"></div>'
+                    ? '<div class="table-container"><table><thead><tr><th>Cuenta</th><th>Rol</th><th style="text-align:right;">Llamadas</th><th style="text-align:right;">Conectadas</th><th style="text-align:right;">Tiempo</th><th style="text-align:right;">Exito</th><th style="text-align:right;">Extension</th><th style="text-align:right;">Conect/Llam</th></tr></thead><tbody>' + phoneRows + '</tbody></table></div>'
                     : '<div class="table-container"><table><thead><tr><th>Cuenta</th><th>Rol</th><th style="text-align:right;">Total SMS</th><th style="text-align:right;" title="SMS facturados por segmento">SMS Fact.</th><th style="text-align:right;">Enviados</th><th style="text-align:right;">Fallidos</th><th style="text-align:right;" title="Precio por SMS facturado (por pais)">Precio</th><th style="text-align:right;">Costo</th><th style="text-align:right;">Exito</th><th>Ultima Actividad</th></tr></thead><tbody>' + memberRows + '</tbody></table></div>') +
                 '</div>';
         } else {
@@ -3756,85 +3411,6 @@ function resetMyTeamFilters() {
 function setMyTeamTab(tab) {
     state.myTeam.tab = tab === 2 ? 'phone' : 'sms';
     renderMyTeam(document.getElementById('page-content'));
-    if (tab === 2) {
-        loadMyTeamWebphoneCalls(1);
-    }
-}
-
-async function loadMyTeamWebphoneCalls(page) {
-    page = page || 1;
-    var box = document.getElementById('myteam-wp-calls');
-    if (!box) return;
-    box.innerHTML = '<div class="text-center text-secondary" style="padding:16px;">Cargando llamadas...</div>';
-    try {
-        var qs = 'page=' + page + '&per_page=15&scope=team';
-        var data = await api('/api/webphone/records?' + qs);
-        var recs = data.records || [];
-        if (!recs.length) {
-            box.innerHTML = '<div class="card"><div class="card-body"><div class="empty-state"><h3>Sin llamadas</h3><p>No hay llamadas de telefono web en este equipo.</p></div></div></div>';
-            return;
-        }
-        function outcomeBadge(o) {
-            var map = { answered: 'badge-green', terminated: 'badge-blue', failed: 'badge-red', rejected: 'badge-red', 'no-answer': '', busy: '', canceled: '' };
-            return '<span class="badge ' + (map[o] || '') + '">' + (o || '') + '</span>';
-        }
-        function dur(v) {
-            var s = Number(v || 0);
-            if (s < 60) return s + 's';
-            var m = Math.floor(s / 60), r = s % 60;
-            return m + 'm ' + r + 's';
-        }
-        var rows = recs.map(function (r) {
-            var name = r.sender_full_name || r.sender_username || ('Cuenta ' + r.created_by);
-            var recBtn = '';
-            if (r.record_file) {
-                recBtn = '<button class="btn btn-xs btn-outline" onclick="playWebphoneRecording(' + r.id + ')" title="Reproducir grabacion" style="padding:2px 8px;font-size:12px;">▶ Grabacion</button>';
-            } else {
-                recBtn = '<span class="text-secondary text-sm">sin grabacion</span>';
-            }
-            return '<tr>' +
-                '<td><strong>' + escapeHtml(name) + '</strong></td>' +
-                '<td>' + escapeHtml(r.phone || '—') + '</td>' +
-                '<td><span class="badge">' + escapeHtml(r.extnumber || '—') + '</span></td>' +
-                '<td style="color:#2563EB;font-weight:600;">' + dur(r.duration) + '</td>' +
-                '<td>' + outcomeBadge(r.outcome) + '</td>' +
-                '<td>' + recBtn + '</td>' +
-                '</tr>';
-        }).join('');
-        var pages = Math.max(1, Math.ceil(data.total / 15));
-        var pager = page > 1 || pages > 1
-            ? '<div class="pagination" style="padding:12px 16px;display:flex;justify-content:space-between;align-items:center;">' +
-                '<span class="text-secondary text-sm">' + data.total + ' llamadas · pagina ' + page + ' de ' + pages + '</span>' +
-                '<div style="display:flex;gap:8px;">' +
-                    (page > 1 ? '<button class="btn btn-secondary btn-sm" onclick="loadMyTeamWebphoneCalls(' + (page - 1) + ')">Anterior</button>' : '') +
-                    (page < pages ? '<button class="btn btn-secondary btn-sm" onclick="loadMyTeamWebphoneCalls(' + (page + 1) + ')">Siguiente</button>' : '') +
-                '</div></div>'
-            : '';
-        box.innerHTML =
-            '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;font-size:15px;">Llamadas de Telefono Web (detalle)</h3><span class="badge badge-blue header-badge">' + data.total + '</span></div>' +
-            '<div class="table-container"><table><thead><tr><th>Cuenta</th><th>Numero</th><th>Extension</th><th style="text-align:right;">Duracion</th><th>Resultado</th><th>Grabacion</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + pager +
-            '</div>';
-    } catch (err) {
-        box.innerHTML = '<div class="text-center text-secondary" style="padding:16px;">' + escapeHtml(err.message) + '</div>';
-    }
-}
-
-async function playWebphoneRecording(id) {
-    try {
-        var r = await api('/api/webphone/recording?id=' + encodeURIComponent(id));
-        if (r && r.record_file) {
-            // stream is returned as audio/wav directly; open it
-            var a = document.createElement('a');
-            a.href = '/api/webphone/recording?id=' + encodeURIComponent(id);
-            a.target = '_blank';
-            a.rel = 'noopener';
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-        } else {
-            showToast('No se pudo obtener la grabacion', 'error');
-        }
-    } catch (e) { showToast(e.message, 'error'); }
 }
 
 async function renderAllTeams(container) {
@@ -4039,7 +3615,7 @@ async function renderSettlement(container) {
             sCard('Segmentos SMS', summary.sms_segments || 0, '#2563EB') +
             sCard('Costo SMS', formatCost(summary.sms_cost), '#2563EB') +
             sCard('Costo Voz', formatCost(summary.voice_cost), '#7C3AED') +
-            sCard('Costo Web', formatCost(summary.web_cost), '#0891B2') +
+            sCard('Cargos historicos', formatCost(summary.legacy_cost), '#0891B2') +
             sCard('Costo Mail', formatCost(summary.mail_cost), '#D97706') +
             sCard('Total', formatCost(summary.total_cost), '#0F766E') +
             '</div>';
@@ -4055,7 +3631,7 @@ async function renderSettlement(container) {
                 '<td style="text-align:center;">' + t.member_count + '</td>' +
                 '<td style="text-align:right;">' + t.sms_total + '</td><td style="text-align:right;">' + t.sms_segments + '</td><td style="text-align:right;color:#2563EB;font-weight:600;" title="SMS facturados (segmentos) x precio del pais">' + formatCost(t.sms_cost) + '</td>' +
                 '<td style="text-align:right;">' + t.voice_completed + '</td><td style="text-align:right;color:#7C3AED;" title="Voz: duracion completada">' + durFmt(t.voice_duration) + '</td><td style="text-align:right;color:#7C3AED;">' + formatCost(t.voice_cost) + '</td>' +
-                '<td style="text-align:right;">' + t.web_answered + '</td><td style="text-align:right;color:#0891B2;" title="Minutos facturados (redondeo al minuto)">' + t.web_minutes + '</td><td style="text-align:right;color:#0891B2;">' + formatCost(t.web_cost) + '</td>' +
+                '<td style="text-align:right;">' + formatCost(t.legacy_cost) + '</td>' +
                 '<td style="text-align:right;">' + t.mail_sent + '</td><td style="text-align:right;color:#D97706;">' + formatCost(t.mail_cost) + '</td>' +
                 '<td style="text-align:right;color:#0F766E;font-weight:700;">' + formatCost(t.total_cost) + '</td></tr>';
         }).join('');
@@ -4063,9 +3639,9 @@ async function renderSettlement(container) {
             '<th>Equipo</th><th style="text-align:center;">Cuentas</th>' +
             '<th style="text-align:right;">Intentos SMS</th><th style="text-align:right;">Segmentos</th><th style="text-align:right;">Costo SMS</th>' +
             '<th style="text-align:right;">Llamadas</th><th style="text-align:right;">Duracion</th><th style="text-align:right;">Costo Voz</th>' +
-            '<th style="text-align:right;">Web</th><th style="text-align:right;">Min</th><th style="text-align:right;">Costo Web</th>' +
+            '<th style="text-align:right;">Cargos historicos</th>' +
             '<th style="text-align:right;">Mails</th><th style="text-align:right;">Costo Mail</th>' +
-            '<th style="text-align:right;">Total</th></tr></thead><tbody>' + (teamRows || '<tr><td colspan="14" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
+            '<th style="text-align:right;">Total</th></tr></thead><tbody>' + (teamRows || '<tr><td colspan="12" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
 
         // ---- By account ----
         var acctRows = accounts.map(function(a) {
@@ -4073,7 +3649,7 @@ async function renderSettlement(container) {
                 '<td style="text-align:center;">' + a.team_id + '</td>' +
                 '<td style="text-align:right;">' + a.sms_total + '</td><td style="text-align:right;">' + a.sms_segments + '</td><td style="text-align:right;color:#2563EB;font-weight:600;">' + formatCost(a.sms_cost) + '</td>' +
                 '<td style="text-align:right;">' + a.voice_total + '</td><td style="text-align:right;color:#7C3AED;">' + formatCost(a.voice_cost) + '</td>' +
-                '<td style="text-align:right;">' + a.web_total + '</td><td style="text-align:right;color:#0891B2;">' + formatCost(a.web_cost) + '</td>' +
+                '<td style="text-align:right;">' + formatCost(a.legacy_cost) + '</td>' +
                 '<td style="text-align:right;">' + a.mail_total + '</td><td style="text-align:right;color:#D97706;">' + formatCost(a.mail_cost) + '</td>' +
                 '<td style="text-align:right;color:#0F766E;font-weight:700;">' + formatCost(a.total_cost) + '</td></tr>';
         }).join('');
@@ -4081,23 +3657,22 @@ async function renderSettlement(container) {
             '<th>Cuenta</th><th style="text-align:center;">Equipo</th>' +
             '<th style="text-align:right;">Intentos SMS</th><th style="text-align:right;">Segmentos</th><th style="text-align:right;">Cost.</th>' +
             '<th style="text-align:right;">Voz</th><th style="text-align:right;">Cost.</th>' +
-            '<th style="text-align:right;">Web</th><th style="text-align:right;">Cost.</th>' +
+            '<th style="text-align:right;">Cargos historicos</th>' +
             '<th style="text-align:right;">Mail</th><th style="text-align:right;">Cost.</th>' +
-            '<th style="text-align:right;">Total</th></tr></thead><tbody>' + (acctRows || '<tr><td colspan="12" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
+            '<th style="text-align:right;">Total</th></tr></thead><tbody>' + (acctRows || '<tr><td colspan="11" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
 
         // ---- Action stats by account ----
         var actionRows = actions.map(function(x) {
             return '<tr><td><strong>' + escapeHtml(x.full_name || x.username) + '</strong><br><small class="text-secondary">' + escapeHtml(x.username) + '</small></td>' +
                 '<td style="text-align:right;">' + x.sms_sends + '</td>' +
                 '<td style="text-align:right;">' + x.voice_calls + '</td>' +
-                '<td style="text-align:right;">' + x.web_calls + '</td>' +
                 '<td style="text-align:right;">' + x.email_sends + '</td>' +
                 '<td style="text-align:right;">' + x.groups_created + '</td>' +
                 '<td style="text-align:right;color:#0F766E;font-weight:600;">' + formatCost(x.total_cost) + '</td></tr>';
         }).join('');
         html += '<div class="card mb-4"><div class="card-header card-header-wrap"><h3 style="margin:0;">Acciones por Cuenta</h3></div><div class="card-body"><div class="table-container"><table><thead><tr>' +
-            '<th>Cuenta</th><th style="text-align:right;">SMS enviados</th><th style="text-align:right;">Llamadas</th><th style="text-align:right;">Web calls</th><th style="text-align:right;">Correos</th><th style="text-align:right;">Grupos</th><th style="text-align:right;">Costo</th></tr></thead><tbody>' +
-            (actionRows || '<tr><td colspan="7" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
+            '<th>Cuenta</th><th style="text-align:right;">SMS enviados</th><th style="text-align:right;">Llamadas</th><th style="text-align:right;">Correos</th><th style="text-align:right;">Grupos</th><th style="text-align:right;">Costo</th></tr></thead><tbody>' +
+            (actionRows || '<tr><td colspan="6" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
 
         container.innerHTML = html;
     } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
@@ -4164,7 +3739,7 @@ async function renderWorkQuality(container) {
             sCard('Contactos estancados', summary.stale_contacts, '#D97706') +
             '</div>';
 
-        html += '<p class="text-secondary text-sm mb-4">Ventana de actividad: <strong>' + escapeHtml(data.date_from) + '</strong> a <strong>' + escapeHtml(data.date_to) + '</strong>. Se considera contacto estancado si no registra SMS, llamada, web call o correo en los ultimos <strong>' + (data.stale_days) + '</strong> dias. Verde = seguimiento al dia; amarillo = alguna promesa vencida o contactos estancados; rojo = cuenta inactiva, tasa alta de vencidos o mayoria de contactos estancados.</p>';
+        html += '<p class="text-secondary text-sm mb-4">Ventana de actividad: <strong>' + escapeHtml(data.date_from) + '</strong> a <strong>' + escapeHtml(data.date_to) + '</strong>. Se considera contacto estancado si no registra SMS, llamada o correo en los ultimos <strong>' + (data.stale_days) + '</strong> dias. Verde = seguimiento al dia; amarillo = alguna promesa vencida o contactos estancados; rojo = cuenta inactiva, tasa alta de vencidos o mayoria de contactos estancados.</p>';
 
         // ---- By team ----
         var teamRows = teams.map(function(t) {
@@ -4197,7 +3772,7 @@ async function renderWorkQuality(container) {
                 '<td style="text-align:right;">' + a.upcoming + '</td>' +
                 '<td style="text-align:right;color:#D97706;">' + a.stale_contacts + ' (' + pctFmt(a.stale_rate) + ')</td>' +
                 '<td style="text-align:right;">' + a.sms_actions + '</td><td style="text-align:right;">' + a.voice_actions + '</td>' +
-                '<td style="text-align:right;">' + a.web_actions + '</td><td style="text-align:right;">' + a.mail_actions + '</td>' +
+                '<td style="text-align:right;">' + a.mail_actions + '</td>' +
                 '<td class="text-secondary text-sm">' + (a.last_touch ? formatFullDate(a.last_touch) : '-') + '</td>' +
                 '<td>' + riskBadge(a.risk) + '</td>' +
                 '<td><button class="btn btn-ghost btn-sm" onclick="showOverdueDetail(' + a.user_id + ')">Detalle</button></td></tr>';
@@ -4207,9 +3782,9 @@ async function renderWorkQuality(container) {
             '<th style="text-align:right;">Vencidas</th><th style="text-align:right;">% venc.</th>' +
             '<th style="text-align:right;">Cumplidas</th><th style="text-align:right;">Proximas</th>' +
             '<th style="text-align:right;">Estancados</th>' +
-            '<th style="text-align:right;">SMS</th><th style="text-align:right;">Voz</th><th style="text-align:right;">Web</th><th style="text-align:right;">Mail</th>' +
+            '<th style="text-align:right;">SMS</th><th style="text-align:right;">Voz</th><th style="text-align:right;">Mail</th>' +
             '<th>Ult. contacto</th><th>Riesgo</th><th></th></tr></thead><tbody>' +
-            (acctRows || '<tr><td colspan="14" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
+            (acctRows || '<tr><td colspan="13" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
 
         state.workQualityData = data;
         container.innerHTML = html;
@@ -6032,133 +5607,6 @@ async function renderCalls(container) {
     }
 }
 
-const WEBPHONE_OUTCOME_LABELS = {
-    answered: 'Contestada',
-    terminated: 'Terminada',
-    failed: 'Fallida',
-    rejected: 'Rechazada',
-    'no-answer': 'Sin respuesta',
-    busy: 'Ocupado',
-    canceled: 'Cancelada',
-    unknown: 'Desconocida',
-};
-
-async function renderWebphoneStats(container) {
-    container.innerHTML = loadingHtml();
-    try {
-        var stats = await api('/api/webphone/statistics');
-        container.innerHTML = renderWebphoneStatsHtml(stats);
-        attachWebphoneDateFilters();
-        loadWebphoneDaily(1);
-    } catch (err) {
-        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
-    }
-}
-
-function renderWebphoneStatsHtml(stats) {
-    var bars = (stats.last_7_days || []).map(function (d) {
-        var max = Math.max.apply(null, stats.last_7_days.map(function (x) { return x.count; }).concat([1]));
-        var h = Math.round((d.count / max) * 60);
-        return '<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:6px;">' +
-            '<div class="text-secondary text-sm">' + d.count + '</div>' +
-            '<div style="width:24px;min-height:4px;height:' + Math.max(h, 4) + 'px;background:linear-gradient(180deg,#6366F1,#A5B4FC);border-radius:4px 4px 0 0;"></div>' +
-            '<div class="text-secondary text-sm">' + d.date.slice(5) + '</div></div>';
-    }).join('');
-
-    return '<h1 class="mb-4" style="font-size:22px;font-weight:700;">Estadisticas de Telefono Web</h1>' +
-        '<p class="text-secondary mb-3" style="font-size:14px;">Datos por cuenta: una fila por cuenta (administrador). Totales globales del periodo.</p>' +
-        '<div class="stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));margin-bottom:20px;">' +
-            webphoneStatCard('blue', 'Hoy', stats.today_calls) +
-            webphoneStatCard('green', 'Contestadas', stats.answered) +
-            webphoneStatCard('red', 'Fallidas / Sin resp.', stats.failed) +
-            webphoneStatCard('', 'Terminadas', stats.terminated) +
-            webphoneStatCard('', 'Tasa de contacto', stats.answer_rate + '%') +
-            webphoneStatCard('', 'Duracion total', formatDuration(stats.total_duration)) +
-            webphoneStatCard('', 'Duracion media', formatDuration(Math.round(stats.avg_duration))) +
-        '</div>' +
-        '<div class="card mb-4"><div class="card-body"><h2 style="font-size:16px;font-weight:600;margin-bottom:16px;">Llamadas los ultimos 7 dias</h2>' +
-            '<div style="display:flex;align-items:flex-end;gap:8px;min-height:110px;">' + bars + '</div>' +
-        '</div></div>' +
-        '<div class="card mb-4"><div class="card-body">' +
-            '<div class="toolbar" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">' +
-                '<label class="text-secondary text-sm" style="align-self:center;">Periodo:</label>' +
-                '<input type="date" id="wp-date-from" lang="es" class="input" style="min-width:150px;">' +
-                '<input type="date" id="wp-date-to" lang="es" class="input" style="min-width:150px;">' +
-                '<button class="btn btn-primary btn-sm" onclick="loadWebphoneDaily(1)">Filtrar</button>' +
-                '<button class="btn btn-secondary btn-sm" onclick="clearWebphoneDaily()">Limpiar</button>' +
-            '</div>' +
-            '<h2 style="font-size:16px;font-weight:600;margin-bottom:12px;">Datos por cuenta</h2>' +
-            '<div id="wp-daily-container"><div class="text-center text-secondary" style="padding:24px;">Cargando...</div></div>' +
-        '</div></div>';
-}
-
-function attachWebphoneDateFilters() {
-    // (no-op; dates are read on demand by loadWebphoneDaily)
-}
-
-function clearWebphoneDaily() {
-    var df = document.getElementById('wp-date-from');
-    var dt = document.getElementById('wp-date-to');
-    if (df) df.value = '';
-    if (dt) dt.value = '';
-    loadWebphoneDaily(1);
-}
-
-async function loadWebphoneDaily(page) {
-    var box = document.getElementById('wp-daily-container');
-    if (!box) return;
-    var qs = ['page=' + (page || 1), 'per_page=25'];
-    var df = document.getElementById('wp-date-from');
-    var dt = document.getElementById('wp-date-to');
-    if (df && df.value) qs.push('date_from=' + encodeURIComponent(df.value));
-    if (dt && dt.value) qs.push('date_to=' + encodeURIComponent(dt.value));
-    try {
-        var data = await api('/api/webphone/statistics?' + qs.join('&'));
-        if (!data.account_rows || !data.account_rows.length) {
-            box.innerHTML = '<div class="text-center text-secondary" style="padding:24px;">No hay llamadas de telefono web en el periodo</div>';
-            return;
-        }
-        var rows = data.account_rows.map(function (r) {
-            var name = r.full_name || r.username || 'Cuenta ' + r.user_id;
-            var rateColor = r.answer_rate >= 80 ? 'badge-green' : (r.answer_rate >= 50 ? '' : 'badge-red');
-            return '<tr>' +
-                '<td><strong>' + escapeHtml(name) + '</strong>' +
-                    (r.full_name && r.username ? '<div class="text-secondary text-sm">@' + escapeHtml(r.username) + '</div>' : '') + '</td>' +
-                '<td><span class="badge">' + escapeHtml(r.role_label || r.role || '') + '</span></td>' +
-                '<td>'+ r.total_calls + '</td>' +
-                '<td><span class="badge badge-green">' + r.answered + '</span></td>' +
-                '<td><span class="badge badge-red">' + r.failed + '</span></td>' +
-                '<td>' + r.terminated + '</td>' +
-                '<td style="color:#2563EB;font-weight:600;">' + formatDuration(r.total_duration) + '</td>' +
-                '<td class="text-secondary text-sm">' + (r.unit_price ? formatCost(r.unit_price) : '—') + '</td>' +
-                '<td style="color:#0F766E;font-weight:600;">' + formatCost(r.cost) + '</td>' +
-                '<td><span class="badge ' + rateColor + '">' + r.answer_rate + '%</span></td>' +
-                '<td class="text-secondary text-sm">' + (r.last_active_at ? timeAgo(r.last_active_at) : '—') + '</td>' +
-            '</tr>';
-        }).join('');
-        var pages = Math.max(1, Math.ceil(data.account_total / data.per_page));
-        var pager = page > 1 || pages > 1
-            ? '<div class="pagination" style="padding:12px 16px;display:flex;justify-content:space-between;align-items:center;">' +
-                '<span class="text-secondary text-sm">' + data.account_total + ' cuentas · pagina ' + page + ' de ' + pages + '</span>' +
-                '<div style="display:flex;gap:8px;">' +
-                    (page > 1 ? '<button class="btn btn-secondary btn-sm" onclick="loadWebphoneDaily(' + (page - 1) + ')">Anterior</button>' : '') +
-                    (page < pages ? '<button class="btn btn-secondary btn-sm" onclick="loadWebphoneDaily(' + (page + 1) + ')">Siguiente</button>' : '') +
-                '</div></div>'
-            : '';
-        box.innerHTML = '<div class="table-container"><table><thead><tr><th>Cuenta</th><th>Rol</th><th>Llamadas</th><th>Conectadas</th><th>Fallidas</th><th>Terminadas</th><th>Tiempo</th><th title="Precio por minuto contestado (por pais)">Precio</th><th>Costo</th><th>Exito</th><th>Ultima actividad</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + pager;
-    } catch (err) {
-        box.innerHTML = '<div class="text-center text-secondary" style="padding:24px;">' + escapeHtml(err.message) + '</div>';
-    }
-}
-
-function webphoneStatCard(color, label, value) {
-    var icon = '';
-    if (color === 'blue') icon = '<div class="stat-icon blue"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg></div>';
-    else if (color === 'green') icon = '<div class="stat-icon green"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg></div>';
-    else if (color === 'red') icon = '<div class="stat-icon" style="background:#FEF2F2;color:#DC2626;"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg></div>';
-    return '<div class="stat-card">' + icon + '<div class="stat-label">' + label + '</div><div class="stat-value" style="font-size:22px;">' + value + '</div></div>';
-}
-
 function switchVoiceMode(mode, btn) {
     state.voiceCall.mode = mode;    document.querySelectorAll('#voice-manual, #voice-contacts, #voice-group').forEach(function(el){ el.style.display='none'; });
     var target = document.getElementById('voice-' + mode);
@@ -6761,7 +6209,7 @@ function renderExtensions(content) {
             '<h1 style="margin:0;">分机账号（Extensiones）</h1>' +
             '<span class="badge header-badge" style="background:var(--ink);color:#fff;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
         '</div>' +
-        '<p style="color:var(--text-secondary);margin-bottom:16px;">Gestion del pool SIP de agentes por pais：extension libre / asignada y fecha de alta (hora Venezuela).</p>' +
+        '<p style="color:var(--text-secondary);margin-bottom:16px;">Gestion del pool de extensiones Infinity por pais：extension libre / asignada y fecha de alta (hora Venezuela).</p>' +
         '<div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">' +
             '<a class="btn btn-outline btn-sm" href="#/extension-stats">Ver estadisticas de extensiones (话务统计)</a>' +
         '</div>' +
@@ -7052,405 +6500,6 @@ function retentionDaysOptions(selected) {
             d + (d === 1 ? ' dia' : ' dias') + '</option>';
     }
     return opts;
-}
-
-// ============================================================
-// Carrier SIP IP trunks (Lineas de Operador) - online-managed
-// ============================================================
-var sipTrunkState = { data: [] };
-var SIP_CODEC_OPTIONS = [
-    { value: 'alaw', label: 'alaw (G.711a)' },
-    { value: 'ulaw', label: 'ulaw (G.711u)' },
-    { value: 'opus', label: 'opus' }
-];
-
-function renderSipTrunks(content) {
-    content.innerHTML =
-        '<h1 style="margin-bottom:4px;">Lineas de Operador (IP SIP)</h1>' +
-        '<p style="color:var(--text-secondary);margin-bottom:20px;">Conecte nuevas lineas de operador por IP sin editar archivos ni reiniciar. El enrutamiento por prefijo se aplica antes de la linea VOS3000 por defecto; los cambios se publican y Asterisk se recarga solo en unos segundos.</p>' +
-        '<div class="card" style="padding:14px 16px;margin-bottom:16px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">' +
-            '<div style="flex:1;min-width:260px;"><strong>VOS3000 (respaldo estatico)</strong>' +
-                '<div id="vos3000-host" style="color:var(--text-muted);font-size:12px;margin-top:2px;"></div>' +
-                '<div style="color:var(--text-secondary);font-size:12px;margin-top:4px;">Si ninguna linea gestionada coincide con el numero, la llamada sale por VOS3000. Desactivelo para rechazar esas llamadas (Hangup 34) en vez de usar el respaldo.</div></div>' +
-            '<span id="vos3000-state" class="badge badge-gray">...</span>' +
-            '<label style="display:inline-flex;align-items:center;gap:8px;font-weight:600;cursor:pointer;">' +
-                '<input type="checkbox" id="vos3000-toggle" style="width:18px;height:18px;cursor:pointer;"> Respaldo VOS3000</label>' +
-        '</div>' +
-        '<div class="card" style="padding:0;overflow:hidden;">' +
-            '<div style="display:flex;gap:8px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap;">' +
-                '<button type="button" id="sip-new" class="btn btn-primary btn-sm">+ Nueva linea</button>' +
-                '<button type="button" id="sip-reload" class="btn btn-ghost btn-sm">Publicar / Recargar</button>' +
-            '</div>' +
-            '<div id="sip-body" style="padding:20px;"><div class="loading">Cargando...</div></div>' +
-        '</div>';
-    document.getElementById('sip-new').addEventListener('click', function() { showSipTrunkModal(null); });
-    document.getElementById('sip-reload').addEventListener('click', function() { publishSipTrunks(); });
-    document.getElementById('vos3000-toggle').addEventListener('change', function() {
-        var enabled = this.checked;
-        api('/api/config/sip-trunks/vos3000-fallback', { method: 'POST', body: { enabled: enabled } })
-            .then(function(d) { showToast(d.message, 'success'); loadSipTrunks(); })
-            .catch(function(e) { showToast(e.message || 'Error al cambiar el respaldo', 'error'); loadSipTrunks(); });
-    });
-    loadSipTrunks();
-}
-
-function renderVos3000Switch(d) {
-    var toggle = document.getElementById('vos3000-toggle');
-    var state = document.getElementById('vos3000-state');
-    var host = document.getElementById('vos3000-host');
-    if (!toggle || !state) return;
-    var on = !!d.vos3000_fallback;
-    toggle.checked = on;
-    state.className = 'badge ' + (on ? 'badge-green' : 'badge-gray');
-    state.textContent = on ? 'Activo' : 'Desactivado';
-    if (host) {
-        var v = d.vos3000 || {};
-        host.textContent = v.host ? ('Destino actual: ' + v.host + ':' + (v.port || 5060)) : '';
-    }
-}
-
-function loadSipTrunks() {
-    api('/api/config/sip-trunks').then(function(d) {
-        sipTrunkState.data = d.trunks || [];
-        renderVos3000Switch(d);
-        renderSipTrunksBody();
-    }).catch(function(e) {
-        var body = document.getElementById('sip-body');
-        if (body) body.innerHTML = '<div class="alert alert-danger">' + escapeHtml(e.message || 'Error al cargar') + '</div>';
-    });
-}
-
-function renderSipTrunksBody() {
-    var body = document.getElementById('sip-body');
-    if (!body) return;
-    var rows = sipTrunkState.data.map(function(t) {
-        var prefixes = (t.match_prefix || '') ? escapeHtml(t.match_prefix) : '<span style="color:var(--text-muted);">—</span>';
-        var status = t.is_active
-            ? '<span class="badge badge-green">Activa</span>'
-            : '<span class="badge badge-gray">Inactiva</span>';
-        return '<tr>' +
-            '<td style="font-weight:600;">' + escapeHtml(t.name) + '</td>' +
-            '<td style="font-family:monospace;">' + escapeHtml(t.host) + ':' + t.port + '</td>' +
-            '<td>' + escapeHtml(t.codecs) + '</td>' +
-            '<td>' + prefixes + '</td>' +
-            '<td>' + (t.dial_prefix ? escapeHtml(t.dial_prefix) : '<span style="color:var(--text-muted);">—</span>') + '</td>' +
-            '<td>' + status + '</td>' +
-            '<td style="text-align:right;white-space:nowrap;">' +
-                '<button type="button" data-test="' + t.id + '" class="btn btn-ghost btn-sm">Probar</button> ' +
-                '<button type="button" data-edit="' + t.id + '" class="btn btn-ghost btn-sm">Editar</button> ' +
-                '<button type="button" data-del="' + t.id + '" class="btn btn-ghost btn-sm" style="color:var(--danger);">Eliminar</button>' +
-            '</td>' +
-        '</tr>';
-    }).join('');
-    body.innerHTML =
-        '<div class="table-wrap">' +
-            '<table class="data-table"><thead><tr>' +
-                '<th>Nombre</th><th>Servidor</th><th>Codigos</th><th>Prefijos de ruta</th><th>Prefijo de salida</th><th>Estado</th><th style="text-align:right;">Acciones</th>' +
-            '</tr></thead><tbody>' +
-                (rows || '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:24px;">No hay lineas. Agregue una con "Nueva linea".</td></tr>') +
-            '</tbody></table>' +
-        '</div>';
-    body.querySelectorAll('[data-edit]').forEach(function(b) {
-        b.addEventListener('click', function() { showSipTrunkModal(b.dataset.edit); });
-    });
-    body.querySelectorAll('[data-del]').forEach(function(b) {
-        b.addEventListener('click', function() { deleteSipTrunk(b.dataset.del); });
-    });
-    body.querySelectorAll('[data-test]').forEach(function(b) {
-        b.addEventListener('click', function() { testSipTrunk(b.dataset.test, b); });
-    });
-}
-
-function showSipTrunkModal(id) {
-    var t = null;
-    if (id != null) {
-        t = sipTrunkState.data.find(function(x) { return String(x.id) === String(id); });
-        if (!t) return;
-    }
-    var cur = t || { name: '', host: '', port: 5060, codecs: 'alaw,ulaw',
-                     dial_prefix: '', match_prefix: '', sort_order: 100,
-                     is_active: true, note: '' };
-    var selected = (cur.codecs || '').split(',');
-    var codecChecks = SIP_CODEC_OPTIONS.map(function(c) {
-        var on = selected.indexOf(c.value) >= 0;
-        return '<label style="display:inline-flex;align-items:center;gap:6px;margin-right:14px;font-weight:500;">' +
-            '<input type="checkbox" data-codec="' + c.value + '"' + (on ? ' checked' : '') + '>' +
-            c.label + '</label>';
-    }).join('');
-    var bodyHtml =
-                '<div class="form-group"><label>Nombre (identificador)</label>' +
-                    '<input type="text" id="st-name" class="form-control" value="' + escapeHtml(cur.name) + '" placeholder="operador-a"></div>' +
-                '<div style="display:flex;gap:12px;">' +
-                    '<div class="form-group" style="flex:1;"><label>Host / IP del operador</label>' +
-                        '<input type="text" id="st-host" class="form-control" value="' + escapeHtml(cur.host) + '" placeholder="1.2.3.4 o sip.operador.com"></div>' +
-                    '<div class="form-group" style="width:110px;"><label>Puerto</label>' +
-                        '<input type="number" id="st-port" class="form-control" value="' + (cur.port || 5060) + '" min="1" max="65535"></div>' +
-                '</div>' +
-                '<div class="form-group"><label>Codigos admitidos</label><div>' + codecChecks + '</div></div>' +
-                '<div class="form-group"><label>Prefijos de enrutamiento (separados por coma)</label>' +
-                    '<input type="text" id="st-match" class="form-control" value="' + escapeHtml(cur.match_prefix) + '" placeholder="55, 33">' +
-                    '<small style="color:var(--text-secondary);">Las llamadas que comiencen por estos digitos se enrutan a esta linea (segun el orden). <strong>Vacio = TODAS las llamadas salen por esta linea</strong> (ruta por defecto; pongala al final con un Orden alto).</small></div>' +
-                '<div class="form-group"><label>Prefijo de salida (opcional)</label>' +
-                    '<input type="text" id="st-dialprefix" class="form-control" value="' + escapeHtml(cur.dial_prefix) + '" placeholder="82152">' +
-                    '<small style="color:var(--text-secondary);">Se antepone al numero al marcar por esta linea.</small></div>' +
-                '<div style="display:flex;gap:12px;">' +
-                    '<div class="form-group" style="width:110px;"><label>Orden</label>' +
-                        '<input type="number" id="st-order" class="form-control" value="' + (cur.sort_order || 100) + '"></div>' +
-                    '<div class="form-group" style="flex:1;display:flex;align-items:flex-end;">' +
-                        '<label style="display:inline-flex;align-items:center;gap:8px;font-weight:500;">' +
-                            '<input type="checkbox" id="st-active"' + (cur.is_active ? ' checked' : '') + '> Linea activa</label>' +
-                    '</div>' +
-                '</div>' +
-                '<div class="form-group"><label>Nota (opcional)</label>' +
-                    '<input type="text" id="st-note" class="form-control" value="' + escapeHtml(cur.note) + '"></div>' +
-            '<div class="modal-footer">' +
-                '<button type="button" class="btn btn-ghost" onclick="hideModal()">Cancelar</button>' +
-                '<button type="button" class="btn btn-primary" id="st-save">Guardar</button>' +
-            '</div>';
-    showModal((t ? 'Editar linea de operador' : 'Nueva linea de operador'), bodyHtml);
-    document.getElementById('st-save').addEventListener('click', function() { saveSipTrunk(t ? t.id : null); });
-}
-
-function collectSipTrunkForm() {
-    var codecs = Array.prototype.map.call(
-        document.querySelectorAll('[data-codec]:checked'),
-        function(cb) { return cb.dataset.codec; }
-    );
-    return {
-        name: document.getElementById('st-name').value,
-        host: document.getElementById('st-host').value,
-        port: document.getElementById('st-port').value,
-        codecs: codecs.join(','),
-        match_prefix: document.getElementById('st-match').value,
-        dial_prefix: document.getElementById('st-dialprefix').value,
-        sort_order: document.getElementById('st-order').value,
-        is_active: document.getElementById('st-active').checked,
-        note: document.getElementById('st-note').value
-    };
-}
-
-function saveSipTrunk(id) {
-    var body = collectSipTrunkForm();
-    var req = id
-        ? api('/api/config/sip-trunks/' + id, { method: 'PUT', body: body })
-        : api('/api/config/sip-trunks', { method: 'POST', body: body });
-    req.then(function() {
-        closeModal();
-        showToast(id ? 'Linea actualizada' : 'Linea creada', 'success');
-        loadSipTrunks();
-    }).catch(function(e) {
-        showToast(e.message || 'Error al guardar', 'error');
-    });
-}
-
-function deleteSipTrunk(id) {
-    if (!window.confirm('Eliminar esta linea? Las llamadas que usaban sus prefijos volveran a la linea por defecto.')) return;
-    api('/api/config/sip-trunks/' + id, { method: 'DELETE' }).then(function() {
-        showToast('Linea eliminada', 'success');
-        loadSipTrunks();
-    }).catch(function(e) {
-        showToast(e.message || 'Error al eliminar', 'error');
-    });
-}
-
-function testSipTrunk(id, btn) {
-    var original = btn.textContent;
-    btn.textContent = 'Probando...';
-    btn.disabled = true;
-    api('/api/config/sip-trunks/' + id + '/test', { method: 'POST' }).then(function(d) {
-        if (d.success) showToast(d.message || 'Alcanzable', 'success');
-        else showToast(d.error || 'Sin respuesta', 'error');
-    }).catch(function(e) {
-        showToast(e.message || 'Error al probar', 'error');
-    }).finally(function() {
-        btn.textContent = original;
-        btn.disabled = false;
-    });
-}
-
-function publishSipTrunks() {
-    api('/api/config/sip-trunks/reload', { method: 'POST' }).then(function(d) {
-        showToast(d.message || 'Configuracion publicada', 'success');
-    }).catch(function(e) {
-        showToast(e.message || 'Error al publicar', 'error');
-    });
-}
-
-// ============================================================
-// Inbound CLIENT SIP trunks (Clientes SIP / reventa de lineas IP)
-// WE provide the line: external systems send calls from a whitelisted IP and
-// we terminate them through our own trunks, restricted to a prefix whitelist.
-// ============================================================
-var clientTrunkState = { data: [] };
-
-function renderClientTrunks(content) {
-    content.innerHTML =
-        '<h1 style="margin-bottom:4px;">Clientes SIP (Lineas IP que ofrecemos)</h1>' +
-        '<p style="color:var(--text-secondary);margin-bottom:20px;">Permita que sistemas externos (PBX / call center de un cliente) usen sus lineas por IP, sin usuario ni registro: autorice su IP publica y restrinja los destinos por lista blanca (por defecto solo Mexico 52). Las demas llamadas se rechazan. Los cambios se publican y Asterisk se recarga solo en unos segundos.</p>' +
-        '<div class="card" style="padding:0;overflow:hidden;">' +
-            '<div style="display:flex;gap:8px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap;">' +
-                '<button type="button" id="ct-new" class="btn btn-primary btn-sm">+ Nuevo cliente</button>' +
-                '<button type="button" id="ct-reload" class="btn btn-ghost btn-sm">Publicar / Recargar</button>' +
-            '</div>' +
-            '<div id="ct-body" style="padding:20px;"><div class="loading">Cargando...</div></div>' +
-        '</div>';
-    document.getElementById('ct-new').addEventListener('click', function() { showClientTrunkModal(null); });
-    document.getElementById('ct-reload').addEventListener('click', function() { publishClientTrunks(); });
-    loadClientTrunks();
-}
-
-function loadClientTrunks() {
-    api('/api/config/client-trunks').then(function(d) {
-        clientTrunkState.data = d.trunks || [];
-        renderClientTrunksBody();
-    }).catch(function(e) {
-        var body = document.getElementById('ct-body');
-        if (body) body.innerHTML = '<div class="alert alert-danger">' + escapeHtml(e.message || 'Error al cargar') + '</div>';
-    });
-}
-
-function renderClientTrunksBody() {
-    var body = document.getElementById('ct-body');
-    if (!body) return;
-    var rows = clientTrunkState.data.map(function(t) {
-        var status = t.is_active
-            ? '<span class="badge badge-green">Activo</span>'
-            : '<span class="badge badge-gray">Inactivo</span>';
-        var cap = (t.max_channels && t.max_channels > 0) ? t.max_channels : '<span style="color:var(--text-muted);">sin limite</span>';
-        var cid = t.caller_id ? escapeHtml(t.caller_id) : '<span style="color:var(--text-muted);">original</span>';
-        return '<tr>' +
-            '<td style="font-weight:600;">' + escapeHtml(t.name) + '</td>' +
-            '<td style="font-family:monospace;font-size:12px;">' + escapeHtml(t.ip_whitelist) + '</td>' +
-            '<td>' + escapeHtml(t.allow_prefix) + '</td>' +
-            '<td>' + (t.dial_prefix ? escapeHtml(t.dial_prefix) : '<span style="color:var(--text-muted);">-</span>') + '</td>' +
-            '<td>' + cap + '</td>' +
-            '<td>' + cid + '</td>' +
-            '<td>' + status + '</td>' +
-            '<td style="text-align:right;white-space:nowrap;">' +
-                '<button type="button" data-edit="' + t.id + '" class="btn btn-ghost btn-sm">Editar</button> ' +
-                '<button type="button" data-del="' + t.id + '" class="btn btn-ghost btn-sm" style="color:var(--danger);">Eliminar</button>' +
-            '</td>' +
-        '</tr>';
-    }).join('');
-    body.innerHTML =
-        '<div class="table-wrap">' +
-            '<table class="data-table"><thead><tr>' +
-                '<th>Cliente</th><th>IPs autorizadas</th><th>Prefijos permitidos</th><th>Prefijo marcado</th><th>Canales</th><th>Caller ID</th><th>Estado</th><th style="text-align:right;">Acciones</th>' +
-            '</tr></thead><tbody>' +
-                (rows || '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:24px;">No hay clientes. Agregue uno con "Nuevo cliente".</td></tr>') +
-            '</tbody></table>' +
-        '</div>';
-    body.querySelectorAll('[data-edit]').forEach(function(b) {
-        b.addEventListener('click', function() { showClientTrunkModal(b.dataset.edit); });
-    });
-    body.querySelectorAll('[data-del]').forEach(function(b) {
-        b.addEventListener('click', function() { deleteClientTrunk(b.dataset.del); });
-    });
-}
-
-function showClientTrunkModal(id) {
-    var t = null;
-    if (id != null) {
-        t = clientTrunkState.data.find(function(x) { return String(x.id) === String(id); });
-        if (!t) return;
-    }
-    var cur = t || { name: '', ip_whitelist: '', codecs: 'alaw,ulaw',
-                     allow_prefix: '52', dial_prefix: '', caller_id: '', max_channels: 0,
-                     sort_order: 100, is_active: true, note: '' };
-    var selected = (cur.codecs || '').split(',');
-    var codecChecks = SIP_CODEC_OPTIONS.map(function(c) {
-        var on = selected.indexOf(c.value) >= 0;
-        return '<label style="display:inline-flex;align-items:center;gap:6px;margin-right:14px;font-weight:500;">' +
-            '<input type="checkbox" data-codec="' + c.value + '"' + (on ? ' checked' : '') + '>' +
-            c.label + '</label>';
-    }).join('');
-    var bodyHtml =
-                '<div class="form-group"><label>Nombre (identificador)</label>' +
-                    '<input type="text" id="ct-name" class="form-control" value="' + escapeHtml(cur.name) + '" placeholder="cliente-a"></div>' +
-                '<div class="form-group"><label>IPs autorizadas (separadas por coma; admite CIDR)</label>' +
-                    '<input type="text" id="ct-ips" class="form-control" value="' + escapeHtml(cur.ip_whitelist) + '" placeholder="203.0.113.4, 198.51.100.0/24">' +
-                    '<small style="color:var(--text-secondary);">El cliente envia llamadas SIN registrarse desde estas IPs. Es su unica credencial: mantengala exacta.</small></div>' +
-                '<div class="form-group"><label>Prefijos de destino permitidos (lista blanca)</label>' +
-                    '<input type="text" id="ct-allow" class="form-control" value="' + escapeHtml(cur.allow_prefix) + '" placeholder="52">' +
-                    '<small style="color:var(--text-secondary);">Solo las llamadas que empiecen por estos digitos se aceptan; el resto se rechaza. Mexico = 52.</small></div>' +
-                '<div class="form-group"><label>Prefijo de marcado del cliente (se elimina antes de enrutar)</label>' +
-                    '<input type="text" id="ct-dial" class="form-control" value="' + escapeHtml(cur.dial_prefix || '') + '" placeholder="821">' +
-                    '<small style="color:var(--text-secondary);">Codigo que el cliente antepone y que debe quitarse. Ej. marca 821 + 52XXXXXXXXXX: ponga 821 y queda 52XXXXXXXXXX. Vacio = no se quita nada.</small></div>' +
-                '<div class="form-group"><label>Codigos admitidos</label><div>' + codecChecks + '</div></div>' +
-                '<div style="display:flex;gap:12px;">' +
-                    '<div class="form-group" style="flex:1;"><label>Limite de canales (0 = sin limite)</label>' +
-                        '<input type="number" id="ct-max" class="form-control" value="' + (cur.max_channels || 0) + '" min="0" max="100000"></div>' +
-                    '<div class="form-group" style="flex:1;"><label>Caller ID forzado (opcional)</label>' +
-                        '<input type="text" id="ct-cid" class="form-control" value="' + escapeHtml(cur.caller_id) + '" placeholder="5512345678">' +
-                        '<small style="color:var(--text-secondary);">Vacio = conserva el del cliente.</small></div>' +
-                '</div>' +
-                '<div style="display:flex;gap:12px;">' +
-                    '<div class="form-group" style="width:110px;"><label>Orden</label>' +
-                        '<input type="number" id="ct-order" class="form-control" value="' + (cur.sort_order || 100) + '"></div>' +
-                    '<div class="form-group" style="flex:1;display:flex;align-items:flex-end;">' +
-                        '<label style="display:inline-flex;align-items:center;gap:8px;font-weight:500;">' +
-                            '<input type="checkbox" id="ct-active"' + (cur.is_active ? ' checked' : '') + '> Cliente activo</label>' +
-                    '</div>' +
-                '</div>' +
-                '<div class="form-group"><label>Nota (opcional)</label>' +
-                    '<input type="text" id="ct-note" class="form-control" value="' + escapeHtml(cur.note) + '"></div>' +
-            '<div class="modal-footer">' +
-                '<button type="button" class="btn btn-ghost" onclick="hideModal()">Cancelar</button>' +
-                '<button type="button" class="btn btn-primary" id="ct-save">Guardar</button>' +
-            '</div>';
-    showModal((t ? 'Editar cliente SIP' : 'Nuevo cliente SIP (linea ofrecida)'), bodyHtml);
-    document.getElementById('ct-save').addEventListener('click', function() { saveClientTrunk(t ? t.id : null); });
-}
-
-function collectClientTrunkForm() {
-    var codecs = Array.prototype.map.call(
-        document.querySelectorAll('[data-codec]:checked'),
-        function(cb) { return cb.dataset.codec; }
-    );
-    return {
-        name: document.getElementById('ct-name').value,
-        ip_whitelist: document.getElementById('ct-ips').value,
-        codecs: codecs.join(','),
-        allow_prefix: document.getElementById('ct-allow').value,
-        dial_prefix: document.getElementById('ct-dial').value,
-        max_channels: document.getElementById('ct-max').value,
-        caller_id: document.getElementById('ct-cid').value,
-        sort_order: document.getElementById('ct-order').value,
-        is_active: document.getElementById('ct-active').checked,
-        note: document.getElementById('ct-note').value
-    };
-}
-
-function saveClientTrunk(id) {
-    var body = collectClientTrunkForm();
-    var req = id
-        ? api('/api/config/client-trunks/' + id, { method: 'PUT', body: body })
-        : api('/api/config/client-trunks', { method: 'POST', body: body });
-    req.then(function() {
-        closeModal();
-        showToast(id ? 'Cliente actualizado' : 'Cliente creado', 'success');
-        loadClientTrunks();
-    }).catch(function(e) {
-        showToast(e.message || 'Error al guardar', 'error');
-    });
-}
-
-function deleteClientTrunk(id) {
-    if (!window.confirm('Eliminar este cliente? Dejara de poder enviar llamadas de inmediato.')) return;
-    api('/api/config/client-trunks/' + id, { method: 'DELETE' }).then(function() {
-        showToast('Cliente eliminado', 'success');
-        loadClientTrunks();
-    }).catch(function(e) {
-        showToast(e.message || 'Error al eliminar', 'error');
-    });
-}
-
-function publishClientTrunks() {
-    api('/api/config/client-trunks/reload', { method: 'POST' }).then(function(d) {
-        showToast(d.message || 'Configuracion publicada', 'success');
-    }).catch(function(e) {
-        showToast(e.message || 'Error al publicar', 'error');
-    });
 }
 
 async function renderRetention(container) {
@@ -8390,22 +7439,16 @@ var SMS_PRICING_COUNTRIES = [
 async function renderEmailPricing(container) {
     container.innerHTML = loadingHtml();
     var smsPricingLoadError = '';
-    var wpLoadError = '';
     try {
-        var [pData, smsPricingData, wpPricingData] = await Promise.all([
+        var [pData, smsPricingData] = await Promise.all([
             api('/api/config/email/pricing'),
             api('/api/config/sms/pricing').catch(function(e) {
                 smsPricingLoadError = e && e.message ? e.message : 'Error cargando precios SMS';
                 return { configs: [], error: smsPricingLoadError };
-            }),
-            api('/api/config/webphone/pricing').catch(function(e) {
-                wpLoadError = e && e.message ? e.message : 'Error cargando precios Telefono Web';
-                return { configs: [], error: wpLoadError };
             })
         ]);
         var emailUnit = (pData.unit_price != null ? pData.unit_price : 0);
         var smsConfigs = smsPricingData.configs || [];
-        var wpConfigs = wpPricingData.configs || [];
         var existingCountries = {};
         smsConfigs.forEach(function(c) { existingCountries[(c.country || '').toUpperCase()] = true; });
         // Dropdown options: only countries not already added
@@ -8422,22 +7465,6 @@ async function renderEmailPricing(container) {
                   '<button class="btn btn-danger btn-sm" onclick="deleteSmsPricing(' + c.id + ')">Eliminar</button>' +
                 '</td></tr>';
         }).join('') : '<tr><td colspan="3" class="text-center text-secondary" style="padding:18px;">Agregue un pais para fijar su precio por SMS.</td></tr>';
-        // Telefono Web pricing card
-        var wpExisting = {};
-        wpConfigs.forEach(function(c) { wpExisting[(c.country || '').toUpperCase()] = true; });
-        var wpOpts = SMS_PRICING_COUNTRIES.filter(function(c) { return !wpExisting[c.code]; });
-        var wpDdOptions = wpOpts.length
-            ? wpOpts.map(function(c) { return '<option value="' + c.code + '">' + escapeHtml(c.name) + '</option>'; }).join('')
-            : '<option value="">No hay paises disponibles</option>';
-        var wpRows = wpConfigs.length ? wpConfigs.map(function(c) {
-            return '<tr>' +
-                '<td><strong>' + escapeHtml(c.country_name || c.country) + ' (' + escapeHtml(c.country) + ')</strong></td>' +
-                '<td style="white-space:nowrap;"><input type="number" step="any" min="0" id="wp-price-' + c.id + '" value="' + (c.unit_price != null ? c.unit_price : 0) + '" style="max-width:160px;"></td>' +
-                '<td class="text-right" style="white-space:nowrap;">' +
-                  '<button class="btn btn-primary btn-sm" onclick="saveWebphonePricing(' + c.id + ')">Guardar</button> ' +
-                  '<button class="btn btn-danger btn-sm" onclick="deleteWebphonePricing(' + c.id + ')">Eliminar</button>' +
-                '</td></tr>';
-        }).join('') : '<tr><td colspan="3" class="text-center text-secondary" style="padding:18px;">Agregue un pais para fijar su precio por minuto.</td></tr>';
         container.innerHTML =
             '<h1 class="mb-4" style="font-size:22px;font-weight:700;">Facturacion (SMS y Correo)</h1>' +
             '<div class="card mb-4"><div class="card-header"><h2 style="margin:0;">Correo (facturacion global)</h2></div><div class="card-body">' +
@@ -8460,19 +7487,6 @@ async function renderEmailPricing(container) {
                 '</tr></thead><tbody>' + smsRows + '</tbody></table></div>' +
                 '<div id="sp-msg" style="margin-top:10px;"></div>' +
                 (smsPricingLoadError ? '<div class="alert alert-error" style="margin-top:10px;">Error al cargar precios SMS: ' + escapeHtml(smsPricingLoadError) + '</div>' : '') +
-            '</div></div>' +
-            '<div class="card mb-4"><div class="card-header"><h2 style="margin:0;">Telefono Web (facturacion por pais)</h2></div><div class="card-body">' +
-                '<p class="text-secondary" style="margin-bottom:14px;">Cada llamada web <strong>contestada</strong> se factura por <strong>minuto</strong> (fraccion redondeada hacia arriba; sin llamada contestada no se cobra). Costo = minutos contestados x precio por minuto del pais de la cuenta.</p>' +
-                '<div class="form-row" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;align-items:end;margin-bottom:16px;">' +
-                  '<div class="form-group"><label>Pais</label><select id="wp-country" style="max-width:220px;">' + wpDdOptions + '</select></div>' +
-                  '<div class="form-group"><label>Precio por minuto</label><input id="wp-new-price" type="number" step="any" min="0" value="0" style="max-width:220px;"></div>' +
-                  '<div><button class="btn btn-success" onclick="addWebphonePricing()">Agregar</button></div>' +
-                '</div>' +
-                '<div style="overflow-x:auto;margin-bottom:16px;"><table class="data-table"><thead><tr>' +
-                  '<th>Pais</th><th>Precio por minuto</th><th class="text-right">Accion</th>' +
-                '</tr></thead><tbody>' + wpRows + '</tbody></table></div>' +
-                '<div id="wp-msg" style="margin-top:10px;"></div>' +
-                (wpLoadError ? '<div class="alert alert-error" style="margin-top:10px;">Error al cargar precios Telefono Web: ' + escapeHtml(wpLoadError) + '</div>' : '') +
             '</div></div>';
     } catch (e) {
         container.innerHTML = '<div class="empty-state"><p>' + escapeHtml(e.message) + '</p></div>';
@@ -8530,48 +7544,6 @@ async function deleteSmsPricing(configId) {
     try {
         await api('/api/config/sms/pricing/' + configId, { method: 'DELETE' });
         if (msg) msg.innerHTML = '<div class="alert alert-success">Precio por SMS eliminado.</div>';
-        renderEmailPricing(document.getElementById('page-content'));
-    } catch (e) { if (msg) msg.innerHTML = '<div class="alert alert-error">' + escapeHtml(e.message) + '</div>'; }
-}
-
-async function addWebphonePricing() {
-    var msg = document.getElementById('wp-msg');
-    if (msg) msg.innerHTML = '';
-    var country = document.getElementById('wp-country');
-    var countryName = '';
-    var code = (country && country.value) || '';
-    if (!code) { if (msg) msg.innerHTML = '<div class="alert alert-error">Seleccione un pais.</div>'; return; }
-    var match = SMS_PRICING_COUNTRIES.filter(function(c) { return c.code === code; });
-    if (match.length) { countryName = match[0].name; }
-    var priceInput = document.getElementById('wp-new-price');
-    try {
-        await api('/api/config/webphone/pricing', {
-            method: 'POST',
-            body: { country: code, country_name: countryName, unit_price: priceInput.value }
-        });
-        if (msg) msg.innerHTML = '<div class="alert alert-success">Precio Telefono Web agregado.</div>';
-        renderEmailPricing(document.getElementById('page-content'));
-    } catch (e) { if (msg) msg.innerHTML = '<div class="alert alert-error">' + escapeHtml(e.message) + '</div>'; }
-}
-
-async function saveWebphonePricing(configId) {
-    var msg = document.getElementById('wp-msg');
-    if (msg) msg.innerHTML = '';
-    var input = document.getElementById('wp-price-' + configId);
-    try {
-        await api('/api/config/webphone/pricing/' + configId, { method: 'PUT', body: { unit_price: input.value } });
-        if (msg) msg.innerHTML = '<div class="alert alert-success">Precio actualizado.</div>';
-        renderEmailPricing(document.getElementById('page-content'));
-    } catch (e) { if (msg) msg.innerHTML = '<div class="alert alert-error">' + escapeHtml(e.message) + '</div>'; }
-}
-
-async function deleteWebphonePricing(configId) {
-    var msg = document.getElementById('wp-msg');
-    if (msg) msg.innerHTML = '';
-    if (!confirm('Seguro que desea eliminar el precio por minuto de este pais?')) return;
-    try {
-        await api('/api/config/webphone/pricing/' + configId, { method: 'DELETE' });
-        if (msg) msg.innerHTML = '<div class="alert alert-success">Precio eliminado.</div>';
         renderEmailPricing(document.getElementById('page-content'));
     } catch (e) { if (msg) msg.innerHTML = '<div class="alert alert-error">' + escapeHtml(e.message) + '</div>'; }
 }
