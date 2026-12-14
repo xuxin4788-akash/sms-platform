@@ -734,13 +734,15 @@ def _sms_attempt_view(execute, postgres):
                          OR (api_code=-1 AND api_msg='API SMS no configurada') THEN 0
                     WHEN status IN ('sent','delivered','failed')
                       OR (status='verifying' AND api_code=-2)
-                    THEN billed_segments ELSE 0 END AS billed_segments
+                    THEN billed_segments ELSE 0 END AS billed_segments,
+               COALESCE(quota_reserved_at,created_at) AS quota_at
         FROM sms_records
         UNION ALL
         SELECT s.id, s.created_by, s.phone, s.contact_name, s.content, s.request_id, 'failed', '',
                CAST({field('api_code')} AS INTEGER), {field('api_msg')},
                CAST({field('api_config_id')} AS INTEGER), 0, NULL, NULL, NULL,
-               {previous}, {previous}, {number}, s.billed_segments
+               {previous}, {previous}, {number}, s.billed_segments,
+               COALESCE({stamp(field('quota_reserved_at'))}, {previous})
         FROM sms_records s {expand}
         WHERE s.retry_history <> '[]' AND CAST({field('api_code')} AS INTEGER)>0
     """)
@@ -4523,8 +4525,11 @@ def sms_api_send_single(phone, content, config=None):
         resp = http_requests.get(url, timeout=15)
         result = resp.json()
         return result
+    except http_requests.exceptions.ConnectTimeout:
+        # ConnectTimeout also inherits Timeout. No connection was established.
+        return {'code': -3, 'msg': 'Tiempo de conexion agotado', 'data': None, 'not_submitted': True}
     except http_requests.exceptions.Timeout:
-        # Request WAS sent to the carrier but no response arrived -> billable.
+        # Waiting for a response after submitting is billable.
         return {'code': -2, 'msg': 'Tiempo de espera agotado', 'data': None}
     except http_requests.exceptions.ConnectionError:
         # No network request reached the carrier (bad domain / refused host):
@@ -4573,8 +4578,11 @@ def sms_api_send_batch(phone_content_pairs, config=None):
         resp = http_requests.post(url, data=payload, timeout=30)
         result = resp.json()
         return result
+    except http_requests.exceptions.ConnectTimeout:
+        # ConnectTimeout also inherits Timeout. No connection was established.
+        return {'code': -3, 'msg': 'Tiempo de conexion agotado', 'data': None, 'not_submitted': True}
     except http_requests.exceptions.Timeout:
-        # Request WAS sent to the carrier but no response arrived -> billable.
+        # Waiting for a response after submitting is billable.
         return {'code': -2, 'msg': 'Tiempo de espera agotado', 'data': None}
     except http_requests.exceptions.ConnectionError:
         # No network request reached the carrier -> nothing submitted -> never bill.
@@ -8013,7 +8021,7 @@ def count_today_sms(db, user_id):
     """SMS contabilizados hoy para un usuario (enviados + pendientes + entregados
     + verificando + rechazados).
 
-    quota_reserved_at (o created_at para filas antiguas) usa UTC naive. El
+    quota_at incluye reservas y rechazos archivados en UTC naive. El
     cupo diario se computa contra el dia calendario de Venezuela (UTC-4), usando
     un intervalo UTC semiabierto [VE hoy 00:00, VE mañana 00:00) convertido a
     UTC (04:00 -> 28:00) — NUNCA `date(created_at)=VE hoy`, que compara la fecha
@@ -8025,9 +8033,11 @@ def count_today_sms(db, user_id):
     es una SUMA REAL enviada — cada intento de envio (aceptado, pendiente,
     entregado o rechazado) consume cupo, impidiendo que un usuario acumule
     facturacion reenviando lotes rechazados sin agotar su limite diario."""
+    # The view includes the current reservation plus each archived refusal.
+    # Retrying reuses the base row but never erases its earlier quota usage.
     row = db.execute(
-        "SELECT COUNT(*) as cnt FROM sms_records "
-        "WHERE created_by=? AND " + _today_range_sql('COALESCE(quota_reserved_at,created_at)', db) +
+        "SELECT COUNT(*) as cnt FROM sms_attempts "
+        "WHERE created_by=? AND " + _today_range_sql('quota_at', db) +
         " AND status IN ('sent','pending','delivered','verifying','failed')",
         (user_id,)
     ).fetchone()
@@ -8268,7 +8278,7 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
         try:
             res = sms_api_send_single(p['phone'], p['msg'], sms_config)
         except Exception as e:  # never lose the row: classify as unknown
-            res = {'code': -4, 'msg': 'Error: %s' % str(e)}
+            res = {'code': -4, 'msg': 'Error: %s' % str(e), 'not_submitted': True}
         if not (isinstance(res, dict) and res.get('not_submitted')):
             record_submission(pending_rows)
         res = res if isinstance(res, dict) else {}
@@ -8295,7 +8305,7 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
             try:
                 res = sms_api_send_batch([(p['phone'], p['msg']) for p in pbatch], sms_config)
             except Exception as e:
-                res = {'code': -4, 'msg': 'Error: %s' % str(e)}
+                res = {'code': -4, 'msg': 'Error: %s' % str(e), 'not_submitted': True}
             if not (isinstance(res, dict) and res.get('not_submitted')):
                 record_submission(pbatch)
             res = res if isinstance(res, dict) else {}
@@ -8446,14 +8456,14 @@ def send_sms():
     #   all terminal & successful    -> completed repeat: idempotent response
     #   mixed sent/delivered+failed  -> retry ONLY explicit refusals (accepted
     #                                   rows stay untouched; rows are REUSED, no
-    #                                   new insert, no double billing/quota)
+    #                                   each actual retry consumes a new slot)
     #   same request_id, different content/recipients -> HTTP 400 (new task)
     client_ref = (data.get('client_ref') or '').strip()[:64]
     contact_cache = build_contact_template_cache(db, phones)
     retry_targets = []
     if client_ref:
         past = db.execute(
-            "SELECT id, phone, status, content, billed_segments, api_code, api_msg, msgid, dr_state, sent_at, submitted_at, api_config_id, retry_history FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id",
+            "SELECT id, phone, status, content, billed_segments, api_code, api_msg, msgid, dr_state, sent_at, submitted_at, quota_reserved_at, api_config_id, retry_history FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id",
             (g.user['id'], client_ref)
         ).fetchall()
         if past:
@@ -8469,7 +8479,7 @@ def send_sms():
                 if (r['status'] == 'failed' and (r['api_code'] or 0) > 0
                         and not r['msgid'] and not r['dr_state']):
                     history = json.loads(r['retry_history'])
-                    history.append({k: r[k] for k in ('api_code', 'api_msg', 'api_config_id', 'sent_at', 'submitted_at')})
+                    history.append({k: r[k] for k in ('api_code', 'api_msg', 'api_config_id', 'sent_at', 'submitted_at', 'quota_reserved_at')})
                     retry_targets.append(dict(id=r['id'], phone=r['phone'], msg=r['content'],
                                               history=json.dumps(history, default=str)))
             if not retry_targets:
@@ -12259,27 +12269,28 @@ def _auto_billing_recompute_once():
     try:
         with app.app_context():
             db = get_db()
-            try:
-                row = db.execute(
-                    "SELECT value FROM system_settings WHERE key=?", (BILLING_RULE_VERSION_KEY,)
-                ).fetchone()
-            except Exception:
-                row = None
-            if row and str(row['value'] or '') == BILLING_RULE_VERSION:
+            if _setting_get(BILLING_RULE_VERSION_KEY) == BILLING_RULE_VERSION:
                 return
-            is_pg = get_db_type() == 'postgres'
-            if is_pg:
-                got = db.execute(
-                    "SELECT pg_try_advisory_lock(hashtext('sms_platform_auto_billing'))"
-                ).fetchone()
-                if not (got and got[0]):
-                    return  # another worker is already re-rating
-                try:
-                    _drain_billing_recompute()
-                finally:
-                    db.execute("SELECT pg_advisory_unlock(hashtext('sms_platform_auto_billing'))")
-            else:
+            if db.db_type != 'postgres':
                 _drain_billing_recompute()
+                return
+            # Session lock survives the per-batch commits. Always release it
+            # before returning this connection to the pool, even after a SQL error.
+            lock = db.execute(
+                "SELECT pg_try_advisory_lock(hashtext('sms_platform_auto_billing')) AS acquired"
+            ).fetchone()
+            if not lock['acquired']:
+                return
+            try:
+                if _setting_get(BILLING_RULE_VERSION_KEY) != BILLING_RULE_VERSION:
+                    _drain_billing_recompute()
+            finally:
+                db.rollback()
+                try:
+                    db.execute("SELECT pg_advisory_unlock(hashtext('sms_platform_auto_billing'))")
+                except Exception:
+                    db.close()  # Never return a possibly locked session to the pool.
+                    raise
     except Exception:
         app.logger.exception('auto billing recompute failed')
 

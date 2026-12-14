@@ -159,10 +159,13 @@ def test_p0_disabled_channel_rejects():
         db = A.get_db()
         _cleanup()
         _seed_member('MX')
+        # Remove the empty active MX/CO defaults from this isolated schema.
+        # Otherwise the 503 might be from an incomplete config instead.
+        db.execute("DELETE FROM sms_api_configs")
         # a channel row EXISTS but is disabled
         db.execute(
             "INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name, is_active, unit_price) "
-            "VALUES ('r6-off','MX','provider.invalid','r6-off','x','X',0,0.3)")
+            "VALUES ('r6-off','MX','provider.invalid','r6-off','x','X',FALSE,0.3)")
         db.commit()
         client, ok = _login('r6_tm', 'pw')
         assert ok, 'member login failed'
@@ -185,7 +188,7 @@ def test_p0_disabled_channel_rejects():
         _cleanup_disabled_admin()
         db.execute(
             "INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name, is_active, unit_price) "
-            "VALUES ('r6-off2','','provider.invalid','r6-off2','x','X',0,0.3)")
+            "VALUES ('r6-off2','','provider.invalid','r6-off2','x','X',FALSE,0.3)")
         db.commit()
         admin_client, aok = _login('admin', 'admin123')
         assert aok
@@ -303,9 +306,85 @@ def test_failed_counts_toward_quota():
 # ---------------------------------------------------------------------------
 # PostgreSQL live section (replicates the exact same scenarios on PG)
 # ---------------------------------------------------------------------------
+def test_retry_cap_and_transport():
+    """Exercise real HTTP handlers and provider adapters without network I/O."""
+    from unittest.mock import patch
+    with A.app.app_context():
+        db = A.get_db()
+        _cleanup()
+        _, uid, password = _seed_member()
+        db.execute("DELETE FROM sms_api_configs")
+        db.execute("UPDATE users SET daily_limit=2 WHERE id=?", (uid,))
+        db.execute("INSERT INTO sms_api_configs (name,country,domain,spid,api_pwd,sender_name,is_active) "
+                   "VALUES ('r6-live','MX','provider.invalid','r6-live','x','X',TRUE)")
+        db.commit()
+        client, ok = _login('r6_tm', password)
+        assert ok
+        payload = dict(phones=['+521234567101'], content='hola', client_ref='same-retry')
+        with patch.object(A.http_requests, 'get') as carrier:
+            carrier.return_value.json.return_value = {'code': 10, 'msg': 'refused'}
+            codes = [client.post('/api/sms/send', json=payload).status_code for _ in range(4)]
+            check('limit 2 stops repeated refusals before carrier call 3',
+                  codes == [200, 200, 429, 429] and carrier.call_count == 2, str(codes))
+        quota = client.get('/api/my/send-quota').get_json()['sms']
+        check('two billed attempts consume two slots despite reusing one row',
+              quota['used'] == 2 and quota['remaining'] == 0 and
+              A.sms_segments_for_scope('created_by=?', [uid], db) == 2, str(quota))
+        db.rollback()
+        db.execute("UPDATE users SET daily_limit=20 WHERE id=?", (uid,))
+        db.commit()
+        for method, phones in [('get', payload['phones']), ('post', payload['phones'] + ['+521234567102'])]:
+            for exc, code, parts in [(A.http_requests.exceptions.ConnectTimeout, -3, 0),
+                                     (A.http_requests.exceptions.ReadTimeout, -2, 1)]:
+                ref = method + exc.__name__
+                with patch.object(A.http_requests, method, side_effect=exc()) as carrier:
+                    body = dict(payload, phones=phones, client_ref=ref)
+                    assert client.post('/api/sms/send', json=body).status_code == 200
+                    assert client.post('/api/sms/send', json=body).get_json()['verifying']
+                rows = db.execute(
+                    "SELECT a.api_code,a.billed_segments,r.submitted_at FROM sms_attempts a "
+                    "JOIN sms_records r ON a.id=r.id WHERE a.request_id=?", (ref,)).fetchall()
+                check(ref + ' classification, billing and no duplicate dispatch',
+                      carrier.call_count == 1 and len(rows) == len(phones) and
+                      all(r['api_code'] == code and r['billed_segments'] == parts and
+                          (r['submitted_at'] is not None) == bool(parts) for r in rows), str(rows))
+        _cleanup()
+
+
+def test_pg_billing_lock(conn):
+    """An independent session must be able to lock after both exit paths."""
+    from unittest.mock import patch
+
+    def check_available(label):
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(hashtext('sms_platform_auto_billing'))")
+            acquired = cur.fetchone()[0]
+            if acquired:
+                cur.execute("SELECT pg_advisory_unlock(hashtext('sms_platform_auto_billing'))")
+            check(label, acquired, 'startup session retained the billing lock')
+
+    def fail_in_transaction():
+        A.get_db().execute('SELECT 1/0')
+
+    check_available('PG auto billing releases lock on success')
+    with A.app.app_context():
+        _cleanup()
+        with patch.object(A, '_drain_billing_recompute', side_effect=fail_in_transaction) as drain, \
+                patch.object(A.app.logger, 'exception') as logged:
+            A._auto_billing_recompute_once()
+            check('PG aborted batch does not mark version complete',
+                  drain.called and logged.called and not A._setting_get(A.BILLING_RULE_VERSION_KEY), '')
+        check_available('PG releases lock after SQL error')
+        A._auto_billing_recompute_once()
+        check('PG recompute can resume after failure',
+              A._setting_get(A.BILLING_RULE_VERSION_KEY) == A.BILLING_RULE_VERSION, '')
+
+
 def _run_pg_section():
     url = os.environ.get('TEST_POSTGRES_URL', '').strip()
     if not url:
+        if os.environ.get('CI') or os.environ.get('REQUIRE_POSTGRES_TESTS'):
+            raise RuntimeError('TEST_POSTGRES_URL required for PostgreSQL integration')
         print('  SKIP  PostgreSQL live test (set TEST_POSTGRES_URL)')
         return
     if not url.startswith(('postgresql://', 'postgres://')):
@@ -332,7 +411,9 @@ def _run_pg_section():
         test_p0_unsubmitted_never_billed()
         test_p0_disabled_channel_rejects()
         test_p1_auto_recompute_161()
+        test_pg_billing_lock(conn)
         test_failed_counts_toward_quota()
+        test_retry_cap_and_transport()
         test_p1_recovery_skips_deactivated_user()
     finally:
         if A._pg_pool is not None and A._pg_pool is not prev_pool:
@@ -354,6 +435,7 @@ def main():
             test_p1_recovery_skips_deactivated_user()
             test_p1_auto_recompute_161()
             test_failed_counts_toward_quota()
+            test_retry_cap_and_transport()
         _run_pg_section()
     finally:
         V.teardown_db()
