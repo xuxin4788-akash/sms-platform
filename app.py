@@ -8617,7 +8617,7 @@ def sms_statistics():
             _end = datetime.strptime(date_to, '%Y-%m-%d')
             _span = (_end - _start).days
             if _span > 60:
-                _span, _start = 6, datetime.utcnow() - timedelta(days=6)
+                _span, _start = 6, datetime.utcnow() + timedelta(hours=_py_offset) - timedelta(days=6)
             last_7_days = [{'date': (_start + timedelta(days=i)).strftime('%Y-%m-%d'), 'count': 0}
                            for i in range(_span + 1)]
         except ValueError:
@@ -10386,7 +10386,7 @@ def export_teams_stats():
     period = ""
     if date_from or date_to:
         period = f"_{date_from or 'inicio'}_{date_to or 'fin'}"
-    filename = f"estadisticas_equipos{period}_{datetime.utcnow().strftime('%Y%m%d')}.xlsx"
+    filename = f"estadisticas_equipos{period}_{(datetime.utcnow() - timedelta(hours=4)).strftime('%Y%m%d')}.xlsx"
     return send_file(
         output,
         as_attachment=True,
@@ -10865,8 +10865,10 @@ SMS_EXPORT_MAX_ROWS = int(os.environ.get('SMS_EXPORT_MAX_ROWS', '100000') or 100
 
 
 def _export_filename(prefix):
-    """Build a filesystem-safe, timestamped CSV filename: prefix_YYYYMMDD_HHMMSS.csv."""
-    return f"{prefix}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.csv"
+    """Build a filesystem-safe, timestamped CSV filename: prefix_YYYYMMDD_HHMMSS.csv.
+    Timestamp is Venezuela local time (UTC-4) so exported file names match the
+    VE business period the data represents."""
+    return f"{prefix}_{(datetime.utcnow() - timedelta(hours=4)).strftime('%Y%m%d_%H%M%S')}.csv"
 
 
 def _parse_hhmm(value):
