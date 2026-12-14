@@ -13971,6 +13971,147 @@ def voice_cdr_status_callback():
         return jsonify({'ok': False, 'error': str(exc)[:200]}), 200
 
 
+@app.route('/api/voice/monitor', methods=['GET'])
+@login_required
+def voice_monitor():
+    """Panel de monitoreo de llamadas (salud del canal de voz).
+
+    Aggregates: per-status counts for today (Venezuela calendar day UTC-4,
+    same convention as the voice records pages), calls stuck in intermediate
+    states (initiated/pending/ringing/answered older than 15 min == CDR likely
+    never coming back), callback liveness (last CDR/status callback received +
+    count in the last 24h) and per-country health badges. Same role scope as
+    the voice records endpoints (`_scope_where`).
+    """
+    db = get_db()
+    uid = g.user['id']
+    role = g.user['role']
+    scope_where, scope_params = _scope_where('r', uid, role)
+    now = datetime.utcnow()
+    fmt = '%Y-%m-%d %H:%M:%S'
+    # "Hoy" = dia calendario de Venezuela (UTC-4), igual que las paginas de voz.
+    start_utc = ((now - timedelta(hours=4)).replace(hour=0, minute=0, second=0, microsecond=0)
+                 + timedelta(hours=4))
+    end_utc = start_utc + timedelta(days=1)
+    start_s = start_utc.strftime(fmt)
+    end_s = end_utc.strftime(fmt)
+
+    # 1) Today per-status counts.
+    if scope_where == '1=1':
+        where_day = ' WHERE r.created_at >= ? AND r.created_at < ?'
+    else:
+        where_day = ' WHERE ' + scope_where + ' AND r.created_at >= ? AND r.created_at < ?'
+    rows = db.execute(
+        "SELECT r.status AS st, COUNT(*) AS c, "
+        "COALESCE(SUM(CASE WHEN r.status='completed' THEN r.duration ELSE 0 END),0) AS secs "
+        "FROM voice_records r" + where_day + " GROUP BY r.status",
+        scope_params + [start_s, end_s]).fetchall()
+    today = {'total': 0, 'completed': 0, 'no_answer': 0, 'busy': 0, 'failed': 0,
+             'canceled': 0, 'initiated': 0, 'ringing': 0, 'answered': 0, 'pending': 0,
+             'talk_secs': 0}
+    for r in rows:
+        st = r['st'] if not isinstance(r, tuple) else str(r[0] or '')
+        c = int(r['c'] if not isinstance(r, tuple) else r[1] or 0)
+        secs = int(r['secs'] if not isinstance(r, tuple) else r[2] or 0)
+        today['total'] += c
+        if st in today:
+            today[st] = c
+            if st == 'completed':
+                today['talk_secs'] = secs
+    today['success_rate'] = round(today['completed'] * 100.0 / today['total'], 1) if today['total'] else 0.0
+
+    # 2) Stale calls: intermediate states that never became terminal in 15 min.
+    stale_cutoff = (now - timedelta(minutes=15)).strftime(fmt)
+    conds = []
+    if scope_where != '1=1':
+        conds.append(scope_where)
+    conds.append("r.status IN ('initiated','pending','ringing','answered')")
+    conds.append("(r.initiated_at IS NULL OR r.initiated_at < ?)")
+    stale_rows = db.execute(
+        "SELECT r.id, r.phone, r.status, r.extnumber, r.country, r.initiated_at "
+        "FROM voice_records r WHERE " + " AND ".join(conds) + " ORDER BY r.id DESC LIMIT 25",
+        scope_params + [stale_cutoff]).fetchall()
+    stale = []
+    for r in stale_rows:
+        d = dict(r) if not isinstance(r, tuple) else {
+            'id': r[0], 'phone': r[1], 'status': r[2], 'extnumber': r[3],
+            'country': r[4], 'initiated_at': r[5]}
+        mins = -1
+        try:
+            ia = (d.get('initiated_at') or '')
+            if ia:
+                mins = max(0, int((now - datetime.strptime(str(ia)[:19], fmt)).total_seconds() // 60))
+        except Exception:
+            mins = -1
+        d['minutes'] = mins
+        d['status_label'] = VOICE_STATUS_LABELS.get(d.get('status'), d.get('status'))
+        stale.append(d)
+
+    # 3) Callback liveness (rows written by the CDR / status handlers).
+    last = None
+    cb_24h = 0
+    try:
+        last = db.execute(
+            "SELECT action, created_at, details FROM send_logs "
+            "WHERE action IN ('voice_cdr','voice_cdr_status') ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        cb_24h = db.execute(
+            "SELECT COUNT(*) AS c FROM send_logs "
+            "WHERE action IN ('voice_cdr','voice_cdr_status') AND created_at >= ?",
+            ((now - timedelta(hours=24)).strftime(fmt),)).fetchone()['c']
+        if isinstance(last, tuple):
+            last = {'action': last[0], 'created_at': last[1], 'details': last[2]}
+    except Exception:
+        last = None
+        cb_24h = 0
+    callback = {
+        'last_action': (last['action'] if last else '') or '',
+        'last_at': (last['created_at'] if last else '') or '',
+        'count_24h': int(cb_24h or 0),
+    }
+
+    # 4) Per-country today totals vs configured badge.
+    cc_conds = []
+    if scope_where != '1=1':
+        cc_conds.append(scope_where)
+    cc_conds.append("r.created_at >= ? AND r.created_at < ?")
+    cc_rows = db.execute(
+        "SELECT COALESCE(r.country,'') AS cc, COUNT(*) AS total, "
+        "SUM(CASE WHEN r.status='completed' THEN 1 ELSE 0 END) AS done, "
+        "SUM(CASE WHEN r.status IN ('initiated','pending') THEN 1 ELSE 0 END) AS stuck "
+        "FROM voice_records r WHERE " + " AND ".join(cc_conds) + " GROUP BY COALESCE(r.country,'')",
+        scope_params + [start_s, end_s]).fetchall()
+    cc_agg = {}
+    for r in cc_rows:
+        d = dict(r) if not isinstance(r, tuple) else {'cc': r[0] or '', 'total': r[1], 'done': r[2], 'stuck': r[3]}
+        cc = d['cc'] or ''
+        cc_agg[cc] = {'country': cc, 'total': int(d['total'] or 0),
+                      'completed': int(d['done'] or 0), 'stuck': int(d['stuck'] or 0)}
+    vcs = db.execute("SELECT country, provider, api_domain FROM voice_configs ORDER BY id").fetchall()
+    countries = []
+    for vc in vcs:
+        d = dict(vc) if not isinstance(vc, tuple) else {'country': vc[0], 'provider': vc[1], 'api_domain': vc[2]}
+        cc = (d.get('country') or '').strip()
+        b = cc_agg.get(cc, {'country': cc, 'total': 0, 'completed': 0, 'stuck': 0})
+        countries.append({
+            'country': cc,
+            'configured': bool((d.get('provider') or '').strip().lower() == 'infin8linx'
+                               and (d.get('api_domain') or '')),
+            'total': b['total'],
+            'completed': b['completed'],
+            'stuck': b['stuck'],
+        })
+
+    return jsonify({
+        'today': today,
+        'stale': stale,
+        'stale_cutoff_minutes': 15,
+        'callback': callback,
+        'countries': countries,
+        'scope': 'admin' if role == 'admin' else 'team',
+    })
+
+
 @app.route('/l/<code>', methods=['GET'])
 def short_link_redirect(code):
     """Public short-link redirect for payment/collection URLs sent in SMS."""

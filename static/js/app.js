@@ -606,7 +606,7 @@ function showMainApp() {
             return;
         }
         // CDR 话单明细/分机统计 son paginas publicas de solo lectura: visibles para todos.
-        if (page === 'voice-cdr' || page === 'voice-cdr-stats') {
+        if (page === 'voice-cdr' || page === 'voice-cdr-stats' || page === 'voice-monitor') {
             el.style.display = 'flex';
             return;
         }
@@ -763,6 +763,8 @@ function navigateTo(page) {
             renderVoiceCdr(content); break;
         case 'voice-cdr-stats':
             renderVoiceCdrStats(content); break;
+        case 'voice-monitor':
+            renderVoiceMonitor(content); break;
         case 'team-api-select':
             if (!requireAdmin(content)) break;
             renderTeamApiConfig(content); break;
@@ -4512,6 +4514,102 @@ async function renderVoiceCdrStats(container) {
         container.innerHTML = filterHtml + statsHtml + chartHtml + tableHtml;
     } catch (err) {
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：分机话务统计需已配置 Infinity（infin8linx）语音 API 才能查看。</p></div>';
+    }
+}
+
+// ============================================================
+// Monitoreo de Voz - voice channel health dashboard
+// ============================================================
+var _voiceMonitorTimer = null;
+
+async function renderVoiceMonitor(container) {
+    if (_voiceMonitorTimer) { clearInterval(_voiceMonitorTimer); _voiceMonitorTimer = null; }
+    container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando monitoreo...</p></div>';
+    try {
+        var data = await api('/api/voice/monitor');
+        var t = data.today || {};
+        var stale = data.stale || [];
+        var cb = data.callback || {};
+        var cutoff = (data.stale_cutoff_minutes || 15);
+
+        function sc(label, value, color) {
+            return '<div class="stat-card"><div class="stat-value" style="' + (color ? 'color:' + color : '') + '">' + value + '</div><div class="stat-label">' + label + '</div></div>';
+        }
+        var noAns = (t.no_answer || 0) + (t.busy || 0) + (t.failed || 0) + (t.canceled || 0);
+        var statsHtml = '<div class="stat-grid mb-4" style="display:flex;flex-wrap:wrap;gap:16px;">' +
+            sc('总呼叫', t.total || 0, '#2563EB') +
+            sc('接通', t.completed || 0, '#059669') +
+            sc('未接通', noAns, '#DC2626') +
+            sc('接通率', (t.success_rate || 0) + '%', '#D97706') +
+            sc('总通话时长', voiceCdrClock(t.talk_secs || 0), '#0F766E') +
+            sc('挂起未回单(>' + cutoff + 'min)', stale.length, stale.length ? '#DC2626' : '#059669') +
+            '</div>';
+
+        // Callback liveness card
+        var cbColor = cb.count_24h ? '#059669' : '#DC2626';
+        var cbAlarm = stale.length
+            ? '<div class="alert alert-danger" style="margin-top:10px;font-size:13px;"><strong>' + stale.length + ' 条呼叫超过 ' + cutoff + ' 分钟未收到最终话单</strong>：多半是配置的回调地址没生效（Infinity 后台回单地址）、坐席未接或发呼号码未通。点击右侧挂起列表逐条核查。</div>'
+            : '<div class="alert alert-success" style="margin-top:10px;font-size:13px;">最近 ' + cutoff + ' 分钟内无挂起呼叫，话单链路正常。</div>';
+        var cbHtml = '<div class="card mb-4"><div class="card-body">' +
+            '<div class="flex-between" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">' +
+            '<h2 style="font-size:16px;font-weight:600;margin:0;">Callback 链路</h2>' +
+            '<div style="display:flex;gap:24px;font-size:13px;">' +
+            '<span>24h 回调次数: <strong style="color:' + cbColor + ';">' + cb.count_24h + '</strong></span>' +
+            '<span>最近到达: <strong>' + escapeHtml(cb.last_at || '从未收到') + '</strong> (' + escapeHtml(cb.last_action || 'voice_cdr') + ')</span>' +
+            '</div></div>' + cbAlarm + '</div></div>';
+
+        // Per-country badge cards
+        var ccs = (data.countries || []).map(function (c) {
+            var badge = c.configured
+                ? '<span class="badge badge-green">Configurada</span>'
+                : '<span class="badge badge-yellow">Simulacion</span>';
+            return '<div class="card mb-4"><div class="card-body" style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">' +
+                '<div style="min-width:110px;"><span class="badge badge-blue">' + escapeHtml((c.country || '').toUpperCase()) + '</span> ' + badge + '</div>' +
+                '<div style="display:flex;gap:24px;font-size:13px;">' +
+                '<span>今日 <strong>' + c.total + '</strong></span>' +
+                '<span>接通 <strong style="color:#059669;">' + c.completed + '</strong></span>' +
+                (c.stuck ? '<span>挂起 <strong style="color:#DC2626;">' + c.stuck + '</strong></span>' : '') +
+                '</div>' +
+                '<a class="btn btn-outline btn-sm" style="margin-left:auto;" href="#/calls">Llamadas</a>' +
+                '</div></div>';
+        }).join('') || '<div class="empty-state"><h3>Sin configuracion de voz</h3><p>Agrega una configuracion por pais en Configuracion de APIs.</p></div>';
+
+        // Stale pending list
+        var staleRows = stale.length === 0
+            ? '<tr><td colspan="7" class="text-center text-secondary" style="padding:28px;">无挂起呼叫</td></tr>'
+            : stale.map(function (r) {
+                return '<tr>' +
+                    '<td>#' + r.id + '</td>' +
+                    '<td>' + escapeHtml(r.phone || '') + '</td>' +
+                    '<td>' + getVoiceStatusBadge(r.status) + '</td>' +
+                    '<td>' + escapeHtml(r.extnumber || '') + '</td>' +
+                    '<td>' + escapeHtml((r.country || '').toUpperCase()) + '</td>' +
+                    '<td>' + escapeHtml(r.initiated_at || '-') + '</td>' +
+                    '<td style="color:' + (r.minutes > cutoff ? '#DC2626' : '#D97706') + ';font-weight:600;">' + (r.minutes < 0 ? '-' : r.minutes + ' min') + '</td>' +
+                    '</tr>';
+            }).join('');
+        var staleHtml = '<div class="card mb-4"><div class="card-header card-header-wrap"><h3 style="margin:0;">挂起呼叫（超过 ' + cutoff + ' 分钟未回单）</h3><span class="badge header-badge" style="background:' + (stale.length ? '#DC2626' : 'var(--primary)') + ';color:#fff;">' + stale.length + '</span></div>' +
+            '<div class="card-body"><div class="table-container"><table><thead><tr>' +
+            '<th>ID</th><th>号码</th><th>状态</th><th>分机</th><th>国家</th><th>发起时间</th><th>已滞留</th>' +
+            '</tr></thead><tbody>' + staleRows + '</tbody></table></div></div></div>';
+
+        container.innerHTML =
+            '<div class="flex-between mb-4" style="display:flex;align-items:center;flex-wrap:wrap;gap:10px;">' +
+            '<h1 style="font-size:22px;font-weight:700;">Monitoreo de Voz</h1>' +
+            '<div style="display:flex;gap:8px;">' +
+            '<button class="btn btn-outline btn-sm" onclick="renderVoiceMonitor(document.getElementById(\'page-content\'))">Refrescar</button>' +
+            '<a class="btn btn-outline btn-sm" href="#/calls">Ir a Llamadas</a>' +
+            '</div></div>' +
+            statsHtml + cbHtml + '<div class="mb-4"><h2 style="font-size:16px;font-weight:600;margin-bottom:8px;">Paises</h2>' + ccs + '</div>' + staleHtml;
+
+        // Auto-refresh every 20 s while the page is visible.
+        _voiceMonitorTimer = setInterval(function () {
+            if (!document.body.contains(container)) { clearInterval(_voiceMonitorTimer); _voiceMonitorTimer = null; return; }
+            if ((window.location.hash || '').indexOf('voice-monitor') === -1) { clearInterval(_voiceMonitorTimer); _voiceMonitorTimer = null; return; }
+            renderVoiceMonitor(container);
+        }, 20000);
+    } catch (err) {
+        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
     }
 }
 
