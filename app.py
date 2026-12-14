@@ -974,6 +974,7 @@ def init_db():
                 error_msg TEXT DEFAULT '',
                 initiated_at TIMESTAMP,
                 finished_at TIMESTAMP,
+                callback_received_at TIMESTAMP,
                 created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
                 created_at TIMESTAMP NOT NULL DEFAULT NOW()
             );
@@ -1396,6 +1397,8 @@ def init_db():
             cur.execute("ALTER TABLE voice_records ADD COLUMN hangupcause INTEGER DEFAULT 0")
         if not pg_column_exists('voice_records', 'answer_at'):
             cur.execute("ALTER TABLE voice_records ADD COLUMN answer_at TIMESTAMP")
+        if not pg_column_exists('voice_records', 'callback_received_at'):
+            cur.execute("ALTER TABLE voice_records ADD COLUMN callback_received_at TIMESTAMP")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_voice_records_customuuid ON voice_records(customuuid)")
         # voice_configs: detected protocol (https by default; test connection
         # may persist 'http' if the provider answers plaintext on the port).
@@ -1869,6 +1872,7 @@ def init_db():
                 error_msg TEXT DEFAULT '',
                 initiated_at TEXT,
                 finished_at TEXT,
+                callback_received_at TEXT,
                 created_by INTEGER,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
@@ -2172,6 +2176,7 @@ def init_db():
             ("record_file", "TEXT DEFAULT ''"),
             ("hangupcause", "INTEGER DEFAULT 0"),
             ("answer_at", "TEXT"),
+            ("callback_received_at", "TEXT"),
         ):
             try:
                 db.execute(f"ALTER TABLE voice_records ADD COLUMN {_col} {_type}")
@@ -12346,6 +12351,26 @@ _VOICE_CDR_MAX_ROWS = 50000
 # matching country's cache.
 _voice_cdr_cache = {}
 VOICE_CDR_CACHE_TTL = 30  # seconds; hit TTL kept short so refreshes stay fresh
+# Bound the in-process cache: distinct (country, window, ext) walks accumulate
+# as agents query many slices; evicting keeps 1M+ row walks from leaking memory
+# across a long-running Gunicorn worker. Production can swap in Redis.
+VOICE_CDR_CACHE_MAX = 64
+_last_cache_gc = time.time()
+
+
+def _voice_cache_set(cache_key, now, bills, total, truncated):
+    """Insert a cache entry under a hard capacity cap; evict expired entries
+    opportunistically (once per 10s) and drop the oldest when over the cap."""
+    global _last_cache_gc
+    if time.time() - _last_cache_gc >= 10:
+        expired = [k for k, v in _voice_cdr_cache.items() if (now - v['ts']) >= VOICE_CDR_CACHE_TTL]
+        for k in expired:
+            _voice_cdr_cache.pop(k, None)
+        _last_cache_gc = time.time()
+    if len(_voice_cdr_cache) >= VOICE_CDR_CACHE_MAX:
+        oldest = min(_voice_cdr_cache.items(), key=lambda kv: kv[1]['ts'])[0]
+        _voice_cdr_cache.pop(oldest, None)
+    _voice_cdr_cache[cache_key] = {'ts': now, 'bills': bills, 'total': total, 'truncated': truncated}
 
 
 def _voice_invalidate_cdr_cache(country=None):
@@ -12363,19 +12388,22 @@ def _voice_invalidate_cdr_cache(country=None):
         _voice_cdr_cache.pop(k, None)
 
 
-def _infinity_walk_records(config, start, end, extnumber=''):
+def _infinity_walk_records(config, start, end, extnumber='', force_refresh=False):
     """Pull every CDR bill in the [start, end] window from Infinity by paging
     through App.Sip_Cdr.GetBill until totalitems is covered.
     Returns (bills, error, meta): bills is the flat list of raw record dicts,
     meta carries {'total': provider_total_items, 'fetched': len(bills),
-    'truncated': bool, 'cached': bool} so callers can surface truncation."""
+    'truncated': bool, 'cached': bool} so callers can surface truncation.
+    force_refresh=True skips the cache read (manual refresh buttons) but still
+    updates the cache so the fresh walk serves subsequent requests."""
     cfg_key = (config or {}).get('api_domain') or (config or {}).get('domain') or (config or {}).get('name') or 'default'
     cache_key = (normalize_country((config or {}).get('country')), str(cfg_key), start, end, extnumber)
     now = time.time()
-    hit = _voice_cdr_cache.get(cache_key)
-    if hit and (now - hit['ts']) < VOICE_CDR_CACHE_TTL:
-        return hit['bills'], '', {'total': hit['total'], 'fetched': len(hit['bills']),
-                                  'truncated': hit['truncated'], 'cached': True}
+    if not force_refresh:
+        hit = _voice_cdr_cache.get(cache_key)
+        if hit and (now - hit['ts']) < VOICE_CDR_CACHE_TTL:
+            return hit['bills'], '', {'total': hit['total'], 'fetched': len(hit['bills']),
+                                      'truncated': hit['truncated'], 'cached': True}
     bills, total, err = infin8linx_get_records(
         config, start, end, page=1, perpage=1000, syncflag=3,
         direction=3, callmethod=0, extnumber=extnumber)
@@ -12383,12 +12411,19 @@ def _infinity_walk_records(config, start, end, extnumber=''):
         return [], err, {}
     if not bills or total <= 0:
         meta = {'total': int(total or 0), 'fetched': len(bills or []), 'truncated': False, 'cached': False}
-        _voice_cdr_cache[cache_key] = {'ts': now, 'bills': bills or [], 'total': meta['total'], 'truncated': False}
+        _voice_cache_set(cache_key, now, bills or [], int(total or 0), False)
         return bills or [], '', meta
     items = list(bills or [])
     page = 1
-    truncated = False
-    while len(items) < min(total, _VOICE_CDR_MAX_ROWS):
+    # Walk until the provider's totalitems is covered, bounded by the system
+    # cap. The cap must never be the loop *target*: the old
+    # `while len(items) < min(total, MAX)` exited at exactly 50,000 rows for a
+    # 50,001-total walk with truncated=False (boundary bug), and a
+    # `len(items) >= MAX: truncated=True` break wrongly flagged
+    # truncated=True when total == MAX exactly (50,000 rows are complete, not
+    # truncated). Loop condition keeps MAX as a hard stop; the unified flag
+    # below derives truncation solely from fetched < provider_total.
+    while len(items) < total and len(items) < _VOICE_CDR_MAX_ROWS:
         page += 1
         more, _, e2 = infin8linx_get_records(
             config, start, end, page=page, perpage=1000, syncflag=3,
@@ -12398,16 +12433,19 @@ def _infinity_walk_records(config, start, end, extnumber=''):
         if not more:
             break
         items.extend(more)
-        if len(items) > _VOICE_CDR_MAX_ROWS:
-            items = items[:_VOICE_CDR_MAX_ROWS]
-            truncated = True
-            break
-    meta = {'total': int(total or 0), 'fetched': len(items), 'truncated': truncated, 'cached': False}
-    _voice_cdr_cache[cache_key] = {'ts': now, 'bills': items, 'total': meta['total'], 'truncated': truncated}
+    provider_total = int(total or 0)
+    fetched = len(items)
+    # Unified truncation flag covering BOTH cases (boundary-correct):
+    # 1) provider's total exceeds the system cap (fetched capped at MAX),
+    # 2) paging ended early (operator stopped returning rows) so fetched < total.
+    # 49,999/50,000 total → false; 50,001/100,000 or early-empty page → true.
+    truncated = (provider_total > 0 and fetched < provider_total)
+    meta = {'total': provider_total, 'fetched': fetched, 'truncated': truncated, 'cached': False}
+    _voice_cache_set(cache_key, now, items, provider_total, truncated)
     return items, '', meta
 
 
-def _voice_cdr_csv(filename, headers, rows):
+def _voice_cdr_csv(filename, headers, rows, meta=None):
     import io as _io
     import csv as _csv
     from flask import Response as _FlaskResponse
@@ -12418,7 +12456,16 @@ def _voice_cdr_csv(filename, headers, rows):
     for r in rows:
         writer.writerow([('' if v is None else str(v)) for v in r])
     resp = _FlaskResponse(buf.getvalue(), mimetype='text/csv; charset=utf-8')
-    resp.headers['Content-Disposition'] = 'attachment; filename="%s"' % filename
+    meta = meta or {}
+    if meta.get('truncated'):
+        # Never hand out a truncated export as if it were the full report:
+        # mark the file name and expose the actual totals in headers.
+        base, dot, ext = filename.rpartition('.')
+        filename = '%s_INCOMPLETO_%s' % (base, ('%s_%s' % (meta.get('fetched', 0), meta.get('total', 0))) if meta.get('total') else 'TRUNCADO')
+        resp.headers['X-Export-Truncated'] = '1'
+        resp.headers['X-Provider-Total'] = str(meta.get('total', 0))
+        resp.headers['X-Exported-Rows'] = str(meta.get('fetched', len(rows)))
+    resp.headers['Content-Disposition'] = 'attachment; filename="%s.csv"' % filename
     resp.headers['X-Total-Rows'] = str(len(rows))
     return resp
 
@@ -12639,7 +12686,9 @@ def voice_cdr_export():
     direccion_filter = (request.args.get('direccion') or '').strip()  # 1/2/'' = all
     metodo_filter = (request.args.get('metodo') or '').strip()  # 1..6/'' = all
     w_start, w_end = _voice_cdr_window(date_from, date_to)
-    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
+    force_refresh = request.args.get('refresh') in ('1', 'true', 'yes')
+    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext,
+                                                  force_refresh=force_refresh)
     if err:
         return jsonify({'error': err}), 502
     rows = []
@@ -12698,7 +12747,10 @@ def voice_cdr_export():
                 _VOICE_CDR_METHOD_LABEL.get(str(r['metodo']), str(r['metodo'] or '')),
                 '', '', r['grabacion'], r['customuuid'],
             ])
-        return _voice_cdr_csv('cdr_voice_%s_%s.csv' % (date_from, date_to), headers, out)
+        return _voice_cdr_csv('cdr_voice_%s_%s.csv' % (date_from, date_to), headers, out,
+                              {'truncated': cdr_meta.get('truncated', False),
+                               'total': cdr_meta.get('total', 0),
+                               'fetched': cdr_meta.get('fetched', len(out))})
     per_page = min(max(request.args.get('per_page', 50, type=int) or 50, 1), 500)
     page = max(request.args.get('page', 1, type=int) or 1, 1)
     start_i = (page - 1) * per_page
@@ -12738,7 +12790,9 @@ def voice_extension_stats():
         return jsonify({'error': 'Formato de fecha/hora invalido (YYYY-MM-DD [HH:MM:SS])'}), 400
     ext = (request.args.get('ext') or '').strip()
     w_start, w_end = _voice_cdr_window(date_from, date_to)
-    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
+    force_refresh = request.args.get('refresh') in ('1', 'true', 'yes')
+    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext,
+                                                  force_refresh=force_refresh)
     if err:
         return jsonify({'error': err}), 502
     from collections import defaultdict
@@ -12768,7 +12822,7 @@ def voice_extension_stats():
                 r['no_contestadas'], '%.2f%%' % r['tasa'], r['duracion_total_seg']]
                for r in rows]
         return _voice_cdr_csv('estadisticas_extensiones_%s_%s.csv' % (date_from, date_to),
-                              headers, out)
+                              headers, out, cdr_meta)
     return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
                     'country': cfg.get('country') or '',
                     'countries': voice_cdr_countries(),
@@ -12801,7 +12855,9 @@ def voice_extension_summary():
         return jsonify({'error': 'Formato de fecha/hora invalido (YYYY-MM-DD [HH:MM:SS])'}), 400
     ext = (request.args.get('ext') or '').strip()
     w_start, w_end = _voice_cdr_window(date_from, date_to)
-    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
+    force_refresh = request.args.get('refresh') in ('1', 'true', 'yes')
+    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext,
+                                                  force_refresh=force_refresh)
     if err:
         return jsonify({'error': err}), 502
     from collections import defaultdict
@@ -13197,19 +13253,41 @@ def voice_query_status(call_sid, config=None):
             if err or not bills:
                 return None
             cu = str(rec['customuuid'] or '').strip()
+            puv = str(rec['provider_uuid'] or '').strip()
             dst = ''.join(ch for ch in str(rec['phone'] or '') if ch.isdigit())
+            ext = str(rec['extnumber'] or '').strip()
             bill = None
-            for b in bills:
-                if cu and str(b.get('customuuid') or '').strip() == cu:
-                    bill = b
-                    break
-            if bill is None and dst:
+            # Match priority 1: customuuid exact.
+            if cu:
                 for b in bills:
-                    if ''.join(ch for ch in str(b.get('destnumber') or '') if ch.isdigit()).endswith(dst[-10:]):
+                    if str(b.get('customuuid') or '').strip() == cu:
                         bill = b
                         break
-            if bill is None and bills:
-                bill = bills[0]
+            # Match priority 2: provider uuid exact.
+            if bill is None and puv:
+                for b in bills:
+                    if str(b.get('uuid') or '').strip() == puv:
+                        bill = b
+                        break
+            # Match priority 3: single trustworthy candidate matched on
+            # (dest + ext + call-window); multiple candidates → ambiguous,
+            # keep the record untouched and let a later CDR settle it.
+            if bill is None and dst:
+                _cands = []
+                for b in bills:
+                    bdst = ''.join(ch for ch in str(b.get('destnumber') or '') if ch.isdigit())
+                    bext = str(b.get('extnumber') or '').strip()
+                    bdst_ok = bdst.endswith(dst[-10:]) if dst else False
+                    if bdst_ok:
+                        if ext and bext and bext != ext:
+                            continue
+                        _cands.append(b)
+                if len(_cands) == 1:
+                    bill = _cands[0]
+            # No bill / ambiguous → do NOT fabricate a status (no bills[0]
+            # fallback): keep the pending record and wait for the CDR push.
+            if bill is None:
+                return None
             status = _map_infinity_cdr_status(bill)
             final_status = 'completed' if status == 'answered' else status
             try:
@@ -14083,17 +14161,23 @@ def voice_cdr_callback():
         current_status = (cur['status'] if cur else '') or ''
         if current_status in ('completed', 'failed', 'no-answer', 'busy', 'canceled'):
             # Duplicate/terminal push: keep the first terminal result; only
-            # fill provider metadata that is still missing.
+            # fill provider metadata / real answer-finish times that are still
+            # missing (COALESCE + NULLIF never overwrite confirmed values).
+            _params = [provider_uuid, record_file, hangupcause, answer_at, endtime,
+                       datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')]
             _extra = ''
-            _params = []
             if need_country:
                 _extra = ', country=?'
-                _params = [cb_country]
+                _params.append(cb_country)
+            _params.append(rid)
             db.execute(
                 "UPDATE voice_records SET provider_uuid=COALESCE(NULLIF(?, ''), provider_uuid), "
                 "record_file=COALESCE(NULLIF(?, ''), record_file), "
-                "hangupcause=COALESCE(NULLIF(?, 0), hangupcause)" + _extra + " WHERE id=?",
-                _params + [provider_uuid, record_file, hangupcause, rid]
+                "hangupcause=COALESCE(NULLIF(?, 0), hangupcause), "
+                "answer_at=COALESCE(NULLIF(?, ''), answer_at), "
+                "finished_at=COALESCE(NULLIF(?, ''), finished_at), "
+                "callback_received_at=?" + _extra + " WHERE id=?",
+                _params
             )
             db.commit()
             try:
@@ -14105,15 +14189,17 @@ def voice_cdr_callback():
                             'deduped': True, 'country': cb_country or record_country}), 200
 
         _upd_params = [final_status, talk_secs, provider_uuid, record_file,
-                       hangupcause, answer_at, endtime]
+                       hangupcause, answer_at, endtime,
+                       datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')]
         if need_country:
             _upd_params.append(cb_country)
         _upd_params.append(rid)
         db.execute(
             "UPDATE voice_records SET status=?, duration=?, provider_uuid=COALESCE(NULLIF(?, ''), provider_uuid), "
             "record_file=COALESCE(NULLIF(?, ''), record_file), hangupcause=?, "
-            "answer_at=COALESCE(?, answer_at), "
-            "finished_at=COALESCE(?, datetime('now'))"
+            "answer_at=COALESCE(NULLIF(?, ''), answer_at), "
+            "finished_at=COALESCE(NULLIF(?, ''), finished_at), "
+            "callback_received_at=?"
             + (", country=?" if need_country else "")
             + " WHERE id=?",
             _upd_params

@@ -4255,6 +4255,7 @@ function voiceCdrExtUrl() {
     if (st.metodo) params.set('metodo', st.metodo);
     if (st.page) params.set('page', st.page);
     if (st.perPage) params.set('per_page', st.perPage);
+    if (st.forceRefresh) params.set('refresh', '1');
     return params.toString();
 }
 
@@ -4346,6 +4347,7 @@ async function renderVoiceCdr(container) {
     try {
         if (!state.voiceCdr) state.voiceCdr = { page: 1, perPage: 10, total: 0, dateFrom: '', dateTo: '', ext: '', dest: '', answered: '', direccion: '', metodo: '', country: '' };
         var data = await api('/api/voice/cdr?' + voiceCdrExtUrl());
+        state.voiceCdr.forceRefresh = 0;
         state.voiceCdr.total = data.total || 0;
         state.voiceCdr.resolvedCountry = data.country || '';
         var records = data.records || [];
@@ -4395,7 +4397,7 @@ async function renderVoiceCdr(container) {
             '<button class="btn btn-primary btn-sm" onclick="state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Filtrar</button>' +
             '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.dateFrom=todayLocalStr();state.voiceCdr.dateTo=todayLocalStr();state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Hoy</button>' +
             '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdr.dateFrom=\'\';state.voiceCdr.dateTo=\'\';state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.direccion=\'\';state.voiceCdr.metodo=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Limpiar</button>' +
-            '<button class="btn btn-ghost btn-sm" title="Refrescar" onclick="renderVoiceCdr(document.getElementById(\'page-content\'))">刷新</button>' +
+            '<button class="btn btn-ghost btn-sm" title="Refrescar" onclick="state.voiceCdr.forceRefresh=1;renderVoiceCdr(document.getElementById(\'page-content\'))">刷新</button>' +
             '<button class="btn btn-primary btn-sm" id="voice-cdr-export-btn" onclick="voiceCdrExport()">导出 CSV</button>' +
             '</div></div>';
 
@@ -4491,8 +4493,8 @@ function voiceCdrStatsDrillDown(fecha, ext) {
         page: 1,
         perPage: 10,
         total: 0,
-        dateFrom: fecha,
-        dateTo: fecha,
+        dateFrom: fecha + ' 00:00:00',
+        dateTo: fecha + ' 23:59:59',
         ext: decodeURIComponent(ext || ''),
         dest: '',
         answered: '',
@@ -4550,7 +4552,9 @@ async function renderVoiceCdrStats(container) {
         if (state.voiceCdrStats.dateFrom) params.set('date_from', state.voiceCdrStats.dateFrom);
         if (state.voiceCdrStats.dateTo) params.set('date_to', state.voiceCdrStats.dateTo);
         if (state.voiceCdrStats.ext) params.set('ext', state.voiceCdrStats.ext.trim());
+        if (state.voiceCdrStats.forceRefresh) params.set('refresh', '1');
         var data = await api('/api/voice/extension-stats?' + params.toString());
+        state.voiceCdrStats.forceRefresh = 0;
         var rows = data.rows || [];
         // 记录后端实际生效的国家，供详情跳转携带（避免国家选择错误/串数据）
         state.voiceCdrStats.resolvedCountry = data.country || '';
@@ -4613,6 +4617,7 @@ async function renderVoiceCdrStats(container) {
         var filterHtml =
             '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">分机话务统计</h1>' +
             '<span class="badge header-badge" style="background:var(--ink);color:#fff;margin-left:8px;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
+            '<div class="text-secondary text-sm" style="margin-top:4px;width:100%;">口径：总数 = GetBill 话单（infra8linx 原始），接通 = <strong>answertime 非空</strong>（运营商接通，与 Infinity 后台一致），通话时长 = Σ billsec。</div>' +
             (data.country ? '<span class="badge header-badge" style="background:var(--primary);color:#fff;margin-left:8px;">' + escapeHtml(data.country) + '</span>' : '') +
             '<div class="filter-row filter-row-multi">' +
             countrySelectCdrStats() +
@@ -4623,6 +4628,7 @@ async function renderVoiceCdrStats(container) {
             '<button class="btn btn-primary btn-sm" onclick="renderVoiceCdrStats(document.getElementById(\'page-content\'))">Filtrar</button>' +
             '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdrStats.dateFrom=todayLocalStr();state.voiceCdrStats.dateTo=todayLocalStr();state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Hoy</button>' +
             '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdrStats.dateFrom=\'\';state.voiceCdrStats.dateTo=\'\';state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Limpiar</button>' +
+            '<button class="btn btn-ghost btn-sm" title="Refrescar" onclick="state.voiceCdrStats.forceRefresh=1;renderVoiceCdrStats(document.getElementById(\'page-content\'))">刷新</button>' +
             '<button class="btn btn-primary btn-sm" id="voice-cdr-stats-export-btn" onclick="voiceCdrStatsExport()">导出 CSV</button>' +
             '</div></div>';
 
@@ -6677,6 +6683,7 @@ function renderExtensions(content) {
                 EXT_COUNTRIES.map(function(c) {
                     return '<button type="button" data-exttab="' + c.code + '" class="btn btn-' + (c.code === extState.country ? 'primary' : 'ghost') + '" style="min-width:130px;">' + c.label + '</button>';
                 }).join('') +
+                '<button type="button" class="btn btn-ghost" style="margin-left:auto;" title="Refrescar" onclick="extState.forceRefresh=1;loadExtensionSummary()">刷新</button>' +
             '</div>' +
             '<div id="ext-body" style="padding:20px;"><div class="loading">Cargando...</div></div>' +
         '</div>';
@@ -6698,7 +6705,8 @@ function renderExtensionStats(content) {
             '<h1 style="margin:0;">分机话务统计（Estadisticas de Extensiones）</h1>' +
             '<span class="badge header-badge" style="background:var(--ink);color:#fff;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
         '</div>' +
-        '<p style="color:var(--text-secondary);margin-bottom:16px;">Actividad por extension segun el CDR real de Infinity（近 7 天，hora Venezuela）.</p>' +
+        '<p style="color:var(--text-secondary);margin-bottom:4px;">Actividad por extension segun el CDR real de Infinity（近 7 天，hora Venezuela）. 口径：通话数 = GetBill 原始话单，接通 = answertime 非空，通话时长 = Σ billsec。</p>' +
+        '<p style="color:var(--text-secondary);margin-bottom:16px;font-size:12px;">注：Infinity 后台的注册状态/分机密码/注册节点为运营商私有字段（API 不可得），本视图以话单活跃度近似（今日有呼叫=活跃）。</p>' +
         '<div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">' +
             '<a class="btn btn-outline btn-sm" href="#/extensions">Volver a cuentas de extension (分机账号)</a>' +
         '</div>' +
@@ -6721,7 +6729,9 @@ function renderExtensionStats(content) {
 
 // 截图①：话单分机（按 CDR 实时聚合的活跃分机视图）
 function loadExtensionSummary() {
-    api('/api/voice/extension-summary?country=' + encodeURIComponent(extState.country)).then(function(d) {
+    var url = '/api/voice/extension-summary?country=' + encodeURIComponent(extState.country);
+    if (extState.forceRefresh) { url += '&refresh=1'; extState.forceRefresh = 0; }
+    api(url).then(function(d) {
         extState.data = d;
         renderExtensionSummaryBody();
     }).catch(function(e) {

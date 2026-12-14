@@ -109,7 +109,7 @@
 | 通话统计 | `/api/voice/extension-stats` | 日期×分机 | `answertime` 非空=已接通 | `duracion_total_seg`=Σ billsec（显示为 秒 + HH:MM:SS） |
 | 话单分机 | `/api/voice/extension-summary` | 分机（近 7 VE 日） | `answertime` 非空=已接通 | `duracion_total_seg`=Σ billsec；`last_active`=最近一次 `starttime`(VE)；`recorded_count`=有 recordfilename 的话单数；`today_*`=VE 日历日今日 |
 
-**时间口径（2026-12 统一）**：与第 2 节平台内电话相反，这三张表**不读 DB、每次实时调 GetBill**，以 **委内瑞拉日历日（America/Caracas，UTC-4）** 为展示日界。原始时间统一经 `parse_infinity_time` 识别来源时区（naive → `INFINITY_CDR_TZ_HOURS` 默认 +8；`T`/`Z`/`+00:00` 显式时区按字面）→ `_voice_ts_to_ve` 转 VE naive 字符串展示。`_voice_cdr_window` **精确计算**运营商查询窗口：VE 日历日 `[00:00:00, 24:00:00)` → 换算为 Infinity 服务器本地时间戳（不再 ±1 天盲扩；仅裸日期 end 回踩 1 秒，秒级 end 保持含该秒）。日期入参支持：裸日期 `YYYY-MM-DD`（整日）、秒级 `YYYY-MM-DD HH:MM:SS`、浏览器省略秒格式 `YYYY-MM-DDT00:00`（`datetime.fromisoformat` 解析；前端 `normalizeCdrTime` 补 `:00`）；`date_from/date_to` 不传时：呼叫记录默认 **VE 今天**（`_ve_today`），统计/分机汇总默认近 7 个 VE 日历日。**行级过滤统一走 `voice_filter_bounds(date_from, date_to)`**（三个接口共用）：裸日期 end 回踩到 23:59:59（避免字符串比较时整日短于完整时间导致当天数据全被过滤）、`date_to < date_from` 抛 400、秒级 end 精确含该秒；返回 `'YYYY-MM-DD HH:MM:SS'` 对后再按 VE 时间比较（`_from_k <= ve_inicio[:19] <= _to_k`），即使运营商时区设置偏移，显示行也保持正确。呼叫记录按 `inicio` 倒序返回（最新在上）。**数据完整性**：单次 GetBill 拉取上限 `_VOICE_CDR_MAX_ROWS=50000`，达到上限即截断并在响应中返回 `truncated=true` + `provider_total`（运营商总记录数）+ `fetched`（实际拉取数），前端显示截断提示（缩小时间范围可避免）；同 (国家, 窗口, 分机) 的组合带 **30 秒进程内短缓存**（`_voice_cdr_cache`），CDR 回调到达时按国家失效对应缓存，手动刷新仍实时拉取。
+**时间口径（2026-12 统一）**：与第 2 节平台内电话相反，这三张表**不读 DB、每次实时调 GetBill**，以 **委内瑞拉日历日（America/Caracas，UTC-4）** 为展示日界。原始时间统一经 `parse_infinity_time` 识别来源时区（naive → `INFINITY_CDR_TZ_HOURS` 默认 +8；`T`/`Z`/`+00:00` 显式时区按字面）→ `_voice_ts_to_ve` 转 VE naive 字符串展示。`_voice_cdr_window` **精确计算**运营商查询窗口：VE 日历日 `[00:00:00, 24:00:00)` → 换算为 Infinity 服务器本地时间戳（不再 ±1 天盲扩；仅裸日期 end 回踩 1 秒，秒级 end 保持含该秒）。日期入参支持：裸日期 `YYYY-MM-DD`（整日）、秒级 `YYYY-MM-DD HH:MM:SS`、浏览器省略秒格式 `YYYY-MM-DDT00:00`（`datetime.fromisoformat` 解析；前端 `normalizeCdrTime` 补 `:00`）；`date_from/date_to` 不传时：呼叫记录默认 **VE 今天**（`_ve_today`），统计/分机汇总默认近 7 个 VE 日历日。**行级过滤统一走 `voice_filter_bounds(date_from, date_to)`**（三个接口共用）：裸日期 end 回踩到 23:59:59（避免字符串比较时整日短于完整时间导致当天数据全被过滤）、`date_to < date_from` 抛 400、秒级 end 精确含该秒；返回 `'YYYY-MM-DD HH:MM:SS'` 对后再按 VE 时间比较（`_from_k <= ve_inicio[:19] <= _to_k`），即使运营商时区设置偏移，显示行也保持正确。呼叫记录按 `inicio` 倒序返回（最新在上）。**数据完整性**：单次 GetBill 拉取上限 `_VOICE_CDR_MAX_ROWS=50000`；翻页目标为运营商 `total`（`while len(items) < total`），超上限时中途 break 并置截断标志。响应中的 `truncated` 统一按循环后公式计算：**`truncated = provider_total > 0 and fetched < provider_total`**（不依赖 `min(total, MAX)` 边界——50,000 整 = false，50,001+ = true，分页提前返回空 = true），并返回 `provider_total`（运营商总记录数）+ `fetched`（实际拉取数），前端显示截断提示（缩小时间范围可避免）。**CSV 导出同样检查完整性**：`truncated` 时导出文件名追加 `_INCOMPLETO_{fetched}_{provider_total}` 并设置 `X-Export-Truncated`/`X-Provider-Total`/`X-Exported-Rows` 响应头，避免拿不完整数据当完整报表结算。**缓存（带容量上限的进程内 TTL）**：同 (国家, 窗口, 分机) 组合 30 秒短缓存（`_voice_cdr_cache`）；缓存写入口 `_voice_cache_set` 受容量上限 `VOICE_CDR_CACHE_MAX=64` 约束（每次写入顺带 10 秒一次的过期项清理 GC；超容量驱逐最旧条目），杜绝无限增长；CDR 回调到达时按国家失效对应缓存；手动刷新加 `refresh=1`（`force_refresh`）跳过缓存读取、重新拉取并更新缓存。
 **接通率**：`contestadas / total × 100`（2 位小数）。
 **国家**：按 `country`（mx/co/pe/ar）选真实 `infin8linx` 配置；不传=自动挑第一个真实配置。
 **公开只读**：CDR/统计/分机汇总均无登录要求（前两者对所有用户可见；分机话务统计在 `#/extension-stats`）；**分机账号页 `#/extensions` 需 admin**（扩展池管理、注册时间列 `created_at_ve`）；**录音接口 `/api/voice/cdr-recording` 需登录**（录音敏感，未登录前端隐藏操作列）。
@@ -272,7 +272,11 @@
 
 **可补充（已存，非必需）**：`answer_at` 接通时刻、`finished_at` 结束时刻、`record_file` 是否留存录音（可作通话真实性的证据链）、`price`（供应商计费）、`extnumber` 用哪个分机呼出、`country` 归属国家。
 
-**存储口径（2026-12 统一为 UTC/VE 双基线）**：`initiated_at`/`created_at` = 本平台发起时刻（naive UTC，与 `datetime('now')` 一致）；`answer_at`/`finished_at` = Infinity CDR 回调原始时刻经 `parse_infinity_time` 识别来源时区后**统一转 UTC 存储**（`_parse_cdr_datetime`；不再直接存原始服务器时间）。**展示一律转委内瑞拉时间**：`/api/voice/records`、`/api/voice/statistics`、`/api/activity`（`_activity_phone` 的 `at`）等返回前用 `_utc_to_ve` 把 DB naive UTC 转 `America/Caracas` naive 字符串；前端直接展示后端字符串、不二次转换。因此**主动查询（GetBill）与 CDR/状态回调两条链路最终展示出的同一通电话时间一致**。
+**存储口径（2026-12 统一为 UTC/VE 双基线）**：`initiated_at`/`created_at` = 本平台发起时刻（naive UTC，与 `datetime('now')` 一致）；`answer_at`/`finished_at` = Infinity CDR 回调原始时刻经 `parse_infinity_time` 识别来源时区后**统一转 UTC 存储**（`_parse_cdr_datetime`；不再直接存原始服务器时间）；**`callback_received_at` = 平台收到（最后一次）回调的系统接收时刻**——与真实话单时间分开管理：首次回调缺 `endtime`/`answertime` 时**保持 NULL、不落接收时刻作假的结束时间**，后续完整回调经 `COALESCE(NULLIF(?, ''), …)` 仅回填缺失的真实时间，重复回调绝不覆盖已确认的 `answer_at`/`finished_at`/时长/挂断原因（终态幂等）。**展示一律转委内瑞拉时间**：`/api/voice/records`、`/api/voice/statistics`、`/api/activity`（`_activity_phone` 的 `at`）等返回前用 `_utc_to_ve` 把 DB naive UTC 转 `America/Caracas` naive 字符串；前端直接展示后端字符串、不二次转换。因此**主动查询（GetBill）与 CDR/状态回调两条链路最终展示出的同一通电话时间一致**。
+
+**回调幂等与回填**：终态（completed/failed/no-answer/busy/canceled）记录不再覆盖 status/duration/hangupcause，重复推送仅补齐缺失的 provider 元数据（provider_uuid/record_file/hangupcause/country/answer_at/finished_at 均 `COALESCE(NULLIF(?, ''), 旧值)`）。**匹配与写入参数顺序以 SQL 占位符逐列对应**（P0-01 曾发生错位：`country` 写入 `provider_uuid` 槽位等），SQL 参数必须按 `provider_uuid → record_file → hangupcause → answer_at → finished_at → callback_received_at → [country] → id` 顺序严格构造。**
+
+**主动查询匹配（`/api/voice/query-status`，P0-02）**：层级匹配——① `customuuid` 精确匹配；② `provider_uuid`(uuid) 精确匹配；③ 国家+分机+被叫+呼叫时间范围联合匹配且仅单一可信候选。**禁止 `bills[0]` 兜底**：无可信匹配时保持原记录（等待 CDR/后续重查），绝不把别的电话话单写入当前记录（错误匹配数量必须为 0）。
 
 ### 10.2 短信（每一条一个 `sms_records` 行）
 
@@ -387,3 +391,39 @@
 5. 需要"和运营商日报一致"时，务必用默认 `report_tz=carrier`（UTC+8）。
 6. 联系人维度统计一律 180 天窗口 + 尾10位/小写邮箱匹配。
 7. 数据出现矛盾时：以本文件定义核对代码，更新文档而非猜测数字。
+
+---
+
+## 12. Infinity 固定回归基准（169 条话单，2026-12 实测数据）
+
+> 正式验收固定基准：同一时间范围的真实 Infinity 原始话单，页面/统计/导出数量必须与此完全一致。
+
+### 12.1 原始数据（实测 2026-12，VE 时区展示）
+| 分机号码 | 呼叫总数 | 已接通 | 未接通 | 接通率 | 总时长（秒） |
+|---------|---------|-------|-------|--------|------------|
+| 3640711001 | 30 | 23 | 7 | 76.67% | 135 |
+| 3640711002 | 29 | 23 | 6 | 79.31% | 75 |
+| 3640711005 | 17 | 13 | 4 | 76.47% | 40 |
+| 3640711006 | 53 | 36 | 17 | 67.92% | 261 |
+| 3640711011 | 40 | 22 | 18 | 55.00% | 184 |
+| **合计** | **169** | **117** | **52** | **69.23%** | **695** |
+
+### 12.2 基准验收等式（必须全部成立）
+- 呼叫总数 = 已接通 + 未接通（每分机 + 全局）。
+- 每个分机统计行数 = 该分机详情（`#/voice-cdr`）实际返回行数。
+- 所有分机呼叫数之和 = 同范围话单总数 = 同条件 CSV 导出数。
+- 通话总时长 = 对应话单 `billsec` 之和。
+- 页面查询数量 = 相同条件 CSV 导出数量；同一记录不得重复计入统计。
+- 接通判定全链路统一：**`answertime` 非空 = 已接通**（Infinity 对账口径；本地 `status=completed` 属本地终态口径，属不同口径，页面须标注）。
+
+### 12.3 时区回归基准（2026-12，北京时间 → 委内瑞拉时间）
+| Infinity 北京时间 | 平台委内瑞拉时间 |
+|------------------|-----------------|
+| 2026-12-14 11:59:59 | 2026-12-13 23:59:59 |
+| 2026-12-14 12:00:00 | 2026-12-14 00:00:00 |
+| 2026-12-15 11:59:59 | 2026-12-14 23:59:59 |
+| 2026-12-15 12:00:00 | 2026-12-15 00:00:00 |
+
+- 数据库统一存 UTC；前端统一显示委内瑞拉时间；浏览器切换时区不影响显示。
+- 跨午夜通话按呼叫开始日期归属（`starttime` → VE 日）。
+- 回调、主动查询、页面展示、CSV 导出时间一致。
