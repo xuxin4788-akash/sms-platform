@@ -12771,8 +12771,46 @@ def _cdr_report_dates():
     return start, end, today.isoformat()
 
 
+@app.route('/api/admin/voice/cdr', methods=['GET'])
+@app.route('/api/admin/voice/extension-stats', methods=['GET'])
+@admin_required
+def admin_voice_report():
+    report = voice_cdr_export if request.path.endswith('/cdr') else voice_extension_stats
+    response = app.make_response(report(include_accounts=True))
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
+
+
+def _filter_voice_accounts(rows, country):
+    """Build choices before pagination. Narrow employees by team, then filter rows."""
+    _extension_account_labels(rows, country)
+    team = request.args.get('team_id', '').strip()
+    account = request.args.get('account_id', '').strip()
+    teams, accounts, selected = {}, {}, []
+    for row in rows:
+        tid = str(row['team_id'] or 'none')
+        uid = str(row['account_id'] or row['binding'])
+        teams[tid] = row['team'] or '无所属团队'
+        if team and team != tid:
+            continue
+        accounts[uid] = row['account'] or ('绑定冲突' if uid == 'conflict' else '未匹配')
+        if not account or account == uid:
+            selected.append(row)
+    return selected, {'teams': teams, 'accounts': accounts}
+
+
+def _append_voice_accounts_csv(headers, out, rows):
+    def cell(value):
+        return "'" + value if value.lstrip().startswith(('=', '+', '-', '@')) else value
+
+    headers[2:2] = ['所属团队（当前）', '员工账户（当前）']
+    for values, row in zip(out, rows):
+        account = row['account'] or ('绑定冲突' if row['binding'] == 'conflict' else '未匹配')
+        values[2:2] = [cell(row['team'] or '—'), cell(account)]
+
+
 @app.route('/api/voice/cdr', methods=['GET'])
-def voice_cdr_export():
+def voice_cdr_export(include_accounts=False):
     """话单明细（CDR，实时从 Infinity 拉取）：GET /api/voice/cdr
     Params: date_from/date_to (YYYY-MM-DD, default today in Venezuela), ext (分机过滤),
     country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
@@ -12781,6 +12819,10 @@ def voice_cdr_export():
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
+    country = normalize_country(cfg.get('country'))
+    requested = normalize_country(request.args.get('country'))
+    if include_accounts and (not country or (requested and requested != country)):
+        return jsonify({'error': 'No hay configuracion Infinity para este pais'}), 400
     date_from, date_to, _ve_today = _cdr_report_dates()
     try:
         _from_k, _to_k = voice_filter_bounds(date_from, date_to)
@@ -12835,6 +12877,9 @@ def voice_cdr_export():
         })
     # 呼叫时间默认倒序（最新通话在最上）
     rows.sort(key=lambda r: r['inicio'], reverse=True)
+    extra = {}
+    if include_accounts:
+        rows, extra = _filter_voice_accounts(rows, country)
     if request.args.get('export') in ('1', 'true', 'True'):
         def _hhmmss(s):
             s = int(s or 0)
@@ -12853,6 +12898,8 @@ def voice_cdr_export():
                 _VOICE_CDR_METHOD_LABEL.get(str(r['metodo']), str(r['metodo'] or '')),
                 '', '', r['grabacion'], r['customuuid'],
             ])
+        if include_accounts:
+            _append_voice_accounts_csv(headers, out, rows)
         return _voice_cdr_csv('cdr_voice_%s_%s.csv' % (date_from, date_to), headers, out,
                               {'truncated': cdr_meta.get('truncated', False),
                                'total': cdr_meta.get('total', 0),
@@ -12863,7 +12910,7 @@ def voice_cdr_export():
     return jsonify({
         'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
         'country': cfg.get('country') or '',
-        'countries': voice_cdr_countries(),
+        'countries': voice_cdr_countries(), **extra,
         'total': len(rows), 'page': page, 'per_page': per_page,
         'records': rows[start_i:start_i + per_page],
         # 截断提示：运营商总记录数 / 实际拉取数（翻页时可能超过 5 万条上限）
@@ -12874,7 +12921,7 @@ def voice_cdr_export():
 
 
 @app.route('/api/voice/extension-stats', methods=['GET'])
-def voice_extension_stats():
+def voice_extension_stats(include_accounts=False):
     """分机话务统计（按 日期+分机 分组，实时从 Infinity 拉取）：
     GET /api/voice/extension-stats
     Params: date_from/date_to (YYYY-MM-DD, default today in Venezuela), ext 过滤,
@@ -12884,6 +12931,10 @@ def voice_extension_stats():
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
+    country = normalize_country(cfg.get('country'))
+    requested = normalize_country(request.args.get('country'))
+    if include_accounts and (not country or (requested and requested != country)):
+        return jsonify({'error': 'No hay configuracion Infinity para este pais'}), 400
     date_from, date_to, _ve_today = _cdr_report_dates()
     try:
         _from_k, _to_k = voice_filter_bounds(date_from, date_to)
@@ -12916,17 +12967,22 @@ def voice_extension_stats():
         'tasa': round(v['contestadas'] * 100.0 / v['total'], 2) if v['total'] else 0,
         'duracion_total_seg': v['seg'],
     } for k, v in sorted(agg.items())]
+    extra = {}
+    if include_accounts:
+        rows, extra = _filter_voice_accounts(rows, country)
     if request.args.get('export') in ('1', 'true', 'True'):
         headers = ['日期', '分机号码', '总呼叫次数', '接通次数', '未接通次数',
                    '接通率', '总通话时长(秒)']
         out = [[r['fecha'], r['extension'], r['total'], r['contestadas'],
                 r['no_contestadas'], '%.2f%%' % r['tasa'], r['duracion_total_seg']]
                for r in rows]
+        if include_accounts:
+            _append_voice_accounts_csv(headers, out, rows)
         return _voice_cdr_csv('estadisticas_extensiones_%s_%s.csv' % (date_from, date_to),
                               headers, out, cdr_meta)
     return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
                     'country': cfg.get('country') or '',
-                    'countries': voice_cdr_countries(),
+                    'countries': voice_cdr_countries(), **extra,
                     'total': len(rows), 'rows': rows,
                     'provider_total': cdr_meta.get('total', 0),
                     'fetched': cdr_meta.get('fetched', len(rows)),
@@ -12941,7 +12997,10 @@ def _extension_account_labels(rows, country):
     users = defaultdict(dict)
     pool = defaultdict(set)
     for user in db.execute("""
-        SELECT u.id, u.username, u.extnumber, u.country, leader.country AS leader_country
+        SELECT u.id, u.username, u.extnumber, u.country, leader.country AS leader_country,
+               CASE WHEN u.role='team_admin' THEN u.id ELSE leader.id END AS team_id,
+               CASE WHEN u.role='team_admin' THEN COALESCE(NULLIF(u.full_name,''),u.username)
+                    ELSE COALESCE(NULLIF(leader.full_name,''),leader.username) END AS team_name
         FROM users u LEFT JOIN users leader ON leader.id=u.team_creator_id
         WHERE u.is_active=1 AND u.deleted_at IS NULL AND TRIM(u.extnumber)<>''
     """).fetchall():
@@ -12949,7 +13008,7 @@ def _extension_account_labels(rows, country):
         if cc == country:
             key = _normalize_extnumber(user['extnumber']).lower()
             if key:
-                users[key][user['id']] = user['username']
+                users[key][user['id']] = user
     for binding in db.execute("""
         SELECT extnumber, assigned_to FROM extensions
         WHERE country=? AND assigned_to IS NOT NULL
@@ -12959,10 +13018,12 @@ def _extension_account_labels(rows, country):
         key = _normalize_extnumber(row['extension']).lower()
         matches = users[key]
         if len(matches) == 1 and (not pool[key] or pool[key] == set(matches)):
-            row['account'] = next(iter(matches.values()))
+            user = next(iter(matches.values()))
+            row.update(account=user['username'], account_id=user['id'],
+                       team=user['team_name'], team_id=user['team_id'])
             row['binding'] = 'matched'
         else:
-            row['account'] = None
+            row.update(account=None, account_id=None, team=None, team_id=None)
             row['binding'] = 'conflict' if matches or pool[key] else 'unassigned'
 
 

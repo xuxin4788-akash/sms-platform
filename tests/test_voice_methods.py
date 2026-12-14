@@ -73,6 +73,62 @@ class CallMethods(unittest.TestCase):
             public = client.get('/api/voice/extension-summary?country=mx&include_accounts=1')
             self.assertTrue(all('account' not in r and 'binding' not in r for r in public.json['rows']))
 
+    def test_account_filters_pages_and_exports(self):
+        import csv
+        import io
+        a = V.setup_db()
+        self.addCleanup(V.teardown_db)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE users SET session_token='test' WHERE role='admin'")
+            admin = db.execute("SELECT id FROM users WHERE role='admin' LIMIT 1").fetchone()['id']
+            db.execute("""INSERT INTO users(username,full_name,password_hash,role,country)
+                          VALUES ('leader','AK-MX','!','team_admin','mx')""")
+            team = db.execute("SELECT id FROM users WHERE username='leader'").fetchone()['id']
+            for login, ext, leader in [('one','001',team),('two','002',team),('three','003',None)]:
+                db.execute("""INSERT INTO users(username,password_hash,role,country,extnumber,team_creator_id,session_token)
+                              VALUES (?,'!','team_member','mx',?,?,'test')""", (login,ext,leader))
+            uid = db.execute("SELECT id FROM users WHERE username='one'").fetchone()['id']
+            db.commit()
+        bills = [dict(extnumber=ext,starttime=f'2026-12-14 13:00:0{i}',billsec=10,
+                      answertime='2026-12-14 13:00:10') for i,ext in enumerate(['001','002','001','003','004'])]
+        with patch.object(a, 'datetime', FixedTime), patch.object(a, '_voice_server_tz_hours', return_value=8), \
+                patch.object(a, '_voice_cdr_require_infinity', return_value=({'country':'mx'},None,None)), \
+                patch.object(a, '_infinity_walk_records', return_value=(bills,None,{})):
+            for report, key, count in [('cdr','records',2), ('extension-stats','rows',1)]:
+                client = a.app.test_client()
+                url = '/api/admin/voice/' + report + '?country=mx'
+                self.assertEqual(client.get(url).status_code, 401)
+                with client.session_transaction() as session:
+                    session.update(user_id=uid, session_token='test')
+                self.assertEqual(client.get(url).status_code, 403)
+                with client.session_transaction() as session:
+                    session.update(user_id=admin, session_token='test')
+                scoped = url + f'&team_id={team}&account_id={uid}&per_page=1'
+                result = client.get(scoped)
+                self.assertEqual(result.status_code, 200)
+                self.assertTrue(result.cache_control.no_store)
+                data = result.json
+                self.assertEqual(data['total'], count)
+                self.assertEqual(set(data['accounts'].values()), {'one','two'})
+                self.assertEqual(len(data[key]), 1)
+                row = data[key][0]
+                self.assertEqual((row['team'],row['account']), ('AK-MX','one'))
+                if report == 'cdr':
+                    self.assertEqual(client.get(scoped+'&page=2').json[key][0]['extension'], '001')
+                else:
+                    self.assertEqual((row['total'],row['duracion_total_seg']), (2,20))
+                self.assertEqual(client.get(url+f'&team_id=none&account_id={uid}').json['total'], 0)
+                self.assertEqual(client.get(url+'&account_id=unassigned').json[key][0]['extension'],'004')
+                export = client.get(scoped+'&export=1')
+                lines = list(csv.reader(io.StringIO(export.data.decode('utf-8-sig'))))
+                self.assertEqual(len(lines), count+1)
+                self.assertEqual(lines[1][2:4], ['AK-MX','one'])
+                public = url.replace('/admin','')
+                self.assertNotIn('accounts', client.get(public).json)
+                self.assertNotIn('account', client.get(public).json[key][0])
+                self.assertNotIn(b'AK-MX',client.get(public+'&export=1').data)
+
     def test_mixed_calls(self):
         a = V.setup_db()
         self.addCleanup(V.teardown_db)

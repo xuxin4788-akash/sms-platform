@@ -3894,6 +3894,61 @@ function setCdrToday() {
     state.voiceCdr.dateTo = day + ' 23:59:59';
 }
 
+var VOICE_ACCOUNT_HEADERS = ['所属团队', '员工账户'];
+
+function voiceAdminView() {
+    return state.user && state.user.role === 'admin';
+}
+
+function voiceReportUrl(route, st, params) {
+    var qs = new URLSearchParams(params);
+    if (voiceAdminView()) {
+        if (st.teamId) qs.set('team_id', st.teamId);
+        if (st.accountId) qs.set('account_id', st.accountId);
+    }
+    return (voiceAdminView() ? '/api/admin/voice/' : '/api/voice/') + route + '?' + qs.toString();
+}
+
+function resetVoiceAccounts(st) {
+    st.teamId = st.accountId = '';
+}
+
+function changeVoiceAccount(key, field, value) {
+    var st = state[key];
+    st[field] = value;
+    if (field === 'teamId') st.accountId = '';
+    if (key === 'voiceCdr') st.page = 1;
+    var render = key === 'voiceCdr' ? renderVoiceCdr : renderVoiceCdrStats;
+    render(document.getElementById('page-content'));
+}
+
+function voiceAccountFilters(data, key) {
+    if (!voiceAdminView()) return '';
+    function select(field, label, choices) {
+        var selected = state[key][field] || '';
+        var options = Object.entries(choices || {}).sort(function(a, b) {
+            return a[1].localeCompare(b[1]);
+        });
+        if (selected && !options.some(function(pair) { return pair[0] === selected; })) {
+            options.push([selected, '当前选择无记录']);
+        }
+        return '<select class="form-control" aria-label="' + label + '" style="max-width:180px;" onchange="changeVoiceAccount(\'' +
+            key + '\',\'' + field + '\',this.value)"><option value="">' + label + '：全部</option>' +
+            options.map(function(pair) {
+                return '<option value="' + escapeHtml(pair[0]) + '"' + (selected === pair[0] ? ' selected' : '') + '>' +
+                    escapeHtml(pair[1]) + '</option>';
+            }).join('') + '</select>';
+    }
+    return select('teamId', '所属团队', data.teams) + select('accountId', '员工账户', data.accounts) +
+        '<span class="text-secondary text-sm">按分机当前绑定显示，历史通话可能发生在换绑前。</span>';
+}
+
+function voiceAccountCells(row) {
+    if (!voiceAdminView()) return '';
+    return '<td>' + escapeHtml(row.team || '—') + '</td><td>' +
+        escapeHtml(row.account || (row.binding === 'conflict' ? '绑定冲突' : '未匹配')) + '</td>';
+}
+
 function voiceCdrExtUrl() {
     var st = state.voiceCdr;
     var params = new URLSearchParams();
@@ -3962,7 +4017,7 @@ async function voiceCdrExport() {
         if (st.direccion) qs.set('direccion', st.direccion);
         if (st.metodo) qs.set('metodo', st.metodo);
         qs.set('export', '1');
-        await downloadCsvExport('/api/voice/cdr?' + qs.toString(),
+        await downloadCsvExport(voiceReportUrl('cdr', st, qs),
             'cdr_voice_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv');
     } catch (err) {
         showToast(err.message, 'error');
@@ -4020,7 +4075,7 @@ async function renderVoiceCdr(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando CDR...</p></div>';
     try {
         if (!state.voiceCdr) state.voiceCdr = withToday({ page: 1, perPage: 10, total: 0, ext: '', dest: '', answered: '', direccion: '', metodo: '', country: '' }, true);
-        var data = await api('/api/voice/cdr?' + voiceCdrExtUrl());
+        var data = await api(voiceReportUrl('cdr', state.voiceCdr, voiceCdrExtUrl()));
         state.voiceCdr.forceRefresh = 0;
         state.voiceCdr.total = data.total || 0;
         state.voiceCdr.resolvedCountry = data.country || '';
@@ -4035,7 +4090,7 @@ async function renderVoiceCdr(container) {
                 var sel = c.country === curCountry ? ' selected' : '';
                 return '<option value="' + escapeHtml(c.country) + '"' + sel + '>' + escapeHtml(c.label) + '</option>';
             }).join('');
-            return '<select class="form-control" style="max-width:150px;" onchange="state.voiceCdr.country=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' + opts + '</select>';
+            return '<select class="form-control" style="max-width:150px;" onchange="resetVoiceAccounts(state.voiceCdr);state.voiceCdr.country=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' + opts + '</select>';
         }
 
         // 本页聚合统计
@@ -4052,7 +4107,7 @@ async function renderVoiceCdr(container) {
             '<span class="badge header-badge" style="background:var(--ink);color:#fff;margin-left:8px;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
             (data.country ? '<span class="badge header-badge" style="background:var(--primary);color:#fff;margin-left:8px;">' + escapeHtml(data.country) + '</span>' : '') +
             '<div class="filter-row filter-row-multi">' +
-            countrySelectCdr() +
+            countrySelectCdr() + voiceAccountFilters(data, 'voiceCdr') +
             '<input type="datetime-local" lang="es" step="1" class="form-control" style="max-width:200px;" value="' + ((state.voiceCdr.dateFrom || '').replace(' ', 'T')) + '" onchange="state.voiceCdr.dateFrom=normalizeCdrTime(this.value);state.voiceCdr.page=1">' +
             '<span class="text-secondary filter-sep" style="white-space:nowrap;">a (UTC-4)</span>' +
             '<input type="datetime-local" lang="es" step="1" class="form-control" style="max-width:200px;" value="' + ((state.voiceCdr.dateTo || '').replace(' ', 'T')) + '" onchange="state.voiceCdr.dateTo=normalizeCdrTime(this.value);state.voiceCdr.page=1">' +
@@ -4069,8 +4124,8 @@ async function renderVoiceCdr(container) {
             '<select class="form-control" style="max-width:110px;" onchange="state.voiceCdr.answered=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
             '<option value="">接通:全部</option><option value="si"' + (state.voiceCdr.answered === 'si' ? ' selected' : '') + '>已接通</option><option value="no"' + (state.voiceCdr.answered === 'no' ? ' selected' : '') + '>未接通</option></select>' +
             '<button class="btn btn-primary btn-sm" onclick="state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Filtrar</button>' +
-            '<button class="btn btn-secondary btn-sm" onclick="setCdrToday();state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Hoy</button>' +
-            '<button class="btn btn-ghost btn-sm" onclick="setCdrToday();state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.direccion=\'\';state.voiceCdr.metodo=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Limpiar</button>' +
+            '<button class="btn btn-secondary btn-sm" onclick="setCdrToday();resetVoiceAccounts(state.voiceCdr);state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Hoy</button>' +
+            '<button class="btn btn-ghost btn-sm" onclick="setCdrToday();resetVoiceAccounts(state.voiceCdr);state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.direccion=\'\';state.voiceCdr.metodo=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Limpiar</button>' +
             '<button class="btn btn-ghost btn-sm" title="Refrescar" onclick="state.voiceCdr.forceRefresh=1;renderVoiceCdr(document.getElementById(\'page-content\'))">刷新</button>' +
             '<button class="btn btn-primary btn-sm" id="voice-cdr-export-btn" onclick="voiceCdrExport()">导出 CSV</button>' +
             '</div></div>';
@@ -4088,7 +4143,7 @@ async function renderVoiceCdr(container) {
 
         var loggedIn = !!(state.user && state.user.id);
         var rows = records.length === 0
-            ? '<tr><td colspan="11" class="text-center text-secondary" style="padding:32px;">该时间范围 / 筛选条件下无呼叫记录</td></tr>'
+            ? '<tr><td colspan="' + (voiceAdminView() ? 13 : 11) + '" class="text-center text-secondary" style="padding:32px;">该时间范围 / 筛选条件下无呼叫记录</td></tr>'
             : records.map(function (r) {
                 var dir = VOICE_CDR_DIR_LABEL[String(r.direccion)] || r.direccion || '-';
                 var method = VOICE_CDR_METHOD_LABEL[String(r.metodo)] || r.metodo || '-';
@@ -4111,7 +4166,7 @@ async function renderVoiceCdr(container) {
                 return '<tr>' +
                     '<td>' + escapeHtml(r.destinatario || '-') + '</td>' +
                     '<td>' + escapeHtml(r.caller || '-') + '</td>' +
-                    '<td>' + escapeHtml(r.extension || '-') + '</td>' +
+                    '<td>' + escapeHtml(r.extension || '-') + '</td>' + voiceAccountCells(r) +
                     '<td>' + escapeHtml(dir) + '</td>' +
                     '<td>' + escapeHtml(method) + '</td>' +
                     '<td class="text-sm" style="white-space:nowrap;">' + escapeHtml(r.inicio || '-') + '</td>' +
@@ -4143,7 +4198,7 @@ async function renderVoiceCdr(container) {
             ? '<div class="alert alert-warning" style="margin:0 0 12px;font-size:13px;">数据已截断：运营商共 <strong>' + (data.provider_total || 0) + '</strong> 条，仅拉取展示前 <strong>' + (data.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，以保证统计与运营商后台一致。</div>'
             : '';
         var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">呼叫记录（' + (data.total || 0) + ' 条，与 Infinity 后台一致）</h3></div><div class="card-body">' + truncWarn + '<div class="table-container" style="overflow-x:auto;"><table style="min-width:1180px;font-size:12.5px;"><thead><tr>' +
-            VOICE_CDR_HEADERS.map(function (h) { return '<th>' + h + '</th>'; }).join('') +
+            (voiceAdminView() ? VOICE_CDR_HEADERS.slice(0, 3).concat(VOICE_ACCOUNT_HEADERS, VOICE_CDR_HEADERS.slice(3)) : VOICE_CDR_HEADERS).map(function (h) { return '<th>' + h + '</th>'; }).join('') +
             '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
             '<div class="pagination" style="padding:12px 4px 0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">' +
             '<span class="text-secondary text-sm">' + data.total + ' 条 · 第 ' + data.page + ' / ' + totalPages + ' 页</span>' +
@@ -4174,6 +4229,7 @@ function voiceCdrStatsDrillDown(fecha, ext) {
         answered: '',
         direccion: '',
         metodo: '',
+        teamId: stats.teamId || '', accountId: stats.accountId || '',
         country: resolvedCountry
     };
     if (location.hash === '#/voice-cdr') {
@@ -4195,7 +4251,7 @@ async function voiceCdrStatsExport() {
         if (st.dateTo) qs.set('date_to', st.dateTo);
         if (st.ext) qs.set('ext', st.ext.trim());
         qs.set('export', '1');
-        await downloadCsvExport('/api/voice/extension-stats?' + qs.toString(),
+        await downloadCsvExport(voiceReportUrl('extension-stats', st, qs),
             'estadisticas_extensiones_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv');
     } catch (err) {
         showToast(err.message, 'error');
@@ -4214,7 +4270,7 @@ async function renderVoiceCdrStats(container) {
         if (state.voiceCdrStats.dateTo) params.set('date_to', state.voiceCdrStats.dateTo);
         if (state.voiceCdrStats.ext) params.set('ext', state.voiceCdrStats.ext.trim());
         if (state.voiceCdrStats.forceRefresh) params.set('refresh', '1');
-        var data = await api('/api/voice/extension-stats?' + params.toString());
+        var data = await api(voiceReportUrl('extension-stats', state.voiceCdrStats, params));
         state.voiceCdrStats.forceRefresh = 0;
         var rows = data.rows || [];
         // 记录后端实际生效的国家，供详情跳转携带（避免国家选择错误/串数据）
@@ -4229,7 +4285,7 @@ async function renderVoiceCdrStats(container) {
                 var sel = c.country === curCountry ? ' selected' : '';
                 return '<option value="' + escapeHtml(c.country) + '"' + sel + '>' + escapeHtml(c.label) + '</option>';
             }).join('');
-            return '<select class="form-control" style="max-width:150px;" onchange="state.voiceCdrStats.country=this.value;renderVoiceCdrStats(document.getElementById(\'page-content\'))">' + opts + '</select>';
+            return '<select class="form-control" style="max-width:150px;" onchange="resetVoiceAccounts(state.voiceCdrStats);state.voiceCdrStats.country=this.value;renderVoiceCdrStats(document.getElementById(\'page-content\'))">' + opts + '</select>';
         }
 
         // 汇总
@@ -4262,7 +4318,7 @@ async function renderVoiceCdrStats(container) {
             var b = byExt[e];
             var h = Math.round((b.total / maxExt) * 120);
             var ansH = Math.round((b.answered / maxExt) * 120);
-            return '<div style="flex:1;min-width:26px;display:flex;flex-direction:column;align-items:center;gap:4px;" title="分机 ' + e + '：' + b.total + ' 次，接通 ' + b.answered + ' 次">' +
+            return '<div style="flex:1;min-width:26px;display:flex;flex-direction:column;align-items:center;gap:4px;" title="分机 ' + escapeHtml(e) + '：' + b.total + ' 次，接通 ' + b.answered + ' 次">' +
                 '<div class="text-secondary" style="font-size:10px;">' + b.total + '</div>' +
                 '<div style="width:22px;display:flex;flex-direction:column;justify-content:flex-end;height:130px;background:#F1F5F9;border-radius:4px 4px 0 0;overflow:hidden;">' +
                 '<div style="width:100%;height:' + ansH + 'px;background:linear-gradient(180deg,#059669,#34D399);"></div>' +
@@ -4276,33 +4332,33 @@ async function renderVoiceCdrStats(container) {
             '</div></div>';
 
         var filterHtml =
-            '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">分机话务统计</h1>' +
+            '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">通话统计</h1>' +
             '<span class="badge header-badge" style="background:var(--ink);color:#fff;margin-left:8px;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
             '<div class="text-secondary text-sm" style="margin-top:4px;width:100%;">口径：总数 = GetBill 话单（infra8linx 原始），接通 = <strong>answertime 非空</strong>（运营商接通，与 Infinity 后台一致），通话时长 = Σ billsec。</div>' +
             (data.country ? '<span class="badge header-badge" style="background:var(--primary);color:#fff;margin-left:8px;">' + escapeHtml(data.country) + '</span>' : '') +
             '<div class="filter-row filter-row-multi">' +
-            countrySelectCdrStats() +
+            countrySelectCdrStats() + voiceAccountFilters(data, 'voiceCdrStats') +
             '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdrStats.dateFrom || '') + '" onchange="state.voiceCdrStats.dateFrom=this.value">' +
             '<span class="text-secondary filter-sep">a</span>' +
             '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdrStats.dateTo || '') + '" onchange="state.voiceCdrStats.dateTo=this.value">' +
             '<input type="text" class="form-control" style="max-width:140px;" placeholder="分机" value="' + escapeHtml(state.voiceCdrStats.ext || '') + '" onchange="state.voiceCdrStats.ext=this.value">' +
             '<button class="btn btn-primary btn-sm" onclick="renderVoiceCdrStats(document.getElementById(\'page-content\'))">Filtrar</button>' +
-            '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdrStats.dateFrom=todayLocalStr();state.voiceCdrStats.dateTo=todayLocalStr();state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Hoy</button>' +
-            '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdrStats.dateFrom=state.voiceCdrStats.dateTo=todayLocalStr();state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Limpiar</button>' +
+            '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdrStats.dateFrom=todayLocalStr();state.voiceCdrStats.dateTo=todayLocalStr();resetVoiceAccounts(state.voiceCdrStats);state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Hoy</button>' +
+            '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdrStats.dateFrom=state.voiceCdrStats.dateTo=todayLocalStr();resetVoiceAccounts(state.voiceCdrStats);state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Limpiar</button>' +
             '<button class="btn btn-ghost btn-sm" title="Refrescar" onclick="state.voiceCdrStats.forceRefresh=1;renderVoiceCdrStats(document.getElementById(\'page-content\'))">刷新</button>' +
             '<button class="btn btn-primary btn-sm" id="voice-cdr-stats-export-btn" onclick="voiceCdrStatsExport()">导出 CSV</button>' +
             '</div></div>';
 
         var tRows = rows.length === 0
-            ? '<tr><td colspan="9" class="text-center text-secondary" style="padding:32px;">该时间范围 / 分机下无话单数据</td></tr>'
+            ? '<tr><td colspan="' + (voiceAdminView() ? 11 : 9) + '" class="text-center text-secondary" style="padding:32px;">该时间范围 / 分机下无话单数据</td></tr>'
             : rows.map(function (r, i) {
                 var rateColor = r.tasa >= 80 ? '#059669' : (r.tasa >= 50 ? '#D97706' : '#DC2626');
                 // 详情 = 调到呼叫记录页，并预填该行日期 + 分机
-                var extq = encodeURIComponent(r.extension || '');
+                var extq = encodeURIComponent(r.extension || '').replace(/'/g, '%27');
                 return '<tr>' +
                     '<td class="text-secondary">' + (i + 1) + '</td>' +
                     '<td>' + escapeHtml(r.fecha) + '</td>' +
-                    '<td>' + escapeHtml(r.extension) + '</td>' +
+                    '<td>' + escapeHtml(r.extension) + '</td>' + voiceAccountCells(r) +
                     '<td style="text-align:right;">' + r.total + '</td>' +
                     '<td style="text-align:right;color:#059669;font-weight:600;">' + r.contestadas + '</td>' +
                     '<td style="text-align:right;color:#DC2626;">' + r.no_contestadas + '</td>' +
@@ -4315,7 +4371,7 @@ async function renderVoiceCdrStats(container) {
             ? '<div class="alert alert-warning" style="margin:0 0 12px;font-size:13px;">数据已截断：运营商共 <strong>' + (data.provider_total || 0) + '</strong> 条话单，仅拉取前 <strong>' + (data.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，否则统计可能与运营商后台不一致。</div>'
             : '';
         var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">通话统计（按日期+分机汇总，对应 Infinity 后台）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + rows.length + ' 行</span></div><div class="card-body">' + truncWarn + '<div class="table-container"><table><thead><tr>' +
-            '<th>No</th><th>日期</th><th>分机号码</th><th style="text-align:right;">呼叫总数</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th><th style="text-align:right;">接通率</th><th style="text-align:right;">通话总时长</th><th style="text-align:center;">操作</th>' +
+            '<th>No</th><th>日期</th><th>分机号码</th>' + (voiceAdminView() ? '<th>所属团队</th><th>员工账户</th>' : '') + '<th style="text-align:right;">呼叫总数</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th><th style="text-align:right;">接通率</th><th style="text-align:right;">通话总时长</th><th style="text-align:center;">操作</th>' +
             '</tr></thead><tbody>' + tRows + '</tbody></table></div></div></div>';
 
         container.innerHTML = filterHtml + statsHtml + chartHtml + tableHtml;
