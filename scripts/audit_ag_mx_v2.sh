@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Only aggregate output. No restore mode, DDL, temp tables, or app imports.
 set -euo pipefail
-docker compose exec -T app python - <<'PY'
+mode=${1:-summary}
+case "$mode" in summary|team) ;; *) echo "Usage: $0 [summary|team]" >&2; exit 2 ;; esac
+docker compose exec -T app python - "$mode" <<'PY'
+import sys
+from decimal import Decimal
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -23,7 +27,7 @@ def check(ok, message):
     if not ok:
         raise RuntimeError(message)
 
-def load(cur):
+def load(cur, team_mode=False):
     cur.execute("SET LOCAL statement_timeout = '180s'")
     cur.execute("SET LOCAL lock_timeout = '3s'")
     cur.execute("SET LOCAL search_path = pg_catalog, public")
@@ -51,29 +55,41 @@ def load(cur):
           AND coalesce(request_id,'')='' AND status IN ('sent','failed','delivered')
           AND lower(coalesce(api_msg,'')) NOT LIKE '%%simulado%%'
           AND (coalesce(submitted_at,sent_at,created_at)-interval '4 hours')::date
-              =(created_at-interval '4 hours')::date,false))
+              =(created_at-interval '4 hours')::date,false)), max(id)::bigint-min(id)+1=count(*)
         FROM sms_records WHERE created_at >= %s AND created_at < %s
         GROUP BY created_at ORDER BY created_at""", span)
     batches = defaultdict(list)
     details = {}
-    for ts, n, seg, pending, eligible in cur:
+    contiguous = set()
+    for ts, n, seg, pending, eligible, consecutive in cur:
+        if consecutive:
+            contiguous.add(ts)
         batches[n].append(ts)
         details[ts] = (n, seg, pending, eligible)
 
     cur.execute("""WITH logs AS (
         SELECT id,created_at,CASE WHEN details IS JSON OBJECT THEN details::json END j
         FROM send_logs WHERE action='send' AND created_at >= %s AND created_at < %s)
-        SELECT id,created_at,j->>'user',(j->>'phones_count')::bigint,j->>'api_configured'
-        FROM logs WHERE j->>'phones_count' ~ '^[0-9]{1,10}$' ORDER BY created_at,id""", span)
+        SELECT id,created_at,j->>'user',CASE WHEN j->>'phones_count' ~ '^[0-9]{1,10}$'
+            THEN (j->>'phones_count')::bigint END,j->>'api_configured'
+        FROM logs ORDER BY created_at,id""", span)
     logs = defaultdict(list)
-    targets = []
+    targets, meta, invalid = [], defaultdict(list), []
     for lid, lt, login, n, configured in cur:
+        if not n:
+            invalid.append(lt)
+            continue
+        meta[n].append((lid,login,configured))
         logs[n].append(lt)
         if START <= lt < END and configured == 'true' and login in CAP and n:
             targets.append((lid, lt, login, n))
     cur.execute("SELECT username FROM users WHERE username=ANY(%s)", (list(CAP),))
     check(not cur.fetchall(), 'Historical username now exists; review account scope')
-    return used, batches, details, logs, targets
+    if team_mode:
+        cur.execute("""SELECT 1 FROM users WHERE id=2 AND username='AG-MX'
+            AND role='team_admin' AND lower(country)='mx' AND deleted_at IS NULL""")
+        check(cur.fetchone(), 'AG-MX identity mismatch')
+    return used, batches, details, logs, targets, (meta,invalid,contiguous) if team_mode else None
 
 def day(ts):
     return (ts-VE).date()
@@ -118,7 +134,94 @@ def rounding_hold(group):
                 best[key] = size+n, ids+(i,)
     return set(best[sum(seg for n, seg in group) % 5][1])
 
-def report(used, batches, details, logs, targets):
+AK_LOGINS = {'Leo_S2_408', 'Leo_S2_401', 'S-3W3T003', 'Leo_S2_402', 'S-1W3004',
+             'Leo_S2_404', 'JZM-S1-004', 'Leo_S2_407', 'Leo_S2_403', 'S-3W3T004', 'Leo_S2_410'}
+REVIEW = {'OUT-06':2897, 'OUT-07':1366, 'OUT-08':2602, 'OUT-09':2358,
+          'OUT-50':6442, 'OUT-51':4846, 'OUT-52':4504, 'OUT-53':4869, 'OUT-54':5772}
+
+def component(ts, b, l):
+    # Follow every possible batch -> log edge, including indirect competitors.
+    times, indices = {ts}, set()
+    todo = [ts]
+    while todo:
+        t = todo.pop()
+        for i in range(bisect_left(l,t), bisect_right(l,t+MINUTE)):
+            if i in indices:
+                continue
+            indices.add(i)
+            for j in range(bisect_left(b,l[i]-MINUTE), bisect_right(b,l[i])):
+                if b[j] not in times:
+                    times.add(b[j])
+                    todo.append(b[j])
+    return sorted(times), sorted(indices)
+
+def verdict(times, indices, l, meta, invalid, contiguous, details, used, restored, scope):
+    if any(meta[i][1] in AK_LOGINS for i in indices):
+        return 'AK_MX_conflict'
+    if any(meta[i][1] not in CAP for i in indices):
+        return 'other_or_unknown_login'
+    if any(meta[i][2]!='true' for i in indices):
+        return 'unconfigured'
+    if any(meta[i][0] in used for i in indices) or restored.intersection(times):
+        return 'already_recovered'
+    if any(details[t][2]!=details[t][0] for t in times):
+        return 'owned_or_mixed'
+    if any(not details[t][3] or t not in contiguous for t in times):
+        return 'record_or_id_check'
+    if any(bisect_left(invalid,t) < bisect_right(invalid,t+MINUTE) for t in times):
+        return 'unknown_log_size'
+    stamps = [l[i] for i in indices]
+    if any(not START<=t<END or day(t)!=day(times[0]) for t in times+stamps):
+        return 'boundary'
+    if set(times).intersection(stamps) or len(set(stamps))!=len(stamps):
+        return 'timestamp_tie'
+    # For equal-width time windows any crossing pairs can be uncrossed.
+    # Sorted pairing tests feasibility only, never assigns an individual.
+    if len(times)!=len(stamps) or any(not t<lt<=t+MINUTE for t,lt in zip(times,stamps)):
+        return 'no_complete_matching'
+    if any(t not in scope for t in times) or {meta[i][0] for i in indices}!={scope[t] for t in times}:
+        return 'overlaps_other_scope'
+    return 'AG_MX_candidate'
+
+def team_report(scope, batches, logs, details, used, extra):
+    meta, invalid, contiguous = extra
+    restored = {row[1] for row in used.values()}
+    seen, totals, daily = set(), defaultdict(Counter), defaultdict(list)
+    for ts in sorted(scope):
+        if ts in seen:
+            continue
+        n = details[ts][0]
+        times, indices = component(ts,batches[n],logs[n])
+        reason = verdict(times,indices,logs[n],meta[n],invalid,contiguous,details,used,restored,scope)
+        seen.update(times)
+        # External competitors can disqualify a group but never add to totals.
+        rows = [details[t] for t in times if t in scope]
+        qty, seg = len(rows)*n, sum(row[1] for row in rows)
+        totals[reason].update(groups=1,sms=qty,segments=seg)
+        if reason=='AG_MX_candidate':
+            daily[day(ts)].append((qty,seg))
+    check(sum(v['sms'] for v in totals.values())==35656, 'Team scope mismatch')
+    def show(label, qty, seg):
+        print(label, 'SMS',qty,'segments',seg,'reference_cost',format(Decimal(seg)*Decimal('0.004'),'.3f'))
+    print('TEAM REVIEW ONLY (35656) - mutually exclusive reasons')
+    for reason, v in sorted(totals.items()):
+        show(reason+' groups='+str(v['groups']),v['sms'],v['segments'])
+    candidate = totals['AG_MX_candidate']
+    print('unconfirmed_SMS',35656-candidate['sms'])
+    # Keep connected groups intact. Report independently from v2's 130.
+    ready, held = Counter(), Counter()
+    for group in daily.values():
+        skip = rounding_hold(group)
+        for i,(qty,seg) in enumerate(group):
+            (held if i in skip else ready).update(sms=qty,segments=seg)
+    check(all(ready[k]+held[k]==candidate[k] for k in ('sms','segments'))
+          and ready['segments']%5==0, 'Fee reconciliation failed')
+    show('team_evidence',candidate['sms'],candidate['segments'])
+    show('rounding_hold_team',held['sms'],held['segments'])
+    show('team_after_rounding',ready['sms'],ready['segments'])
+
+def report(used, batches, details, logs, targets, extra=None):
+    scope = {}
     raw, recovered, remaining, reasons = Counter(), Counter(), Counter(), Counter()
     groups = defaultdict(list)
     picked = set()
@@ -138,6 +241,7 @@ def report(used, batches, details, logs, targets):
             check(ts not in picked, 'Reused batch')
             picked.add(ts)
             if reason == 'competitor_60s':
+                scope[ts] = lid
                 review[name] += n  # unique within 5s only; excluded from strict candidates
             else:
                 groups[day(ts)].append((name, n, seg))
@@ -169,12 +273,15 @@ def report(used, batches, details, logs, targets):
     print('review_5s_only_excluded',sum(review.values()))
     print('rounding_hold',held,'candidate_SMS',count,'candidate_segments',segments,
           'reference_cost_at_0.004',format(segments*4/1000,'.2f'),'still_unresolved',38146-count)
+    if extra is not None:
+        check(dict(review)==REVIEW and (count,segments,held)==(130,130,933), 'Review baseline changed')
+        team_report(scope,batches,logs,details,used,extra)
     print('READ ONLY - no changes')
 
 if __name__ == '__main__':
     with psycopg2.connect(os.environ['DATABASE_URL']) as conn:
         conn.set_session(readonly=True, isolation_level='REPEATABLE READ')
         with conn.cursor() as cur:
-            data = load(cur)
+            data = load(cur,sys.argv[1:]==['team'])
     report(*data)
 PY
