@@ -12486,6 +12486,10 @@ def voice_cdr_export():
     if date_to < date_from:
         return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
     ext = (request.args.get('ext') or '').strip()
+    dest = (request.args.get('dest') or '').strip()
+    answered = (request.args.get('answered') or '').strip()  # si/no/'' = all
+    direccion_filter = (request.args.get('direccion') or '').strip()  # 1/2/'' = all
+    metodo_filter = (request.args.get('metodo') or '').strip()  # 1..6/'' = all
     w_start, w_end = _voice_cdr_window(date_from, date_to)
     bills, err = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
     if err:
@@ -12499,6 +12503,17 @@ def voice_cdr_export():
         # any server tz offset still covers the whole Venezuela day).
         ve_inicio = _voice_ts_to_ve(b.get('starttime'))
         if not (date_from <= ve_inicio[:10] <= date_to):
+            continue
+        if dest and dest not in str(b.get('destnumber') or ''):
+            continue
+        es_contestada = bool(str(b.get('answertime') or '').strip())
+        if answered == 'si' and not es_contestada:
+            continue
+        if answered == 'no' and es_contestada:
+            continue
+        if direccion_filter and str(b.get('direction') or '') != direccion_filter:
+            continue
+        if metodo_filter and str(b.get('callmethod') or '') != metodo_filter:
             continue
         rows.append({
             'empresa': str(b.get('companycode') or '') or (cfg.get('name') or ''),
@@ -12608,6 +12623,82 @@ def voice_extension_stats():
     return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
                     'country': cfg.get('country') or '',
                     'countries': voice_cdr_countries(),
+                    'total': len(rows), 'rows': rows})
+
+
+@app.route('/api/voice/extension-summary', methods=['GET'])
+def voice_extension_summary():
+    """话单分机汇总（Extensiones · 复现 Infinity 分机管理表）：GET /api/voice/extension-summary
+    Params: country (mx/co/pe), date_from/date_to (YYYY-MM-DD, default last 7 VE days),
+    ext filter. 公开只读（无需登录）——仍要求已配置 Infinity 语音 API.
+    从 CDR 实时聚合每个分机（号码维度）：total/contestadas/no_contestadas/tasa/
+    duracion_total_seg, today_total/today_contestadas (今日=VE 日历日),
+    last_active (VE 本地最近一次通话时间), recorded_count (有录音文件的话单数).
+    这与 Infinity 后台的"注册状态/分机密码/注册节点"不同——那些是本机私有
+    状态无法经 API 获取，这里用"话单活跃度"近似（今日/近7天有呼叫=活跃）。"""
+    cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
+    if err_resp is not None:
+        return err_resp, err_code
+    _ve_today = (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
+    date_from = (request.args.get('date_from') or '').strip() or (
+        datetime.utcnow() - timedelta(hours=4, days=6)).strftime('%Y-%m-%d')
+    date_to = (request.args.get('date_to') or '').strip() or _ve_today
+    try:
+        datetime.strptime(date_from, '%Y-%m-%d')
+        datetime.strptime(date_to, '%Y-%m-%d')
+    except (ValueError, TypeError):
+        return jsonify({'error': 'Formato de fecha invalido (YYYY-MM-DD)'}), 400
+    if date_to < date_from:
+        return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
+    ext = (request.args.get('ext') or '').strip()
+    w_start, w_end = _voice_cdr_window(date_from, date_to)
+    bills, err = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
+    if err:
+        return jsonify({'error': err}), 502
+    from collections import defaultdict
+    agg = defaultdict(lambda: {
+        'total': 0, 'contestadas': 0, 'seg': 0, 'recorded': 0,
+        'today_total': 0, 'today_answered': 0, 'last_active': '',
+    })
+    for b in bills:
+        b = b or {}
+        ve_start = _voice_ts_to_ve(b.get('starttime'))
+        if not (date_from <= ve_start[:10] <= date_to):
+            continue
+        extnum = str(b.get('extnumber') or '')
+        if not extnum:
+            continue
+        a = agg[extnum]
+        a['total'] += 1
+        answered_now = bool(str(b.get('answertime') or '').strip())
+        if answered_now:
+            a['contestadas'] += 1
+        a['seg'] += int(b.get('billsec') or 0)
+        if str(b.get('recordfilename') or '').strip():
+            a['recorded'] += 1
+        if ve_start[:10] == _ve_today:
+            a['today_total'] += 1
+            if answered_now:
+                a['today_answered'] += 1
+        if ve_start and ve_start > a['last_active']:
+            a['last_active'] = ve_start
+    rows = [{
+        'extension': k,
+        'total': v['total'],
+        'contestadas': v['contestadas'],
+        'no_contestadas': v['total'] - v['contestadas'],
+        'tasa': round(v['contestadas'] * 100.0 / v['total'], 2) if v['total'] else 0,
+        'duracion_total_seg': v['seg'],
+        'today_total': v['today_total'],
+        'today_answered': v['today_answered'],
+        'last_active': v['last_active'],
+        'recorded_count': v['recorded'],
+    } for k, v in agg.items()]
+    rows.sort(key=lambda r: (-r['total'], r['extension']))
+    return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
+                    'country': cfg.get('country') or '',
+                    'countries': voice_cdr_countries(),
+                    've_today': _ve_today,
                     'total': len(rows), 'rows': rows})
 
 
@@ -14181,6 +14272,31 @@ def voice_recording_url():
     if err:
         return jsonify({'error': err}), 502
     return jsonify({'url': url, 'record_file': record_file})
+
+
+@app.route('/api/voice/cdr-recording', methods=['GET'])
+@login_required
+def voice_cdr_recording_url():
+    """Resolve a recording URL straight from the raw CDR table (no DB id).
+
+    The public CDR page (`/api/voice/cdr`) lists Infinity raw records that
+    carry only `recordfilename`, not a `voice_records.id`, so the existing
+    `/api/voice/recording?id=` endpoint cannot serve them. This endpoint takes
+    `country` (mx/co/pe, must resolve to a REAL Infinity config) + `record`
+    (the recordfilename) and returns the short-lived download URL.
+    Login required: the CDR table itself is public read-only, but recordings
+    are sensitive so their URLs stay behind auth.
+    """
+    record = (request.args.get('record') or '').strip()
+    if not record:
+        return jsonify({'error': 'record (recordfilename) requerido'}), 400
+    cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
+    if err_resp is not None:
+        return err_resp, err_code
+    url, err = infin8linx_get_record_url(cfg, record)
+    if err:
+        return jsonify({'error': err}), 502
+    return jsonify({'url': url, 'record_file': record, 'country': cfg.get('country') or ''})
 
 
 @app.route('/api/voice/query-status', methods=['POST'])

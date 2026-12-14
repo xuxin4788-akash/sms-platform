@@ -4236,6 +4236,10 @@ function voiceCdrExtUrl() {
     if (st.dateFrom) params.set('date_from', st.dateFrom);
     if (st.dateTo) params.set('date_to', st.dateTo);
     if (st.ext) params.set('ext', st.ext.trim());
+    if (st.dest) params.set('dest', st.dest.trim());
+    if (st.answered) params.set('answered', st.answered);
+    if (st.direccion) params.set('direccion', st.direccion);
+    if (st.metodo) params.set('metodo', st.metodo);
     if (st.page) params.set('page', st.page);
     if (st.perPage) params.set('per_page', st.perPage);
     return params.toString();
@@ -4252,6 +4256,10 @@ async function voiceCdrExport() {
         if (st.dateFrom) qs.set('date_from', st.dateFrom);
         if (st.dateTo) qs.set('date_to', st.dateTo);
         if (st.ext) qs.set('ext', st.ext.trim());
+        if (st.dest) qs.set('dest', st.dest.trim());
+        if (st.answered) qs.set('answered', st.answered);
+        if (st.direccion) qs.set('direccion', st.direccion);
+        if (st.metodo) qs.set('metodo', st.metodo);
         qs.set('export', '1');
         var response = await fetch('/api/voice/cdr?' + qs.toString(), { credentials: 'include' });
         if (!response.ok) {
@@ -4275,16 +4283,55 @@ async function voiceCdrExport() {
     }
 }
 
+// CDR 明细页操作列：下载 / 播放录音（按 country + recordfilename 解析短时 URL）
+async function voiceCdrRecordingUrl(record, country) {
+    var qs = new URLSearchParams();
+    if (country) qs.set('country', country);
+    qs.set('record', record);
+    var d = await api('/api/voice/cdr-recording?' + qs.toString());
+    return d.url || '';
+}
+
+async function voiceCdrDownloadRecord(record, country) {
+    var btn = document.activeElement;
+    try {
+        var url = await voiceCdrRecordingUrl(record, country);
+        if (!url) { showToast('No hay enlace de grabacion', 'error'); return; }
+        var response = await fetch(url, { credentials: 'include' });
+        var blob = await response.blob();
+        var blobUrl = window.URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = 'grabacion_' + (record || 'llamada') + '.mp3';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        window.URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function voiceCdrPlayRecord(record, country) {
+    try {
+        var url = await voiceCdrRecordingUrl(record, country);
+        if (!url) { showToast('No hay enlace de grabacion', 'error'); return; }
+        window.open(url, '_blank');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+// 复现 Infinity 呼叫记录表（截图③）：被叫 / 主叫 / 分机 / 方向 / 类型 / 时间 / 应答 / 结束 / 等待 / 操作
 var VOICE_CDR_HEADERS = [
-    '公司名', '分机号码', '主叫号码', '被叫号码', '呼叫时间', '应答时间', '结束时间',
-    '等待时长', '通话时长', '呼叫方向', '挂机方向', '呼叫类型', '客户端ip', '服务端ip',
-    '录音文件', '关联ID(customuuid)'
+    '被叫号码', '主叫号码', '分机号码', '呼叫方向', '呼叫类型',
+    '呼叫时间', '应答时间', '结束时间', '等待时长', '操作'
 ];
 
 async function renderVoiceCdr(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando CDR...</p></div>';
     try {
-        if (!state.voiceCdr) state.voiceCdr = { page: 1, perPage: 50, total: 0, dateFrom: '', dateTo: '', ext: '', country: '' };
+        if (!state.voiceCdr) state.voiceCdr = { page: 1, perPage: 50, total: 0, dateFrom: '', dateTo: '', ext: '', dest: '', answered: '', direccion: '', metodo: '', country: '' };
         var data = await api('/api/voice/cdr?' + voiceCdrExtUrl());
         state.voiceCdr.total = data.total || 0;
         var records = data.records || [];
@@ -4311,17 +4358,28 @@ async function renderVoiceCdr(container) {
         });
 
         var filterHtml =
-            '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">CDR 话单明细</h1>' +
+            '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">呼叫记录</h1>' +
             (data.country ? '<span class="badge header-badge" style="background:var(--primary);color:#fff;margin-left:8px;">' + escapeHtml(data.country) + '</span>' : '') +
             '<div class="filter-row filter-row-multi">' +
             countrySelectCdr() +
             '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdr.dateFrom || '') + '" onchange="state.voiceCdr.dateFrom=this.value">' +
             '<span class="text-secondary filter-sep">a</span>' +
             '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdr.dateTo || '') + '" onchange="state.voiceCdr.dateTo=this.value">' +
-            '<input type="text" class="form-control" style="max-width:140px;" placeholder="分机" value="' + escapeHtml(state.voiceCdr.ext || '') + '" onchange="state.voiceCdr.ext=this.value">' +
+            '<input type="text" class="form-control" style="max-width:120px;" placeholder="分机" value="' + escapeHtml(state.voiceCdr.ext || '') + '" onchange="state.voiceCdr.ext=this.value">' +
+            '<input type="text" class="form-control" style="max-width:140px;" placeholder="被叫号码" value="' + escapeHtml(state.voiceCdr.dest || '') + '" onchange="state.voiceCdr.dest=this.value">' +
+            '<select class="form-control" style="max-width:110px;" onchange="state.voiceCdr.direccion=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
+            '<option value="">方向:全部</option><option value="2"' + (state.voiceCdr.direccion === '2' ? ' selected' : '') + '>呼出</option><option value="1"' + (state.voiceCdr.direccion === '1' ? ' selected' : '') + '>呼入</option></select>' +
+            '<select class="form-control" style="max-width:120px;" onchange="state.voiceCdr.metodo=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
+            '<option value="">类型:全部</option>' +
+            ['1', '2', '3', '4', '5', '6'].map(function (m) {
+                var sel = state.voiceCdr.metodo === m ? ' selected' : '';
+                return '<option value="' + m + '"' + sel + '>' + (VOICE_CDR_METHOD_LABEL[m] || m) + '</option>';
+            }).join('') + '</select>' +
+            '<select class="form-control" style="max-width:110px;" onchange="state.voiceCdr.answered=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
+            '<option value="">接通:全部</option><option value="si"' + (state.voiceCdr.answered === 'si' ? ' selected' : '') + '>已接通</option><option value="no"' + (state.voiceCdr.answered === 'no' ? ' selected' : '') + '>未接通</option></select>' +
             '<button class="btn btn-primary btn-sm" onclick="state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Filtrar</button>' +
-            '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.dateFrom=todayLocalStr();state.voiceCdr.dateTo=todayLocalStr();state.voiceCdr.ext=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Hoy</button>' +
-            '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdr.dateFrom=\'\';state.voiceCdr.dateTo=\'\';state.voiceCdr.ext=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Limpiar</button>' +
+            '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.dateFrom=todayLocalStr();state.voiceCdr.dateTo=todayLocalStr();state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Hoy</button>' +
+            '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdr.dateFrom=\'\';state.voiceCdr.dateTo=\'\';state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.direccion=\'\';state.voiceCdr.metodo=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Limpiar</button>' +
             '<button class="btn btn-primary btn-sm" id="voice-cdr-export-btn" onclick="voiceCdrExport()">导出 CSV</button>' +
             '</div></div>';
 
@@ -4336,33 +4394,40 @@ async function renderVoiceCdr(container) {
             sc('本页通话时长', voiceCdrClock(pageDur), '#0F766E') +
             '</div>';
 
+        var loggedIn = !!(state.user && state.user.id);
         var rows = records.length === 0
-            ? '<tr><td colspan="16" class="text-center text-secondary" style="padding:32px;">该时间范围 / 分机下无话单记录</td></tr>'
+            ? '<tr><td colspan="10" class="text-center text-secondary" style="padding:32px;">该时间范围 / 筛选条件下无呼叫记录</td></tr>'
             : records.map(function (r) {
                 var dir = VOICE_CDR_DIR_LABEL[String(r.direccion)] || r.direccion || '-';
-                var hang = VOICE_CDR_HANGUP_LABEL[String(r.cuelga)] || '-';
                 var method = VOICE_CDR_METHOD_LABEL[String(r.metodo)] || r.metodo || '-';
+                var ops = '';
+                if (r.grabacion && loggedIn) {
+                    var g = window.encodeURIComponent(r.grabacion);
+                    var c = window.encodeURIComponent(data.country || state.voiceCdr.country || '');
+                    ops = '<div style="display:flex;gap:6px;white-space:nowrap;">' +
+                        '<button class="btn btn-secondary btn-sm" title="下载录音" onclick="voiceCdrDownloadRecord(decodeURIComponent(\'' + g + '\'), decodeURIComponent(\'' + c + '\'))">下载</button>' +
+                        '<button class="btn btn-primary btn-sm" title="播放录音" onclick="voiceCdrPlayRecord(decodeURIComponent(\'' + g + '\'), decodeURIComponent(\'' + c + '\'))">播放</button>' +
+                        '</div>';
+                } else if (r.grabacion && !loggedIn) {
+                    ops = '<span class="text-secondary text-sm" title="Inicia sesion para escuchar la grabacion">录音</span>';
+                } else {
+                    ops = '<span class="text-secondary text-sm">-</span>';
+                }
                 return '<tr>' +
-                    '<td>' + escapeHtml(r.empresa || '-') + '</td>' +
-                    '<td>' + escapeHtml(r.extension || '-') + '</td>' +
-                    '<td>' + escapeHtml(r.caller || '-') + '</td>' +
                     '<td>' + escapeHtml(r.destinatario || '-') + '</td>' +
+                    '<td>' + escapeHtml(r.caller || '-') + '</td>' +
+                    '<td>' + escapeHtml(r.extension || '-') + '</td>' +
+                    '<td>' + dir + '</td>' +
+                    '<td>' + method + '</td>' +
                     '<td class="text-sm">' + escapeHtml(r.inicio || '-') + '</td>' +
                     '<td class="text-sm">' + escapeHtml(r.respuesta || '-') + '</td>' +
                     '<td class="text-sm">' + escapeHtml(r.fin || '-') + '</td>' +
                     '<td style="text-align:right;" class="text-sm">' + voiceCdrClock(r.espera_seg) + '</td>' +
-                    '<td style="text-align:right;" class="text-sm">' + voiceCdrClock(r.duracion_seg) + '</td>' +
-                    '<td>' + dir + '</td>' +
-                    '<td>' + hang + '</td>' +
-                    '<td>' + method + '</td>' +
-                    '<td class="text-sm text-secondary">(登记)</td>' +
-                    '<td class="text-sm text-secondary">(登记)</td>' +
-                    '<td class="text-sm">' + escapeHtml(r.grabacion || '-') + '</td>' +
-                    '<td class="text-sm text-secondary" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escapeHtml(r.customuuid || '') + '">' + escapeHtml(r.customuuid || '-') + '</td>' +
+                    '<td>' + ops + '</td>' +
                     '</tr>';
             }).join('');
 
-        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">话单明细（16列，对应 Infinity 话单表）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + data.total + ' 条</span></div><div class="card-body"><div class="table-container" style="overflow-x:auto;"><table style="min-width:1750px;font-size:12.5px;"><thead><tr>' +
+        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">呼叫记录（' + (data.total || 0) + ' 条，与 Infinity 后台一致）</h3></div><div class="card-body"><div class="table-container" style="overflow-x:auto;"><table style="min-width:1100px;font-size:12.5px;"><thead><tr>' +
             VOICE_CDR_HEADERS.map(function (h) { return '<th>' + h + '</th>'; }).join('') +
             '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
             '<div class="pagination" style="padding:12px 4px 0;display:flex;justify-content:space-between;align-items:center;">' +
@@ -4374,8 +4439,20 @@ async function renderVoiceCdr(container) {
 
         container.innerHTML = filterHtml + statsHtml + tableHtml;
     } catch (err) {
-        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：CDR 话单需已配置 Infinity（infin8linx）语音 API 才能查看。</p></div>';
+        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：呼叫记录需已配置 Infinity（infin8linx）语音 API 才能查看。</p></div>';
     }
+}
+
+// 通话统计 → 呼叫记录 详情跳转：预填日期 + 分机筛选并切换到 CDR 页
+function voiceCdrStatsDrillDown(fecha, ext) {
+    state.voiceCdr.dateFrom = fecha;
+    state.voiceCdr.dateTo = fecha;
+    state.voiceCdr.ext = ext;
+    state.voiceCdr.page = 1;
+    state.voiceCdr.dest = '';
+    state.voiceCdr.answered = '';
+    var content = document.getElementById('page-content');
+    if (content) renderVoiceCdr(content);
 }
 
 async function voiceCdrStatsExport() {
@@ -4494,21 +4571,25 @@ async function renderVoiceCdrStats(container) {
             '</div></div>';
 
         var tRows = rows.length === 0
-            ? '<tr><td colspan="7" class="text-center text-secondary" style="padding:32px;">该时间范围 / 分机下无话单数据</td></tr>'
-            : rows.map(function (r) {
+            ? '<tr><td colspan="9" class="text-center text-secondary" style="padding:32px;">该时间范围 / 分机下无话单数据</td></tr>'
+            : rows.map(function (r, i) {
                 var rateColor = r.tasa >= 80 ? '#059669' : (r.tasa >= 50 ? '#D97706' : '#DC2626');
+                // 详情 = 调到呼叫记录页，并预填该行日期 + 分机
+                var extq = encodeURIComponent(r.extension || '');
                 return '<tr>' +
+                    '<td class="text-secondary">' + (i + 1) + '</td>' +
                     '<td>' + escapeHtml(r.fecha) + '</td>' +
                     '<td>' + escapeHtml(r.extension) + '</td>' +
                     '<td style="text-align:right;">' + r.total + '</td>' +
                     '<td style="text-align:right;color:#059669;font-weight:600;">' + r.contestadas + '</td>' +
                     '<td style="text-align:right;color:#DC2626;">' + r.no_contestadas + '</td>' +
                     '<td style="text-align:right;color:' + rateColor + ';font-weight:600;">' + r.tasa.toFixed(2) + '%</td>' +
-                    '<td style="text-align:right;">' + voiceCdrClock(r.duracion_total_seg) + '</td>' +
+                    '<td style="text-align:right;">' + r.duracion_total_seg + ' s <span class="text-secondary text-sm">(' + voiceCdrClock(r.duracion_total_seg) + ')</span></td>' +
+                    '<td><button class="btn btn-secondary btn-sm" onclick="voiceCdrStatsDrillDown(\'' + r.fecha + '\',\'' + extq + '\')">详情</button></td>' +
                     '</tr>';
             }).join('');
-        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">分机话务统计（按日期+分机汇总）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + rows.length + ' 行</span></div><div class="card-body"><div class="table-container"><table><thead><tr>' +
-            '<th>日期</th><th>分机号码</th><th style="text-align:right;">总呼叫次数</th><th style="text-align:right;">接通次数</th><th style="text-align:right;">未接通次数</th><th style="text-align:right;">接通率</th><th style="text-align:right;">总通话时长</th>' +
+        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">通话统计（按日期+分机汇总，对应 Infinity 后台）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + rows.length + ' 行</span></div><div class="card-body"><div class="table-container"><table><thead><tr>' +
+            '<th>No</th><th>日期</th><th>分机号码</th><th style="text-align:right;">呼叫总数</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th><th style="text-align:right;">接通率</th><th style="text-align:right;">通话总时长</th><th style="text-align:center;">操作</th>' +
             '</tr></thead><tbody>' + tRows + '</tbody></table></div></div></div>';
 
         container.innerHTML = filterHtml + statsHtml + chartHtml + tableHtml;
@@ -6520,12 +6601,16 @@ var EXT_COUNTRIES = [
     { code: 'pe', label: 'Peru' },
     { code: 'ar', label: 'Argentina' }
 ];
-var extState = { country: 'mx', data: null };
+var extState = { country: 'mx', data: null, view: 'cdr' };
 
 function renderExtensions(content) {
     content.innerHTML =
         '<h1 style="margin-bottom:4px;">Extensiones / Telefonos de agentes (分机号)</h1>' +
-        '<p style="color:var(--text-secondary);margin-bottom:20px;">Cargue y administre las extensiones SIP por pais. Las extensiones se asignan automaticamente a los agentes de ese pais; no se pueden ingresar manualmente.</p>' +
+        '<p style="color:var(--text-secondary);margin-bottom:20px;">Vista en vivo de las extensiones segun el CDR de llamadas (Infinity) y gestion del pool SIP de agentes por pais.</p>' +
+        '<div style="display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;">' +
+            '<button type="button" data-extview="cdr" class="btn btn-' + (extState.view === 'cdr' ? 'primary' : 'ghost') + '">话单分机</button>' +
+            '<button type="button" data-extview="pool" class="btn btn-' + (extState.view === 'pool' ? 'primary' : 'ghost') + '">扩展池管理</button>' +
+        '</div>' +
         '<div class="card" style="padding:0;overflow:hidden;">' +
             '<div style="display:flex;gap:4px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap;">' +
                 EXT_COUNTRIES.map(function(c) {
@@ -6534,13 +6619,73 @@ function renderExtensions(content) {
             '</div>' +
             '<div id="ext-body" style="padding:20px;"><div class="loading">Cargando...</div></div>' +
         '</div>';
+    content.querySelectorAll('[data-extview]').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+            extState.view = btn.dataset.extview;
+            renderExtensions(content);
+        });
+    });
     content.querySelectorAll('[data-exttab]').forEach(function(btn) {
         btn.addEventListener('click', function() {
             extState.country = btn.dataset.exttab;
             renderExtensions(content);
         });
     });
-    loadExtensions();
+    if (extState.view === 'cdr') {
+        loadExtensionSummary();
+    } else {
+        loadExtensions();
+    }
+}
+
+// 截图①：话单分机（按 CDR 实时聚合的活跃分机视图）
+function loadExtensionSummary() {
+    api('/api/voice/extension-summary?country=' + encodeURIComponent(extState.country)).then(function(d) {
+        extState.data = d;
+        renderExtensionSummaryBody();
+    }).catch(function(e) {
+        var body = document.getElementById('ext-body');
+        if (body) body.innerHTML = '<div class="alert alert-danger">' + escapeHtml(e.message || 'Error al cargar') + '</div>';
+    });
+}
+
+function renderExtensionSummaryBody() {
+    var body = document.getElementById('ext-body');
+    if (!body || !extState.data) return;
+    var d = extState.data;
+    var rows = (d.rows || []).map(function(r, i) {
+        var rateColor = r.tasa >= 60 ? '#059669' : '#D97706';
+        return '<tr>' +
+            '<td class="text-secondary">' + (i + 1) + '</td>' +
+            '<td style="font-weight:600;">' + escapeHtml(r.extension) + '</td>' +
+            '<td style="text-align:right;">' + r.total + '</td>' +
+            '<td style="text-align:right;color:#059669;font-weight:600;">' + r.contestadas + '</td>' +
+            '<td style="text-align:right;color:#DC2626;">' + r.no_contestadas + '</td>' +
+            '<td style="text-align:right;color:' + rateColor + ';font-weight:600;">' + r.tasa.toFixed(2) + '%</td>' +
+            '<td style="text-align:right;">' + r.duracion_total_seg + ' s</td>' +
+            '<td style="text-align:right;">' + r.today_total + '</td>' +
+            '<td style="text-align:right;">' + r.recorded_count + '</td>' +
+            '<td class="text-sm">' + escapeHtml(r.last_active || '-') + '</td>' +
+        '</tr>';
+    }).join('');
+    var activeToday = (d.rows || []).filter(function(r) { return r.today_total > 0; }).length;
+    var noRec = (d.rows || []).filter(function(r) { return r.recorded_count > 0; }).length;
+    body.innerHTML =
+        '<div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:16px;">' +
+            '<div class="stat-mini"><div class="stat-num">' + d.total + '</div><div class="stat-label">分机总数</div></div>' +
+            '<div class="stat-mini"><div class="stat-num" style="color:var(--success);">' + activeToday + '</div><div class="stat-label">今日活跃</div></div>' +
+            '<div class="stat-mini"><div class="stat-num" style="color:var(--primary);">' + noRec + '</div><div class="stat-label">有录音</div></div>' +
+        '</div>' +
+        '<div style="background:#EFF6FF;border:1px solid #BFDBFE;color:#1E40AF;border-radius:8px;padding:10px 14px;font-size:12.5px;line-height:1.6;margin-bottom:16px;">' +
+            '近 7 天（' + escapeHtml(d.date_from) + ' → ' + escapeHtml(d.date_to) + '，委内瑞拉当地时间）有 CDR 记录的分机汇总。' +
+            'Infinity 后台的「注册状态/分机密码/注册节点」为运营商私密字段，无法经 API 读取，此处以话单活跃度近似（今日有呼叫 = 活跃）。' +
+        '</div>' +
+        '<div class="table-wrap"><table class="data-table"><thead><tr>' +
+            '<th>No</th><th>分机号码</th><th style="text-align:right;">总呼叫</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th>' +
+            '<th style="text-align:right;">接通率</th><th style="text-align:right;">总时长(秒)</th><th style="text-align:right;">今日呼叫</th><th style="text-align:right;">录音数</th><th>最后通话(VE)</th>' +
+        '</tr></thead><tbody>' +
+            (rows || '<tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:24px;">该国家近 7 天无通话记录。</td></tr>') +
+        '</tbody></table></div>';
 }
 
 function loadExtensions() {

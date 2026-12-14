@@ -99,6 +99,24 @@
 
 ---
 
+### 2.1 Infinity 后台三张复现表（实时 CDR 拉取，`/api/voice/cdr` `/api/voice/extension-stats` `/api/voice/extension-summary`）
+
+这三张表**不读 DB**，每次请求实时调 Infinity `App.Sip_Cdr.GetBill`（`_infinity_walk_records` 翻页拉全量），用于在平台上复现 Infinity 呼叫中心后台的"呼叫记录/通话统计/分机管理"：
+
+| 表 | 端点 | 聚合粒度 | 接通判定 | 时长口径 |
+|----|------|---------|---------|---------|
+| 呼叫记录 | `/api/voice/cdr` | 每一通原始话单 | — | `espera_seg`=duration（振铃等待，HH:MM:SS 展示）；`duracion_seg`=billsec（通话，仅统计卡用） |
+| 通话统计 | `/api/voice/extension-stats` | 日期×分机 | `answertime` 非空=已接通 | `duracion_total_seg`=Σ billsec（显示为 秒 + HH:MM:SS） |
+| 话单分机 | `/api/voice/extension-summary` | 分机（近 7 VE 日） | `answertime` 非空=已接通 | `duracion_total_seg`=Σ billsec；`last_active`=最近一次 `starttime`(VE)；`recorded_count`=有 recordfilename 的话单数；`today_*`=VE 日历日今日 |
+
+**时间口径**：与第 2 节平台内电话相反，这三张表以 **委内瑞拉日历日（UTC-4）** 为日界（`_voice_ts_to_ve` 换算），`_voice_cdr_window` 向两端各扩 1 天吸收 Infinity 服务器时区偏移（默认 UTC+8，可用 `INFINITY_CDR_TZ_HOURS` 覆盖）；`date_from/date_to` 不传默认近 7 个 VE 日历日（呼叫记录页与统计页相同）。
+**接通率**：`contestadas / total × 100`（2 位小数）。
+**国家**：按 `country`（mx/co/pe/ar）选真实 `infin8linx` 配置；不传=自动挑第一个真实配置。
+**公开只读**：CDR/统计/分机汇总均无登录要求（前两者对所有用户可见；分机汇总挂 `#/extensions` 需 admin）；**录音接口 `/api/voice/cdr-recording` 需登录**（录音敏感，未登录前端隐藏操作列）。
+**私密字段近似**：Infinity 后台"注册状态/分机密码/注册节点"为运营商私密字段，API 不可得，话单分机视图以活跃度近似（今日有呼叫=活跃）并在 UI 注明口径——不得将其表述为真实注册状态。
+
+---
+
 ## 3. 网页电话 Webphone（SIP 软电话）
 
 | 指标 | 口径 |
