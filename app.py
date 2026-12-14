@@ -4307,7 +4307,7 @@ def get_me():
         role = g.user['role']
         if role == 'admin':
             # Admin always has all permissions
-            permissions = ['dashboard', 'contacts', 'groups', 'templates', 'send', 'records', 'calls', 'content-search', 'users', 'my-account', 'my-team', 'all-teams', 'api-config', 'email-senders', 'extensions', 'email', 'email-records', 'email-config', 'retention', 'role-permissions']
+            permissions = ['dashboard', 'contacts', 'groups', 'templates', 'send', 'records', 'content-search', 'users', 'my-account', 'my-team', 'all-teams', 'api-config', 'email-senders', 'extensions', 'email', 'email-records', 'email-config', 'retention', 'role-permissions']
             perms_configured = True
         elif has_user_config:
             permissions = user_perms or []
@@ -4715,7 +4715,7 @@ def list_users():
             ud['permissions'] = []
         # Admin always has all permissions
         if ud['role'] == 'admin':
-            ud['permissions'] = ['dashboard', 'contacts', 'groups', 'templates', 'send', 'records', 'calls', 'content-search', 'users', 'my-account', 'my-team', 'all-teams', 'api-config', 'email-senders', 'extensions']
+            ud['permissions'] = ['dashboard', 'contacts', 'groups', 'templates', 'send', 'records', 'content-search', 'users', 'my-account', 'my-team', 'all-teams', 'api-config', 'email-senders', 'extensions']
         # Team affiliation (Equipo column): only a real team admin serves as a
         # team. Historic rows whose team_creator_id points to the system admin
         # account (role='admin') are NOT a team -> show no affiliation ("-").
@@ -5765,7 +5765,6 @@ AVAILABLE_PAGES = [
     {'id': 'templates', 'label': 'Plantillas', 'icon': 'file-text'},
     {'id': 'send', 'label': 'Enviar SMS', 'icon': 'send'},
     {'id': 'records', 'label': 'Registros SMS', 'icon': 'activity'},
-    {'id': 'calls', 'label': 'Llamadas', 'icon': 'phone'},
     {'id': 'email', 'label': 'Correos', 'icon': 'mail'},
     {'id': 'email-records', 'label': 'Registros de Correo', 'icon': 'activity'},
     {'id': 'email-records-team', 'label': 'Correos del Equipo', 'icon': 'activity'},
@@ -5805,12 +5804,12 @@ DEFAULT_ROLE_PERMISSIONS = {
     'admin': [p['id'] for p in AVAILABLE_PAGES] + ['role-permissions'],
     'team_admin': [
         'dashboard', 'contacts', 'groups', 'templates', 'send', 'records',
-        'calls', 'email', 'email-records', 'email-records-team', 'email-replies', 'content-search', 'users',
+        'email', 'email-records', 'email-records-team', 'email-replies', 'content-search', 'users',
         'my-account', 'my-team', 'all-teams', 'retention', 'email-senders',
     ],
     'team_member': [
         'dashboard', 'contacts', 'groups', 'templates', 'send', 'records',
-        'calls', 'email', 'email-records', 'email-replies', 'my-account',
+        'email', 'email-records', 'email-replies', 'my-account',
     ],
 }
 
@@ -5821,7 +5820,7 @@ DEFAULT_ROLE_PERMISSIONS = {
 AUTO_GRANT_PAGES = {'email', 'email-records', 'email-records-team', 'email-replies',
                     'email-senders'}
 # Older role and user overrides may still contain these menu IDs.
-RETIRED_PAGE_IDS = ('webphone-stats', 'sip-trunks', 'client-trunks')
+RETIRED_PAGE_IDS = ('calls', 'webphone-stats', 'sip-trunks', 'client-trunks')
 
 @app.route('/api/role-permissions', methods=['GET'])
 @admin_required
@@ -11734,11 +11733,7 @@ def list_voice_configs():
             'callback_url': _voice_cdr_callback_url(d.get('country') or ''),
             'status_callback_url': _voice_cdr_callback_url(
                 d.get('country') or '', path='/api/voice/cdr/status'),
-            'configured': bool(
-                (d.get('provider') or '').strip().lower() == 'infin8linx'
-                and (d.get('api_domain') or '') and (d.get('voice_appid') or '')
-                and (d.get('voice_accesskey') or '')
-            ),
+            'configured': _infinity_ready(_voice_cfg_to_dict(d)),
             'updated_at': d.get('updated_at'),
         })
     return out
@@ -11755,15 +11750,14 @@ def resolve_voice_config(country=None):
     return get_voice_config(country)
 
 
+def _infinity_ready(cfg):
+    return bool(cfg and cfg.get('is_active') and cfg.get('provider') == 'infin8linx'
+                and all((cfg.get(key) or '').strip()
+                        for key in ('api_domain', 'voice_appid', 'voice_accesskey')))
+
+
 def is_voice_configured(country=None):
-    cfg = resolve_voice_config(country)
-    if not cfg:
-        return False
-    if cfg['provider'] in ('', 'simulation', 'simulacion', 'none'):
-        return False
-    if cfg['provider'] == 'infin8linx':
-        return bool(cfg['api_domain'] and cfg['voice_appid'] and cfg['voice_accesskey'])
-    return False
+    return _infinity_ready(resolve_voice_config(country))
 
 
 def infin8linx_parse_response(resp):
@@ -11781,16 +11775,6 @@ def infin8linx_parse_response(resp):
         errs = body.get('errors') or {}
         return False, data, str(body.get('desc') or errs.get('codemsg') or 'Error en la operacion')[:300]
     return True, data, ''
-
-
-def _twilio_tts_xml(script_text, lang='es-MX', voice='alice'):
-    """Build TwiML <Say> response with the call script."""
-    safe = (script_text or '').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<Response><Say language="' + lang + '" voice="' + voice + '">'
-        + safe + '</Say></Response>'
-    )
 
 
 # in-memory cache for Infinity auth tokens (one per gunicorn worker, per config row)
@@ -13143,19 +13127,8 @@ def infin8linx_get_record_url(config, record_file):
     return '', last_err or 'No se pudo obtener la grabacion'
 
 
-def voice_place_call(phone, script, config=None, contact_name='', forced_ext='', customuuid=''):
-    """Place an outbound voice call that plays TTS script.
-
-    Returns dict: {ok, call_sid, status, error_msg, price, duration, extnumber, customuuid}
-    Provider 'simulation' does not hit any external API.
-    forced_ext: si se indica (extension fija del agente/usuario que llama),
-    infin8linx la utilizara en lugar de elegir una al azar del pool.
-    customuuid: identificador propio que se envia a Infinity y regresa en el
-    CDR/callback, permitiendo asociar la llamada con el registro local.
-    """
-    if config is None:
-        config = get_voice_config()
-    provider = (config or {}).get('provider', 'simulation') or 'simulation'
+def voice_place_call(phone, config, forced_ext, customuuid=''):
+    """Connect the assigned extension to the contact and correlate the CDR by customuuid."""
     normalized = normalize_phone(phone)
     forced_ext = (forced_ext or '').strip()
     if not customuuid:
@@ -13166,87 +13139,7 @@ def voice_place_call(phone, script, config=None, contact_name='', forced_ext='',
         'customuuid': customuuid,
     }
 
-    if provider in ('', 'simulation', 'simulacion', 'none'):
-        # Simulation: pseudo-random deterministic outcome so demos are reproducible
-        digest = hashlib.sha256((normalized + script).encode()).hexdigest()
-        bucket = int(digest[:6], 16) % 100
-        if bucket < 10:
-            result.update(status='no-answer', error_msg='Sin respuesta (simulacion)')
-        elif bucket < 15:
-            result.update(status='busy', error_msg='Ocupado (simulacion)')
-        elif bucket < 20:
-            result.update(status='failed', error_msg='Error de red (simulacion)')
-        else:
-            dur = 15 + (int(digest[6:10], 16) % 90)
-            result.update(ok=True, call_sid='SIM' + digest[:14].upper(),
-                          status='completed', duration=dur)
-        return result
-
-    if provider == 'twilio':
-        try:
-            from twilio.rest import Client
-            from twilio.base.exceptions import TwilioRestException
-            client = Client(config['account_sid'], config['auth_token'])
-            twiml = _twilio_tts_xml(script)
-            call = client.calls.create(
-                to=normalized,
-                from_=config['from_number'],
-                twiml=twiml,
-                status_callback_method='GET',
-            )
-            sid = getattr(call, 'sid', '') or ''
-            status = (getattr(call, 'status', '') or 'initiated').lower()
-            mapped = {
-                'queued': 'initiated', 'initiated': 'initiated', 'ringing': 'ringing',
-                'in-progress': 'answered', 'answered': 'answered',
-                'completed': 'completed', 'busy': 'busy', 'failed': 'failed',
-                'no-answer': 'no-answer', 'canceled': 'canceled',
-            }.get(status, 'initiated')
-            result.update(ok=mapped in ('initiated', 'ringing', 'answered', 'completed'),
-                          call_sid=sid, status=mapped)
-            if not result['ok']:
-                result['error_msg'] = 'Estado Twilio: ' + status
-            return result
-        except ImportError:
-            result['error_msg'] = 'Paquete twilio no instalado en el servidor'
-            return result
-        except Exception as e:
-            # TwilioRestException has .msg / .code
-            msg = getattr(e, 'msg', None) or str(e)
-            result['error_msg'] = msg[:500]
-            return result
-
-    if provider == 'custom':
-        # Generic JSON voice gateway. POST {to, from, text, callback}.
-        try:
-            payload = {
-                'to': normalized,
-                'from': config['from_number'],
-                'text': script,
-                'account_sid': config['account_sid'],
-            }
-            headers = {
-                'Authorization': 'Bearer ' + config['auth_token'],
-                'Content-Type': 'application/json',
-            }
-            url = config['api_domain'].rstrip('/') + '/call'
-            resp = http_requests.post(url, json=payload, headers=headers, timeout=20)
-            data = resp.json() if resp.content else {}
-            if resp.status_code < 300 and str(data.get('code', 0)) in ('0', '200'):
-                result.update(ok=True, call_sid=str(data.get('call_id') or data.get('sid') or ''),
-                              status='initiated')
-            else:
-                result['error_msg'] = str(data.get('message') or data.get('msg') or ('HTTP ' + str(resp.status_code)))[:500]
-            return result
-        except Exception as e:
-            result['error_msg'] = str(e)[:500]
-            return result
-
-    if provider == 'infin8linx':
-        # infin8linx click-to-call: rings a SIP extension first, then connects
-        # to destnumber. There is no TTS broadcast in this API; the agent on the
-        # extension reads the script. If the calling user has a fixed extension
-        # assigned (forced_ext), use it; otherwise pick randomly from the pool.
+    if forced_ext and _infinity_ready(config):
         ok, ref, err, used_ext = infin8linx_make_call(
             normalized, config, forced_ext=forced_ext, customuuid=customuuid)
         if ok:
@@ -13257,7 +13150,7 @@ def voice_place_call(phone, script, config=None, contact_name='', forced_ext='',
             result['extnumber'] = used_ext
         return result
 
-    result['error_msg'] = 'Proveedor de voz no soportado: ' + provider
+    result['error_msg'] = 'Infinity o extension no configurada'
     return result
 
 
@@ -13268,31 +13161,6 @@ def voice_query_status(call_sid, config=None):
     if config is None:
         config = get_voice_config()
     provider = (config or {}).get('provider', '')
-    if provider == 'twilio':
-        try:
-            from twilio.rest import Client
-            client = Client(config['account_sid'], config['auth_token'])
-            call = client.calls(call_sid).fetch()
-            status = (getattr(call, 'status', '') or '').lower()
-            mapped = {
-                'queued': 'initiated', 'initiated': 'initiated', 'ringing': 'ringing',
-                'in-progress': 'answered', 'answered': 'answered',
-                'completed': 'completed', 'busy': 'busy', 'failed': 'failed',
-                'no-answer': 'no-answer', 'canceled': 'canceled',
-            }.get(status, status)
-            duration = 0
-            try:
-                duration = int(getattr(call, 'duration', 0) or 0)
-            except Exception:
-                duration = 0
-            price = 0.0
-            try:
-                price = float(getattr(call, 'price', 0) or 0)
-            except Exception:
-                price = 0.0
-            return {'status': mapped, 'duration': duration, 'price': abs(price)}
-        except Exception:
-            return None
     if provider == 'infin8linx':
         # Infinity exposes no live per-call endpoint; refresh the status by
         # pulling records (App.Sip_Cdr.GetBill) for a window around the call
@@ -13386,7 +13254,7 @@ def voice_query_status(call_sid, config=None):
 @app.route('/api/voice/call', methods=['POST'])
 @login_required
 def voice_place_call_route():
-    """Place one or more outbound voice calls with a TTS script."""
+    """Place contact calls through Infinity only."""
     data = request.get_json() or {}
     phones = data.get('phones') or []
     script = (data.get('script') or '').strip()
@@ -13427,13 +13295,13 @@ def voice_place_call_route():
         if not row:
             caller_country = ''
     cfg = resolve_voice_config(caller_country)
-    simulated = not is_voice_configured(caller_country)
-    provider = (cfg or {}).get('provider', 'simulation')
+    if not _infinity_ready(cfg):
+        return jsonify({'error': 'Infinity no esta configurada o esta desactivada para este pais.'}), 409
     # Extension fija del agente que realiza la llamada.
     caller_ext = (g.user.get('extnumber') or '').strip() if hasattr(g, 'user') else ''
     # Con infin8linx (click-to-call real) cada agente DEBE tener su propia
     # extension fija asignada. Quien no la tiene no puede llamar.
-    if not simulated and provider == 'infin8linx' and not caller_ext:
+    if not caller_ext:
         return jsonify({'error': 'No tienes una extension/telefono fijo asignado. Contacta a un administrador para asignar tu extension antes de realizar llamadas.'}), 403
     db = get_db()
     contact_cache = build_contact_template_cache(db, phones)
@@ -13443,13 +13311,13 @@ def voice_place_call_route():
         phone = normalize_phone(raw)
         name = contact_names.get(raw, '') or contact_names.get(phone, '')
         text = apply_template_vars(script, raw, contact_names, contact_cache)
-        res = voice_place_call(phone, text, config=cfg, contact_name=name, forced_ext=caller_ext)
+        res = voice_place_call(phone, config=cfg, forced_ext=caller_ext)
         status = res['status']
         db.execute(
             "INSERT INTO voice_records (phone, contact_name, script, status, call_sid, provider, extnumber, country, customuuid, duration, price, error_msg, initiated_at, finished_at, created_by) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), CASE WHEN ? IN ('completed','failed','no-answer','busy','canceled') THEN datetime('now') ELSE NULL END, ?)",
             (phone, name, text, status, res['call_sid'],
-             (cfg or {}).get('provider', 'simulation'),
+             cfg['provider'],
              res.get('extnumber', ''),
              caller_country or ((cfg or {}).get('country') or ''),
              res.get('customuuid', ''),
@@ -13462,20 +13330,18 @@ def voice_place_call_route():
         results.append({'phone': phone, 'status': status, 'call_sid': res['call_sid'],
                         'extnumber': res.get('extnumber', ''),
                         'customuuid': res.get('customuuid', ''),
-                        'error': res['error_msg'], 'simulated': simulated})
+                        'error': res['error_msg'], 'simulated': False})
         if status in ('failed', 'no-answer', 'busy'):
             errors.append(phone + ': ' + (res['error_msg'] or VOICE_STATUS_LABELS.get(status, status)))
     db.commit()
     log_send('voice_call', json.dumps({'count': len(results), 'user': g.user['username'],
-                     'simulated': simulated, 'errors': errors[:5]}),
+                     'simulated': False, 'errors': errors[:5]}),
          'success' if not errors else ('partial' if results else 'error'))
     ok = sum(1 for r in results if r['status'] in ('completed', 'initiated', 'ringing', 'answered'))
     msg = f'{ok} llamada(s) iniciada(s)'
     if errors:
         msg += f', {len(errors)} fallida(s)'
-    if simulated:
-        msg += ' (modo simulacion - API de voz no configurada)'
-    return jsonify({'message': msg, 'results': results, 'errors': errors[:10], 'simulated': simulated})
+    return jsonify({'message': msg, 'results': results, 'errors': errors[:10], 'simulated': False})
 
 
 @app.route('/api/voice/records', methods=['GET'])
@@ -14134,16 +14000,16 @@ def voice_monitor():
         cc = d['cc'] or ''
         cc_agg[cc] = {'country': cc, 'total': int(d['total'] or 0),
                       'completed': int(d['done'] or 0), 'stuck': int(d['stuck'] or 0)}
-    vcs = db.execute("SELECT country, provider, api_domain FROM voice_configs ORDER BY id").fetchall()
+    vcs = db.execute("SELECT country, provider, api_domain, voice_appid, voice_accesskey, is_active "
+                     "FROM voice_configs ORDER BY id").fetchall()
     countries = []
     for vc in vcs:
-        d = dict(vc) if not isinstance(vc, tuple) else {'country': vc[0], 'provider': vc[1], 'api_domain': vc[2]}
+        d = _voice_cfg_to_dict(vc)
         cc = (d.get('country') or '').strip()
         b = cc_agg.get(cc, {'country': cc, 'total': 0, 'completed': 0, 'stuck': 0})
         countries.append({
             'country': cc,
-            'configured': bool((d.get('provider') or '').strip().lower() == 'infin8linx'
-                               and (d.get('api_domain') or '')),
+            'configured': _infinity_ready(d),
             'total': b['total'],
             'completed': b['completed'],
             'stuck': b['stuck'],
@@ -14352,9 +14218,7 @@ def voice_update_config(config_id):
     else:
         voice_accesskey = row.get('voice_accesskey') or ''
     is_active = 1 if data.get('is_active', True) else 0
-    # Only Infinity is exposed; when all three credentials are present treat the
-    # row as a live Infinity config, otherwise fall back to simulation (like the
-    # SMS "no credentials -> simulation" behavior).
+    # Keep the legacy database marker for incomplete credentials. Calls are disabled.
     provider = 'infin8linx' if (api_domain.strip() and voice_appid.strip() and voice_accesskey.strip()) else 'simulation'
 
     token_reset = (
@@ -14374,7 +14238,7 @@ def voice_update_config(config_id):
     return jsonify({
         'message': 'Configuracion actualizada',
         'provider': provider,
-        'configured': bool(api_domain.strip() and voice_appid.strip() and voice_accesskey.strip()),
+        'configured': bool(is_active and provider == 'infin8linx'),
     })
 
 

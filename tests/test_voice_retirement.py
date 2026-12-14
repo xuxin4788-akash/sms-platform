@@ -1,5 +1,6 @@
 """Regression checks for Infinity-only installations and archived charges."""
 import unittest
+from unittest.mock import patch
 
 import voice_test_util as V
 
@@ -41,6 +42,43 @@ class RetirementTests(unittest.TestCase):
         for path in ('users', 'extensions', 'role-permissions', 'admin/work-quality',
                      'admin/settlement', 'email/records', 'contacts', 'voice/statistics'):
             self.assertEqual(self.client.get('/api/' + path).status_code, 200, path)
+
+    def test_contacts_only_infinity(self):
+        self.assertNotIn(b'#/calls', self.client.get('/panel').data)
+        self.assertNotIn('calls', self.client.get('/api/auth/me').json['user']['permissions'])
+        self.db.execute("UPDATE users SET extnumber='9001' WHERE username='admin'")
+        self.db.execute("""INSERT INTO sms_records (phone, content, status, billed_segments)
+                           VALUES ('521234567890', 'Original SMS', 'sent', 2)""")
+        self.db.execute("""INSERT INTO email_records (recipient_email, subject, body, status)
+                           VALUES ('demo@example.com', 'Original', 'Original email', 'sent')""")
+
+        def messages():
+            return [[dict(row) for row in self.db.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()]
+                    for table in ('sms_records', 'email_records')]
+
+        before = messages()
+        self.db.execute("UPDATE voice_configs SET is_active=0")
+        self.db.commit()
+        payload = {'phones': ['521234567890'], 'contact_names': {'521234567890': 'Test'}}
+        with patch.object(self.a, 'infin8linx_make_call', return_value=(True, 'INF123', '', '9001')) as dial:
+            response = self.client.post('/api/voice/call', json=payload)
+            self.assertEqual(response.status_code, 409)
+            dial.assert_not_called()
+            self.assertEqual(messages(), before)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM voice_records").fetchone()[0], 0)
+            self.db.execute("""UPDATE voice_configs SET provider='infin8linx', api_domain='example.invalid',
+                               voice_appid='test', voice_accesskey='test', is_active=1 WHERE country='mx'""")
+            self.db.commit()
+            response = self.client.post('/api/voice/call', json=payload)
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(response.json['results'][0]['status'], 'initiated')
+            dial.assert_called_once()
+            self.assertEqual(messages(), before)
+            row = self.db.execute("SELECT * FROM voice_records WHERE call_sid='INF123'").fetchone()
+            self.assertEqual(row['extnumber'], '9001')
+            self.assertEqual(row['customuuid'], dial.call_args.kwargs['customuuid'])
+            self.assertEqual(row['contact_name'], 'Test')
+            self.assertEqual(row['provider'], 'infin8linx')
 
     def test_upgrade(self):
         self.db.execute("ALTER TABLE users ADD COLUMN webphone_ext TEXT")

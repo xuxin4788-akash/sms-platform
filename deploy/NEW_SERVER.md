@@ -90,32 +90,13 @@ Abra `http://IP_DEL_SERVIDOR/` en el navegador. Credenciales por defecto:
 
 Mientras no haya API configurada, la plataforma funciona en **modo simulacion**.
 
-## 8. Configurar Llamadas de Voz (电呼, opcional)
+## 8. Configurar Infinity (opcional)
 
-La nueva funcionalidad de **Llamadas** usa TTS (texto a voz) para reproducir un
-guion al responder el cliente.
+1. En Configuracion de APIs, guarde la URL, el AppID y la AccessKey de Infinity para el pais del equipo.
+2. Compruebe la conexion y asigne una extension del pais a cada agente.
+3. Desde Contactos, pulse el boton de llamada. Infinity llama primero a la extension del agente y despues al cliente.
 
-1. Menu → **Configuracion Voz**.
-2. Proveedor soportado: **Twilio** (hay tambien un modo "Proveedor personalizado
-   HTTP" para integrar otra pasarela).
-3. Complete:
-   - **Account SID** y **Auth Token** (del panel de Twilio)
-   - **Numero remitente (from)**: un numero de Twilio habilitado para voz,
-     en formato E.164 (`+15551234567`)
-4. Guardar y pulsar **Probar conexion**.
-5. Vaya a **Llamadas**, escriba el guion (usa `{nombre}` y `{telefono}` como
-   variables) y lance la tanda.
-
-Mientras no haya API configurada, las llamadas se generan en **modo simulacion**
-(se marcan como completadas/fallidas de forma ficticia para probar la UI).
-
-### Notas sobre Twilio en Latinoamerica
-
-- Para llamadas a Mexico (+52), Colombia (+57), etc., verifique que el numero
-  remitente pueda terminar llamadas hacia ese pais. Algunos paises requieren
-  numeros geograficos o registro de marca.
-- El costo por minuto se registra en `voice_records.price` cuando Twilio lo
-  devuelve en la consulta de estado.
+Sin credenciales activas o sin extension asignada, el sistema bloquea la llamada.
 
 ## 9. Descargar el APK de Android
 

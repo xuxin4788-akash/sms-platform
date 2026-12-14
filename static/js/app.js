@@ -418,7 +418,6 @@ function changePage(type, page) {
     if (type === 'contacts') { state.contacts.page = page; renderContacts(document.getElementById('page-content')); }
     else if (type === 'records') { state.records.page = page; renderRecords(document.getElementById('page-content')); }
     else if (type === 'contentSearch') { state.contentSearch.page = page; renderContentSearch(document.getElementById('page-content')); }
-    else if (type === 'calls') { state.calls.page = page; loadVoiceRecords(); }
     else if (type === 'emailRecords') { state.emailRecords.page = page; loadEmailRecords(); }
     else if (type === 'emailReplies') { state.emailReplies.page = page; loadEmailReplies(); }
 }
@@ -689,11 +688,11 @@ function showMainApp() {
         state.user.permsConfigured !== true) {
         if (role === 'team_admin') {
             perms = ['dashboard', 'contacts', 'groups', 'templates', 'send',
-                     'records', 'calls', 'email', 'email-records', 'email-records-team', 'email-replies', 'content-search',
+                     'records', 'email', 'email-records', 'email-records-team', 'email-replies', 'content-search',
                      'users', 'my-account', 'my-team', 'all-teams', 'retention'];
         } else {
             perms = ['dashboard', 'contacts', 'groups', 'templates', 'send',
-                     'records', 'calls', 'email', 'email-records', 'email-replies', 'my-account'];
+                     'records', 'email', 'email-records', 'email-replies', 'my-account'];
         }
     }
     document.querySelectorAll('.nav-item').forEach(function(el) {
@@ -796,7 +795,6 @@ function navigateTo(page) {
         case 'templates': renderTemplates(content); break;
         case 'send': renderSendSMS(content); break;
         case 'records': renderRecords(content); break;
-        case 'calls': renderCalls(content); break;
         case 'email':
             renderEmailSend(content); break;
         case 'email-records':
@@ -1556,15 +1554,8 @@ async function handleImport(event) {
 }
 
 // ============================================================
-// Zoiper / marcador nativo (llamada desde el dispositivo)
+// Infinity rings the assigned extension before connecting the contact.
 // ============================================================
-// Llamar a un contacto desde el movil (boton telefono en Contactos).
-// Produccion (Infinity/infin8linx): usa la llamada del servidor (MakeCall) con la
-// extension fija del agente. Infinity llama primero a la extension -> Zoiper
-// suena -> el agente responde y se conecta al cliente. El CDR devuelve estado,
-// duracion y grabacion (customuuid): la llamada queda en "Llamadas" y cuenta en
-// estadisticas. La marcacion directa zoiper: NO devuelve datos, por eso no se usa.
-// Modo demo/simulacion (sin telefonia real): marca local en Zoiper/tel.
 async function dialZoiper(phone, name) {
     var num = String(phone || '').replace(/[^\d+]/g, '');
     if (!num) { showToast('Numero invalido', 'error'); return; }
@@ -1578,17 +1569,7 @@ async function dialZoiper(phone, name) {
             body: JSON.stringify({ phones: [num], contact_names: contactNames })
         });
         var r = (res && res.results && res.results[0]) || {};
-        if (res && res.simulated) {
-            // Sin proveedor real: el servidor no conmuta; marcamos local.
-            if (window.MobileNative && typeof window.MobileNative.dialWithZoiper === 'function') {
-                try { await window.MobileNative.dialWithZoiper(num); showToast('Modo demo: abriendo Zoiper ' + label, 'info'); return; }
-                catch (e) { /* cae a tel: */ }
-            }
-            window.location.href = 'tel:' + num;
-            showToast('Modo demo: marcador ' + label, 'info');
-            return;
-        }
-        if (r.status === 'failed' || r.error) {
+        if (r.status !== 'initiated' || r.error) {
             showToast(r.error || 'No se pudo iniciar la llamada', 'error');
             return;
         }
@@ -2655,7 +2636,6 @@ var PERM_ITEMS = [
     { key: 'email-records', label: 'Registros de Correo', icon: 'mail' },
     { key: 'email-records-team', label: 'Correos del Equipo', icon: 'mail' },
     { key: 'email-replies', label: 'Respuestas de Correo', icon: 'mail' },
-    { key: 'calls', label: 'Llamadas (Voz)', icon: 'phone' },
     { key: 'content-search', label: 'Buscar Contenido', icon: 'search' },
     { key: 'users', label: 'Usuarios', icon: 'user-plus' },
     { key: 'my-account', label: 'Mi Cuenta', icon: 'user' },
@@ -4382,7 +4362,7 @@ async function renderVoiceMonitor(container) {
         var ccs = (data.countries || []).map(function (c) {
             var badge = c.configured
                 ? '<span class="badge badge-green">Configurada</span>'
-                : '<span class="badge badge-yellow">Simulacion</span>';
+                : '<span class="badge badge-yellow">No configurada</span>';
             return '<div class="card mb-4"><div class="card-body" style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">' +
                 '<div style="min-width:110px;"><span class="badge badge-blue">' + escapeHtml((c.country || '').toUpperCase()) + '</span> ' + badge + '</div>' +
                 '<div style="display:flex;gap:24px;font-size:13px;">' +
@@ -4390,7 +4370,6 @@ async function renderVoiceMonitor(container) {
                 '<span>接通 <strong style="color:#059669;">' + c.completed + '</strong></span>' +
                 (c.stuck ? '<span>挂起 <strong style="color:#DC2626;">' + c.stuck + '</strong></span>' : '') +
                 '</div>' +
-                '<a class="btn btn-outline btn-sm" style="margin-left:auto;" href="#/calls">Llamadas</a>' +
                 '</div></div>';
         }).join('') || '<div class="empty-state"><h3>Sin configuracion de voz</h3><p>Agrega una configuracion por pais en Configuracion de APIs.</p></div>';
 
@@ -4418,7 +4397,6 @@ async function renderVoiceMonitor(container) {
             '<h1 style="font-size:22px;font-weight:700;">Monitoreo de Voz</h1>' +
             '<div style="display:flex;gap:8px;">' +
             '<button class="btn btn-outline btn-sm" onclick="renderVoiceMonitor(document.getElementById(\'page-content\'))">Refrescar</button>' +
-            '<a class="btn btn-outline btn-sm" href="#/calls">Ir a Llamadas</a>' +
             '</div></div>' +
             statsHtml + cbHtml + '<div class="mb-4"><h2 style="font-size:16px;font-weight:600;margin-bottom:8px;">Paises</h2>' + ccs + '</div>' + staleHtml;
 
@@ -5452,12 +5430,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 });
 
-// ============================================================
-// Voice Calls (Llamadas / 电呼)
-// ============================================================
-if (!state.calls) state.calls = { page: 1, perPage: 20, total: 0, status: '', search: '', dateFrom: DEFAULT_LIST_DATE, dateTo: DEFAULT_LIST_DATE };
-if (!state.voiceCall) state.voiceCall = { phones: [], mode: 'contacts' };
-
+// Voice monitor and shared date formatting.
 var VOICE_STATUS_BADGE = {
     'pending': 'badge-gray',
     'initiated': 'badge-blue',
@@ -5540,294 +5513,6 @@ function toEsDateInput(v) {
     return base;
 }
 
-async function renderCalls(container) {
-    container.innerHTML = loadingHtml();
-    try {
-        var [stats, groupsData, templatesData] = await Promise.all([
-            api('/api/voice/statistics'),
-            api('/api/groups'),
-            api('/api/templates')
-        ]);
-        window._voiceGroups = groupsData.groups || [];
-        window._voiceTemplates = templatesData.templates || [];
-        var groupOpts = window._voiceGroups.map(function(g) {
-            return '<option value="' + g.id + '">' + escapeHtml(g.name) + ' (' + g.contact_count + ')</option>';
-        }).join('');
-        var tplOpts = window._voiceTemplates.map(function(t) {
-            return '<option value="' + t.id + '">' + escapeHtml(t.name) + '</option>';
-        }).join('');
-        var simBanner = stats.configured
-            ? ''
-            : '<div class="alert alert-warning" style="margin-bottom:16px;">La API de voz no esta configurada. Las llamadas se procesan en <strong>modo simulacion</strong>. Configurela en <a href="#/voice-config" style="color:inherit;text-decoration:underline;">Configuracion Voz</a>.</div>';
-        var extBanner = (stats.configured && stats.provider === 'infin8linx' && !stats.can_call)
-            ? '<div class="alert alert-error" style="margin-bottom:16px;"><strong>No tienes extension asignada.</strong> Para realizar llamadas reales un administrador debe asignarte una extension/telefono fijo en <a href="#/users" style="color:inherit;text-decoration:underline;">Gestion de Usuarios</a>.</div>'
-            : '';
-        var callerExtTag = (stats.configured && stats.provider === 'infin8linx' && stats.can_call)
-            ? '<span class="badge badge-blue" style="margin-left:8px;">Extension: ' + escapeHtml(stats.caller_ext) + '</span>'
-            : '';
-
-        container.innerHTML =
-            '<h1 class="mb-4" style="font-size:22px;font-weight:700;">Llamadas de Voz' + callerExtTag + '</h1>' +
-            simBanner + extBanner +
-            '<div class="stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));margin-bottom:20px;">' +
-                '<div class="stat-card"><div class="stat-icon blue"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg></div><div class="stat-label">Hoy</div><div class="stat-value" style="font-size:22px;">' + stats.today_calls + '</div></div>' +
-                '<div class="stat-card"><div class="stat-icon green"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg></div><div class="stat-label">Completadas</div><div class="stat-value" style="font-size:22px;">' + stats.completed + '</div></div>' +
-                '<div class="stat-card"><div class="stat-icon yellow"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div><div class="stat-label">En curso / Pendientes</div><div class="stat-value" style="font-size:22px;">' + stats.pending + '</div></div>' +
-                '<div class="stat-card"><div class="stat-icon" style="background:#FEF2F2;color:#DC2626;"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg></div><div class="stat-label">Fallidas</div><div class="stat-value" style="font-size:22px;">' + stats.failed + '</div></div>' +
-                '<div class="stat-card"><div class="stat-label">Tasa de contacto</div><div class="stat-value" style="font-size:22px;">' + stats.answer_rate + '%</div></div>' +
-                '<div class="stat-card"><div class="stat-label">Duracion total</div><div class="stat-value" style="font-size:22px;">' + formatDuration(stats.total_duration) + '</div></div>' +
-            '</div>' +
-            '<div class="card mb-4"><div class="card-header" style="display:flex;justify-content:space-between;align-items:center;"><h2>Nueva Llamada Masiva</h2><span class="text-secondary" style="font-size:12px;">El sistema marca los contactos seleccionados</span></div><div class="card-body">' +
-                '<div class="send-options"><button class="tab active" onclick="switchVoiceMode(\'contacts\', this)">Contactos</button><button class="tab" onclick="switchVoiceMode(\'group\', this)">Por Grupo</button></div>' +
-                '<div id="voice-contacts" class="form-group"><label>Seleccionar contactos</label>' +
-                    '<div class="voice-contact-filter" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">' +
-                      '<input type="text" id="voice-contact-search" placeholder="Buscar contacto por nombre, telefono o nota..." autocomplete="off" oninput="filterVoiceContactList()" style="flex:1;min-width:220px;">' +
-                      '<label class="text-secondary text-sm" style="display:flex;align-items:center;gap:6px;white-space:nowrap;"><input type="checkbox" id="voice-select-all" onchange="toggleAllVoiceContacts(this)"> Seleccionar visibles</label>' +
-                    '</div>' +
-                    '<div id="voice-contacts-list" class="contact-select-list"></div>' +
-                    '<div id="voice-contacts-count" class="text-secondary text-sm" style="margin-top:8px;"></div>' +
-                '</div>' +
-                '<div id="voice-group" class="form-group" style="display:none;"><label>Grupo</label><select id="voice-group-select" onchange="loadVoiceGroupContacts(this.value)"><option value="">-- Seleccione --</option>' + groupOpts + '</select><div id="voice-group-preview" class="mt-2 text-secondary text-sm"></div></div>' +
-                '<div class="form-group mt-3"><label>Plantilla de guion (opcional)</label><select id="voice-template" onchange="loadVoiceTemplate(this.value)"><option value="">-- Personalizado --</option>' + tplOpts + '</select></div>' +
-                '<div class="form-group"><label>Guion de la llamada (opcional)</label><textarea id="voice-script" rows="5" placeholder="Hola {nombre}, le llamamos para... (opcional)"></textarea><div class="var-chips">' + variableChips('voice-script') + '</div><small class="text-secondary">El guion lo lee el agente de la extension Infinity (infin8linx). Puede dejarlo vacio para marcar directamente.</small></div>' +
-                '<div id="voice-error" class="alert alert-error" style="display:none;"></div>' +
-                '<div style="display:flex;gap:8px;margin-top:8px;"><button class="btn btn-primary" id="voice-place-btn" onclick="handlePlaceCalls()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg> Iniciar Llamada(s)</button><span class="text-secondary text-sm" style="align-self:center;">Maximo 200 numeros por tanda.</span></div>' +
-            '</div></div>' +
-            '<div class="card"><div class="card-body" style="padding-bottom:0;"><div class="toolbar" style="display:flex;gap:8px;flex-wrap:wrap;"><input type="text" id="voice-search" placeholder="Buscar telefono, nombre o guion..." value="' + escapeHtml(state.calls.search) + '" onkeydown="if(event.key===\'Enter\')triggerVoiceSearch()" style="flex:1;min-width:200px;"><button class="btn btn-primary btn-sm" onclick="triggerVoiceSearch()">Buscar</button><select id="voice-status-filter" onchange="handleVoiceStatus(this.value)"><option value="">Todos los estados</option>' + Object.keys(VOICE_STATUS_LABELS).map(function(s){return '<option value="'+s+'"'+(state.calls.status===s?' selected':'')+'>'+VOICE_STATUS_LABELS[s]+'</option>';}).join('') + '</select><input type="date" lang="es" value="' + state.calls.dateFrom + '" onchange="handleVoiceDateFrom(this.value)"><input type="date" lang="es" value="' + state.calls.dateTo + '" onchange="handleVoiceDateTo(this.value)"><button class="btn btn-primary btn-sm" onclick="setCallsToday()">Hoy</button><button class="btn btn-secondary btn-sm" onclick="clearCallsFilters()">Limpiar</button></div></div><div id="voice-records-container"><div class="text-center text-secondary" style="padding:24px;">Cargando registros...</div></div></div>';
-
-        loadVoiceContactsForSelection();
-        loadVoiceRecords();
-        // Bloquear el boton de llamada si el agente no tiene extension (infin8linx real)
-        if (stats.configured && stats.provider === 'infin8linx' && !stats.can_call) {
-            var placeBtn = document.getElementById('voice-place-btn');
-            if (placeBtn) { placeBtn.disabled = true; placeBtn.style.opacity = '0.5'; placeBtn.style.cursor = 'not-allowed'; }
-        }
-    } catch (err) {
-        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
-    }
-}
-
-function switchVoiceMode(mode, btn) {
-    state.voiceCall.mode = mode;    document.querySelectorAll('#voice-manual, #voice-contacts, #voice-group').forEach(function(el){ el.style.display='none'; });
-    var target = document.getElementById('voice-' + mode);
-    if (target) target.style.display = 'block';
-    btn.parentNode.querySelectorAll('.tab').forEach(function(t){ t.classList.remove('active'); });
-    btn.classList.add('active');
-}
-
-function commitVoicePhoneInput() {
-    var input = document.getElementById('voice-phone-input');
-    if (!input) return;
-    var raw = (input.value || '').trim();
-    if (!raw) return;
-    var parts = raw.split(/[,;，；\s]+/).map(function(s){return s.trim();}).filter(Boolean);
-    var defaultCode = (state.user && state.user.team_country_code) || '+52';
-    parts.forEach(function(part) {
-        var p = normalizePhone(part, defaultCode);
-        if (p && state.voiceCall.phones.indexOf(p) === -1) state.voiceCall.phones.push(p);
-    });
-    input.value = '';
-    renderVoicePhoneTags();
-}
-
-function renderVoicePhoneTags() {
-    var c = document.getElementById('voice-phone-tags');
-    if (!c) return;
-    c.innerHTML = state.voiceCall.phones.map(function(p, i){
-        return '<span class="phone-tag">' + escapeHtml(p) + ' <button type="button" onclick="removeVoicePhone(' + i + ')" style="background:none;border:none;color:inherit;cursor:pointer;font-weight:bold;">&times;</button></span>';
-    }).join('');
-}
-
-function removeVoicePhone(i) { state.voiceCall.phones.splice(i, 1); renderVoicePhoneTags(); }
-
-async function loadVoiceContactsForSelection() {
-    var list = document.getElementById('voice-contacts-list');
-    if (!list) return;
-    list.innerHTML = '<p class="text-secondary">Cargando contactos...</p>';
-    try {
-        var data = await api('/api/contacts?per_page=1000&sort=newest');
-        state.voiceCall.contactList = data.contacts || [];
-        renderVoiceContactList();
-    } catch (e) {
-        list.innerHTML = '<p class="text-secondary">Error al cargar contactos: ' + escapeHtml(e.message || '') + '</p>';
-    }
-}
-
-function contactRemarkBadge(remark) {
-    if (!remark) return '';
-    var r = String(remark).toLowerCase();
-    var color = 'badge-gray';
-    if (/(promesa|promesa de pago|compromiso)/.test(r)) color = 'badge-blue';
-    else if (/(pago|pagado|pag[oó]|liquidado)/.test(r)) color = 'badge-green';
-    else if (/(no contesta|no respuesta|incorrecto|equivocado|baja|moroso|vencido|no paga)/.test(r)) color = 'badge-red';
-    else if (/(pendiente|revisar|seguimiento|recordar)/.test(r)) color = 'badge-yellow';
-    return '<span class="badge ' + color + '" style="font-size:11px;">' + escapeHtml(remark) + '</span>';
-}
-
-function renderVoiceContactList() {
-    var list = document.getElementById('voice-contacts-list');
-    if (!list) return;
-    var contacts = state.voiceCall.contactList || [];
-    if (!contacts.length) { list.innerHTML = '<p class="text-secondary">Sin contactos.</p>'; updateVoiceContactCount(); return; }
-    var q = (document.getElementById('voice-contact-search') || {}).value || '';
-    q = q.trim().toLowerCase();
-    var filtered = contacts.filter(function(c) {
-        if (!q) return true;
-        return ((c.name || '') + ' ' + (c.phone || '') + ' ' + (c.remark || '') + ' ' + (c.notes || '')).toLowerCase().indexOf(q) !== -1;
-    });
-    if (!filtered.length) { list.innerHTML = '<p class="text-secondary">Ningun contacto coincide con la busqueda.</p>'; updateVoiceContactCount(); return; }
-    list.innerHTML = filtered.map(function(c) {
-        var status = contactRemarkBadge(c.remark);
-        var notes = c.notes ? '<div class="text-secondary" style="font-size:12px;margin-top:2px;line-height:1.4;">Nota: ' + escapeHtml(c.notes) + '</div>' : '';
-        return '<label class="contact-select-item" data-name="' + escapeHtml((c.name||'').toLowerCase()) + '" data-phone="' + escapeHtml((c.phone||'').toLowerCase()) + '" data-remark="' + escapeHtml((c.remark||'').toLowerCase()) + '" data-notes="' + escapeHtml((c.notes||'').toLowerCase()) + '">' +
-            '<div style="display:flex;align-items:flex-start;gap:8px;width:100%;">' +
-              '<input type="checkbox" class="voice-contact-check" data-phone="' + escapeHtml(c.phone) + '" data-name="' + escapeHtml(c.name || '') + '" onchange="syncVoiceContactSelection()" style="margin-top:3px;">' +
-              '<div style="flex:1;min-width:0;">' +
-                '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><strong>' + escapeHtml(c.name || '(sin nombre)') + '</strong>' + status + '</div>' +
-                '<div class="text-secondary" style="font-size:12px;">' + escapeHtml(c.phone) + '</div>' +
-                notes +
-              '</div>' +
-            '</div>' +
-          '</label>';
-    }).join('');
-    syncVoiceContactSelection();
-}
-
-function filterVoiceContactList() { renderVoiceContactList(); }
-
-function toggleAllVoiceContacts(cb) {
-    document.querySelectorAll('#voice-contacts-list .voice-contact-check').forEach(function(chk){
-        if (chk.offsetParent !== null || chk.closest('.contact-select-item')) {
-            var item = chk.closest('.contact-select-item');
-            if (!item || item.style.display !== 'none') chk.checked = cb.checked;
-        }
-    });
-    syncVoiceContactSelection();
-}
-
-function updateVoiceContactCount() {
-    var el = document.getElementById('voice-contacts-count');
-    if (!el) return;
-    var n = (state.voiceCall.selectedContacts || []).length;
-    el.textContent = n ? (n + ' contacto(s) seleccionado(s).') : '';
-}
-
-function syncVoiceContactSelection() {
-    var checks = document.querySelectorAll('.voice-contact-check:checked');
-    var selected = [];
-    checks.forEach(function(cb) {
-        var p = normalizePhone(cb.dataset.phone);
-        if (selected.indexOf(p) === -1) selected.push(p);
-    });
-    state.voiceCall.selectedContacts = selected;
-    updateVoiceContactCount();
-}
-
-async function loadVoiceGroupContacts(groupId) {
-    var preview = document.getElementById('voice-group-preview');
-    if (!groupId) { if (preview) preview.textContent = ''; state.voiceCall.groupPhones = []; return; }
-    try {
-        var data = await api('/api/contacts?group_id=' + groupId + '&per_page=1000&sort=newest');
-        var phones = (data.contacts || []).map(function(c){ return normalizePhone(c.phone); });
-        state.voiceCall.groupPhones = phones;
-        if (preview) preview.textContent = phones.length + ' contacto(s) en el grupo.';
-    } catch (e) { if (preview) preview.textContent = 'Error: ' + e.message; }
-}
-
-function loadVoiceTemplate(id) {
-    var tpl = (window._voiceTemplates || []).find(function(t){ return String(t.id) === String(id); });
-    var ta = document.getElementById('voice-script');
-    if (tpl && ta) ta.value = tpl.content;
-}
-
-function collectVoicePhones() {
-    var mode = state.voiceCall.mode;
-    var phones = [];
-    var add = function(p) { p = normalizePhone(p); if (p && phones.indexOf(p) === -1) phones.push(p); };
-    if (mode === 'group') {
-        (state.voiceCall.groupPhones || []).forEach(add);
-    } else {
-        (state.voiceCall.selectedContacts || []).forEach(add);
-    }
-    return phones;
-}
-
-async function handlePlaceCalls() {
-    var errBox = document.getElementById('voice-error');
-    var showErr = function (msg) {
-        if (errBox) { errBox.textContent = msg; errBox.style.display = 'block'; }
-        else { showToast(msg, 'error'); }
-    };
-    try {
-        if (errBox) errBox.style.display = 'none';
-        var scriptEl = document.getElementById('voice-script');
-        var script = scriptEl ? (scriptEl.value || '').trim() : '';
-        var phones = collectVoicePhones();
-        if (!phones.length) { showErr('Seleccione o ingrese al menos un numero.'); return; }
-        if (phones.length > 200) { showErr('Maximo 200 numeros por tanda.'); return; }
-        if (!confirm('Se iniciaran ' + phones.length + ' llamada(s). Continuar?')) return;
-        var result = await api('/api/voice/call', { method: 'POST', body: { phones: phones, script: script } });
-        if (result.errors && result.errors.length) {
-            if (errBox) {
-                errBox.innerHTML = '<strong>' + escapeHtml(result.message || 'Algunas llamadas fallaron') + '</strong><ul style="margin:6px 0 0 18px;padding:0;">' +
-                    result.errors.map(function(e) { return '<li>' + escapeHtml(e) + '</li>'; }).join('') + '</ul>';
-                errBox.style.display = 'block';
-            }
-            showToast((result.message || 'Llamadas con errores') + (result.simulated ? ' (simulacion)' : ''), 'warning');
-        } else {
-            showToast((result.message || 'Llamadas iniciadas') + (result.simulated ? ' (modo simulacion - API de voz no configurada)' : ''), 'success');
-        }
-        state.voiceCall.phones = [];
-        state.voiceCall.selectedContacts = [];
-        state.voiceCall.groupPhones = [];
-        renderVoicePhoneTags();
-        loadVoiceRecords();
-        renderCalls(document.getElementById('page-content'));
-    } catch (e) {
-        showErr(e && e.message ? e.message : 'Error al iniciar llamadas');
-    }
-}
-
-async function loadVoiceRecords() {
-    var container = document.getElementById('voice-records-container');
-    if (!container) return;
-    try {
-        var params = new URLSearchParams({ page: state.calls.page, per_page: state.calls.perPage });
-        if (state.calls.status) params.set('status', state.calls.status);
-        if (state.calls.search) params.set('search', state.calls.search);
-        if (state.calls.dateFrom) params.set('date_from', state.calls.dateFrom);
-        if (state.calls.dateTo) params.set('date_to', state.calls.dateTo);
-        var data = await api('/api/voice/records?' + params.toString());
-        state.calls.total = data.total;
-        var rows = data.records.length === 0
-            ? '<tr><td colspan="9" class="text-center text-secondary" style="padding:32px;">No hay llamadas registradas</td></tr>'
-            : data.records.map(function(r) {
-                var isReal = r.provider === 'infin8linx' || r.provider === 'twilio' || r.provider === 'custom' || (r.call_sid && r.call_sid.indexOf('SIM') !== 0);
-                var active = ['pending', 'initiated', 'ringing', 'answered'].indexOf(r.status) !== -1;
-                var actions = '';
-                if (isReal) {
-                    if (r.call_sid) {
-                        actions += '<button class="btn btn-ghost btn-sm" onclick="refreshVoiceStatus(' + r.id + ',\'' + escapeHtml(r.call_sid) + '\')" title="Actualizar estado"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>';
-                    }
-                    if (r.record_file) {
-                        actions += '<button class="btn btn-ghost btn-sm" onclick="playVoiceRecording(' + r.id + ')" title="Reproducir grabacion" style="color:#2563EB;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg></button>';
-                    }
-                    if (active && r.provider === 'infin8linx') {
-                        actions += '<button class="btn btn-ghost btn-sm" onclick="hangupVoiceCall(' + r.id + ')" title="Colgar" style="color:#DC2626;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/></svg></button>';
-                    }
-                } else {
-                    actions = '<span class="text-secondary text-sm">simulada</span>';
-                }
-                return '<tr><td class="text-sm text-secondary">' + escapeHtml(r.created_at || '-') + '</td><td>' + escapeHtml(r.phone) + '</td><td>' + escapeHtml(r.contact_name || '-') + '</td><td class="text-sm">' + escapeHtml(r.ext_used || '-') + '</td><td class="text-sm" style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escapeHtml(r.script) + '">' + escapeHtml(r.script) + '</td><td>' + getVoiceStatusBadge(r.status) + '</td><td class="text-sm">' + formatDuration(r.duration) + '</td><td class="text-sm text-secondary">' + escapeHtml(r.sender_full_name || r.sender_username || '-') + '</td><td style="white-space:nowrap;">' + actions + (r.error_msg ? '<div class="text-secondary text-sm" title="' + escapeHtml(r.error_msg) + '" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#DC2626;">' + escapeHtml(r.error_msg) + '</div>' : '') + '</td></tr>';
-            }).join('');
-        container.innerHTML =
-            '<div class="table-container"><table><thead><tr><th>Fecha</th><th>Telefono</th><th>Nombre</th><th>Ext.</th><th>Guion</th><th>Estado</th><th>Duracion</th><th>Operador</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
-            renderPagination({ page: data.page, per_page: data.per_page, total: data.total, total_pages: Math.ceil(data.total / data.per_page) }, 'calls');
-    } catch (e) {
-        container.innerHTML = '<div class="empty-state"><p>' + escapeHtml(e.message) + '</p></div>';
-    }
-}
-
 // ============================================================
 // Unified API Config page (Configuracion de APIs)
 // SMS + Voz merged per country, Correo (SMTP) separate.
@@ -5859,7 +5544,7 @@ function _voiceConfigCardHtml(c) {
     var label = VOICE_COUNTRY_LABELS[c.country] || c.name || c.country;
     var statusBadge = c.configured
         ? '<span class="badge badge-green">Configurada</span>'
-        : '<span class="badge badge-yellow">No configurada - Simulacion</span>';
+        : '<span class="badge badge-yellow">No configurada</span>';
     return '' +
         '<div class="card mb-3" data-vc-id="' + c.id + '">' +
           '<div class="card-header" style="display:flex;align-items:center;gap:10px;">' +
@@ -6038,7 +5723,7 @@ async function renderUnifiedConfig(container) {
         // independently permissioned via the sidebar menu.
         container.innerHTML =
             '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Configuracion de APIs</h1></div>' +
-            '<div class="alert alert-info mb-4"><div class="card-body" style="padding:12px;">SMS y Voz se configuran juntos aqui, agrupados por <strong>pais</strong> (Mexico/Colombia/Peru). Cada pais usa sus propias credenciales e infiere el proveedor: con URL+AppID+AccessKey se activa <strong>Infinity</strong>; si faltan, queda en <strong>modo simulacion</strong>. El Correo (SMTP) se configura aparte, abajo.</div></div>' +
+            '<div class="alert alert-info mb-4"><div class="card-body" style="padding:12px;">SMS y Voz se configuran juntos aqui, agrupados por <strong>pais</strong> (Mexico/Colombia/Peru). Cada pais usa sus propias credenciales e infiere el proveedor: con URL+AppID+AccessKey se activa <strong>Infinity</strong>; si faltan, las llamadas quedan deshabilitadas. El Correo (SMTP) se configura aparte, abajo.</div></div>' +
             countryBlocks +
             '<div id="unified-email-body"></div>';
 
@@ -6047,45 +5732,6 @@ async function renderUnifiedConfig(container) {
         container.innerHTML = '<div class="empty-state"><p>' + escapeHtml(e.message) + '</p></div>';
     }
 }
-
-async function refreshVoiceStatus(id, sid) {
-    try {
-        const r = await api('/api/voice/query-status', { method: 'POST', body: { id: id, call_sid: sid } });
-        if (r && r.live_status_supported === false) {
-            showToast(r.message || 'El estado en tiempo real no esta soportado; se actualiza via CDR/callback.', 'info');
-        } else {
-            showToast('Estado actualizado', 'success');
-        }
-        loadVoiceRecords();
-    } catch (e) { showToast(e.message, 'error'); }
-}
-
-async function hangupVoiceCall(id) {
-    if (!confirm('Seguro que deseas colgar esta llamada?')) return;
-    try {
-        const r = await api('/api/voice/hangup', { method: 'POST', body: { id: id } });
-        showToast(r.message || 'Llamada colgada', 'success');
-        loadVoiceRecords();
-    } catch (e) { showToast(e.message, 'error'); }
-}
-
-async function playVoiceRecording(id) {
-    try {
-        const r = await api('/api/voice/recording?id=' + encodeURIComponent(id));
-        if (r && r.url) {
-            window.open(r.url, '_blank', 'noopener');
-        } else {
-            showToast('No se pudo obtener la grabacion', 'error');
-        }
-    } catch (e) { showToast(e.message, 'error'); }
-}
-
-function triggerVoiceSearch() { state.calls.search = document.getElementById('voice-search').value; state.calls.page = 1; loadVoiceRecords(); }
-function handleVoiceStatus(s) { state.calls.status = s; state.calls.page = 1; loadVoiceRecords(); }
-function handleVoiceDateFrom(d) { state.calls.dateFrom = d; state.calls.page = 1; loadVoiceRecords(); }
-function handleVoiceDateTo(d) { state.calls.dateTo = d; state.calls.page = 1; loadVoiceRecords(); }
-function setCallsToday() { state.calls.dateFrom = DEFAULT_LIST_DATE; state.calls.dateTo = DEFAULT_LIST_DATE; state.calls.page = 1; loadVoiceRecords(); }
-function clearCallsFilters() { state.calls.status = ''; state.calls.search = ''; state.calls.dateFrom = ''; state.calls.dateTo = ''; state.calls.page = 1; var si = document.getElementById('voice-search'); if (si) si.value = ''; var sf = document.getElementById('voice-status-filter'); if (sf) sf.value = ''; loadVoiceRecords(); }
 
 // ============================================================
 // Voice Config (admin) - one card per country, like API SMS config
@@ -6102,7 +5748,7 @@ async function renderVoiceConfig(container) {
             var label = VOICE_COUNTRY_LABELS[c.country] || c.name || c.country;
             var statusBadge = c.configured
                 ? '<span class="badge badge-green">Configurada</span>'
-                : '<span class="badge badge-yellow">No configurada - Simulacion</span>';
+                : '<span class="badge badge-yellow">No configurada</span>';
             return '' +
                 '<div class="card mb-3" data-vc-id="' + c.id + '">' +
                   '<div class="card-header" style="display:flex;align-items:center;gap:10px;">' +
@@ -6134,9 +5780,9 @@ async function renderVoiceConfig(container) {
 
         container.innerHTML =
             '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Configuracion de Voz (电呼)</h1></div>' +
-            '<div class="card mb-4"><div class="card-body"><div class="alert alert-info" style="margin:0;">Proveedor unico: <strong>Infinity</strong> (infin8linx, click-to-call por extension). Cada pais (Mexico/Colombia/Peru) tiene su propia configuracion, igual que las API SMS. ' + (anyConfigured ? '' : 'Mientras no se configuren credenciales validas, el sistema opera en <strong>modo simulacion</strong>.') + ' Los agentes de un pais usan automaticamente su configuracion y su pool de extensiones.</div></div></div>' +
+            '<div class="card mb-4"><div class="card-body"><div class="alert alert-info" style="margin:0;">Proveedor unico: <strong>Infinity</strong> (infin8linx, click-to-call por extension). Cada pais (Mexico/Colombia/Peru) tiene su propia configuracion, igual que las API SMS. ' + (anyConfigured ? '' : 'Mientras no se configuren credenciales validas, las llamadas quedan deshabilitadas.') + ' Los agentes de un pais usan automaticamente su configuracion y su pool de extensiones.</div></div></div>' +
             cards +
-            '<div class="flex gap-2 mt-2"><a class="btn btn-outline" href="#/calls">Ir a Llamadas</a><a class="btn btn-outline" href="#/extensions">Gestionar Extensiones</a></div>';
+            '<div class="flex gap-2 mt-2"><a class="btn btn-outline" href="#/extensions">Gestionar Extensiones</a></div>';
     } catch (e) {
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(e.message) + '</p></div>';
     }
@@ -6171,7 +5817,7 @@ async function saveVoiceConfig(event, configId) {
                 badge.textContent = 'Configurada';
             } else {
                 badge.className = 'badge badge-yellow';
-                badge.textContent = 'No configurada - Simulacion';
+                badge.textContent = 'No configurada';
             }
         }
     } catch (e) {
