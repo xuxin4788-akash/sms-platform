@@ -8977,7 +8977,7 @@ def get_user_usage():
     user_filter = ''
     if g.user['role'] == 'team_admin':
         user_filter = ' AND (u.id = ? OR u.team_creator_id = ?)'
-        params = [g.user['id'], g.user['id']] + params
+        params.extend([g.user['id'], g.user['id']])
     query = f"""
         SELECT
             u.id as user_id,
@@ -9890,7 +9890,7 @@ def admin_work_quality():
       verde   : promesas al dia y actividad reciente
 
     Los valores de actividad solo miden la VENTANA [date_from, date_to]
-    (defecto: ultimos 60 dias); la clasificacion de promesas usa el tiempo real.
+    (defecto: hoy en Venezuela); la clasificacion de promesas usa el tiempo real.
     """
     db = get_db()
     is_pg = getattr(db, 'db_type', 'sqlite') == 'postgres'
@@ -9901,10 +9901,9 @@ def admin_work_quality():
 
     date_from = _norm_date(request.args.get('date_from', ''))
     date_to = _norm_date(request.args.get('date_to', ''))
-    if not date_to:
-        date_to = datetime.utcnow().strftime('%Y-%m-%d')
-    if not date_from:
-        date_from = (datetime.utcnow() - timedelta(days=60)).strftime('%Y-%m-%d')
+    today = (datetime.utcnow() - timedelta(hours=4)).date().isoformat()
+    date_from = date_from or today
+    date_to = date_to or today
     if date_from > date_to:
         date_from, date_to = date_to, date_from
 
@@ -12721,9 +12720,9 @@ def _voice_cdr_require_infinity(country=None):
 
 
 def _cdr_report_dates():
-    """All three Infinity reports default to the same seven Venezuela calendar days."""
+    """All three Infinity reports default to the current Venezuela calendar day."""
     today = (datetime.utcnow() - timedelta(hours=4)).date()
-    start = (request.args.get('date_from') or '').strip() or (today - timedelta(days=6)).isoformat()
+    start = (request.args.get('date_from') or '').strip() or today.isoformat()
     end = (request.args.get('date_to') or '').strip() or today.isoformat()
     return start, end, today.isoformat()
 
@@ -12731,7 +12730,7 @@ def _cdr_report_dates():
 @app.route('/api/voice/cdr', methods=['GET'])
 def voice_cdr_export():
     """话单明细（CDR，实时从 Infinity 拉取）：GET /api/voice/cdr
-    Params: date_from/date_to (YYYY-MM-DD, default last 7 VE days), ext (分机过滤),
+    Params: date_from/date_to (YYYY-MM-DD, default today in Venezuela), ext (分机过滤),
     country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
     page/per_page (JSON 分页), export=1 → 与 Infinity 后台话单同格式 CSV.
     公开只读（无需登录）——仍要求已配置 Infinity 语音 API 才返回数据."""
@@ -12834,7 +12833,7 @@ def voice_cdr_export():
 def voice_extension_stats():
     """分机话务统计（按 日期+分机 分组，实时从 Infinity 拉取）：
     GET /api/voice/extension-stats
-    Params: date_from/date_to (YYYY-MM-DD, default last 7 VE days), ext 过滤,
+    Params: date_from/date_to (YYYY-MM-DD, default today in Venezuela), ext 过滤,
     country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
     export=1 → 与 Infinity 后台分机统计同格式 CSV.
     公开只读（无需登录）——仍要求已配置 Infinity 语音 API 才返回数据."""
@@ -12893,7 +12892,7 @@ def voice_extension_stats():
 @app.route('/api/voice/extension-summary', methods=['GET'])
 def voice_extension_summary():
     """话单分机汇总（Extensiones · 复现 Infinity 分机管理表）：GET /api/voice/extension-summary
-    Params: country (mx/co/pe), date_from/date_to (YYYY-MM-DD, default last 7 VE days),
+    Params: country (mx/co/pe), date_from/date_to (YYYY-MM-DD, default today in Venezuela),
     ext filter. 公开只读（无需登录）——仍要求已配置 Infinity 语音 API.
     从 CDR 实时聚合每个分机（号码维度）：total/contestadas/no_contestadas/tasa/
     duracion_total_seg, today_total/today_contestadas (今日=VE 日历日),

@@ -14,30 +14,43 @@ var APP_TZ = 'America/Caracas';
 // zona horaria del navegador.
 function todayLocalStr() {
     try {
-        return new Intl.DateTimeFormat('en-CA', { timeZone: APP_TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+        const parts = new Intl.DateTimeFormat('en-CA', {
+            timeZone: APP_TZ, year: 'numeric', month: '2-digit', day: '2-digit'
+        }).formatToParts(new Date());
+        const values = Object.fromEntries(parts.map(p => [p.type, p.value]));
+        return values.year + '-' + values.month + '-' + values.day;
     } catch (e) {
-        const d = new Date();
-        const y = d.getFullYear();
-        const m = String(d.getMonth() + 1).padStart(2, '0');
-        const day = String(d.getDate()).padStart(2, '0');
-        return y + '-' + m + '-' + day;
+        return new Date(Date.now() - 4 * 3600000).toISOString().slice(0, 10);
     }
 }
 
-// Por defecto, las listas de registros (SMS, voz, contenido) filtran el dia actual.
-const DEFAULT_LIST_DATE = todayLocalStr();
+// Untouched filters follow midnight in Caracas, even in a long-lived tab.
+// Editing either boundary pins both so a manual range never moves overnight.
+function withToday(filters = {}, includeTime = false) {
+    const start = () => todayLocalStr() + (includeTime ? ' 00:00:00' : '');
+    const end = () => todayLocalStr() + (includeTime ? ' 23:59:59' : '');
+    let from, to;
+    return {
+        ...filters,
+        get dateFrom() { return from === undefined ? start() : from; },
+        get dateTo() { return to === undefined ? end() : to; },
+        set dateFrom(value) { if (to === undefined) to = end(); from = value; },
+        set dateTo(value) { if (from === undefined) from = start(); to = value; }
+    };
+}
 
 const state = {
     user: null,
     currentPage: 'dashboard',
-    dashboard: { dateFrom: '', dateTo: '', userId: '', users: null, reportTz: 'local', hourlyDate: '' },
-    myTeam: { dateFrom: '', dateTo: '', userId: '', tab: 'sms' },
-    allTeams: { dateFrom: DEFAULT_LIST_DATE, dateTo: DEFAULT_LIST_DATE },
-    userUsage: { dateFrom: '', dateTo: '' },
+    dashboard: withToday({ userId: '', users: null, reportTz: 'local', hourlyDate: '' }),
+    myAccount: withToday(),
+    myTeam: withToday({ userId: '', tab: 'sms' }),
+    allTeams: withToday(),
+    userUsage: withToday(),
     contacts: { page: 1, perPage: 20, total: 0, totalPages: 0, search: '', groupId: '', remark: '',
       smsMin: '', smsMax: '', callsMin: '', callsMax: '', sort: 'calls_asc' },
-    records: { page: 1, perPage: 20, total: 0, totalPages: 0, status: '', dateFrom: DEFAULT_LIST_DATE, dateTo: DEFAULT_LIST_DATE, search: '' },
-    activity: { page: 1, perPage: 25, total: 0, kind: '', dateFrom: '', dateTo: '', team: '', account: '', search: '' },
+    records: withToday({ page: 1, perPage: 20, total: 0, totalPages: 0, status: '', search: '' }),
+    activity: withToday({ page: 1, perPage: 25, total: 0, kind: '', team: '', account: '', search: '' }),
     sendPhones: [],
     sendMode: 'manual',
 };
@@ -238,13 +251,7 @@ function normalizePaymentLink(link) {
 // timestamps render in America/Caracas (UTC-4, no DST) regardless of the
 // visitor's browser timezone. Stored values are naive UTC (ISO strings).
 // (APP_TZ is declared at the top of the file, next to state management.)
-function appTodayStr() {
-    try {
-        return new Intl.DateTimeFormat('en-CA', { timeZone: APP_TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-    } catch (e) {
-        return new Date().toISOString().slice(0, 10);
-    }
-}
+function appTodayStr() { return todayLocalStr(); }
 
 function parseAppDate(dateStr) {
     if (!dateStr) return null;
@@ -2169,7 +2176,7 @@ function triggerRecordSearch() {
 function handleRecordStatusFilter(status) { state.records.status = status; state.records.page = 1; renderRecords(document.getElementById('page-content')); }
 function handleRecordDateFrom(date) { state.records.dateFrom = date; state.records.page = 1; renderRecords(document.getElementById('page-content')); }
 function handleRecordDateTo(date) { state.records.dateTo = date; state.records.page = 1; renderRecords(document.getElementById('page-content')); }
-function setRecordsToday() { state.records.dateFrom = DEFAULT_LIST_DATE; state.records.dateTo = DEFAULT_LIST_DATE; state.records.page = 1; renderRecords(document.getElementById('page-content')); }
+function setRecordsToday() { state.records.dateFrom = todayLocalStr(); state.records.dateTo = todayLocalStr(); state.records.page = 1; renderRecords(document.getElementById('page-content')); }
 function clearRecordsFilters() { state.records.status = ''; state.records.dateFrom = ''; state.records.dateTo = ''; state.records.search = ''; state.records.page = 1; renderRecords(document.getElementById('page-content')); }
 
 async function exportSmsRecords() {
@@ -2214,7 +2221,7 @@ async function exportSmsRecords() {
 // ============================================================
 // Content Search
 // ============================================================
-if (!state.contentSearch) state.contentSearch = { keyword: '', dateFrom: DEFAULT_LIST_DATE, dateTo: DEFAULT_LIST_DATE, page: 1, perPage: 20, total: 0, totalPages: 0, team: '', sender: '' };
+if (!state.contentSearch) state.contentSearch = withToday({ keyword: '', page: 1, perPage: 20, total: 0, totalPages: 0, team: '', sender: '' });
 var RECORDS_FILTERS_CACHE = null;
 async function loadRecordsFilters() {
     if (RECORDS_FILTERS_CACHE) return RECORDS_FILTERS_CACHE;
@@ -2265,7 +2272,7 @@ function handleContentDateTo(date) { state.contentSearch.dateTo = date; state.co
 function handleContentTeam(team) { state.contentSearch.team = team; state.contentSearch.sender = ''; state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); }
 function handleContentSender(sender) { state.contentSearch.sender = sender; state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); }
 function clearContentSearch() { state.contentSearch = { keyword: '', dateFrom: '', dateTo: '', page: 1, perPage: 20, total: 0, totalPages: 0, team: '', sender: '' }; renderContentSearch(document.getElementById('page-content')); }
-function setContentToday() { state.contentSearch.dateFrom = DEFAULT_LIST_DATE; state.contentSearch.dateTo = DEFAULT_LIST_DATE; state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); }
+function setContentToday() { state.contentSearch.dateFrom = todayLocalStr(); state.contentSearch.dateTo = todayLocalStr(); state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); }
 
 function highlightText(text, keyword) {
     if (!keyword) return escapeHtml(text);
@@ -3201,8 +3208,7 @@ async function renderMyAccount(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas...</p></div>';
     try {
         var params = new URLSearchParams();
-        var dateFrom = document.getElementById('stats-date-from') ? document.getElementById('stats-date-from').value : '';
-        var dateTo = document.getElementById('stats-date-to') ? document.getElementById('stats-date-to').value : '';
+        var { dateFrom, dateTo } = state.myAccount;
         if (dateFrom) params.set('date_from', dateFrom);
         if (dateTo) params.set('date_to', dateTo);
 
@@ -3213,7 +3219,7 @@ async function renderMyAccount(container) {
             return '<div class="stat-card"><div class="stat-value" style="' + (color ? 'color:' + color : '') + '">' + value + '</div><div class="stat-label">' + label + '</div></div>';
         }
 
-        var filterHtml = '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">Mi Cuenta</h1><div class="filter-row"><input type="date" lang="es" id="stats-date-from" class="form-control" value="' + dateFrom + '"><span class="text-secondary filter-sep">a</span><input type="date" lang="es" id="stats-date-to" class="form-control" value="' + dateTo + '"><button class="btn btn-primary btn-sm" onclick="renderMyAccount(document.getElementById(\'page-content\'))">Filtrar</button></div></div>';
+        var filterHtml = '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">Mi Cuenta</h1><div class="filter-row"><input type="date" lang="es" id="account-date-from" onchange="state.myAccount.dateFrom=this.value" class="form-control" value="' + dateFrom + '"><span class="text-secondary filter-sep">a</span><input type="date" lang="es" id="account-date-to" onchange="state.myAccount.dateTo=this.value" class="form-control" value="' + dateTo + '"><button class="btn btn-primary btn-sm" onclick="renderMyAccount(document.getElementById(\'page-content\'))">Filtrar</button></div></div>';
 
         var myRate = myAcct.total > 0 ? (myAcct.sent / myAcct.total * 100).toFixed(1) : '0.0';
         var myBilled = myAcct.billed_segments != null ? myAcct.billed_segments : (myAcct.total || 0);
@@ -3243,12 +3249,7 @@ async function renderMyTeam(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas...</p></div>';
     try {
         var params = new URLSearchParams();
-        var dateFrom = document.getElementById('stats-date-from') ? document.getElementById('stats-date-from').value : state.myTeam.dateFrom;
-        var dateTo = document.getElementById('stats-date-to') ? document.getElementById('stats-date-to').value : state.myTeam.dateTo;
-        var filterUserId = document.getElementById('stats-user-filter') ? document.getElementById('stats-user-filter').value : state.myTeam.userId;
-        state.myTeam.dateFrom = dateFrom || '';
-        state.myTeam.dateTo = dateTo || '';
-        state.myTeam.userId = filterUserId || '';
+        var { dateFrom, dateTo, userId: filterUserId } = state.myTeam;
         if (dateFrom) params.set('date_from', dateFrom);
         if (dateTo) params.set('date_to', dateTo);
         if (filterUserId) params.set('user_id', filterUserId);
@@ -3267,7 +3268,7 @@ async function renderMyTeam(container) {
             '<input type="date" lang="es" id="stats-date-from" class="form-control" value="' + escapeHtml(dateFrom || '') + '" onchange="handleMyTeamDateFrom(this.value)">' +
             '<span class="text-secondary filter-sep">a</span>' +
             '<input type="date" lang="es" id="stats-date-to" class="form-control" value="' + escapeHtml(dateTo || '') + '" onchange="handleMyTeamDateTo(this.value)">' +
-            '<select id="stats-user-filter" class="form-control" onchange="applyMyTeamFilter()"><option value="">Todos los usuarios</option>' + userOptions + '</select>' +
+            '<select id="stats-user-filter" class="form-control" onchange="state.myTeam.userId=this.value;applyMyTeamFilter()"><option value="">Todos los usuarios</option>' + userOptions + '</select>' +
             '<button class="btn btn-primary btn-sm" onclick="applyMyTeamFilter()">Filtrar</button>' +
             '<button class="btn btn-secondary btn-sm" onclick="setMyTeamToday()">Hoy</button>' +
             '<button class="btn btn-ghost btn-sm" onclick="resetMyTeamFilters()">Limpiar</button>' +
@@ -3565,7 +3566,7 @@ async function renderSettlement(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando liquidacion...</p></div>';
     try {
         var params = new URLSearchParams();
-        if (!state.settlement) state.settlement = { dateFrom: '', dateTo: '' };
+        if (!state.settlement) state.settlement = withToday();
         if (state.settlement.dateFrom) params.set('date_from', state.settlement.dateFrom);
         if (state.settlement.dateTo) params.set('date_to', state.settlement.dateTo);
         var data = await api('/api/admin/settlement?' + params.toString());
@@ -3675,7 +3676,7 @@ async function renderWorkQuality(container) {
     }
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando control de calidad...</p></div>';
     try {
-        if (!state.workQuality) state.workQuality = { dateFrom: '', dateTo: '', staleDays: 7, team: '' };
+        if (!state.workQuality) state.workQuality = withToday({ staleDays: 7, team: '' });
         var params = new URLSearchParams();
         if (state.workQuality.dateFrom) params.set('date_from', state.workQuality.dateFrom);
         if (state.workQuality.dateTo) params.set('date_to', state.workQuality.dateTo);
@@ -3705,7 +3706,7 @@ async function renderWorkQuality(container) {
             '<label class="text-secondary text-sm" style="display:flex;align-items:center;gap:6px;">Sin contacto ' +
             '<input type="number" min="1" max="60" style="width:60px;" value="' + (state.workQuality.staleDays || 7) + '" onchange="state.workQuality.staleDays=this.value;renderWorkQuality(document.getElementById(\'page-content\'))">' +
             ' dias</label>' +
-            '<button class="btn btn-ghost btn-sm" onclick="state.workQuality.dateFrom=\'\';state.workQuality.dateTo=\'\';state.workQuality.team=\'\';state.workQuality.staleDays=7;renderWorkQuality(document.getElementById(\'page-content\'))">Limpiar</button>' +
+            '<button class="btn btn-ghost btn-sm" onclick="state.workQuality.dateFrom=state.workQuality.dateTo=todayLocalStr();state.workQuality.team=\'\';state.workQuality.staleDays=7;renderWorkQuality(document.getElementById(\'page-content\'))">Limpiar</button>' +
             '</div></div>';
 
         var html = filterHtml;
@@ -3887,6 +3888,12 @@ function voiceCdrClock(sec) {
     return p(h) + ':' + p(m) + ':' + p(s2);
 }
 
+function setCdrToday() {
+    const day = todayLocalStr();
+    state.voiceCdr.dateFrom = day + ' 00:00:00';
+    state.voiceCdr.dateTo = day + ' 23:59:59';
+}
+
 function voiceCdrExtUrl() {
     var st = state.voiceCdr;
     var params = new URLSearchParams();
@@ -4012,7 +4019,7 @@ var VOICE_CDR_HEADERS = [
 async function renderVoiceCdr(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando CDR...</p></div>';
     try {
-        if (!state.voiceCdr) state.voiceCdr = { page: 1, perPage: 10, total: 0, dateFrom: '', dateTo: '', ext: '', dest: '', answered: '', direccion: '', metodo: '', country: '' };
+        if (!state.voiceCdr) state.voiceCdr = withToday({ page: 1, perPage: 10, total: 0, ext: '', dest: '', answered: '', direccion: '', metodo: '', country: '' }, true);
         var data = await api('/api/voice/cdr?' + voiceCdrExtUrl());
         state.voiceCdr.forceRefresh = 0;
         state.voiceCdr.total = data.total || 0;
@@ -4062,8 +4069,8 @@ async function renderVoiceCdr(container) {
             '<select class="form-control" style="max-width:110px;" onchange="state.voiceCdr.answered=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
             '<option value="">接通:全部</option><option value="si"' + (state.voiceCdr.answered === 'si' ? ' selected' : '') + '>已接通</option><option value="no"' + (state.voiceCdr.answered === 'no' ? ' selected' : '') + '>未接通</option></select>' +
             '<button class="btn btn-primary btn-sm" onclick="state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Filtrar</button>' +
-            '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.dateFrom=todayLocalStr();state.voiceCdr.dateTo=todayLocalStr();state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Hoy</button>' +
-            '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdr.dateFrom=\'\';state.voiceCdr.dateTo=\'\';state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.direccion=\'\';state.voiceCdr.metodo=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Limpiar</button>' +
+            '<button class="btn btn-secondary btn-sm" onclick="setCdrToday();state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Hoy</button>' +
+            '<button class="btn btn-ghost btn-sm" onclick="setCdrToday();state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.direccion=\'\';state.voiceCdr.metodo=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Limpiar</button>' +
             '<button class="btn btn-ghost btn-sm" title="Refrescar" onclick="state.voiceCdr.forceRefresh=1;renderVoiceCdr(document.getElementById(\'page-content\'))">刷新</button>' +
             '<button class="btn btn-primary btn-sm" id="voice-cdr-export-btn" onclick="voiceCdrExport()">导出 CSV</button>' +
             '</div></div>';
@@ -4200,7 +4207,7 @@ async function voiceCdrStatsExport() {
 async function renderVoiceCdrStats(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas de extensiones...</p></div>';
     try {
-        if (!state.voiceCdrStats) state.voiceCdrStats = { dateFrom: '', dateTo: '', ext: '', country: '' };
+        if (!state.voiceCdrStats) state.voiceCdrStats = withToday({ ext: '', country: '' });
         var params = new URLSearchParams();
         if (state.voiceCdrStats.country) params.set('country', state.voiceCdrStats.country);
         if (state.voiceCdrStats.dateFrom) params.set('date_from', state.voiceCdrStats.dateFrom);
@@ -4281,7 +4288,7 @@ async function renderVoiceCdrStats(container) {
             '<input type="text" class="form-control" style="max-width:140px;" placeholder="分机" value="' + escapeHtml(state.voiceCdrStats.ext || '') + '" onchange="state.voiceCdrStats.ext=this.value">' +
             '<button class="btn btn-primary btn-sm" onclick="renderVoiceCdrStats(document.getElementById(\'page-content\'))">Filtrar</button>' +
             '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdrStats.dateFrom=todayLocalStr();state.voiceCdrStats.dateTo=todayLocalStr();state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Hoy</button>' +
-            '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdrStats.dateFrom=\'\';state.voiceCdrStats.dateTo=\'\';state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Limpiar</button>' +
+            '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdrStats.dateFrom=state.voiceCdrStats.dateTo=todayLocalStr();state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Limpiar</button>' +
             '<button class="btn btn-ghost btn-sm" title="Refrescar" onclick="state.voiceCdrStats.forceRefresh=1;renderVoiceCdrStats(document.getElementById(\'page-content\'))">刷新</button>' +
             '<button class="btn btn-primary btn-sm" id="voice-cdr-stats-export-btn" onclick="voiceCdrStatsExport()">导出 CSV</button>' +
             '</div></div>';
@@ -4872,10 +4879,10 @@ async function renderTeamConfig(container) {
             </div>`;
         // Load today's usage per member
         try {
-            var usage = await api('/api/admin/user-usage');
             var today = appTodayStr();
+            var usage = await api('/api/admin/user-usage?date_from=' + today + '&date_to=' + today);
             var rows = usage.users.map(function(u) {
-                var todayCount = (u.last_activity && u.last_activity.startsWith(today)) ? u.sent : 0;
+                var todayCount = u.sent || 0;
                 return `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border)">
                     <span>${u.full_name} <small class="text-secondary">(${u.username})</small></span>
                     <span><strong>${todayCount}</strong> / ${data.daily_limit || '∞'} SMS</span>
@@ -5886,7 +5893,7 @@ function renderExtensionStats(content) {
             '<h1 style="margin:0;">分机话务统计（Estadisticas de Extensiones）</h1>' +
             '<span class="badge header-badge" style="background:var(--ink);color:#fff;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
         '</div>' +
-        '<p style="color:var(--text-secondary);margin-bottom:4px;">Actividad por extension segun el CDR real de Infinity（近 7 天，hora Venezuela）. 口径：通话数 = GetBill 原始话单，接通 = answertime 非空，通话时长 = Σ billsec。</p>' +
+        '<p style="color:var(--text-secondary);margin-bottom:4px;">Actividad por extension segun el CDR real de Infinity（今日，hora Venezuela）. 口径：通话数 = GetBill 原始话单，接通 = answertime 非空，通话时长 = Σ billsec。</p>' +
         '<p style="color:var(--text-secondary);margin-bottom:16px;font-size:12px;">注：Infinity 后台的注册状态/分机密码/注册节点为运营商私有字段（API 不可得），本视图以话单活跃度近似（今日有呼叫=活跃）。</p>' +
         '<div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">' +
             '<a class="btn btn-outline btn-sm" href="#/extensions">Volver a cuentas de extension (分机账号)</a>' +
@@ -5953,14 +5960,14 @@ function renderExtensionSummaryBody() {
             '<div class="stat-mini"><div class="stat-num" style="color:var(--primary);">' + noRec + '</div><div class="stat-label">有录音</div></div>' +
         '</div>' +
         '<div style="background:#EFF6FF;border:1px solid #BFDBFE;color:#1E40AF;border-radius:8px;padding:10px 14px;font-size:12.5px;line-height:1.6;margin-bottom:16px;">' +
-            '近 7 天（' + escapeHtml(d.date_from) + ' → ' + escapeHtml(d.date_to) + '，委内瑞拉当地时间）有 CDR 记录的分机汇总。' +
+            '今日（' + escapeHtml(d.date_from) + ' → ' + escapeHtml(d.date_to) + '，委内瑞拉当地时间）有 CDR 记录的分机汇总。' +
             'Infinity 后台的「注册状态/分机密码/注册节点」为运营商私密字段，无法经 API 读取，此处以话单活跃度近似（今日有呼叫 = 活跃）。' +
         '</div>' +
         '<div class="table-wrap"><table class="data-table"><thead><tr>' +
             '<th>No</th><th>分机号码</th><th style="text-align:right;">总呼叫</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th>' +
             '<th style="text-align:right;">接通率</th><th style="text-align:right;">总时长(秒)</th><th style="text-align:right;">今日呼叫</th><th style="text-align:right;">录音数</th><th>最后通话(VE)</th>' +
         '</tr></thead><tbody>' +
-            (rows || '<tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:24px;">该国家近 7 天无通话记录。</td></tr>') +
+            (rows || '<tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:24px;">该国家今日无通话记录。</td></tr>') +
         '</tbody></table></div>';
 }
 
@@ -6313,7 +6320,7 @@ function deleteCategory(id) {
 // Email (Correo empresarial)
 // ============================================================
 state.emailSend = { mode: 'contacts', contactList: [], filtered: [], selected: new Set(), search: '' };
-state.emailRecords = { page: 1, search: '', status: '', dateFrom: '', dateTo: '', team: '', sender: '' };
+state.emailRecords = withToday({ page: 1, search: '', status: '', team: '', sender: '' });
 state.emailReplies = { page: 1, search: '', unreadOnly: false, expanded: new Set() };
 state.myQuota = null; // {role, sms:{used,limit,remaining,enforced}, email:{...}}
 

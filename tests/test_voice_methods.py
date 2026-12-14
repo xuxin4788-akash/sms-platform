@@ -9,10 +9,29 @@ import voice_test_util as V
 class FixedTime(datetime):
     @classmethod
     def utcnow(cls):
-        return cls(2026, 12, 14, 17)
+        return cls(2026, 12, 15, 2)  # still Dec 14 in Venezuela
 
 
 class CallMethods(unittest.TestCase):
+    def test_team_usage_dates(self):
+        a = V.setup_db()
+        self.addCleanup(V.teardown_db)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("""INSERT INTO users(username, password_hash, role, country)
+                          VALUES ('leader', ?, 'team_admin', 'mx')""", (a.hash_password('sample123'),))
+            for stamp in ('2026-12-14 03:59:59', '2026-12-14 04:00:00',
+                          '2026-12-15 03:59:59', '2026-12-15 04:00:00'):
+                db.execute("""INSERT INTO sms_records(phone,content,status,created_by,created_at)
+                              SELECT '123','test','sent',id,? FROM users WHERE username='leader'""", (stamp,))
+            db.commit()
+        client = a.app.test_client()
+        login = client.post('/api/auth/login', json={'username': 'leader', 'password': 'sample123'})
+        self.assertEqual(login.status_code, 200)
+        data = client.get('/api/admin/user-usage?date_from=2026-12-14&date_to=2026-12-14').json
+        self.assertEqual(data['summary']['total_sent'], 2)
+        self.assertEqual([(u['username'], u['sent']) for u in data['users']], [('leader', 2)])
+
     def test_mixed_calls(self):
         a = V.setup_db()
         self.addCleanup(V.teardown_db)
@@ -36,7 +55,7 @@ class CallMethods(unittest.TestCase):
                 patch.object(a.http_requests, 'post') as post:
             for path in ('cdr', 'extension-stats', 'extension-summary', 'cdr?metodo=2'):
                 post.reset_mock()
-                post.side_effect = [reply(3, '2026-12-08 12:00:00'), reply(2, '2026-12-15 01:00:00')]
+                post.side_effect = [reply(3, '2026-12-14 12:00:00'), reply(2, '2026-12-15 01:00:00')]
                 route, _, method = path.partition('?')
                 res = client.get('/api/voice/' + route + '?country=mx&refresh=1&' + method)
                 self.assertEqual(res.status_code, 200, res.json)
@@ -45,7 +64,7 @@ class CallMethods(unittest.TestCase):
                     payload = call.kwargs['data']
                     self.assertEqual(payload['callmethod'], 0)
                     self.assertEqual(payload['currentpage'], page)
-                    self.assertEqual(payload['starttime'], '2026-12-08 12:00:00')
+                    self.assertEqual(payload['starttime'], '2026-12-14 12:00:00')
                     self.assertEqual(payload['endtime'], '2026-12-15 11:59:59')
                 if route == 'cdr':
                     self.assertEqual([r['metodo'] for r in res.json['records']], [2] if method else [2, 3])

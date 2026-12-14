@@ -51,3 +51,27 @@ test('same task survives network errors, refresh, partial success and pending re
     state.user.id++;
     assert.notEqual(ui.getSmsClientRef(phones, 'hola'), ref);
 });
+
+test('date filters use Caracas midnight and preserve manual ranges', () => {
+    let instant = '2026-12-15T03:59:59Z';
+    class Clock extends Date {
+        constructor() { super(instant); }
+        static now() { return Date.parse(instant); }
+    }
+    const ctx = vm.createContext({ Date: Clock });
+    vm.runInContext(src.slice(0, src.indexOf('const state =')), ctx);
+    const auto = ctx.withToday();
+    const manual = ctx.withToday();
+    const cdr = ctx.withToday({}, true);
+    assert.equal(auto.dateFrom, '2026-12-14');
+    assert.equal(auto.dateTo, '2026-12-14');
+    assert.equal(cdr.dateFrom, '2026-12-14 00:00:00');
+    assert.equal(cdr.dateTo, '2026-12-14 23:59:59');
+    manual.dateFrom = '2026-12-01';
+    instant = '2026-12-15T04:00:00Z';
+    assert.equal(auto.dateFrom, '2026-12-15');
+    assert.equal(auto.dateTo, '2026-12-15');
+    assert.equal(manual.dateFrom, '2026-12-01');
+    assert.equal(manual.dateTo, '2026-12-14');
+    assert.equal(cdr.dateTo, '2026-12-15 23:59:59');
+});
