@@ -174,7 +174,7 @@ class TimezoneAuditTest(unittest.TestCase):
     def test_data_spec_quota_semantics_synced(self):
         """DATA_SPEC must document the new quota semantics (delivered included,
         half-open UTC window, personal limit participates)."""
-        for needle in ["含 delivered", "_today_range_sql('created_at')",
+        for needle in ["含 delivered", "COALESCE(quota_reserved_at,created_at)", "_today_range_sql('created_at')",
                        "`users.daily_limit`（已参与计算，2026 修复）"]:
             self.assertIn(needle, _SPEC)
 

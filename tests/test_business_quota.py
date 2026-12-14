@@ -479,6 +479,7 @@ def test_postgresql_live_when_configured():
         check('PG concurrent spenders: blocked/ok exactly once', st == ['blocked', 'ok'],
               'results=%r' % (results,))
         check('PG only 1 record (FOR UPDATE serialization)', cnt == 1, 'cnt=%r' % cnt)
+        test_dispatch_guards()
     finally:
         if A._pg_pool is not None and A._pg_pool is not prev_pool:
             A._pg_pool.closeall()
@@ -914,6 +915,8 @@ def test_p0_partial_batch_retry_does_not_resend_accepted():
                    'contact_names': {}, 'client_ref': 'ref-p0-02-0001'}
         r1 = client.post('/api/sms/send', json=payload)
         b1 = r1.get_json() or {}
+        drift = client.post('/api/sms/send', json=dict(payload, phones=['+521234567899', B_phone]))
+        check('mixed retry validates accepted recipients too', drift.status_code == 400, '')
         r2 = client.post('/api/sms/send', json=payload)
         b2 = r2.get_json() or {}
         rows = db.execute(
@@ -1129,15 +1132,119 @@ def test_p0_same_ref_payload_change_rejected():
             pass
 
 
+def test_dispatch_guards():
+    from unittest.mock import patch
+    import json
+    with A.app.app_context():
+        db = A.get_db()
+        print('Dispatch safety on', db.db_type)
+        db.execute('DELETE FROM sms_records')
+        db.commit()
+        uid = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+        client, ok = _login_admin_client()
+        assert ok
+        phone = '+521234567890'
+
+        def post(ref, phones=None):
+            return client.post('/api/sms/send', json=dict(phones=phones or [phone], content='probe', client_ref=ref))
+
+        def row(ref):
+            return db.execute('SELECT * FROM sms_records WHERE request_id=?', (ref,)).fetchone()
+
+        with patch.object(A, 'is_sms_api_configured', return_value=True), \
+                patch.object(A, 'get_team_sms_config', return_value={'id': 1}), \
+                patch.object(A, 'sms_api_send_single', return_value={'code': 0, 'data': {'msgid': 'accepted'}}) as single:
+            execute = A.DBWrapper.execute
+
+            def interrupt(self, sql, *args, **kwargs):
+                if 'UPDATE sms_records SET status=?' in sql:
+                    raise RuntimeError('injected post-accept write failure')
+                return execute(self, sql, *args, **kwargs)
+
+            with patch.object(A.DBWrapper, 'execute', interrupt), patch.object(A.app.logger, 'exception'):
+                assert post('crash').status_code == 502
+            assert row('crash')['dispatch_state'] == 'dispatching'
+            db.execute("UPDATE sms_records SET dispatch_at='2001-01-01' WHERE request_id='crash'")
+            db.commit()
+            A._sms_pending_recovery_once()
+            check('post-accept crash never resubmitted', row('crash')['status'] == 'verifying'
+                  and post('crash').json.get('verifying') and single.call_count == 1, '')
+            single.return_value = {'code': -2}
+            assert post('timeout').status_code == 200
+            recon = A._sms_reconciliation_block(db, dict(id=uid, role='team_member'), None, None, None, [], -4, 'local')
+            check('timeouts only verifying, never rejected', recon['verifying'] == 2 and recon['rejected'] == 0, str(recon))
+            single.return_value = {'code': 0, 'data': {'msgid': 'receipt'}}
+            assert post('receipt').status_code == 200
+            A.apply_delivery_reports(db, [dict(msgid='receipt', state=2)])
+            db.commit()
+            check('failed delivery does not trigger resubmission', post('receipt').json.get('idempotent')
+                  and single.call_count == 3 and row('receipt')['msgid'] == 'receipt', '')
+            single.return_value = {'code': 8, 'msg': 'refused'}
+            assert post('yesterday').status_code == 200
+            db.execute("UPDATE sms_records SET created_at='2001-01-01',quota_reserved_at='2001-01-01' WHERE request_id='yesterday'")
+            db.commit()
+            before = A.count_today_sms(db, uid)
+            single.return_value = {'code': 0, 'data': {'msgid': 'today'}}
+            assert post('yesterday').status_code == 200
+            retried = row('yesterday')
+            check('retry reserves current day and preserves original refusal',
+                  A.count_today_sms(db, uid) == before + 1 and str(retried['created_at']).startswith('2001')
+                  and json.loads(retried['retry_history'])[0]['api_code'] == 8, '')
+            single.return_value = {'code': 'oops'}
+            check('malformed single response retains quota', post('broken').json['records'][0]['status'] == 'verifying', '')
+            invalid = [None, {'das': A.phone_to_das(phone), 'state': 'oops'}]
+            with patch.object(A, 'sms_api_send_batch', return_value={'code': 0, 'data': invalid}):
+                res = post('batch', [phone, '+521234567891'])
+                check('malformed batch rows remain unconfirmed', [r['status'] for r in res.json['records']]
+                      == ['verifying', 'verifying'], '')
+            db.commit()
+
+            with patch.object(A, 'sms_api_send_batch') as batch:
+                dup = post('duplicate', [phone, A.phone_to_das(phone)])
+                check('duplicate normalized recipients rejected before dispatch',
+                      dup.status_code == 400 and not batch.called, '')
+            db.execute(
+                "INSERT INTO sms_records (phone, content, status, created_by, dispatch_state, dispatch_token, "
+                "dispatch_at, quota_reserved_at, api_config_id) "
+                "VALUES (?, 'probe', 'pending', ?, 'queued', 'race', '2001-01-01', datetime('now'), 1)",
+                (phone, uid))
+            db.commit()
+
+    # Force both workers to read the same queued row before either claims it.
+    from concurrent.futures import ThreadPoolExecutor
+    ready = threading.Barrier(2)
+
+    def config(_):
+        ready.wait(timeout=10)
+        return {'id': 1}
+
+    def sweep():
+        with A.app.app_context():
+            return A._sms_pending_recovery_once()
+
+    with patch.object(A, 'get_team_sms_config', side_effect=config), \
+            patch.object(A, 'is_sms_api_configured', return_value=True), \
+            patch.object(A, 'sms_api_send_single', return_value={'code': 0, 'data': {'msgid': 'winner'}}) as single:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            futures = [workers.submit(sweep) for _ in range(2)]
+            counts = sorted(job.result(timeout=15) for job in futures)
+        check('concurrent recovery submits once', single.call_count == 1 and counts == [0, 1], str(counts))
+
+    # Run a real sweep outside any request or prior application context.
+    with patch.object(A.time, 'sleep', side_effect=[None, StopIteration]), patch.object(A.app.logger, 'exception') as log:
+        try:
+            A._sms_pending_recovery_loop()
+        except StopIteration:
+            pass
+        check('recovery loop supplies app context', not log.called, str(log.call_args))
+
+
 def test_pending_recovery_sweep():
-    """P1 crash-window recovery: a batch whose rows are ALL stale-pending is
-    safely re-submitted; a group mixed with a terminal sibling marks the
-    straggler 'verifying' (never re-sent); a FRESH pending row is untouched."""
-    print('[P1-r4] pending recovery sweep: stale resend / mixed verifying / fresh untouched')
+    """Only explicitly queued rows may be recovered."""
     db = A.get_db()
     _round4_cleanup()
     admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
-    _configure_probe_api()
+    config_id = _configure_probe_api()
     db.commit()
     stale = "datetime('now','-40 minutes')"
     fresh = "datetime('now')"
@@ -1152,6 +1259,8 @@ def test_pending_recovery_sweep():
             "INSERT INTO sms_records (phone, content, status, api_code, msgid, billed_segments, request_id, created_by, created_at) "
             "VALUES (?, 'rec r4', ?, ?, '', 1, ?, ?, " + created + ")",
             (phone, st, api_code, ref, admin))
+    db.execute("UPDATE sms_records SET dispatch_state='queued', dispatch_token='test', "
+               "quota_reserved_at=datetime('now'), api_config_id=? WHERE request_id='ref-rec-0001'", (config_id,))
     db.commit()
     calls = {'n': 0, 'pairs': []}
 
@@ -1189,7 +1298,7 @@ def test_pending_recovery_sweep():
             pass
 
 
-def test_sqlite_migration_preserves_billed_segments():
+def test_sqlite_migration_preserves_billed_segments(delivered=False):
     """P1: upgrading a legacy SQLite database (CHECK without 'delivered', no
     request_id) must rebuild sms_records while PRESERVING historical
     billed_segments verbatim, add request_id, and allow 'verifying'."""
@@ -1201,7 +1310,7 @@ def test_sqlite_migration_preserves_billed_segments():
     os.close(fd)
     try:
         conn = _sq.connect(tmp)
-        conn.executescript('''
+        schema = '''
             CREATE TABLE sms_records (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 phone TEXT NOT NULL,
@@ -1215,7 +1324,10 @@ def test_sqlite_migration_preserves_billed_segments():
                 created_by INTEGER,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
-        ''')
+        '''
+        if delivered:
+            schema = schema.replace("'scheduled'", "'scheduled','delivered'")
+        conn.executescript(schema)
         conn.execute(
             "INSERT INTO sms_records (phone, content, status, api_code, billed_segments, created_by) "
             "VALUES ('+520000009999','hist r4','sent',0,3,1)")
@@ -1273,6 +1385,8 @@ def main():
             test_p0_same_ref_payload_change_rejected()
             test_pending_recovery_sweep()
             test_sqlite_migration_preserves_billed_segments()
+            test_sqlite_migration_preserves_billed_segments(delivered=True)
+        test_dispatch_guards()
         test_postgresql_live_when_configured()
     finally:
         V.teardown_db()

@@ -98,29 +98,52 @@ function newClientRef() {
     if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
     return 'r' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
 }
-function smsPayloadKey(phones, content) {
+function smsPayloadKey(phones, content, legacy = false) {
     const norm = (phones || []).map(p => String(p || '').replace(/\s+/g, '')).filter(Boolean).sort();
     let h = 0;
-    const src = norm.concat(String(content || ''));
-    for (let i = 0; i < src.length; i++) {
-        const s = src[i];
-        for (let j = 0; j < s.length; j++) { h = ((h << 5) - h + s.charCodeAt(j)) | 0; }
-    }
-    return 'sms_' + (h >>> 0).toString(36) + '_' + norm.length;
+    const src = legacy ? norm.join('') + String(content || '') : JSON.stringify([norm, String(content || '')]);
+    for (let i = 0; i < src.length; i++) h = ((h << 5) - h + src.charCodeAt(i)) | 0;
+    const prefix = legacy ? 'sms_ref_sms_' : 'sms_' + state.user.id + '_';
+    return prefix + (h >>> 0).toString(36) + '_' + norm.length;
+}
+const smsRefs = new Map();
+function savedSmsRef(key) {
+    if (smsRefs.has(key)) return smsRefs.get(key);
+    try { return sessionStorage.getItem(key); } catch (e) { return null; }
+}
+function smsQuotaDelta(phones, content) {
+    // Only the server knows which members of a saved batch still need quota.
+    return savedSmsRef(smsPayloadKey(phones, content)) || savedSmsRef(smsPayloadKey(phones, content, true))
+        ? 0 : phones.length;
 }
 function getSmsClientRef(phones, content) {
     const key = smsPayloadKey(phones, content);
-    let ref = null;
-    try { ref = sessionStorage.getItem('sms_ref_' + key); } catch (e) { /* storage unavailable */ }
+    let ref = savedSmsRef(key);
     if (!ref) {
-        ref = newClientRef();
-        try { sessionStorage.setItem('sms_ref_' + key, ref); } catch (e) { /* storage unavailable */ }
+        // Preserve an outstanding pre-upgrade request across a page reload.
+        const oldKey = smsPayloadKey(phones, content, true);
+        ref = savedSmsRef(oldKey) || newClientRef();
+        try {
+            sessionStorage.setItem(key, ref);
+            sessionStorage.removeItem(oldKey);
+        } catch (e) { /* memory fallback */ }
     }
+    smsRefs.set(key, ref);
     return ref;
 }
-function commitSmsClientRef(phones, content) {
-    // Terminal outcome -> the task identity is no longer needed.
-    try { sessionStorage.removeItem('sms_ref_' + smsPayloadKey(phones, content)); } catch (e) { /* ignore */ }
+async function submitSms(phones, content, contact_names = {}) {
+    const key = smsPayloadKey(phones, content);
+    const client_ref = getSmsClientRef(phones, content);
+    const data = await api('/api/sms/send', {
+        method: 'POST', body: { phones, content, contact_names, client_ref },
+    });
+    const c = countSmsResults(data);
+    if ((c.sent || c.idempotent) && !c.failed && !c.verifying && !c.verifyingBatch &&
+            !data.pending && !c.errors.length && smsRefs.get(key) === client_ref) {
+        smsRefs.delete(key);
+        try { sessionStorage.removeItem(key); } catch (e) { /* memory fallback */ }
+    }
+    return data;
 }
 // Shared SMS send response parser (all three entry points use it). The backend
 // returns {records:[{phone,status,msgid}], errors:[...], idempotent?, verifying?};
@@ -2046,7 +2069,9 @@ async function renderSendSMS(container) {
 }
 
 function refreshSmsQuotaUI() {
-    applyQuotaUI('sms', 'sms-quota-banner', 'btn-send-sms', (state.sendPhones || []).length);
+    const field = document.getElementById('send-content');
+    if (!field || !state.user || smsSending) return;
+    applyQuotaUI('sms', 'sms-quota-banner', 'btn-send-sms', smsQuotaDelta(getSendPhones(), field.value.trim()));
 }
 
 function switchSendMode(mode, btn) {
@@ -2168,6 +2193,7 @@ function onSendContentInput() {
 }
 
 function updatePreview() {
+    refreshSmsQuotaUI();
     var content = document.getElementById('send-content').value;
     var preview = document.getElementById('send-preview');
     var previewText = document.getElementById('preview-text');
@@ -2409,15 +2435,14 @@ async function handleSendSMS() {
     if (!content) return showToast('Escriba un mensaje', 'error');
     if (content.length > SMS_MAX_LEN) return showToast('El mensaje no puede superar los ' + SMS_MAX_LEN + ' caracteres', 'error');
     if (phones.length === 0) return showToast('Seleccione al menos un destinatario', 'error');
-    if (quotaExceeded('sms', phones.length)) return showToast('Superas el limite diario de SMS (' + state.myQuota.sms.used + '/' + state.myQuota.sms.limit + ' ya enviados). Quita destinatarios.', 'error');
+    if (quotaExceeded('sms', smsQuotaDelta(phones, content))) return showToast('Superas el limite diario de SMS (' + state.myQuota.sms.used + '/' + state.myQuota.sms.limit + ' ya enviados). Quita destinatarios.', 'error');
     var contactNames = {};
     document.querySelectorAll('#contacts-select-list input[type="checkbox"]:checked').forEach(function(cb) { contactNames[cb.value] = cb.dataset.name || ''; });
     var sendBtn = document.getElementById('btn-send-sms');
     smsSending = true;
     if (sendBtn) { sendBtn.disabled = true; sendBtn.style.opacity = '0.6'; sendBtn.style.cursor = 'not-allowed'; }
     try {
-        const clientRef = getSmsClientRef(phones, content);
-        var data = await api('/api/sms/send', { method: 'POST', body: { phones: phones, content: content, contact_names: contactNames, client_ref: clientRef } });
+        const data = await submitSms(phones, content, contactNames);
         showSmsSendToast(data, data.message);
         state.sendPhones = [];
         document.getElementById('send-content').value = '';
@@ -5440,17 +5465,11 @@ async function submitQuickSend() {
     if (quickSendPhones.length === 0) { showToast('Añade al menos un número', 'error'); return; }
     if (!content) { showToast('Escribe un mensaje', 'error'); return; }
     if (content.length > SMS_MAX_LEN) { showToast('El mensaje no puede superar los ' + SMS_MAX_LEN + ' caracteres', 'error'); return; }
-    const body = {
-        phones: quickSendPhones,
-        content,
-        contact_names: {},
-        client_ref: getSmsClientRef(quickSendPhones, content),
-    };
     const sendBtn = document.getElementById('quick-send-btn');
     smsSending = true;
     if (sendBtn) { sendBtn.disabled = true; sendBtn.style.opacity = '0.6'; sendBtn.style.cursor = 'not-allowed'; }
     try {
-        const result = await api('/api/sms/send', { method: 'POST', body });
+        const result = await submitSms(quickSendPhones, content);
         showSmsSendToast(result, 'Envio procesado');
         if (result.warnings && result.warnings.length) {
             console.warn('SMS warnings:', result.warnings);
@@ -5820,10 +5839,7 @@ async function submitQuickSms() {
     sendBtn.disabled = true;
     sendBtn.textContent = 'Enviando...';
     try {
-        const result = await api('/api/sms/send', {
-            method: 'POST',
-            body: { phones: qsRecipients, content, contact_names: {}, client_ref: getSmsClientRef(qsRecipients, content) },
-        });
+        const result = await submitSms(qsRecipients, content);
         showSmsSendToast(result, 'Envio procesado');
         closeQuickSms();
         if (typeof loadSmsData === 'function' && (location.hash || '').includes('records')) loadSmsData();

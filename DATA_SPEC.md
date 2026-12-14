@@ -31,9 +31,9 @@
 | `submitted`（已提交/受理） | `api_code = 0` **且 `status NOT IN ('pending','verifying')`**（运营商明确受理；未提交/结果未知不虚增） |
 | `delivered`（已送达） | `status = 'delivered'`（最终状态 DR=1） |
 | `in_flight`（发送中） | `status = 'sent'`（已受理，DR 未回执） |
-| `rejected`（被拒） | `api_code <> 0`（提交时被拒；`NULL` 自动排除） |
-| `failed`（失败） | `status = 'failed'`（运营商明确拒绝） |
-| `pending`（待发送） | `status = 'pending'`（phase-1 已提交、运营商未调用；单独展示） |
+| `rejected`（被拒） | `status='failed' AND api_code > 0`（提交时被拒；`NULL` 自动排除） |
+| `failed`（失败） | `status = 'failed'`（包括提交拒绝和受理后送达失败） |
+| `pending`（待发送） | `status = 'pending'`（已入队或提交中，尚未持久化结果；单独展示） |
 | `verifying`（待核实） | `status = 'verifying'`（结果未知：超时/连接异常/运营商漏回号码/无 msgid；**占用额度，禁自动重发**；单独展示） |
 | `simulated`（模拟） | `api_msg` 含 `simulado` |
 | `total` | 该范围内所有真实记录（排除 simulate） |
@@ -248,11 +248,12 @@
   - SMS：`role == 'team_member'`（自定义角色目前不在 SMS 拦截内）。
   - 邮件：`role not in ('admin','team_admin')`（team_member + 自定义角色）。
   - 成员须有有效 `team_creator_id`，否则团队限额不匹配 = 实际无限制（属配置问题）。
-- **计数口径（当天已用）**：按**委内瑞拉本地日**，用 `_today_range_sql('created_at')` 生成 **naive-UTC 半开区间** `[VE今日00:00, VE次日00:00)` 即 `[当日04:00 UTC, 次日04:00 UTC)`（SQLite/PG 同构），**不再**用 `date(created_at) = ve_today_expr()`（左边 UTC 日期、右边 VE 日期，20:00–23:59 VE 的记录会漏算/错算当日额度）。
+- **计数口径（当天已用）**：按**委内瑞拉本地日**，用 `_today_range_sql` 生成 **naive-UTC 半开区间** `[VE今日00:00, VE次日00:00)` 即 `[当日04:00 UTC, 次日04:00 UTC)`（SQLite/PG 同构），**不再**用 `date(created_at) = ve_today_expr()`（左边 UTC 日期、右边 VE 日期，20:00–23:59 VE 的记录会漏算/错算当日额度）。
+  - SMS 以 `COALESCE(quota_reserved_at,created_at)` 计日。只有明确提交被拒且无消息 ID、无回执的号码可在原请求内重试，重新占用当日额度，保留原始创建时间和 `retry_history`。恢复任务仅可提交当天、同配置、带任务令牌的 `queued` 记录。提交前先持久化 `dispatching`，中断后结果未知转待核实。旧版待处理记录同样转待核实。
   - SMS 计 `status IN ('sent','pending','delivered','verifying')`（**含 delivered**：已受理短信号在回执送达后不得释放当日额度；**含 verifying**：超时/结果未知同样不释放额度、防原发后重发；含 simulated，因其也写 sent）；
-  - 邮件计 `status IN ('sent','simulated','pending')`，退订/投诉名单地址不占额度。
-- **判定**：`used + 本批数量 > limit` → HTTP **429**，整批拒绝（不会部分发送）。单批另有限制：SMS ≤ 500 号码/次。
-- **并发安全（防 TOCTOU）**：多 Gunicorn worker 下，先 `SELECT id FROM users WHERE id=? FOR UPDATE` 取该账户行锁（提交时释放），再读计数，使同一账户的并发发送串行，避免两个请求同时看到"未满额"而合计超限。SQLite 无需锁（单 writer）。
+  - 邮件按 `_today_range_sql('created_at')` 计日，计 `status IN ('sent','simulated','pending')`，退订/投诉名单地址不占额度。
+- **判定**：`used + 本批数量 > limit` → HTTP **429**，整批拒绝（不会部分发送）。单批另有限制：SMS ≤ 500 号码/次，标准化后重复的号码整批拒绝。
+- **并发安全（防 TOCTOU）**：多 Gunicorn worker 下，先 `SELECT id FROM users WHERE id=? FOR UPDATE` 取该账户行锁（提交时释放），再读计数，使同一账户的并发发送串行，避免两个请求同时看到"未满额"而合计超限。SQLite 通过 `BEGIN IMMEDIATE` 在读额度前获取写锁。
 - **前端预检（体验层，不可信）**：发送页加载时调 `GET /api/my/send-quota` 取今日已用 + 有效限额，实时显示「今日 X/Limit」，并在"已用 + 当前选中数 > limit"时置灰提交按钮、给出剩余/超出数量。该层仅为即时反馈，可被绕过，**不替代**服务端行锁强制。发送成功后刷新该接口。
 - 另有单批上限：SMS 500 号码/请求；超限直接拒绝。
 
