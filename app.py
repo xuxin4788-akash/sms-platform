@@ -12495,9 +12495,14 @@ def _voice_cdr_window(date_from, date_to):
     is returned. Returns (start, end) naive strings for App.Sip_Cdr.GetBill."""
     start, end = _voice_ve_bounds(date_from, date_to)
     server_tz = timezone(timedelta(hours=_voice_server_tz_hours()))
+    # A bare date means the WHOLE calendar day: _voice_ve_bounds already pushed
+    # end to next-midnight, so snap it to the last second (23:59:59). For a
+    # second-precision end the bound IS inclusive — keep it exactly.
+    end_is_bare_date = len((date_to or '').strip()) == 10
+    end_k = (end - timedelta(seconds=1)) if end_is_bare_date else end
     return (
         start.astimezone(server_tz).strftime('%Y-%m-%d %H:%M:%S'),
-        (end - timedelta(seconds=1)).astimezone(server_tz).strftime('%Y-%m-%d %H:%M:%S')
+        end_k.astimezone(server_tz).strftime('%Y-%m-%d %H:%M:%S')
     )
 
 
