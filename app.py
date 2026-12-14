@@ -625,16 +625,28 @@ def get_db():
             # session timezone — force UTC per connection so the two backends
             # behave identically regardless of where the DB host runs.
             # (Re-applied on every borrow; SET is session-scoped and cheap.)
+            #
+            # ORDER MATTERS (P0-01): with autocommit=False (psycopg2 default)
+            # ANY statement — including the SET itself — opens an implicit
+            # transaction, and toggling autocommit afterwards raises
+            # "set_session cannot be used inside a transaction". The safe dance
+            # is: autocommit=True → SET TIME ZONE (committed immediately as its
+            # own statement) → autocommit=False. Because the SET is autocommitted
+            # it survives later rollbacks, keeping the session pinned to UTC for
+            # the whole borrow.
             try:
-                pcur = conn.cursor()
-                pcur.execute("SET TIME ZONE 'UTC'")
-                pcur.close()
+                conn.autocommit = True
+                with conn.cursor() as pcur:
+                    pcur.execute("SET TIME ZONE 'UTC'")
+                conn.autocommit = False
             except Exception:
+                # Never leak a half-initialized connection back to the pool:
+                # close it and surface the error so the request fails loudly.
                 try:
-                    conn.rollback()
+                    pool.putconn(conn, close=True)
                 except Exception:
                     pass
-            conn.autocommit = False
+                raise
             g.db = DBWrapper(conn, db_type)
             g._db_from_pool = True
         else:
@@ -642,6 +654,11 @@ def get_db():
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
+            # P1-03: single-writer serialization for quota checks. The default
+            # busy timeout is 0 (immediate SQLITE_BUSY); BEGIN IMMEDIATE in
+            # lock_user_row must be able to WAIT for the other connection's
+            # transaction to finish instead of failing instantly.
+            conn.execute("PRAGMA busy_timeout=5000")
             g.db = DBWrapper(conn, db_type)
             g._db_from_pool = False
     return g.db
@@ -4130,8 +4147,13 @@ def _extensions_release(extnumber):
     db.commit()
 
 
-def apply_template_vars(text, phone, contact_names=None, contact_cache=None, shorten_links=False):
-    """Replace {nombre}/{telefono}/{app_name}/{amount}/{discount}/{payment_link} placeholders."""
+def apply_template_vars(text, phone, contact_names=None, contact_cache=None, shorten_links=False, shorten_db=None, shorten_commit=True):
+    """Replace {nombre}/{telefono}/{app_name}/{amount}/{discount}/{payment_link} placeholders.
+
+    shorten_db/shorten_commit: when shorten_links is enabled AND the call runs
+    inside a send transaction that holds a user row lock, pass the transaction's
+    connection with shorten_commit=False so the short-link upsert joins that
+    transaction instead of committing/rolling it back early (P0-02)."""
     if not text:
         return text
     raw_phone = (phone or '').strip()
@@ -4153,7 +4175,7 @@ def apply_template_vars(text, phone, contact_names=None, contact_cache=None, sho
             discount_amount = entry.get('discount_amount', 0)
             payment_link = entry.get('payment_link', '')
     if shorten_links and payment_link:
-        payment_link = shorten_payment_link(payment_link)
+        payment_link = shorten_payment_link(payment_link, db=shorten_db, auto_commit=shorten_commit)
     msg = text.replace('{nombre}', name).replace('{telefono}', norm_phone)
     msg = msg.replace('{app_name}', app_name)
     msg = msg.replace('{amount}', _fmt_money(amount))
@@ -4162,11 +4184,12 @@ def apply_template_vars(text, phone, contact_names=None, contact_cache=None, sho
     return msg
 
 
-def build_sms_message(text, phone, contact_names=None, contact_cache=None, shorten_links=True):
+def build_sms_message(text, phone, contact_names=None, contact_cache=None, shorten_links=True, shorten_db=None, shorten_commit=True):
     """Resolve template variables for one recipient and THEN enforce GSM-only
     normalization. Variable values ({nombre}/{app_name} from contacts) can
     reintroduce accented characters even when the base template was clean."""
-    msg = apply_template_vars(text, phone, contact_names, contact_cache, shorten_links=shorten_links)
+    msg = apply_template_vars(text, phone, contact_names, contact_cache, shorten_links=shorten_links,
+                              shorten_db=shorten_db, shorten_commit=shorten_commit)
     return normalize_sms_text(msg)
 
 
@@ -4209,15 +4232,27 @@ def _short_link_base():
         return ''
 
 
-def create_or_get_short_link(original_url):
-    """Return a full short URL for an original http(s) link (reused if exists)."""
+def create_or_get_short_link(original_url, db=None, auto_commit=True):
+    """Return a full short URL for an original http(s) link (reused if exists).
+
+    P0-02: the send flows hold a row lock on the sender account across the whole
+    request and must NOT release it early. The historical implementation called
+    db.commit()/db.rollback() here, which COMMITTED the surrounding send
+    transaction (releasing the lock) or rolled it back entirely — two concurrent
+    sends with a payment link could both pass the quota check. New contract:
+    - `db` = the caller's connection to JOIN its transaction (None → fresh
+      request-scoped connection),
+    - `auto_commit=False` keeps the caller's transaction open; the unique-key
+      race on `code` is isolated with a SAVEPOINT so only this INSERT rewinds.
+    """
     url = (original_url or '').strip()
     if not url or not url.lower().startswith(('http://', 'https://')):
         return url  # nothing to shorten
     base = _short_link_base()
     if not base:
         return url  # cannot build absolute link
-    db = get_db()
+    if db is None:
+        db = get_db()
     try:
         code = _short_code_for_url(url)
         row = db.execute(
@@ -4226,31 +4261,66 @@ def create_or_get_short_link(original_url):
         if row:
             existing_code = row['code']
         else:
+            # Isolate the insert behind a SAVEPOINT: a unique violation for the
+            # code (two requests hashing the same URL at once) then rewinds only
+            # this statement, leaving the caller's transaction (user row lock +
+            # pending insert rows) fully intact.
+            in_sp = False
+            try:
+                db.execute("SAVEPOINT sp_shortlink")
+                in_sp = True
+            except Exception:
+                in_sp = False
             try:
                 db.execute(
                     "INSERT INTO short_links (code, original_url, hit_count) VALUES (?, ?, 0)",
                     (code, url)
                 )
-                db.commit()
                 existing_code = code
             except Exception:
-                db.rollback()
-                # Race or unique conflict: re-select the code for this url
-                r2 = db.execute(
-                    "SELECT code FROM short_links WHERE original_url=?", (url,)
-                ).fetchone()
-                existing_code = r2['code'] if r2 else code
+                # Unique conflict (or transient error): rewind to the savepoint.
+                if in_sp:
+                    try:
+                        db.execute("ROLLBACK TO sp_shortlink")
+                    except Exception:
+                        pass
+                    r2 = db.execute(
+                        "SELECT code FROM short_links WHERE original_url=?", (url,)
+                    ).fetchone()
+                    existing_code = r2['code'] if r2 else code
+                elif auto_commit:
+                    # Standalone call (no surrounding transaction): safe to
+                    # rollback the whole connection before re-selecting.
+                    db.rollback()
+                    r2 = db.execute(
+                        "SELECT code FROM short_links WHERE original_url=?", (url,)
+                    ).fetchone()
+                    existing_code = r2['code'] if r2 else code
+                else:
+                    # Caller manages the transaction but we could not create a
+                    # savepoint (should not happen: send flows always start one):
+                    # do NOT roll their transaction back; hand back the URL
+                    # unchanged so the send still proceeds.
+                    app.logger.warning('[shortlink] conflict inside external txn without savepoint; returning url as-is')
+                    return url
+            if in_sp:
+                try:
+                    db.execute("RELEASE sp_shortlink")
+                except Exception:
+                    pass
+            if auto_commit:
+                db.commit()
         return f"{base}/l/{existing_code}"
     except Exception as e:
         app.logger.warning(f"[shortlink] create failed: {e}")
         return url
 
 
-def shorten_payment_link(value):
+def shorten_payment_link(value, db=None, auto_commit=True):
     """Shorten only real http(s) links; pass through anything else."""
     v = (value or '').strip()
     if v.lower().startswith(('http://', 'https://')):
-        return create_or_get_short_link(v)
+        return create_or_get_short_link(v, db=db, auto_commit=auto_commit)
     return v
 
 
@@ -5939,9 +6009,9 @@ def _build_users_workbook(rows, include_passwords=False, password_map=None, view
             team_field,
             config_field,
             'Activo' if is_active else 'Inactivo',
-            str(r['created_at']) if r['created_at'] else '',
+            _utc_to_ve(r['created_at']),
             r['last_login_ip'] or '',
-            str(r['last_login_at']) if r['last_login_at'] else ''
+            _utc_to_ve(r['last_login_at'])
         ]
         if include_passwords:
             values.append(password_map.get(r['id'], 'Configurada (no visible)'))
@@ -7803,11 +7873,21 @@ def lock_user_row(db, user_id):
     podian leer 'quedan cupos' y ambas insertar, superando el tope al confirmar
     (TOCTOU). FOR UPDATE toma un lock de fila sobre users que se libera al
     hacer COMMIT, poniendo en cola el resto de envios de esa misma cuenta.
-    En SQLite no aplica la clausula; la escritura ya es serial (un unico writer)
-    y el modo dev no tiene concurrencia relevante.
+    En SQLite (P1-03) una escritura ya es serial tras el primer write, pero el
+    chequeo de cupo ocurre ANTES de escribir: dos requests pueden leer el mismo
+    cuento y ambos superan la validacion. BEGIN IMMEDIATE adquiere el lock de
+    escritura ANTES de leer el contador (no lo adquiere un SELECT normal),
+    serializando las comprobaciones de cupo entre conexiones.
     """
     if db.db_type == 'postgres':
         db.execute("SELECT id FROM users WHERE id=? FOR UPDATE", (user_id,)).fetchone()
+    elif db.db_type == 'sqlite' and not db.conn.in_transaction:
+        # BEGIN IMMEDIATE takes the write lock upfront (a deferred/implicit
+        # transaction would only lock at the first INSERT — too late). If a
+        # transaction is already open on this connection the write lock is
+        # already held (or the caller is mid-flow); skip to avoid
+        # "cannot start a transaction within a transaction".
+        db.execute("BEGIN IMMEDIATE")
 
 
 # ---- Limites diarios de CORREO (espejo de los de SMS) ----
@@ -7949,7 +8029,7 @@ def send_sms():
         raw_phone = phones[0].strip()
         phone = normalize_phone(raw_phone)
         name = contact_names.get(raw_phone, '') or contact_names.get(phone, '')
-        msg = build_sms_message(content, raw_phone, contact_names, contact_cache, shorten_links=True)
+        msg = build_sms_message(content, raw_phone, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
         # Bill on the ACTUAL short-link wire text, keeping the original language class.
         bill_segments = sms_billing_segments_short(
             msg, build_sms_message_raw(raw_content, raw_phone, contact_names, contact_cache))
@@ -7985,7 +8065,7 @@ def send_sms():
                 continue
             phone = normalize_phone(raw)
             name = contact_names.get(raw, '') or contact_names.get(phone, '')
-            msg = build_sms_message(content, raw, contact_names, contact_cache, shorten_links=True)
+            msg = build_sms_message(content, raw, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
             phone_content_pairs.append((phone, msg))
             phone_name_map[phone] = (name, msg)
             # Bill on the ACTUAL short-link wire text, keeping the original language class.
@@ -8044,7 +8124,7 @@ def send_sms():
             if not phone:
                 continue
             name = contact_names.get(phone, '')
-            msg = build_sms_message(content, phone, contact_names, contact_cache, shorten_links=True)
+            msg = build_sms_message(content, phone, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
             bill_segments = sms_billing_segments_short(
                 msg, build_sms_message_raw(raw_content, phone, contact_names, contact_cache))
             db.execute(
@@ -8244,8 +8324,15 @@ def export_sms_records():
         # close it when streaming finishes.
         if get_db_type() == 'postgres':
             import psycopg2 as _pg
-            conn = _pg.connect(DATABASE_URL)
-            conn.cursor().execute("SET TIME ZONE 'UTC'")
+            # P1-01: use the app config (the bare DATABASE_URL name did not
+            # exist → NameError on PG). Same autocommit→SET→autocommit dance as
+            # get_db() so the session is pinned to UTC without tripping
+            # "set_session cannot be used inside a transaction".
+            conn = _pg.connect(app.config['DATABASE_URL'])
+            conn.autocommit = True
+            with conn.cursor() as pcur:
+                pcur.execute("SET TIME ZONE 'UTC'")
+            conn.autocommit = False
         else:
             import sqlite3 as _sqlite
             conn = _sqlite.connect(app.config['DATABASE'])
@@ -8285,7 +8372,7 @@ def export_sms_records():
                     api_msg = r['api_msg'] or ''
                     simulated = 'simulado' in api_msg.lower()
                     writer.writerow([
-                        str(r['created_at'] or ''),
+                        _utc_to_ve(r['created_at']),
                         r['sender_username'] or '',
                         r['sender_full_name'] or '',
                         r['phone'] or '',
@@ -8451,8 +8538,13 @@ def activity_feed():
 
 
 def _activity_phone(r):
+    # `at` is returned as naive UTC (like sms/email rows) so the frontend
+    # formatFullDate() converts it ONCE to Venezuela local time. Returning a
+    # pre-converted VE string here made the frontend convert a second time
+    # (double -4h, phone rows showed 4h too early). The CSV exporter
+    # (_activity_csv) applies _utc_to_ve() to match what the page displays.
     return {'kind': 'phone', 'id': r['id'],
-            'at': _utc_to_ve(r['initiated_at'] or r['created_at']),
+            'at': str(r['initiated_at'] or r['created_at'] or ''),
             'account_id': r['created_by'],
             'target': r['phone'] or '', 'contact': r['contact_name'] or '',
             'status': r['status'] or '',
@@ -8518,7 +8610,7 @@ def _activity_csv(rows, total, kind, date_from, date_to):
         w.writerow(['Tipo', 'Fecha y hora', 'Cuenta', 'Equipo', 'Destino',
                     'Contacto', 'Resultado', 'Duracion(s)', 'Con respuesta'])
         for it in shown:
-            w.writerow([_label(it), it['at'], it['account'], it['team_name'],
+            w.writerow([_label(it), _utc_to_ve(it['at']), it['account'], it['team_name'],
                         it['target'], it['contact'], it['status'], it['duration_sec'],
                         'SI' if it['reply_count'] else ('NO' if it['reply_count'] is not None else '')])
             if buf.tell() > 512 * 1024:
@@ -10939,7 +11031,7 @@ def _setting_get(key, default=''):
     return row['value'] if isinstance(row, dict) else row[0]
 
 
-def _setting_set(key, value):
+def _setting_set(key, value, commit=True):
     db = get_db()
     if get_db_type() == 'postgres':
         db.execute(
@@ -10961,7 +11053,10 @@ def _setting_set(key, value):
             """,
             (key, str(value)),
         )
-    db.commit()
+    # P1-04: allow the caller to defer the commit and group several writes
+    # (e.g. auto-clear DELETE + success-date) into ONE atomic transaction.
+    if commit:
+        db.commit()
 
 
 def get_auto_clear_config():
@@ -11101,16 +11196,19 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
                 )
                 """
             )
-        db.commit()
-
+        # P1-04: commit DELETE + all settings atomically in ONE transaction so
+        # a crash between the delete and the success-date persist cannot cause
+        # a repeated cleanup after restart (previously: DELETE committed here,
+        # then each _setting_set committed again — a gap in between).
         now = datetime.utcnow().isoformat()
-        _setting_set('auto_clear_last_run_at', now)
-        _setting_set('auto_clear_last_run_count', str(count))
-        _setting_set('auto_clear_last_run_status', 'ok')
+        _setting_set('auto_clear_last_run_at', now, commit=False)
+        _setting_set('auto_clear_last_run_count', str(count), commit=False)
+        _setting_set('auto_clear_last_run_status', 'ok', commit=False)
         # Solo los disparos automaticos bloquean la re-ejecucion del mismo dia
         # calendario VE (los manuales quedan registrados aparte y no bloquean).
         if not is_manual:
-            _setting_set('auto_clear_last_success_ve_date', ve_today)
+            _setting_set('auto_clear_last_success_ve_date', ve_today, commit=False)
+        db.commit()
 
         details = f"Contactos expirados eliminados segun retencion por categoria: {count}; grupos conservados; disparado por: {triggered_by}"
         log_send('auto_clear_contacts', details, 'ok')
@@ -11137,7 +11235,17 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
             pass
 
 
+# P1-04: in-process cache of the last successfully cleaned Venezuela calendar
+# day. Every gunicorn worker runs its own scheduler loop; after a successful
+# run this worker skips the DB round-trip for the rest of the day (the
+# persisted auto_clear_last_success_ve_date remains the cross-process/restart
+# authority — it is re-checked inside run_auto_clear_contacts after taking the
+# lock).
+_AUTO_CLEAR_DONE_VE = None
+
+
 def _auto_clear_loop():
+    global _AUTO_CLEAR_DONE_VE
     app.logger.info('[auto-clear] background loop started')
     time.sleep(15)
     while True:
@@ -11153,9 +11261,11 @@ def _auto_clear_loop():
                     # Dont fire twice the same VE calendar day even when the
                     # process restarted / another worker already ran it: the
                     # guard lives in run_auto_clear_contacts (persisted date).
-                    if (now.hour > h or (now.hour == h and now.minute >= m)):
+                    if (now.hour > h or (now.hour == h and now.minute >= m)) \
+                            and today != _AUTO_CLEAR_DONE_VE:
                         try:
                             run_auto_clear_contacts(triggered_by='scheduler')
+                            _AUTO_CLEAR_DONE_VE = today
                         except Exception as exc:
                             app.logger.warning('[auto-clear] run failed: %s', exc)
         except Exception as exc:
@@ -17200,7 +17310,7 @@ def send_email():
             # tracking and avoids third-party shorteners that mailbox filters
             # treat as phishing (e.g. mipago.cc).
             if plink not in _link_cache:
-                _link_cache[plink] = shorten_payment_link(plink)
+                _link_cache[plink] = shorten_payment_link(plink, db=db, auto_commit=False)
             plink = _link_cache[plink]
         msg = msg.replace('{payment_link}', plink)
         return msg

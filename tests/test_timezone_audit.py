@@ -71,12 +71,17 @@ class TimezoneAuditTest(unittest.TestCase):
         """PG NOW()/DEFAULT NOW() follows the server session timezone; the app
         must pin every PG connection to UTC so storage stays naive UTC on any
         host (SQLite datetime('now') is already always UTC)."""
-        # Pooled connection borrowed per request in get_db().
+        # P0-01: the autocommit dance — SET must run under autocommit=True,
+        # THEN autocommit=False, or psycopg2 raises "set_session cannot be used
+        # inside a transaction" (any statement opens an implicit BEGIN).
+        self.assertIn("conn.autocommit = True", _SRC)
+        self.assertIn("conn.autocommit = False", _SRC)
+        # get_db(): SET inside a with-cursor right after autocommit=True.
         self.assertIn("pcur.execute(\"SET TIME ZONE 'UTC'\")", _SRC)
-        # init_db bootstrap connection.
+        # init_db bootstrap connection (already autocommit=True before SET).
         self.assertIn('cur.execute("SET TIME ZONE \'UTC\'")', _SRC)
-        # Dedicated streaming-export connection.
-        self.assertIn('conn.cursor().execute("SET TIME ZONE \'UTC\'")', _SRC)
+        # Dedicated streaming-export connection: same autocommit-first dance.
+        self.assertIn('with conn.cursor() as pcur:\n                pcur.execute("SET TIME ZONE \'UTC\'")', _SRC)
 
     # ---- P0-01: daily quotas MUST use UTC half-open day windows ----
     def test_daily_quota_uses_utc_halfopen_window(self):
@@ -132,12 +137,17 @@ class TimezoneAuditTest(unittest.TestCase):
     # ---- P1-03: auto-clear persisted last-success date ----
     def test_auto_clear_persists_last_success(self):
         """auto-clear must persist its last successful VE date in the DB so a
-        restart / second worker within the same VE day cannot run it again."""
+        restart / second worker within the same VE day cannot run it again.
+        P1-04 (round 2): the DELETE and the success-date marker must land in the
+        SAME transaction — the setting write is deferred (commit=False) and a
+        single db.commit() closes both, leaving no crash window between them."""
         self.assertIn("_setting_get('auto_clear_last_success_ve_date', '')", _SRC)
-        self.assertIn("_setting_set('auto_clear_last_success_ve_date', ve_today)", _SRC)
+        self.assertIn("_setting_set('auto_clear_last_success_ve_date', ve_today, commit=False)", _SRC)
         # The guard runs AFTER acquiring the cross-worker lock.
         self.assertIn("if not lock_acquired:\n            return 0, 'Ya se esta ejecutando una limpieza'", _SRC)
         self.assertIn("if last_done == ve_today:\n                return 0, 'Ya se ejecuto hoy (fecha persistida); se omite'", _SRC)
+        # In-process date cache in the scheduler loop reduces redundant DB polls.
+        self.assertIn("_AUTO_CLEAR_DONE_VE", _SRC)
 
     # ---- P1-04: Infinity connectivity test uses operator-local time ----
     def test_infinity_test_uses_operator_time(self):
