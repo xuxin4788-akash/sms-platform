@@ -5,6 +5,15 @@ A team-oriented SMS marketing management platform with Spanish (es) UI. Built wi
 
 > **数据口径（重要）**：所有统计/计费/对账指标的定义、作用域、时间口径与计算公式，统一见 **`DATA_SPEC.md`**。AI 在进行核算、对账、审计或回答任何数据问题时，**必须先读取 `DATA_SPEC.md`** 并严格按其中口径执行；若与实际代码冲突，以代码为准并回写更新该文档。
 
+## Timezone Architecture (全系统时区基线)
+**存储一律 naive UTC；展示一律委内瑞拉时间（America/Caracas UTC-4，无夏令时）；运营商时间按各自时区转换。** 服务器 OS/DB/Docker 全部保持 UTC，**禁止**修改服务器时区，也**禁止**在 Python 侧用 `datetime.now()`（服务器本地，随部署区域漂移）作业务基准或写库。
+
+- **统一常量/助手**（app.py 顶部）：`REPORT_TZ='America/Caracas'`；SQL 侧 `ve_today_expr()`（每日额度 VE 日历日）、`ve_day_utc_bounds()`（VE 日→UTC naive 边界）、`tz_date_expr(col, offset)` / `_halfhour_bucket_expr`（UTC 列→本地日/半小时桶，offset=None=VE）；Python 侧 `_utc_to_ve(ts)`（voce/webphone 展示）、`parse_infinity_time` + `_voice_ts_to_ve`（Infinity 运营商 +8→VE）。
+- **Python 侧"VE 今日/近7天基准"一律 `datetime.utcnow() - timedelta(hours=4)`**（不得 `datetime.now()±4h`——服务器 UTC+8 时差 8 小时导致跨日错乱，已全量修复于 stats/员工业绩/today_range/DR 轮询窗口/auto-clear 定时）。
+- **所有写库时间戳用 UTC**：SQL 用 `datetime('now')`（SQLite，恒 UTC）/ `CURRENT_TIMESTAMP`；Python 用 `datetime.utcnow()`。**禁** `datetime.now()` 写入 created_at/sent_at/updated_at（email enqueue/suppression/config、webphone 记录等已统一）。新增测试 `tests/test_timezone_audit.py` 会 fail 任何 `datetime.now()` 写库/统计基准回归。
+- **前端渲染**：后端返回 UTC naive 字符串 → 前端 `formatDate`/`parseAppDate`（把 naive 视为 UTC + 追加 Z → `Intl` 以 `APP_TZ='America/Caracas'` 转 VE）；后端已转 VE 的字段（voice 页面）前端**直接展示字符串，不再二次 formatDate**（额外 -4h 会把"当天"显示成前一天）。
+- **定时任务**（auto-clear 等后台循环）按 VE 时间判断执行（`datetime.utcnow()-4h`），不依赖服务器本地。
+
 ## Tech Stack
 - **Backend**: Python 3.12, Flask 3.x
 - **Database**: PostgreSQL (production) / SQLite (development), auto-detected via DATABASE_URL

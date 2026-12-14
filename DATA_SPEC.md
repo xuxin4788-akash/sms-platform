@@ -46,6 +46,8 @@
 
 > **全系统时区统一（2026-12 起）**：`report_tz` 默认 `local`；`REPORT_TZ = 'America/Caracas'`；“今日”配额计数、SMS/邮件记录列表日期过滤（`ve_day_utc_bounds`：委内瑞拉日历日 ↔ naive UTC 边界，本地 00:00 = UTC 04:00）、结算/活动/团队统计/语音/网络电话等全部以委内瑞拉当地日分界；前端时间渲染固定 `APP_TZ='America/Caracas'`，不再依赖浏览器时区。存储列仍为 naive UTC。
 
+> **Python 侧时区硬规则（2026-12 全量整改）**：**存储/写库一律 naive UTC**（SQL 用 `datetime('now')`/`CURRENT_TIMESTAMP`，Python 用 `datetime.utcnow()`）；**“VE 今日/近 7 天”基准一律 `datetime.utcnow() - timedelta(hours=4)`**；**禁止 `datetime.now()`** 在业务基准或写库中使用（它取服务器本地时间，随部署区域漂移：UTC+8 服务器上 `datetime.now()-4h` 实为 UTC+4，与 VE(UTC-4) 差 8 小时、造成跨日错乱）。已修复：仪表盘 KPI/趋势（`datetime.now()+_py_offset`→utcnow）、员工业绩统计 cutoff/30 天窗口、`_today_range_sql`、DR 轮询窗口、auto-clear 定时（按 VE 日运行）、email 入队/suppression/config updated_at、webphone 记录存储。回归护栏：`tests/test_timezone_audit.py` 扫描模块源码，发现 `datetime.now()` 用于写库或统计基准即失败。
+
 ### 1.3 顶部 KPI 与"今日发送"
 - 有日期/账号过滤 → 直接取对账块数字。
 - 无过滤 → `Enviados Hoy` = 所选 report_tz 下**当日被受理（api_code=0）**的条数。

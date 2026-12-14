@@ -3230,7 +3230,7 @@ def _today_range_sql(column, db):
     using Venezuela local day (UTC-4). The `date(column) = today` form wraps
     the column in a function and forces a full scan of sms_records on every
     stats request (production-size table), defeating idx_sms_records_created_at."""
-    _ve_now = datetime.now() - timedelta(hours=4)
+    _ve_now = datetime.utcnow() - timedelta(hours=4)
     _lo_t = (_ve_now.replace(hour=0, minute=0, second=0, microsecond=0)
              + timedelta(hours=4)).strftime('%Y-%m-%d %H:%M:%S')
     _hi_t = (_ve_now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -7745,8 +7745,8 @@ def effective_daily_sms_limit(db, user):
 
 def count_today_sms(db, user_id):
     """SMS contabilizados hoy para un usuario (enviados + pendientes)."""
-    # created_at se guarda con datetime.now() (hora local naive). En SQLite
-    # date('now') es UTC; usar el dia local de Venezuela (UTC-4) para el cupo.
+    # created_at se almacena en UTC naive (SQLite datetime('now') / PG now()).
+    # El cupo diario se computa contra el dia calendario de Venezuela (UTC-4).
     today_expr = ve_today_expr(db.db_type)
     row = db.execute(
         "SELECT COUNT(*) as cnt FROM sms_records "
@@ -7828,8 +7828,8 @@ def count_today_emails(db, user_id):
     """Correos contabilizados hoy para un usuario: todo lo encolado hoy que se
     intentara entregar (sent/simulated/pending); se excluyen supresiones y
     fallos terminales para no contar destinatarios que no consumen envio."""
-    # created_at se guarda con datetime.now() (hora local naive); en SQLite
-    # date('now') es UTC, por eso se compara contra el dia local de Venezuela.
+    # created_at se almacena en UTC naive; el cupo diario usa el dia local de
+    # Venezuela (UTC-4) comparando contra la misma base UTC.
     today_expr = ve_today_expr(db.db_type)
     row = db.execute(
         "SELECT COUNT(*) as cnt FROM email_records "
@@ -8585,7 +8585,7 @@ def sms_statistics():
         top_sent = recon.get('submitted', 0)
         today_total = recon.get('total', 0)
     else:
-        tday = (datetime.now() + timedelta(hours=_py_offset)).strftime('%Y-%m-%d')
+        tday = (datetime.utcnow() + timedelta(hours=_py_offset)).strftime('%Y-%m-%d')
         today_row = db.execute(
             f"""SELECT
                   COALESCE(SUM(CASE WHEN r.api_code=0 THEN 1 ELSE 0 END),0) AS accepted,
@@ -8617,7 +8617,7 @@ def sms_statistics():
             _end = datetime.strptime(date_to, '%Y-%m-%d')
             _span = (_end - _start).days
             if _span > 60:
-                _span, _start = 6, datetime.now() - timedelta(days=6)
+                _span, _start = 6, datetime.utcnow() - timedelta(days=6)
             last_7_days = [{'date': (_start + timedelta(days=i)).strftime('%Y-%m-%d'), 'count': 0}
                            for i in range(_span + 1)]
         except ValueError:
@@ -8627,7 +8627,7 @@ def sms_statistics():
         last_7_days = [{'date': (_anchor - timedelta(days=i)).strftime('%Y-%m-%d'), 'count': 0}
                        for i in range(6, -1, -1)]
     else:
-        _now_tz = datetime.now() + timedelta(hours=_py_offset)
+        _now_tz = datetime.utcnow() + timedelta(hours=_py_offset)
         last_7_days = [{'date': (_now_tz - timedelta(days=i)).strftime('%Y-%m-%d'), 'count': 0}
                        for i in range(6, -1, -1)]
     last_7_days = [
@@ -10386,7 +10386,7 @@ def export_teams_stats():
     period = ""
     if date_from or date_to:
         period = f"_{date_from or 'inicio'}_{date_to or 'fin'}"
-    filename = f"estadisticas_equipos{period}_{datetime.now().strftime('%Y%m%d')}.xlsx"
+    filename = f"estadisticas_equipos{period}_{datetime.utcnow().strftime('%Y%m%d')}.xlsx"
     return send_file(
         output,
         as_attachment=True,
@@ -10420,7 +10420,7 @@ def get_team_daily_stats():
 
     # Get last 30 days daily stats (Venezuela local day, UTC-4)
     _u_day = tz_date_expr('created_at', -4)
-    _cutoff = (datetime.now() - timedelta(hours=4) - timedelta(days=29)).strftime('%Y-%m-%d')
+    _cutoff = (datetime.utcnow() - timedelta(hours=4) - timedelta(days=29)).strftime('%Y-%m-%d')
     rows = db.execute(f"""
         SELECT
             {_u_day} as day,
@@ -10438,7 +10438,7 @@ def get_team_daily_stats():
     for row in rows:
         stats[row['day']] = {'total': row['total'], 'sent': row['sent'], 'failed': row['failed']}
 
-    _base_ve = datetime.now() - timedelta(hours=4)
+    _base_ve = datetime.utcnow() - timedelta(hours=4)
     _now_ve = _base_ve.strftime('%Y-%m-%d')
     result = []
     for i in range(29, -1, -1):
@@ -10507,7 +10507,7 @@ def get_team_stats():
             FROM sms_records
             WHERE created_by IN ({placeholders})
               AND {tz_date_expr('created_at', -4)} = ?
-        """, member_ids + [(datetime.now() - timedelta(hours=4)).strftime('%Y-%m-%d')]).fetchone()
+        """, member_ids + [(datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')]).fetchone()
 
         # Last 30 days daily breakdown for chart (Venezuela local day)
         daily_rows = db.execute(f"""
@@ -10520,13 +10520,13 @@ def get_team_stats():
               AND {tz_date_expr('created_at', -4)} >= ?
             GROUP BY {tz_date_expr('created_at', -4)}
             ORDER BY day ASC
-        """, member_ids + [(datetime.now() - timedelta(hours=4) - timedelta(days=29)).strftime('%Y-%m-%d')]).fetchall()
+        """, member_ids + [(datetime.utcnow() - timedelta(hours=4) - timedelta(days=29)).strftime('%Y-%m-%d')]).fetchall()
 
         daily_stats = {}
         for dr in daily_rows:
             daily_stats[dr['day']] = {'total': dr['total'], 'sent': dr['sent']}
 
-        _base_ve = datetime.now() - timedelta(hours=4)
+        _base_ve = datetime.utcnow() - timedelta(hours=4)
         chart_data = []
         for i in range(29, -1, -1):
             day = (_base_ve - timedelta(days=i)).strftime('%Y-%m-%d')
@@ -10866,7 +10866,7 @@ SMS_EXPORT_MAX_ROWS = int(os.environ.get('SMS_EXPORT_MAX_ROWS', '100000') or 100
 
 def _export_filename(prefix):
     """Build a filesystem-safe, timestamped CSV filename: prefix_YYYYMMDD_HHMMSS.csv."""
-    return f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    return f"{prefix}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.csv"
 
 
 def _parse_hhmm(value):
@@ -11079,7 +11079,9 @@ def _auto_clear_loop():
         try:
             with app.app_context():
                 cfg = get_auto_clear_config()
-                now = datetime.now()
+                # Schedule tasks fire on Venezuela business time (UTC-4);
+                # never on server-local time, which drifts by deployment region.
+                now = datetime.utcnow() - timedelta(hours=4)
                 if cfg['enabled']:
                     h, m = _parse_hhmm(cfg['time']) or (3, 0)
                     today = now.date().isoformat()
@@ -11226,7 +11228,7 @@ def apply_delivery_reports(db, items):
     and dr_state. Returns number of rows whose status changed.
     """
     changed = 0
-    now = datetime.now().isoformat(sep=' ', timespec='seconds')
+    now = datetime.utcnow().isoformat(sep=' ', timespec='seconds')
     # Sort deterministically so concurrent updaters would lock rows in the
     # same order (the scheduler already holds a cross-worker advisory lock;
     # this is defense in depth against deadlocks).
@@ -11278,7 +11280,7 @@ def _sms_dr_sync_impl(triggered_by='scheduler', backfill=False, max_records=None
     db = get_db()
     summary = {'checked': 0, 'delivered': 0, 'failed': 0, 'channels': 0, 'backfill': bool(backfill), 'errors': []}
     try:
-        _setting_set('sms_dr_last_sync', datetime.now().isoformat(timespec='seconds'))
+        _setting_set('sms_dr_last_sync', datetime.utcnow().isoformat(timespec='seconds'))
         db.commit()
     except Exception:
         pass
@@ -11302,7 +11304,7 @@ def _sms_dr_sync_impl(triggered_by='scheduler', backfill=False, max_records=None
                   AND sent_at >= ?
                 ORDER BY sent_at DESC LIMIT ?
                 """,
-                ((datetime.now() - timedelta(hours=DR_POLL_WINDOW_HOURS)).strftime('%Y-%m-%d %H:%M:%S'),
+                ((datetime.utcnow() - timedelta(hours=DR_POLL_WINDOW_HOURS)).strftime('%Y-%m-%d %H:%M:%S'),
                  limit)
             ).fetchall()
         if not rows:
@@ -13522,7 +13524,7 @@ def voice_statistics():
         params = [g.user['id'], g.user['id']]
     # Venezuela business timezone (UTC-4, no DST): daily buckets use local day.
     _day_expr = tz_date_expr('initiated_at', -4)
-    _offset_now = datetime.now() - timedelta(hours=4)
+    _offset_now = datetime.utcnow() - timedelta(hours=4)
     today = _offset_now.strftime('%Y-%m-%d')
     today_calls = db.execute(
         f"SELECT COUNT(*) AS c FROM voice_records WHERE {_day_expr}=? {scope}", [today] + params
@@ -13675,7 +13677,7 @@ def webphone_record_create():
         duration = 0
     contact_id = data.get('contact_id') or None
     contact_name = (data.get('contact_name') or '').strip()[:255]
-    now_ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    now_ts = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
     initiated_at = data.get('initiated_at') or now_ts
     finished_at = data.get('finished_at') or (now_ts if outcome in ('answered', 'failed', 'rejected', 'no-answer', 'busy', 'canceled') else None)
 
@@ -13858,7 +13860,7 @@ def webphone_statistics():
         f"SELECT COALESCE(SUM(duration),0) AS s FROM webphone_records r "
         f"WHERE {where_sql} AND r.outcome='answered'", scope_params).fetchone()['s'] or 0
 
-    today = (datetime.now() - timedelta(hours=4)).strftime('%Y-%m-%d')
+    today = (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
     _wp_day_expr = tz_date_expr('r.initiated_at', -4)
     today_calls = db.execute(
         f"SELECT COUNT(*) AS c FROM webphone_records r WHERE {where_sql} "
@@ -13921,7 +13923,7 @@ def webphone_statistics():
         items.append(it)
 
     last7 = []
-    _base_ve = datetime.now() - timedelta(hours=4)
+    _base_ve = datetime.utcnow() - timedelta(hours=4)
     for i in range(6, -1, -1):
         day = (_base_ve - timedelta(days=i)).strftime('%Y-%m-%d')
         c = db.execute(
@@ -14426,6 +14428,9 @@ def voice_monitor():
                 mins = max(0, int((now - datetime.strptime(str(ia)[:19], fmt)).total_seconds() // 60))
         except Exception:
             mins = -1
+        # Display timestamps in Venezuela time (storage is naive UTC) so the
+        # frontend renders the same string directly, like the other voice pages.
+        d['initiated_at'] = _utc_to_ve(d.get('initiated_at'))
         d['minutes'] = mins
         d['status_label'] = VOICE_STATUS_LABELS.get(d.get('status'), d.get('status'))
         stale.append(d)
@@ -14790,7 +14795,7 @@ def voice_test_config():
                 fresh = db.execute(
                     "SELECT * FROM voice_configs WHERE id=?", (cfg['id'],)).fetchone()
                 fresh_cfg = dict(fresh) if fresh else cfg
-                now = datetime.now()
+                now = datetime.utcnow()
                 w_start = (now - timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S')
                 w_end = (now + timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
                 bills, total, berr = infin8linx_get_records(
@@ -16037,7 +16042,7 @@ def save_email_config_api():
 
     db = get_db()
     row = get_email_config_row()
-    now = datetime.now()
+    now = datetime.utcnow()
     if row:
         new_pwd = row['password']
         if password not in (None, ''):
@@ -16180,7 +16185,7 @@ def email_app_senders_create():
             team_creator_id = None
     else:
         team_creator_id = own_team_id
-    now = datetime.now()
+    now = datetime.utcnow()
     cur = db.execute(
         "INSERT INTO email_app_senders (app_name, from_email, from_name, team_creator_id, is_active, created_at, updated_at) "
         "VALUES (?,?,?,?,?,?,?)",
@@ -16222,7 +16227,7 @@ def email_app_senders_update(sid):
             new_team = data.get('team_creator_id') or None
     db.execute(
         "UPDATE email_app_senders SET app_name=?, from_email=?, from_name=?, team_creator_id=?, is_active=?, updated_at=? WHERE id=?",
-        (app_name, from_email, from_name, new_team, is_active, datetime.now(), sid)
+        (app_name, from_email, from_name, new_team, is_active, datetime.utcnow(), sid)
     )
     db.commit()
     return jsonify({'message': 'Direccion de envio actualizada'})
@@ -16441,7 +16446,7 @@ def email_app_senders_bulk():
 
     added, updated, invalid = [], [], []
     seen_in_file = set()
-    now = datetime.now()
+    now = datetime.utcnow()
     for i, item in enumerate(rows, start=2):  # row 1 is the header
         app_name = item['app_name']
         email = item['from_email']
@@ -16510,7 +16515,7 @@ def set_email_pricing():
         return jsonify({'error': price_err}), 400
     db = get_db()
     row = get_email_config_row()
-    now = datetime.now()
+    now = datetime.utcnow()
     if row:
         db.execute(
             "UPDATE email_config SET unit_price=?, updated_at=? WHERE id=?",
@@ -16680,7 +16685,7 @@ def add_sms_pricing():
         return db_error(e)
     if dup:
         return jsonify({'error': 'Ya existe un precio para ese pais'}), 409
-    now = datetime.now()
+    now = datetime.utcnow()
     try:
         db.execute(
             "INSERT INTO sms_billing_prices (country, country_name, unit_price, is_active, updated_at) "
@@ -16707,7 +16712,7 @@ def update_sms_pricing(pid):
     if 'is_active' in data:
         is_active = 1 if data.get('is_active') else 0
         db.execute("UPDATE sms_billing_prices SET is_active=?, updated_at=? WHERE id=?",
-                   (is_active, datetime.now(), pid))
+                   (is_active, datetime.utcnow(), pid))
         db.commit()
         return jsonify({'message': 'Estado actualizado'})
     unit_price, price_err = parse_unit_price(data)
@@ -16717,7 +16722,7 @@ def update_sms_pricing(pid):
     country_name = str(data.get('country_name') or '').strip()
     db.execute(
         "UPDATE sms_billing_prices SET unit_price=?, country_name=?, updated_at=? WHERE id=?",
-        (unit_price, country_name, datetime.now(), pid))
+        (unit_price, country_name, datetime.utcnow(), pid))
     db.commit()
     return jsonify({'message': 'Precio actualizado'})
 
@@ -16785,7 +16790,7 @@ def add_webphone_pricing():
     try:
         db.execute(
             "INSERT INTO webphone_billing_prices (country, country_name, unit_price, is_active, updated_at) "
-            "VALUES (?, ?, ?, ?, ?)", (country, country_name, unit_price, True, datetime.now()))
+            "VALUES (?, ?, ?, ?, ?)", (country, country_name, unit_price, True, datetime.utcnow()))
         db.commit()
     except Exception as e:
         return db_error(e)
@@ -16806,7 +16811,7 @@ def update_webphone_pricing(pid):
         return jsonify({'error': 'No encontrado'}), 404
     if 'is_active' in data:
         db.execute("UPDATE webphone_billing_prices SET is_active=?, updated_at=? WHERE id=?",
-                   (1 if data.get('is_active') else 0, datetime.now(), pid))
+                   (1 if data.get('is_active') else 0, datetime.utcnow(), pid))
         db.commit()
         return jsonify({'message': 'Estado actualizado'})
     unit_price, price_err = parse_unit_price(data)
@@ -16816,7 +16821,7 @@ def update_webphone_pricing(pid):
     country_name = str(data.get('country_name') or '').strip()
     db.execute(
         "UPDATE webphone_billing_prices SET unit_price=?, country_name=?, updated_at=? WHERE id=?",
-        (unit_price, country_name, datetime.now(), pid))
+        (unit_price, country_name, datetime.utcnow(), pid))
     db.commit()
     return jsonify({'message': 'Precio actualizado'})
 
@@ -17012,7 +17017,7 @@ def save_fixed_email_template():
     if enabled and (not subject or not body):
         return jsonify({'error': 'Asunto y mensaje son obligatorios al activar la plantilla fija'}), 400
     db = get_db()
-    now = datetime.now()
+    now = datetime.utcnow()
     updater = (g.user.get('full_name') or g.user['username'])
     row = db.execute("SELECT id FROM email_fixed_template WHERE id=1").fetchone()
     if row:
@@ -17123,7 +17128,7 @@ def send_email():
 
     job_id = uuid.uuid4().hex
     uid = user['id']
-    now = datetime.now()
+    now = datetime.utcnow()
     queued = suppressed_count = 0
     for c, email in targets:
         subj = render(subject_tpl, c)
@@ -17373,7 +17378,7 @@ def _process_email_queue_once():
         # these rows to 'suppressed' up front so they are not handed to SMTP.
         blocked_rows = [r for r in pending if r['blocked']]
         if blocked_rows:
-            now_b = datetime.now()
+            now_b = datetime.utcnow()
             for r in blocked_rows:
                 db.execute(
                     "UPDATE email_records SET status='suppressed', "
@@ -17391,7 +17396,7 @@ def _process_email_queue_once():
             sender_names[(srow['from_email'] or '').strip().lower()] = (srow['from_name'] or '').strip()
         # Mark job as processing.
         db.execute("UPDATE email_jobs SET status='processing', started_at=COALESCE(started_at, ?) "
-                   "WHERE status='queued'", (datetime.now(),))
+                   "WHERE status='queued'", (datetime.utcnow(),))
         db.commit()
 
         import threading
@@ -17445,7 +17450,7 @@ def _process_email_queue_once():
             # Best-effort close of this thread's connection; pool threads die here.
             pass
 
-        now = datetime.now()
+        now = datetime.utcnow()
         sent = failed = 0
         for rid, status, err, att in results:
             if status == 'sent':
@@ -17551,7 +17556,7 @@ def _add_suppression(email, reason, detail=''):
             "INSERT INTO email_suppressions (email, reason, detail, created_at) VALUES (?,?,?,?) "
             "ON CONFLICT(email) DO UPDATE SET reason=EXCLUDED.reason, "
             "detail=EXCLUDED.detail, created_at=EXCLUDED.created_at",
-            (email, reason, (detail or '')[:500], datetime.now())
+            (email, reason, (detail or '')[:500], datetime.utcnow())
         )
         db.commit()
         return True
@@ -17790,7 +17795,7 @@ def _store_email_reply(db, info):
                         break
             if contact_id is None:
                 contact_id = cands[0]['id']
-    now = datetime.now()
+    now = datetime.utcnow()
     cur = db.execute(
         "INSERT INTO email_replies (sender_email, sender_name, recipient_email, subject, body, "
         "original_record_id, created_by, contact_id, is_read, message_id, created_at) "
@@ -18181,7 +18186,7 @@ def email_statistics_api():
     date_from, date_to = date_range_params()
     # Venezuela business timezone (UTC-4, no DST): daily buckets use local day.
     _day_expr = tz_date_expr('r.created_at', -4)
-    _offset_now = datetime.now() - timedelta(hours=4)
+    _offset_now = datetime.utcnow() - timedelta(hours=4)
     if date_from:
         where += f" AND {_day_expr} >= ?"; params.append(date_from)
     if date_to:
