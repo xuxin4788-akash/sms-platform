@@ -21,7 +21,7 @@ import time
 import json
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-os.environ.setdefault('DATABASE_URL', '')
+os.environ.pop('DATABASE_URL', None)
 os.environ.setdefault('COZE_PROJECT_ENV', 'DEV')
 
 import app as A  # noqa: E402
@@ -42,133 +42,57 @@ def check(name, cond, detail=''):
 # ---------- P0-01 / P0-04: duplicate callback & backfill ----------
 def test_callback_parameter_order_and_backfill():
     print('[P0-01/P0-04] callback param order + missing-time backfill')
-    # Simulate the dedup/terminal branch: params MUST follow SQL placeholders
-    # in order provider_uuid, record_file, hangupcause, answer_at, finished_at,
-    # callback_received_at[, country], id.
-    # We assert the same structure the route builds (see app.py voice_cdr).
-    provider_uuid, record_file, hangupcause, answer_at, endtime = (
-        'uuid-demo', 'audio.wav', 16, '2026-12-14 20:00:05',
-        '2026-12-14 20:05:10')
-    cb_country, rid, need_country = 'ar', 42, True
-    _params = [provider_uuid, record_file, hangupcause, answer_at, endtime,
-               '2026-12-14 20:06:00']
-    _extra = ''
-    if need_country:
-        _extra = ', country=?'
-        _params.append(cb_country)
-    _params.append(rid)
-    check('dedup params follow SQL slot order',
-          _params == ['uuid-demo', 'audio.wav', 16, '2026-12-14 20:00:05',
-                      '2026-12-14 20:05:10', '2026-12-14 20:06:00',
-                      'ar', 42],
-          'got %r' % _params)
-    check('dedup SQL has country before WHERE id',
-          ', country=?' in _extra and _extra.endswith(', country=?'))
-
-    # Non-terminal branch param order (final_status, talk_secs, provider_uuid,
-    # record_file, hangupcause, answer_at, endtime, callback_received_at[, country], id)
-    _upd_params = ['completed', 305, provider_uuid, record_file, hangupcause,
-                   answer_at, endtime, '2026-12-14 20:06:00']
-    if need_country:
-        _upd_params.append(cb_country)
-    _upd_params.append(rid)
-    check('non-dedup params follow slot order',
-          _upd_params == ['completed', 305, 'uuid-demo', 'audio.wav', 16,
-                          '2026-12-14 20:00:05', '2026-12-14 20:05:10',
-                          '2026-12-14 20:06:00', 'ar', 42],
-          'got %r' % _upd_params)
-
-    # P0-01/P0-04 (PG type-safe + old-value-first): the terminal branch MUST use
-    # COALESCE(col, ?) (never COALESCE(NULLIF(?, ''), col), which PG rejects with
-    # "COALESCE types text and timestamp cannot be matched") and must never write
-    # fake now() fallbacks. Old-value-first = already-confirmed UUID/time/duration
-    # is never overwritten by a duplicate push.
-    route_src = A.voice_cdr_callback.__code__.co_consts
-    src = ' '.join(str(x) for x in route_src if isinstance(x, str))
-    check('terminal branch keeps answer_at via COALESCE(answer_at, ?) (PG-safe)',
-          'answer_at=COALESCE(answer_at, ?)' in src)
-    check('terminal branch keeps finished_at via COALESCE(finished_at, ?) (PG-safe)',
-          'finished_at=COALESCE(finished_at, ?)' in src)
-    check('no legacy type-mismatched COALESCE(NULLIF(?, \'\'), time col)',
-          'answer_at=COALESCE(NULLIF(?, \'\'), answer_at)' not in src)
-    check('no datetime(now) fallback in terminal branch',
-          "datetime('now')" not in src and 'COALESCE(?, datetime(\'now\'))' not in src)
-    check('callback_received_at stored separately',
-          'callback_received_at' in src)
-    # provider_uuid/record_file old-value-first (P0-04): NULLIF(col,'') wins.
-    check('provider_uuid old-value-first COALESCE(NULLIF(provider_uuid,\'\'), ...)',
-          "provider_uuid=COALESCE(NULLIF(provider_uuid, ''), NULLIF(?, ''))" in src)
-    check('hangupcause old-value-first COALESCE(NULLIF(col,0), ..., 0)',
-          'hangupcause=COALESCE(NULLIF(hangupcause, 0), NULLIF(?, 0), 0)' in src)
-    # migration/DDL have the new column (app.py source positions)
-    py_src = open(os.path.join(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))), 'app.py'), encoding='utf-8').read()
-    check('PG DDL + migration has callback_received_at',
-          py_src.count('callback_received_at') >= 6,
-          'count=%d' % py_src.count('callback_received_at'))
+    import voice_test_util as V
+    V.setup_db()
+    try:
+        rid = V.insert_voice_record(customuuid='fill', country='')
+        data = dict(customuuid='fill', billsec=305, uuid='operator', hangupcause=16,
+                    recordfilename='one.wav')
+        response = V.post_cdr(data, 'ar').get_json()
+        row = V.fetch_record(rid)
+        check('callback succeeded', response.get('matched'))
+        check('country backfilled', row['country'] == 'ar')
+        check('operator id bound', row['provider_uuid'] == 'operator')
+        check('hangup cause stored', row['hangupcause'] == 16)
+        check('callback time recorded', bool(row['callback_received_at']))
+        check('no fake timestamps', row['answer_at'] is None and row['finished_at'] is None)
+        V.post_cdr(dict(data, billsec=999, recordfilename='two.wav',
+                        answertime='2026-12-14 12:00:00', endtime='2026-12-14 12:05:05'), 'ar')
+        row = V.fetch_record(rid)
+        check('duration preserved', row['duration'] == 305)
+        check('recording preserved', row['record_file'] == 'one.wav')
+        check('answer backfilled UTC', row['answer_at'] == '2026-12-14 04:00:00')
+        check('finish backfilled UTC', row['finished_at'] == '2026-12-14 04:05:05')
+    finally:
+        V.teardown_db()
 
 
-# ---------- P0-02: active query matching (no bills[0]) ----------
 def test_query_status_matching():
-    print('[P0-02] active query strict matching')
-    # Replicate the endpoint's matching closures over fake bills.
-    def resolve(cu, puv, dst, ext, bills):
-        bill = None
-        if cu:
-            for b in bills:
-                if str(b.get('customuuid') or '').strip() == cu:
-                    bill = b
-                    break
-        if bill is None and puv:
-            for b in bills:
-                if str(b.get('uuid') or '').strip() == puv:
-                    bill = b
-                    break
-        if bill is None and dst:
-            cands = []
-            for b in bills:
-                bdst = ''.join(ch for ch in str(b.get('destnumber') or '') if ch.isdigit())
-                bext = str(b.get('extnumber') or '').strip()
-                if bdst.endswith(dst[-10:]) if dst else False:
-                    if ext and bext and bext != ext:
-                        continue
-                    cands.append(b)
-            if len(cands) == 1:
-                bill = cands[0]
-        return bill
-
-    b_uuid = {'customuuid': 'cu-1', 'uuid': 'u-1', 'destnumber': '58X41234567890',
-              'extnumber': '1001', 'billsec': 99, 'hangupcause': 16,
-              'endtime': '2026-12-14 20:05:10'}
-    b_other = {'customuuid': 'cu-other', 'uuid': 'u-other',
-               'destnumber': '99998888', 'extnumber': '1002', 'billsec': 42,
-               'hangupcause': 16, 'endtime': '2026-12-14 21:00:00'}
-    check('UUID exact match wins', resolve('cu-1', '', '1234567890', '1001', [b_other, b_uuid]) is b_uuid)
-    check('customuuid mismatch + other numbers → None (no bills[0])',
-          resolve('cu-nope', '', '11112222', '1001', [b_other]) is None)
-    check('phone mismatch → None even with single unrelated bill',
-          resolve('', '', '0000000000', '1001', [b_other]) is None)
-    check('single dest+ext candidate accepted',
-          resolve('', '', '41234567890', '1001', [b_uuid]) is b_uuid)
-    # multiple candidates same dest: when the record's own ext is KNOWN (1001),
-    # a different-ext candidate (1003) must be excluded (no cross-ext mixing);
-    # when ext is unknown, multiple dest matches stay ambiguous → None
-    b_uuid2 = dict(b_uuid, extnumber='1003', uuid='u-1b')
-    check('known-ext excludes different-ext same-dest candidate (no 串单)',
-          resolve('', '', '41234567890', '1001', [b_uuid, b_uuid2]) is b_uuid,
-          'got %r' % resolve('', '', '41234567890', '1001', [b_uuid, b_uuid2]))
-    check('unknown-ext + two dest candidates → None (ambiguous)',
-          resolve('', '', '41234567890', '', [b_uuid, b_uuid2]) is None)
-    # two candidates same dest same ext (repeated calls) → ambiguous → None
-    b_uuid3 = dict(b_uuid, billsec=77)
-    check('two candidates identical keys → None (await CDR)',
-          resolve('', '', '41234567890', '1001', [b_uuid, b_uuid3]) is None)
-    # different country same number must not cross-match: dest filter uses
-    # country-scoped bills (endpoint passes country config), simulate by
-    # foreign bill not matching ext
-    b_mx = dict(b_uuid, extnumber='2001')
-    check('foreign ext same dest → None',
-          resolve('', '', '41234567890', '1001', [b_mx]) is None)
+    from unittest.mock import patch
+    import voice_test_util as V
+    V.setup_db()
+    try:
+        V.insert_voice_record(customuuid='cu', call_sid='INF-test', country='mx',
+                              initiated_at='2026-12-14 04:00:00')
+        cfg = dict(provider='infin8linx', country='mx')
+        bill = dict(extnumber='1001', destnumber='5215500000000', billsec=99,
+                    endtime='2026-12-14 12:01:40')
+        def resolve(*bills):
+            with V.default_ctx(), patch.object(A, 'resolve_voice_config', return_value=cfg), \
+                    patch.object(A, 'infin8linx_get_records', return_value=(bills, len(bills), '')):
+                return A.voice_query_status('INF-test', cfg)
+        exact = dict(bill, customuuid='cu', uuid='operator')
+        other = dict(bill, customuuid='unrelated')
+        check('exact wins over unrelated', resolve(other, exact)['duration'] == 99)
+        check('unknown customuuid rejected', resolve(other) is None)
+        check('unique composite accepted', resolve(bill)['duration'] == 99)
+        check('ambiguous composite rejected', resolve(bill, bill) is None)
+        check('wrong extension rejected', resolve(dict(bill, extnumber='2001')) is None)
+        check('missing extension rejected', resolve(dict(bill, extnumber='')) is None)
+        check('wrong number rejected', resolve(dict(bill, destnumber='9999999999')) is None)
+        check('stale bill rejected', resolve(dict(bill, endtime='2026-12-14 13:00:00')) is None)
+    finally:
+        V.teardown_db()
 
 
 # ---------- P0-03: truncation boundary & CSV mark ----------

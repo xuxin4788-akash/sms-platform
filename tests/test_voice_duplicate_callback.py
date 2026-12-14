@@ -30,8 +30,7 @@ def test_100_duplicates_keep_single_record():
         payload = dict(first)
         if i > 0 and i % 3 == 0:
             # Slightly different push on duplicate rounds → must stay old-first.
-            payload.update({'uuid': 'uuid-other-%d' % i,
-                            'recordfilename': 'other-%d.wav' % i,
+            payload.update({'recordfilename': 'other-%d.wav' % i,
                             'billsec': 999 + i})
         r = V.post_cdr(payload, country='mx')
         body = r.get_json()
