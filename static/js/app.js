@@ -734,6 +734,8 @@ function navigateTo(page) {
         case 'extensions':
             if (!requireAdmin(content)) break;
             renderExtensions(content); break;
+        case 'extension-stats':
+            renderExtensionStats(content); break;
         case 'sip-trunks':
             if (!requireAdmin(content)) break;
             renderSipTrunks(content); break;
@@ -784,7 +786,7 @@ window.addEventListener('hashchange', function() {
     var hash = window.location.hash.replace('#/', '') || 'dashboard';
     // Sin sesion: solo las paginas publicas de solo lectura pueden mostrarse.
     if (!state.user) {
-        if (hash === 'voice-cdr' || hash === 'voice-cdr-stats') {
+        if (hash === 'voice-cdr' || hash === 'voice-cdr-stats' || hash === 'extension-stats') {
             navigateTo(hash);
         } else {
             goLogin();
@@ -4322,20 +4324,21 @@ async function voiceCdrPlayRecord(record, country) {
     }
 }
 
-// 复现 Infinity 呼叫记录表（截图③）：被叫 / 主叫 / 分机 / 方向 / 类型 / 时间 / 应答 / 结束 / 等待 / 操作
+// 复现 Infinity 呼叫记录表（截图③）：被叫 / 主叫 / 分机 / 方向 / 类型 / 时间 / 应答 / 结束 / 等待 / 通话时长 / 操作
 var VOICE_CDR_HEADERS = [
     '被叫号码', '主叫号码', '分机号码', '呼叫方向', '呼叫类型',
-    '呼叫时间', '应答时间', '结束时间', '等待时长', '操作'
+    '呼叫时间', '应答时间', '结束时间', '等待时长', '通话时长', '操作'
 ];
 
 async function renderVoiceCdr(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando CDR...</p></div>';
     try {
-        if (!state.voiceCdr) state.voiceCdr = { page: 1, perPage: 50, total: 0, dateFrom: '', dateTo: '', ext: '', dest: '', answered: '', direccion: '', metodo: '', country: '' };
+        if (!state.voiceCdr) state.voiceCdr = { page: 1, perPage: 10, total: 0, dateFrom: '', dateTo: '', ext: '', dest: '', answered: '', direccion: '', metodo: '', country: '' };
         var data = await api('/api/voice/cdr?' + voiceCdrExtUrl());
         state.voiceCdr.total = data.total || 0;
+        state.voiceCdr.resolvedCountry = data.country || '';
         var records = data.records || [];
-        var totalPages = Math.max(1, Math.ceil((data.total || 0) / (data.per_page || 50)));
+        var totalPages = Math.max(1, Math.ceil((data.total || 0) / (data.per_page || 10)));
 
         // 国家下拉（真实 Infinity 配置列表；默认 = 后端实际生效的国家）
         var countries = data.countries || [];
@@ -4359,14 +4362,15 @@ async function renderVoiceCdr(container) {
 
         var filterHtml =
             '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">呼叫记录</h1>' +
+            '<span class="badge header-badge" style="background:var(--ink);color:#fff;margin-left:8px;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
             (data.country ? '<span class="badge header-badge" style="background:var(--primary);color:#fff;margin-left:8px;">' + escapeHtml(data.country) + '</span>' : '') +
             '<div class="filter-row filter-row-multi">' +
             countrySelectCdr() +
-            '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdr.dateFrom || '') + '" onchange="state.voiceCdr.dateFrom=this.value">' +
-            '<span class="text-secondary filter-sep">a</span>' +
-            '<input type="date" lang="es" class="form-control" value="' + (state.voiceCdr.dateTo || '') + '" onchange="state.voiceCdr.dateTo=this.value">' +
-            '<input type="text" class="form-control" style="max-width:120px;" placeholder="分机" value="' + escapeHtml(state.voiceCdr.ext || '') + '" onchange="state.voiceCdr.ext=this.value">' +
-            '<input type="text" class="form-control" style="max-width:140px;" placeholder="被叫号码" value="' + escapeHtml(state.voiceCdr.dest || '') + '" onchange="state.voiceCdr.dest=this.value">' +
+            '<input type="datetime-local" lang="es" step="1" class="form-control" style="max-width:200px;" value="' + ((state.voiceCdr.dateFrom || '').replace(' ', 'T')) + '" onchange="state.voiceCdr.dateFrom=this.value?this.value.replace(\'T\',\' \'):\'\';state.voiceCdr.page=1">' +
+            '<span class="text-secondary filter-sep" style="white-space:nowrap;">a (UTC-4)</span>' +
+            '<input type="datetime-local" lang="es" step="1" class="form-control" style="max-width:200px;" value="' + ((state.voiceCdr.dateTo || '').replace(' ', 'T')) + '" onchange="state.voiceCdr.dateTo=this.value?this.value.replace(\'T\',\' \'):\'\';state.voiceCdr.page=1">' +
+            '<input type="text" class="form-control" style="max-width:120px;" placeholder="分机" value="' + escapeHtml(state.voiceCdr.ext || '') + '" onchange="state.voiceCdr.ext=this.value;state.voiceCdr.page=1">' +
+            '<input type="text" class="form-control" style="max-width:140px;" placeholder="被叫号码" value="' + escapeHtml(state.voiceCdr.dest || '') + '" onchange="state.voiceCdr.dest=this.value;state.voiceCdr.page=1">' +
             '<select class="form-control" style="max-width:110px;" onchange="state.voiceCdr.direccion=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
             '<option value="">方向:全部</option><option value="2"' + (state.voiceCdr.direccion === '2' ? ' selected' : '') + '>呼出</option><option value="1"' + (state.voiceCdr.direccion === '1' ? ' selected' : '') + '>呼入</option></select>' +
             '<select class="form-control" style="max-width:120px;" onchange="state.voiceCdr.metodo=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
@@ -4380,6 +4384,7 @@ async function renderVoiceCdr(container) {
             '<button class="btn btn-primary btn-sm" onclick="state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Filtrar</button>' +
             '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.dateFrom=todayLocalStr();state.voiceCdr.dateTo=todayLocalStr();state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Hoy</button>' +
             '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdr.dateFrom=\'\';state.voiceCdr.dateTo=\'\';state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.direccion=\'\';state.voiceCdr.metodo=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Limpiar</button>' +
+            '<button class="btn btn-ghost btn-sm" title="Refrescar" onclick="renderVoiceCdr(document.getElementById(\'page-content\'))">刷新</button>' +
             '<button class="btn btn-primary btn-sm" id="voice-cdr-export-btn" onclick="voiceCdrExport()">导出 CSV</button>' +
             '</div></div>';
 
@@ -4396,7 +4401,7 @@ async function renderVoiceCdr(container) {
 
         var loggedIn = !!(state.user && state.user.id);
         var rows = records.length === 0
-            ? '<tr><td colspan="10" class="text-center text-secondary" style="padding:32px;">该时间范围 / 筛选条件下无呼叫记录</td></tr>'
+            ? '<tr><td colspan="11" class="text-center text-secondary" style="padding:32px;">该时间范围 / 筛选条件下无呼叫记录</td></tr>'
             : records.map(function (r) {
                 var dir = VOICE_CDR_DIR_LABEL[String(r.direccion)] || r.direccion || '-';
                 var method = VOICE_CDR_METHOD_LABEL[String(r.metodo)] || r.metodo || '-';
@@ -4414,28 +4419,48 @@ async function renderVoiceCdr(container) {
                 } else {
                     ops = '<span class="text-secondary text-sm">-</span>';
                 }
+                // 未接通的应答时间留空；通话时长用 billsec（未接通显示 - ）
+                var talkTxt = (Number(r.duracion_seg) > 0) ? voiceCdrClock(r.duracion_seg) : '-';
                 return '<tr>' +
                     '<td>' + escapeHtml(r.destinatario || '-') + '</td>' +
                     '<td>' + escapeHtml(r.caller || '-') + '</td>' +
                     '<td>' + escapeHtml(r.extension || '-') + '</td>' +
                     '<td>' + escapeHtml(dir) + '</td>' +
                     '<td>' + escapeHtml(method) + '</td>' +
-                    '<td class="text-sm">' + escapeHtml(r.inicio || '-') + '</td>' +
-                    '<td class="text-sm">' + escapeHtml(r.respuesta || '-') + '</td>' +
-                    '<td class="text-sm">' + escapeHtml(r.fin || '-') + '</td>' +
+                    '<td class="text-sm" style="white-space:nowrap;">' + escapeHtml(r.inicio || '-') + '</td>' +
+                    '<td class="text-sm" style="white-space:nowrap;">' + escapeHtml(r.respuesta || '') + '</td>' +
+                    '<td class="text-sm" style="white-space:nowrap;">' + escapeHtml(r.fin || '-') + '</td>' +
                     '<td style="text-align:right;" class="text-sm">' + voiceCdrClock(r.espera_seg) + '</td>' +
-                    '<td>' + ops + '</td>' +
+                    '<td style="text-align:right;" class="text-sm">' + talkTxt + '</td>' +
+                    '<td style="position:sticky;right:0;background:inherit;box-shadow:-2px 0 0 rgba(0,0,0,.05);z-index:2;">' + ops + '</td>' +
                     '</tr>';
             }).join('');
 
-        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">呼叫记录（' + (data.total || 0) + ' 条，与 Infinity 后台一致）</h3></div><div class="card-body"><div class="table-container" style="overflow-x:auto;"><table style="min-width:1100px;font-size:12.5px;"><thead><tr>' +
+        // 数字分页 + 每页条数选择
+        function pageNumBtn(p) {
+            if (p < 1 || p > totalPages) return '';
+            var active = p === (data.page || 1) ? ' style="background:var(--primary);color:#fff;border-color:var(--primary);"' : ' style="background:transparent;color:var(--ink);"';
+            return '<button class="btn btn-secondary btn-sm page-num-btn" title="Pagina ' + p + '"' + active + ' onclick="state.voiceCdr.page=' + p + ';renderVoiceCdr(document.getElementById(\'page-content\'))">' + p + '</button>';
+        }
+        var pageBtns = '';
+        var curP = data.page || 1, lastP = totalPages;
+        var winStart = Math.max(1, Math.min(curP - 2, lastP - 4)), winEnd = Math.min(lastP, winStart + 4);
+        for (var pn = winStart; pn <= winEnd; pn++) pageBtns += pageNumBtn(pn);
+        var perSel = '<select class="form-control" style="width:84px;display:inline-block;" onchange="state.voiceCdr.perPage=Number(this.value);state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
+            [10, 20, 50, 100].map(function (n) {
+                var sel = (state.voiceCdr.perPage || 10) === n ? ' selected' : '';
+                return '<option value="' + n + '"' + sel + '>' + n + ' / p&aacute;g</option>';
+            }).join('') + '</select>';
+
+        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">呼叫记录（' + (data.total || 0) + ' 条，与 Infinity 后台一致）</h3></div><div class="card-body"><div class="table-container" style="overflow-x:auto;"><table style="min-width:1180px;font-size:12.5px;"><thead><tr>' +
             VOICE_CDR_HEADERS.map(function (h) { return '<th>' + h + '</th>'; }).join('') +
             '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
-            '<div class="pagination" style="padding:12px 4px 0;display:flex;justify-content:space-between;align-items:center;">' +
+            '<div class="pagination" style="padding:12px 4px 0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">' +
             '<span class="text-secondary text-sm">' + data.total + ' 条 · 第 ' + data.page + ' / ' + totalPages + ' 页</span>' +
-            '<div style="display:flex;gap:8px;">' +
-            (data.page > 1 ? '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.page=' + (data.page - 1) + ';renderVoiceCdr(document.getElementById(\'page-content\'))">上一页</button>' : '') +
-            (data.page < totalPages ? '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.page=' + (data.page + 1) + ';renderVoiceCdr(document.getElementById(\'page-content\'))">下一页</button>' : '') +
+            '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' + perSel +
+            (curP > 1 ? '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">&laquo;</button><button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.page=' + (curP - 1) + ';renderVoiceCdr(document.getElementById(\'page-content\'))">&lsaquo;</button>' : '') +
+            pageBtns +
+            (curP < lastP ? '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.page=' + (curP + 1) + ';renderVoiceCdr(document.getElementById(\'page-content\'))">&rsaquo;</button><button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.page=' + lastP + ';renderVoiceCdr(document.getElementById(\'page-content\'))">&raquo;</button>' : '') +
             '</div></div></div></div>';
 
         container.innerHTML = filterHtml + statsHtml + tableHtml;
@@ -4444,16 +4469,28 @@ async function renderVoiceCdr(container) {
     }
 }
 
-// 通话统计 → 呼叫记录 详情跳转：预填日期 + 分机筛选并切换到 CDR 页
+// 通话统计 → 呼叫记录 详情跳转：重置筛选状态 + 预填日期/分机 + 切到 CDR 页
 function voiceCdrStatsDrillDown(fecha, ext) {
-    state.voiceCdr.dateFrom = fecha;
-    state.voiceCdr.dateTo = fecha;
-    state.voiceCdr.ext = decodeURIComponent(ext || '');
-    state.voiceCdr.page = 1;
-    state.voiceCdr.dest = '';
-    state.voiceCdr.answered = '';
-    var content = document.getElementById('page-content');
-    if (content) renderVoiceCdr(content);
+    var stats = state.voiceCdrStats || {};
+    var resolvedCountry = stats.country || stats.resolvedCountry || '';
+    state.voiceCdr = {
+        page: 1,
+        perPage: 10,
+        total: 0,
+        dateFrom: fecha,
+        dateTo: fecha,
+        ext: decodeURIComponent(ext || ''),
+        dest: '',
+        answered: '',
+        direccion: '',
+        metodo: '',
+        country: resolvedCountry
+    };
+    if (location.hash === '#/voice-cdr') {
+        navigateTo('voice-cdr');
+    } else {
+        location.hash = '#/voice-cdr';
+    }
 }
 
 async function voiceCdrStatsExport() {
@@ -4501,6 +4538,9 @@ async function renderVoiceCdrStats(container) {
         if (state.voiceCdrStats.ext) params.set('ext', state.voiceCdrStats.ext.trim());
         var data = await api('/api/voice/extension-stats?' + params.toString());
         var rows = data.rows || [];
+        // 记录后端实际生效的国家，供详情跳转携带（避免国家选择错误/串数据）
+        state.voiceCdrStats.resolvedCountry = data.country || '';
+        state.voiceCdrStats.country = state.voiceCdrStats.country || data.country || '';
 
         // 国家下拉（真实 Infinity 配置列表；默认 = 后端实际生效的国家）
         var countries = data.countries || [];
@@ -4558,6 +4598,7 @@ async function renderVoiceCdrStats(container) {
 
         var filterHtml =
             '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">分机话务统计</h1>' +
+            '<span class="badge header-badge" style="background:var(--ink);color:#fff;margin-left:8px;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
             (data.country ? '<span class="badge header-badge" style="background:var(--primary);color:#fff;margin-left:8px;">' + escapeHtml(data.country) + '</span>' : '') +
             '<div class="filter-row filter-row-multi">' +
             countrySelectCdrStats() +
@@ -6602,15 +6643,17 @@ var EXT_COUNTRIES = [
     { code: 'pe', label: 'Peru' },
     { code: 'ar', label: 'Argentina' }
 ];
-var extState = { country: 'mx', data: null, view: 'cdr' };
+var extState = { country: 'mx', data: null };
 
 function renderExtensions(content) {
     content.innerHTML =
-        '<h1 style="margin-bottom:4px;">Extensiones / Telefonos de agentes (分机号)</h1>' +
-        '<p style="color:var(--text-secondary);margin-bottom:20px;">Vista en vivo de las extensiones segun el CDR de llamadas (Infinity) y gestion del pool SIP de agentes por pais.</p>' +
-        '<div style="display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;">' +
-            '<button type="button" data-extview="cdr" class="btn btn-' + (extState.view === 'cdr' ? 'primary' : 'ghost') + '">话单分机</button>' +
-            '<button type="button" data-extview="pool" class="btn btn-' + (extState.view === 'pool' ? 'primary' : 'ghost') + '">扩展池管理</button>' +
+        '<div class="flex-between" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;">' +
+            '<h1 style="margin:0;">分机账号（Extensiones）</h1>' +
+            '<span class="badge header-badge" style="background:var(--ink);color:#fff;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
+        '</div>' +
+        '<p style="color:var(--text-secondary);margin-bottom:16px;">Gestion del pool SIP de agentes por pais：extension libre / asignada y fecha de alta (hora Venezuela).</p>' +
+        '<div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">' +
+            '<a class="btn btn-outline btn-sm" href="#/extension-stats">Ver estadisticas de extensiones (话务统计)</a>' +
         '</div>' +
         '<div class="card" style="padding:0;overflow:hidden;">' +
             '<div style="display:flex;gap:4px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap;">' +
@@ -6620,23 +6663,43 @@ function renderExtensions(content) {
             '</div>' +
             '<div id="ext-body" style="padding:20px;"><div class="loading">Cargando...</div></div>' +
         '</div>';
-    content.querySelectorAll('[data-extview]').forEach(function(btn) {
-        btn.addEventListener('click', function() {
-            extState.view = btn.dataset.extview;
-            renderExtensions(content);
-        });
-    });
     content.querySelectorAll('[data-exttab]').forEach(function(btn) {
         btn.addEventListener('click', function() {
             extState.country = btn.dataset.exttab;
             renderExtensions(content);
         });
     });
-    if (extState.view === 'cdr') {
-        loadExtensionSummary();
-    } else {
-        loadExtensions();
-    }
+    loadExtensions();
+}
+
+// ============================================================
+// 分机话务统计（独立页 #/extension-stats）：呼叫次数/接通率/时长/最后通话(VE)
+// ============================================================
+function renderExtensionStats(content) {
+    content.innerHTML =
+        '<div class="flex-between" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;">' +
+            '<h1 style="margin:0;">分机话务统计（Estadisticas de Extensiones）</h1>' +
+            '<span class="badge header-badge" style="background:var(--ink);color:#fff;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
+        '</div>' +
+        '<p style="color:var(--text-secondary);margin-bottom:16px;">Actividad por extension segun el CDR real de Infinity（近 7 天，hora Venezuela）.</p>' +
+        '<div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">' +
+            '<a class="btn btn-outline btn-sm" href="#/extensions">Volver a cuentas de extension (分机账号)</a>' +
+        '</div>' +
+        '<div class="card" style="padding:0;overflow:hidden;">' +
+            '<div style="display:flex;gap:4px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap;">' +
+                EXT_COUNTRIES.map(function(c) {
+                    return '<button type="button" data-exttab="' + c.code + '" class="btn btn-' + (c.code === extState.country ? 'primary' : 'ghost') + '" style="min-width:130px;">' + c.label + '</button>';
+                }).join('') +
+            '</div>' +
+            '<div id="ext-body" style="padding:20px;"><div class="loading">Cargando...</div></div>' +
+        '</div>';
+    content.querySelectorAll('[data-exttab]').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+            extState.country = btn.dataset.exttab;
+            renderExtensionStats(content);
+        });
+    });
+    loadExtensionSummary();
 }
 
 // 截图①：话单分机（按 CDR 实时聚合的活跃分机视图）
@@ -6712,6 +6775,7 @@ function renderExtensionsBody() {
                 ? '<span class="badge badge-green">Asignada</span>'
                 : '<span class="badge badge-gray">Libre</span>') + '</td>' +
             '<td>' + (agent || '<span style="color:var(--text-muted);">—</span>') + '</td>' +
+            '<td class="text-sm">' + escapeHtml(e.created_at_ve || '—') + '</td>' +
             '<td style="text-align:right;">' +
                 (assigned ? '' : '<button type="button" data-del="' + e.id + '" class="btn btn-ghost btn-sm" style="color:var(--danger);">Eliminar</button>') +
             '</td>' +
@@ -6755,9 +6819,9 @@ function renderExtensionsBody() {
 
         '<div class="table-wrap">' +
             '<table class="data-table"><thead><tr>' +
-                '<th>Extension</th><th>Estado</th><th>Agente</th><th style="text-align:right;">Acciones</th>' +
+                '<th>Extension</th><th>Estado</th><th>Agente</th><th>Registrado (VE)</th><th style="text-align:right;">Acciones</th>' +
             '</tr></thead><tbody>' +
-                (rows || '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:24px;">No hay extensiones. Carguelas arriba.</td></tr>') +
+                (rows || '<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:24px;">No hay extensiones. Carguelas arriba.</td></tr>') +
             '</tbody></table>' +
         '</div>';
 

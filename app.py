@@ -14,7 +14,8 @@ import uuid
 import requests as http_requests
 import urllib.request
 from urllib.parse import urlparse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from functools import wraps
 from flask import Flask, request, jsonify, render_template, session, g, send_from_directory, send_file, redirect, Response
 from flask_cors import CORS
@@ -8401,7 +8402,7 @@ def activity_feed():
 
 def _activity_phone(r):
     return {'kind': 'phone', 'id': r['id'],
-            'at': str(r['initiated_at'] or r['created_at'] or ''),
+            'at': _utc_to_ve(r['initiated_at'] or r['created_at']),
             'account_id': r['created_by'],
             'target': r['phone'] or '', 'contact': r['contact_name'] or '',
             'status': r['status'] or '',
@@ -12396,49 +12397,134 @@ def _voice_server_tz_hours():
         return 8
 
 
-def _voice_ts_to_ve(ts, tz_hours=None):
-    """Convert an Infinity server-local naive timestamp to Venezuela local
-    (America/Caracas, UTC-4) naive timestamp for display. Server time is
-    interpreted with the configured (+8 default) offset; the raw string is
-    returned unchanged when it cannot be parsed."""
-    s = str(ts or '').strip()
+def parse_infinity_time(value, tz_hours=None):
+    """Parse an Infinity timestamp into an aware UTC datetime.
+
+    Accepted formats (the provider box and callbacks may mix them):
+      - naive           '2026-12-14 07:17:23'  -> interpreted as server-local
+                                                    (INFINITY_CDR_TZ_HOURS, +8)
+      - ISO with 'T'    '2026-12-14T07:17:23'  -> same naive rule
+      - explicit offset '2026-12-14 07:17:23+00:00' -> taken literally
+      - 'Z' suffix      '2026-12-14T07:17:23Z' -> treated as UTC
+
+    Returns None when the value is empty or cannot be parsed."""
+    if not value:
+        return None
+    s = str(value).strip()
     if not s:
-        return s
-    if tz_hours is None:
-        tz_hours = _voice_server_tz_hours()
+        return None
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        # tolerate a trailing 'Z' (fromisoformat rejects it pre-3.11)
+        if s.endswith(('Z', 'z')):
+            try:
+                dt = datetime.fromisoformat(s[:-1] + '+00:00')
+            except ValueError:
+                return None
+        else:
+            try:
+                dt = datetime.fromisoformat(s[:19])
+            except ValueError:
+                return None
+    if dt.tzinfo is None:
+        if tz_hours is None:
+            tz_hours = _voice_server_tz_hours()
+        dt = dt.replace(tzinfo=timezone(timedelta(hours=int(tz_hours or 0))))
+    return dt.astimezone(timezone.utc)
+
+
+VE_TZ = ZoneInfo("America/Caracas")
+
+
+def _voice_ts_to_ve(ts, tz_hours=None):
+    """Convert an Infinity timestamp (naive in the server's +8 offset, or
+    explicit tz) to a Venezuela local (America/Caracas, UTC-4) naive string
+    'YYYY-MM-DD HH:MM:SS' for display. Returns '' when unparseable."""
+    dt = parse_infinity_time(ts, tz_hours)
+    if dt is None:
+        return ''
+    return dt.astimezone(VE_TZ).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _utc_to_ve(ts):
+    """Convert a DB-stored naive UTC timestamp to Venezuela local naive string.
+    DB timestamps are naive UTC (datetime.utcnow / datetime('now')); legacy
+    rows may be empty strings."""
+    s = str(ts or '').strip()
+    if not s or len(s) < 19:
+        return s or ''
     try:
         dt = datetime.strptime(s[:19], '%Y-%m-%d %H:%M:%S')
-    except (ValueError, TypeError):
-        dt = None
-    if dt is None:
-        try:
-            dt = datetime.strptime(s[:16], '%Y-%m-%d %H:%M')
-        except (ValueError, TypeError):
-            return s
-    # VE = server - (server_tz + 4)  (server is tz_hours east of UTC,
-    # Venezuela is 4 hours west of UTC → total shift tz_hours + 4)
-    return (dt - timedelta(hours=int(tz_hours or 0) + 4)).strftime('%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        return s
+    return dt.replace(tzinfo=timezone.utc).astimezone(VE_TZ).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _voice_espera_seg(b):
+    """等待时长：优先应答时间−呼叫时间；未接通时使用结束时间−呼叫时间。
+    Falls back to the provider-supplied `duration` when timestamps are absent."""
+    t0 = parse_infinity_time(b.get('starttime'))
+    if t0 is not None:
+        t1 = parse_infinity_time(b.get('answertime'))
+        if t1 is not None:
+            return max(0, int((t1 - t0).total_seconds()))
+        t2 = parse_infinity_time(b.get('endtime'))
+        if t2 is not None:
+            return max(0, int((t2 - t0).total_seconds()))
+    try:
+        return max(0, int(b.get('duration') or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _voice_cdr_window(date_from, date_to):
-    """Expand a user-selected [date_from, date_to] (Venezuela calendar days,
-    America/Caracas UTC-4) into a wider naive query window for the Infinity
-    server.
+    """Convert a user-selected [date_from, date_to] (Venezuela calendar days,
+    America/Caracas UTC-4) into the exact query window for the Infinity server.
 
-    The Infinity API interprets starttime/endtime in ITS OWN server-local
-    time. Deployments are commonly China-hosted (UTC+8, matching the system's
-    'carrier' report baseline = +8h), a full +12h ahead of Venezuela. If we
-    passed the raw Venezuela date, a big part (or all) of the day would fall
-    outside the window. We therefore expand the window by ±1 day so any
-    plausible server offset (≤ +12h) still covers the whole Venezuela day.
-    Records are intentionally NOT re-filtered by date afterwards, because the
-    provider timestamp timezone is unknown and a wrong filter would drop real
-    rows — the raw times shown match the Infinity backend table.
-    Returns (start, end) naive strings for App.Sip_Cdr.GetBill.
-    """
-    d0 = datetime.strptime(date_from, '%Y-%m-%d') - timedelta(days=1)
-    d1 = datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1)
-    return d0.strftime('%Y-%m-%d 00:00:00'), d1.strftime('%Y-%m-%d 23:59:59')
+    Infinity interprets starttime/endtime in ITS server-local timezone
+    (default +8, override INFINITY_CDR_TZ_HOURS). We translate the full VE
+    calendar day [00:00:00, 24:00:00) into server-local timestamps so exactly
+    one VE day is fetched — no blind ±1 day widening.
+
+    Both bounds accept 'YYYY-MM-DD' (whole day) or 'YYYY-MM-DD HH:MM:SS'
+    (second precision). Records are additionally filtered by their Venezuela
+    calendar day in `voice_cdr_export` (VE-tz conversion + date string
+    compare), so even if the operator timezone setting is off the displayed
+    rows stay correct; a wrong INFINITY_CDR_TZ_HOURS only widens/narrows what
+    is returned. Returns (start, end) naive strings for App.Sip_Cdr.GetBill."""
+    start, end = _voice_ve_bounds(date_from, date_to)
+    server_tz = timezone(timedelta(hours=_voice_server_tz_hours()))
+    return (
+        start.astimezone(server_tz).strftime('%Y-%m-%d %H:%M:%S'),
+        (end - timedelta(seconds=1)).astimezone(server_tz).strftime('%Y-%m-%d %H:%M:%S')
+    )
+
+
+def _voice_ve_bounds(date_from, date_to):
+    """Parse [date_from, date_to] (VE calendar) into aware VE datetimes.
+    Accepts 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS'. For a bare date the range
+    covers the whole calendar day. Returns (start_aware, end_exclusive)."""
+    def _parse(v, is_start):
+        s = (v or '').strip()
+        if len(s) == 10:
+            dt = datetime.strptime(s, '%Y-%m-%d')
+            if is_start:
+                return dt.replace(tzinfo=VE_TZ)
+            return dt.replace(tzinfo=VE_TZ) + timedelta(days=1)
+        try:
+            dt = datetime.strptime(s[:19], '%Y-%m-%d %H:%M:%S')
+        except ValueError:
+            try:
+                dt = datetime.strptime(s, '%Y-%m-%dT%H:%M:%S')
+            except ValueError:
+                return None
+        return dt.replace(tzinfo=VE_TZ)
+    start = _parse(date_from, True)
+    end = _parse(date_to, False)
+    if start is None or end is None:
+        raise ValueError('Formato de fecha/hora invalido')
+    return start, end
 
 
 def _voice_cdr_require_infinity(country=None):
@@ -12471,18 +12557,15 @@ def voice_cdr_export():
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
-    # Default to the last 7 Venezuela-calendar days so the page always shows
-    # the most recent records instead of "today only" (which is commonly empty
-    # and made users think there was no data at all).
+    # Default to the Venezuela-calendar TODAY (UTC-4) so the page opens on the
+    # current day like the Infinity backend; the caller can widen the range.
     _ve_today = (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
-    date_from = (request.args.get('date_from') or '').strip() or (
-        datetime.utcnow() - timedelta(hours=4, days=6)).strftime('%Y-%m-%d')
+    date_from = (request.args.get('date_from') or '').strip() or _ve_today
     date_to = (request.args.get('date_to') or '').strip() or _ve_today
     try:
-        datetime.strptime(date_from, '%Y-%m-%d')
-        datetime.strptime(date_to, '%Y-%m-%d')
-    except (ValueError, TypeError):
-        return jsonify({'error': 'Formato de fecha invalido (YYYY-MM-DD)'}), 400
+        _voice_ve_bounds(date_from, date_to)
+    except ValueError:
+        return jsonify({'error': 'Formato de fecha/hora invalido (YYYY-MM-DD [HH:MM:SS])'}), 400
     if date_to < date_from:
         return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
     ext = (request.args.get('ext') or '').strip()
@@ -12494,15 +12577,18 @@ def voice_cdr_export():
     bills, err = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
     if err:
         return jsonify({'error': err}), 502
+    # VE day filter key: prefix compare for bare dates, full compare for second
+    # precision. Rows keep the exact requested range (seconds included).
+    _from_k = date_from[:19] if len(date_from) > 10 else date_from
+    _to_k = date_to[:19] if len(date_to) > 10 else date_to
     rows = []
     for b in bills:
         b = b or {}
         # Convert Infinity server-local times to Venezuela local, and keep
-        # only records whose Venezuela calendar day falls in the requested
-        # range (the raw server window is intentionally widened by ±1 day so
-        # any server tz offset still covers the whole Venezuela day).
+        # only records whose Venezuela timestamp falls in the requested range
+        # (the server window was converted from VE so it covers the same span).
         ve_inicio = _voice_ts_to_ve(b.get('starttime'))
-        if not (date_from <= ve_inicio[:10] <= date_to):
+        if not (_from_k <= ve_inicio[:19] <= _to_k):
             continue
         if dest and dest not in str(b.get('destnumber') or ''):
             continue
@@ -12523,7 +12609,7 @@ def voice_cdr_export():
             'inicio': ve_inicio,
             'respuesta': _voice_ts_to_ve(b.get('answertime')),
             'fin': _voice_ts_to_ve(b.get('endtime')),
-            'espera_seg': int(b.get('duration') or 0),
+            'espera_seg': _voice_espera_seg(b),
             'duracion_seg': int(b.get('billsec') or 0),
             'direccion': b.get('direction'),
             'cuelga': b.get('hangupdirection'),
@@ -12531,6 +12617,8 @@ def voice_cdr_export():
             'grabacion': str(b.get('recordfilename') or ''),
             'customuuid': str(b.get('customuuid') or ''),
         })
+    # 呼叫时间默认倒序（最新通话在最上）
+    rows.sort(key=lambda r: r['inicio'], reverse=True)
     if request.args.get('export') in ('1', 'true', 'True'):
         def _hhmmss(s):
             s = int(s or 0)
@@ -12580,10 +12668,9 @@ def voice_extension_stats():
         datetime.utcnow() - timedelta(hours=4, days=6)).strftime('%Y-%m-%d')
     date_to = (request.args.get('date_to') or '').strip() or _ve_today
     try:
-        datetime.strptime(date_from, '%Y-%m-%d')
-        datetime.strptime(date_to, '%Y-%m-%d')
-    except (ValueError, TypeError):
-        return jsonify({'error': 'Formato de fecha invalido (YYYY-MM-DD)'}), 400
+        _voice_ve_bounds(date_from, date_to)
+    except ValueError:
+        return jsonify({'error': 'Formato de fecha/hora invalido (YYYY-MM-DD [HH:MM:SS])'}), 400
     if date_to < date_from:
         return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
     ext = (request.args.get('ext') or '').strip()
@@ -12593,12 +12680,13 @@ def voice_extension_stats():
         return jsonify({'error': err}), 502
     from collections import defaultdict
     agg = defaultdict(lambda: {'total': 0, 'contestadas': 0, 'seg': 0})
+    _from_k = date_from[:19] if len(date_from) > 10 else date_from
+    _to_k = date_to[:19] if len(date_to) > 10 else date_to
     for b in bills:
         b = b or {}
         ve_start = _voice_ts_to_ve(b.get('starttime'))
-        # Keep only records whose Venezuela calendar day is inside the range
-        # (the raw window is widened by ±1 day to absorb server tz offsets).
-        if not (date_from <= ve_start[:10] <= date_to):
+        # Keep only records whose Venezuela timestamp is inside the range.
+        if not (_from_k <= ve_start[:19] <= _to_k):
             continue
         key = (ve_start[:10] or date_from, str(b.get('extnumber') or ''))
         agg[key]['total'] += 1
@@ -12644,10 +12732,9 @@ def voice_extension_summary():
         datetime.utcnow() - timedelta(hours=4, days=6)).strftime('%Y-%m-%d')
     date_to = (request.args.get('date_to') or '').strip() or _ve_today
     try:
-        datetime.strptime(date_from, '%Y-%m-%d')
-        datetime.strptime(date_to, '%Y-%m-%d')
-    except (ValueError, TypeError):
-        return jsonify({'error': 'Formato de fecha invalido (YYYY-MM-DD)'}), 400
+        _voice_ve_bounds(date_from, date_to)
+    except ValueError:
+        return jsonify({'error': 'Formato de fecha/hora invalido (YYYY-MM-DD [HH:MM:SS])'}), 400
     if date_to < date_from:
         return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
     ext = (request.args.get('ext') or '').strip()
@@ -12660,10 +12747,12 @@ def voice_extension_summary():
         'total': 0, 'contestadas': 0, 'seg': 0, 'recorded': 0,
         'today_total': 0, 'today_answered': 0, 'last_active': '',
     })
+    _from_k = date_from[:19] if len(date_from) > 10 else date_from
+    _to_k = date_to[:19] if len(date_to) > 10 else date_to
     for b in bills:
         b = b or {}
         ve_start = _voice_ts_to_ve(b.get('starttime'))
-        if not (date_from <= ve_start[:10] <= date_to):
+        if not (_from_k <= ve_start[:19] <= _to_k):
             continue
         extnum = str(b.get('extnumber') or '')
         if not extnum:
@@ -13217,9 +13306,12 @@ def voice_list_records():
             'record_file': (r['record_file'] or '') if 'record_file' in r.keys() else '',
             'provider_uuid': (r['provider_uuid'] or '') if 'provider_uuid' in r.keys() else '',
             'hangupcause': (r['hangupcause'] or 0) if 'hangupcause' in r.keys() else 0,
-            'answer_at': r['answer_at'] if 'answer_at' in r.keys() else None,
-            'initiated_at': r['initiated_at'], 'finished_at': r['finished_at'],
-            'created_at': r['created_at'],
+            # All DB voice timestamps are naive UTC; expose them in Venezuela
+            # time (America/Caracas, UTC-4) so browser tz never changes output.
+            'answer_at': _utc_to_ve(r['answer_at']) if 'answer_at' in r.keys() else None,
+            'initiated_at': _utc_to_ve(r['initiated_at']),
+            'finished_at': _utc_to_ve(r['finished_at']),
+            'created_at': _utc_to_ve(r['created_at']),
             'created_by': r['created_by'],
             'sender_username': r['sender_username'] or '',
             'sender_full_name': r['sender_full_name'] or '',
@@ -13763,14 +13855,18 @@ def _map_infinity_cdr_status(cdr):
 
 
 def _parse_cdr_datetime(value):
-    """Return a DB-friendly datetime string from 'YYYY-MM-DD HH:MM:SS', or None."""
-    v = str(value or '').strip()
-    if not v:
+    """Store a callback timestamp as naive UTC 'YYYY-MM-DD HH:MM:SS'.
+
+    Infinity pushes times in ITS server-local timezone (INFINITY_CDR_TZ_HOURS,
+    default +8, may be a Z / +00:00 / T format). ``parse_infinity_time``
+    identifies that source tz and converts to UTC; the DB keeps naive UTC and
+    every display path converts to Venezuela time (``_utc_to_ve``). Matches
+    the GetBill query path so the same call shows the same time everywhere.
+    Returns None when the value cannot be parsed."""
+    dt = parse_infinity_time(value)
+    if dt is None:
         return None
-    try:
-        return datetime.strptime(v[:19], '%Y-%m-%d %H:%M:%S').strftime('%Y-%m-%d %H:%M:%S')
-    except Exception:
-        return None
+    return dt.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 
 
 @app.route('/api/voice/cdr', methods=['POST'])
@@ -14157,7 +14253,7 @@ def voice_monitor():
         cb_24h = 0
     callback = {
         'last_action': (last['action'] if last else '') or '',
-        'last_at': (last['created_at'] if last else '') or '',
+        'last_at': _utc_to_ve((last['created_at'] if last else '') or ''),
         'count_24h': int(cb_24h or 0),
     }
 
@@ -15278,7 +15374,7 @@ def list_extensions():
     country = normalize_country(request.args.get('country'))
     db = get_db()
     rows = db.execute(
-        "SELECT e.id, e.extnumber, e.country, e.assigned_to, "
+        "SELECT e.id, e.extnumber, e.country, e.assigned_to, e.created_at, "
         "u.username AS agent_username, u.full_name AS agent_full_name "
         "FROM extensions e "
         "LEFT JOIN users u ON u.id = e.assigned_to "
@@ -15290,9 +15386,11 @@ def list_extensions():
     for r in rows:
         d = dict(r) if not isinstance(r, tuple) else {
             'id': r[0], 'extnumber': r[1], 'country': r[2], 'assigned_to': r[3],
-            'agent_username': r[4], 'agent_full_name': r[5]
+            'created_at': r[4], 'agent_username': r[5], 'agent_full_name': r[6]
         }
         d['status'] = 'assigned' if d.get('assigned_to') else 'free'
+        # 注册时间按 DB=UTC 基线转委内瑞拉时间（America/Caracas UTC-4）展示
+        d['created_at_ve'] = _utc_to_ve(d.get('created_at'))
         items.append(d)
     total = len(items)
     assigned = sum(1 for i in items if i['status'] == 'assigned')

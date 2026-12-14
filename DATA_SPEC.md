@@ -105,15 +105,15 @@
 
 | 表 | 端点 | 聚合粒度 | 接通判定 | 时长口径 |
 |----|------|---------|---------|---------|
-| 呼叫记录 | `/api/voice/cdr` | 每一通原始话单 | — | `espera_seg`=duration（振铃等待，HH:MM:SS 展示）；`duracion_seg`=billsec（通话，仅统计卡用） |
+| 呼叫记录 | `/api/voice/cdr` | 每一通原始话单 | `answertime` 非空=已接通 | `espera_seg`=应答时间−呼叫时间（HH:MM:SS 展示；未接通时=结束时间−呼叫时间；均缺失时回退 `duration`）；`duracion_seg`=billsec（通话，未接通显示 −） |
 | 通话统计 | `/api/voice/extension-stats` | 日期×分机 | `answertime` 非空=已接通 | `duracion_total_seg`=Σ billsec（显示为 秒 + HH:MM:SS） |
 | 话单分机 | `/api/voice/extension-summary` | 分机（近 7 VE 日） | `answertime` 非空=已接通 | `duracion_total_seg`=Σ billsec；`last_active`=最近一次 `starttime`(VE)；`recorded_count`=有 recordfilename 的话单数；`today_*`=VE 日历日今日 |
 
-**时间口径**：与第 2 节平台内电话相反，这三张表以 **委内瑞拉日历日（UTC-4）** 为日界（`_voice_ts_to_ve` 换算），`_voice_cdr_window` 向两端各扩 1 天吸收 Infinity 服务器时区偏移（默认 UTC+8，可用 `INFINITY_CDR_TZ_HOURS` 覆盖）；`date_from/date_to` 不传默认近 7 个 VE 日历日（呼叫记录页与统计页相同）。
+**时间口径（2026-12 统一）**：与第 2 节平台内电话相反，这三张表**不读 DB、每次实时调 GetBill**，以 **委内瑞拉日历日（America/Caracas，UTC-4）** 为展示日界。原始时间统一经 `parse_infinity_time` 识别来源时区（naive → `INFINITY_CDR_TZ_HOURS` 默认 +8；`T`/`Z`/`+00:00` 显式时区按字面）→ `_voice_ts_to_ve` 转 VE naive 字符串展示。`_voice_cdr_window` **精确计算**查询窗口：VE 日历日 `[00:00:00, 24:00:00)` → 换算为 Infinity 服务器本地时间戳（不再 ±1 天盲扩）；支持秒级 `YYYY-MM-DD HH:MM:SS`。`date_from/date_to` 不传时：呼叫记录默认 **VE 今天**（`_ve_today`），统计/分机汇总默认近 7 个 VE 日历日。`_voice_ve_bounds` 解析两种输入并校验；返回前再按 VE 时间过滤（`_from_k <= ve_inicio <= _to_k`），即使运营商时区设置偏移，显示行也保持正确。呼叫记录按 `inicio` 倒序返回（最新在上）。
 **接通率**：`contestadas / total × 100`（2 位小数）。
 **国家**：按 `country`（mx/co/pe/ar）选真实 `infin8linx` 配置；不传=自动挑第一个真实配置。
-**公开只读**：CDR/统计/分机汇总均无登录要求（前两者对所有用户可见；分机汇总挂 `#/extensions` 需 admin）；**录音接口 `/api/voice/cdr-recording` 需登录**（录音敏感，未登录前端隐藏操作列）。
-**私密字段近似**：Infinity 后台"注册状态/分机密码/注册节点"为运营商私密字段，API 不可得，话单分机视图以活跃度近似（今日有呼叫=活跃）并在 UI 注明口径——不得将其表述为真实注册状态。
+**公开只读**：CDR/统计/分机汇总均无登录要求（前两者对所有用户可见；分机话务统计在 `#/extension-stats`）；**分机账号页 `#/extensions` 需 admin**（扩展池管理、注册时间列 `created_at_ve`）；**录音接口 `/api/voice/cdr-recording` 需登录**（录音敏感，未登录前端隐藏操作列）。
+**私密字段近似**：Infinity 后台"注册状态/分机密码/注册节点"为运营商私密字段，API 不可得，分机话务统计视图以活跃度近似（今日有呼叫=活跃）并在 UI 注明口径——不得将其表述为真实注册状态。
 
 ---
 
@@ -272,7 +272,7 @@
 
 **可补充（已存，非必需）**：`answer_at` 接通时刻、`finished_at` 结束时刻、`record_file` 是否留存录音（可作通话真实性的证据链）、`price`（供应商计费）、`extnumber` 用哪个分机呼出、`country` 归属国家。
 
-**注意**：`initiated_at`/`finished_at` 是"本平台发起"，个别供应商模式下 `status`（尤其 completed）以 `POST /api/voice/cdr` 回调为准回填 `duration`。
+**存储口径（2026-12 统一为 UTC/VE 双基线）**：`initiated_at`/`created_at` = 本平台发起时刻（naive UTC，与 `datetime('now')` 一致）；`answer_at`/`finished_at` = Infinity CDR 回调原始时刻经 `parse_infinity_time` 识别来源时区后**统一转 UTC 存储**（`_parse_cdr_datetime`；不再直接存原始服务器时间）。**展示一律转委内瑞拉时间**：`/api/voice/records`、`/api/voice/statistics`、`/api/activity`（`_activity_phone` 的 `at`）等返回前用 `_utc_to_ve` 把 DB naive UTC 转 `America/Caracas` naive 字符串；前端直接展示后端字符串、不二次转换。因此**主动查询（GetBill）与 CDR/状态回调两条链路最终展示出的同一通电话时间一致**。
 
 ### 10.2 短信（每一条一个 `sms_records` 行）
 
