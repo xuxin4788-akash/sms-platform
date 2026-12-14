@@ -143,11 +143,15 @@ class TimezoneAuditTest(unittest.TestCase):
         single db.commit() closes both, leaving no crash window between them."""
         self.assertIn("_setting_get('auto_clear_last_success_ve_date', '')", _SRC)
         self.assertIn("_setting_set('auto_clear_last_success_ve_date', ve_today, commit=False)", _SRC)
-        # The guard runs AFTER acquiring the cross-worker lock.
-        self.assertIn("if not lock_acquired:\n            return 0, 'Ya se esta ejecutando una limpieza'", _SRC)
-        self.assertIn("if last_done == ve_today:\n                return 0, 'Ya se ejecuto hoy (fecha persistida); se omite'", _SRC)
-        # In-process date cache in the scheduler loop reduces redundant DB polls.
+        # The guard runs AFTER acquiring the cross-worker lock. Round-3 (P1-4):
+        # it must report 'locked' as an explicit status (never treated as done).
+        self.assertIn("if not lock_acquired:\n            return {'status': 'locked', 'deleted': 0,", _SRC)
+        self.assertIn("if last_done == ve_today:\n                return {'status': 'already_done', 'deleted': 0,", _SRC)
+        # In-process date cache in the scheduler loop reduces redundant DB polls;
+        # round-3: updated ONLY on success/already_done.
         self.assertIn("_AUTO_CLEAR_DONE_VE", _SRC)
+        self.assertIn("status = result.get('status') if isinstance(result, dict) else ''", _SRC)
+        self.assertIn("if status in ('success', 'already_done'):", _SRC)
 
     # ---- P1-04: Infinity connectivity test uses operator-local time ----
     def test_infinity_test_uses_operator_time(self):

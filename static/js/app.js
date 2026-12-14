@@ -85,6 +85,12 @@ async function api(url, options = {}) {
 // ============================================================
 // Utilities
 // ============================================================
+// Idempotency key for SMS sends: survives UI retries so a repeated submit never
+// double-sends (server dedupes on sms_records.request_id).
+function newClientRef() {
+    if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+    return 'r' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+}
 function escapeHtml(str) {
     if (!str) return '';
     const div = document.createElement('div');
@@ -2351,7 +2357,7 @@ async function handleSendSMS() {
     smsSending = true;
     if (sendBtn) { sendBtn.disabled = true; sendBtn.style.opacity = '0.6'; sendBtn.style.cursor = 'not-allowed'; }
     try {
-        var data = await api('/api/sms/send', { method: 'POST', body: { phones: phones, content: content, contact_names: contactNames } });
+        var data = await api('/api/sms/send', { method: 'POST', body: { phones: phones, content: content, contact_names: contactNames, client_ref: newClientRef() } });
         var sentCount = (data.records || []).filter(function(r) { return r.status === 'sent'; }).length;
         var failCount = (data.records || []).filter(function(r) { return r.status === 'failed'; }).length;
         if (failCount > 0 && sentCount > 0) {
@@ -5386,6 +5392,7 @@ async function submitQuickSend() {
         phones: quickSendPhones,
         content,
         contact_names: {},
+        client_ref: newClientRef(),
     };
     const sendBtn = document.getElementById('quick-send-btn');
     smsSending = true;
@@ -5765,7 +5772,7 @@ async function submitQuickSms() {
     try {
         const result = await api('/api/sms/send', {
             method: 'POST',
-            body: { phones: qsRecipients, content, contact_names: {} },
+            body: { phones: qsRecipients, content, contact_names: {}, client_ref: newClientRef() },
         });
         const successCount = (result.results || []).filter(r => r.success).length;
         const failCount = (result.results || []).length - successCount;

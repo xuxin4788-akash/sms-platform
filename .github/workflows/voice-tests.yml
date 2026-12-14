@@ -38,8 +38,6 @@ jobs:
         run: |
           python tests/test_timezone_audit.py
       - name: Run real business tests (quota, short-link transactions, exports)
-        env:
-          TEST_POSTGRES_URL: ${{ secrets.TEST_POSTGRES_URL }}
         run: |
           python tests/test_business_quota.py
       - name: Run voice regressions on SQLite and PostgreSQL

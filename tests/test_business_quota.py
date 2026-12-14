@@ -310,18 +310,23 @@ def test_auto_clear_single_transaction_and_idempotency():
     u1, u2 = _seed_auto_clear_data()
     ve_today = (datetime.utcnow() - timedelta(hours=4)).date().isoformat()
     try:
-        count, detail = A.run_auto_clear_contacts('scheduler')
+        res = A.run_auto_clear_contacts('scheduler')
+        count = res.get('deleted', 0) if isinstance(res, dict) else res[0]
+        detail = res.get('details', '') if isinstance(res, dict) else (res[1] if len(res) > 1 else '')
         left = db.execute("SELECT COUNT(*) AS c FROM contacts").fetchone()['c']
         success_date = A._setting_get('auto_clear_last_success_ve_date', '')
         check('old contacts removed, fresh kept', count == 2 and left == 1,
               'count=%r left=%r %s' % (count, left, detail))
+        check('status=success', isinstance(res, dict) and res.get('status') == 'success',
+              'res=%r' % (res,))
         check('success-date persisted = VE today', success_date == ve_today,
               'success_date=%r ve_today=%r' % (success_date, ve_today))
         # second scheduler run: same VE day -> no-op (restart / multi-worker)
-        count2, detail2 = A.run_auto_clear_contacts('scheduler')
+        res2 = A.run_auto_clear_contacts('scheduler')
+        count2 = res2.get('deleted', 0) if isinstance(res2, dict) else res2[0]
         left2 = db.execute("SELECT COUNT(*) AS c FROM contacts").fetchone()['c']
         check('repeated scheduler run is a no-op', count2 == 0 and left2 == 1,
-              'count2=%r left2=%r detail=%r' % (count2, left2, detail2))
+              'count2=%r left2=%r detail=%r' % (count2, left2, res2))
     finally:
         try:
             db.rollback()
@@ -483,6 +488,377 @@ def test_postgresql_live_when_configured():
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Round-3 P2: two-phase SMS send, idempotency, short-code safety, auto-clear
+# ---------------------------------------------------------------------------
+def _configure_probe_api():
+    """Insert an active provider row so /api/sms/send takes the REAL provider
+    path (phase-1/phase-2 split) instead of the simulated branch. Returns the
+    config id. Callers must clean it up in finally."""
+    db = A.get_db()
+    db.execute(
+        "INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name, is_active, unit_price) "
+        "VALUES ('probe-api-r3','MX','provider.invalid','probe-spid-r3','probe-pwd-r3','Probe',1,0.3)")
+    db.commit()
+    row = db.execute("SELECT id FROM sms_api_configs WHERE spid='probe-spid-r3'").fetchone()
+    return row['id'] if row else None
+
+
+def _login_admin_client():
+    client = A.app.test_client()
+    resp = client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin123'})
+    ok = resp.status_code == 200
+    return client, ok
+
+
+def test_two_phase_send_short_link_visible_before_provider():
+    """P0 acceptance: when the provider is about to receive the SMS the payment
+    short link is ALREADY committed and resolvable (independent connection); the
+    record is 'pending' at that moment and flips to sent+msgid afterwards."""
+    print('[P0-r3] two-phase send: short link visible BEFORE provider call')
+    db = A.get_db()
+    db.execute("DELETE FROM sms_records"); db.execute("DELETE FROM short_links")
+    db.execute("DELETE FROM contacts"); db.execute("DELETE FROM sms_api_configs WHERE spid='probe-spid-r3'")
+    db.commit()
+    admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+    db.execute(
+        "INSERT INTO contacts (name, phone, payment_link, created_by) VALUES ('PagoR3','+521234567890','https://example.com/pay/r3-phase1',?)",
+        (admin,))
+    _configure_probe_api()
+    db.commit()
+    observed = {}
+
+    def fake_send_single(phone, content, config=None):
+        # <<< provider call: phase-1 MUST be committed by now -> independent
+        # connection sees the short link; the sms record is still pending.
+        import sqlite3 as _sqlite3
+        conn2 = _sqlite3.connect(A.app.config['DATABASE'])
+        conn2.row_factory = _sqlite3.Row
+        conn2.execute("PRAGMA busy_timeout=5000")
+        row = conn2.execute(
+            "SELECT code FROM short_links WHERE original_url='https://example.com/pay/r3-phase1'").fetchone()
+        rec = conn2.execute(
+            "SELECT status FROM sms_records WHERE created_by=? AND phone=? ORDER BY id DESC LIMIT 1",
+            (admin, '+521234567890')).fetchone()
+        conn2.close()
+        observed['code'] = row['code'] if row else None
+        observed['pre_status'] = rec['status'] if rec else None
+        return {'code': 0, 'msg': 'OK', 'data': {'msgid': 'msg-r3-a'}}
+
+    orig_single, orig_batch = A.sms_api_send_single, A.sms_api_send_batch
+    A.sms_api_send_single = fake_send_single
+    try:
+        client, ok_login = _login_admin_client()
+        resp = client.post('/api/sms/send', json={
+            'phones': ['+521234567890'],
+            'content': '{payment_link}',
+            'contact_names': {},
+            'client_ref': 'ref-r3-phase1',
+        })
+        body = resp.get_json() or {}
+        recs = body.get('records') or []
+        row_final = db.execute(
+            "SELECT status, msgid FROM sms_records WHERE created_by=? AND phone=? ORDER BY id DESC LIMIT 1",
+            (admin, '+521234567890')).fetchone()
+        # short link resolves to 302 after completion
+        redir = client.get('/l/' + (observed.get('code') or 'missing'))
+        check('login ok + send 200', ok_login and resp.status_code == 200,
+              'login=%s status=%s body=%r' % (ok_login, resp.status_code, body))
+        check('short link visible (committed) BEFORE provider call',
+              bool(observed.get('code')), 'observed=%r' % (observed,))
+        check('record pending at provider-call moment',
+              observed.get('pre_status') == 'pending', 'pre_status=%r' % (observed,))
+        check('record final status=sent + msgid persisted',
+              row_final and row_final['status'] == 'sent' and row_final['msgid'] == 'msg-r3-a',
+              'final=%r recs=%r' % (row_final, recs))
+        check('short link returns HTTP 302', redir.status_code == 302,
+              'link=%r status=%r' % (observed.get('code'), redir.status_code))
+    finally:
+        A.sms_api_send_single, A.sms_api_send_batch = orig_single, orig_batch
+        try:
+            db.execute("DELETE FROM sms_records WHERE created_by=?", (admin,))
+            db.execute("DELETE FROM short_links")
+            db.execute("DELETE FROM contacts")
+            db.execute("DELETE FROM sms_api_configs WHERE spid='probe-spid-r3'")
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_send_client_ref_idempotent():
+    """P0 acceptance: a retried request (same client_ref) never double-sends;
+    the provider is invoked exactly once and no extra record/quota row lands."""
+    print('[P0-r3] client_ref idempotency: retry does not resend')
+    db = A.get_db()
+    db.execute("DELETE FROM sms_records"); db.execute("DELETE FROM short_links")
+    db.execute("DELETE FROM contacts"); db.execute("DELETE FROM sms_api_configs WHERE spid='probe-spid-r3'")
+    db.commit()
+    admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+    db.execute(
+        "INSERT INTO contacts (name, phone, payment_link, created_by) VALUES ('DupR3','+521234567891','https://example.com/pay/r3-dup',?)",
+        (admin,))
+    _configure_probe_api()
+    db.commit()
+    calls = {'n': 0}
+
+    def fake_send_single(phone, content, config=None):
+        calls['n'] += 1
+        return {'code': 0, 'msg': 'OK', 'data': {'msgid': 'msg-r3-b'}}
+
+    orig_single, orig_batch = A.sms_api_send_single, A.sms_api_send_batch
+    A.sms_api_send_single = fake_send_single
+    try:
+        client, ok_login = _login_admin_client()
+        payload = {
+            'phones': ['+521234567891'],
+            'content': 'hola duplicado',
+            'contact_names': {},
+            'client_ref': 'ref-r3-dup-0001',
+        }
+        r1 = client.post('/api/sms/send', json=payload)
+        r2 = client.post('/api/sms/send', json=payload)
+        b1 = r1.get_json() or {}
+        b2 = r2.get_json() or {}
+        cnt = db.execute(
+            "SELECT COUNT(*) AS c FROM sms_records WHERE created_by=? AND phone='+521234567891'",
+            (admin,)).fetchone()['c']
+        check('login ok', ok_login, 'login=%s' % ok_login)
+        check('second submit reports idempotent=true',
+              r2.status_code == 200 and b2.get('idempotent') is True,
+              'r2=%s b2=%r' % (r2.status_code, b2))
+        check('provider invoked exactly once', calls['n'] == 1, 'calls=%r' % calls)
+        check('no duplicate sms record', cnt == 1, 'cnt=%r' % cnt)
+        check('first submit sent ok', b1.get('records') and b1['records'][0]['status'] == 'sent', 'b1=%r' % b1)
+    finally:
+        A.sms_api_send_single, A.sms_api_send_batch = orig_single, orig_batch
+        try:
+            db.execute("DELETE FROM sms_records WHERE created_by=?", (admin,))
+            db.execute("DELETE FROM short_links")
+            db.execute("DELETE FROM contacts")
+            db.execute("DELETE FROM sms_api_configs WHERE spid='probe-spid-r3'")
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_send_phase2_failure_keeps_pending_and_link():
+    """P0 acceptance: provider accepts nothing but the DB update stage dies ->
+    already-committed short link stays valid (302) and the record survives as
+    'pending' (operator-acknowledged-but-unconfirmed)."""
+    print('[P0-r3] phase-2 failure: pending record + valid short link retained')
+    db = A.get_db()
+    db.execute("DELETE FROM sms_records"); db.execute("DELETE FROM short_links")
+    db.execute("DELETE FROM contacts"); db.execute("DELETE FROM sms_api_configs WHERE spid='probe-spid-r3'")
+    db.commit()
+    admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+    db.execute(
+        "INSERT INTO contacts (name, phone, payment_link, created_by) VALUES ('FailR3','+521234567892','https://example.com/pay/r3-fail',?)",
+        (admin,))
+    _configure_probe_api()
+    db.commit()
+
+    def fake_send_single(phone, content, config=None):
+        raise RuntimeError('provider socket closed')
+
+    orig_single, orig_batch = A.sms_api_send_single, A.sms_api_send_batch
+    A.sms_api_send_single = fake_send_single
+    try:
+        client, ok_login = _login_admin_client()
+        resp = client.post('/api/sms/send', json={
+            'phones': ['+521234567892'],
+            'content': '{payment_link}',
+            'contact_names': {},
+            'client_ref': 'ref-r3-fail-0001',
+        })
+        row = db.execute(
+            "SELECT code FROM short_links WHERE original_url='https://example.com/pay/r3-fail'").fetchone()
+        code = row['code'] if row else None
+        rec = db.execute(
+            "SELECT status FROM sms_records WHERE created_by=? AND phone='+521234567892' ORDER BY id DESC LIMIT 1",
+            (admin,)).fetchone()
+        redir = client.get('/l/' + (code or 'missing'))
+        check('login ok + 502 returned', ok_login and resp.status_code == 502,
+              'login=%s status=%s' % (ok_login, resp.status_code))
+        check('record kept as pending', rec and rec['status'] == 'pending',
+              'rec=%r' % (dict(rec) if rec else None))
+        check('short link still valid (302) after phase-2 failure',
+              code is not None and redir.status_code == 302,
+              'code=%r redir=%r' % (code, redir.status_code))
+    finally:
+        A.sms_api_send_single, A.sms_api_send_batch = orig_single, orig_batch
+        try:
+            db.execute("DELETE FROM sms_records WHERE created_by=?", (admin,))
+            db.execute("DELETE FROM short_links")
+            db.execute("DELETE FROM contacts")
+            db.execute("DELETE FROM sms_api_configs WHERE spid='probe-spid-r3'")
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_send_batch_partial_result_persists():
+    """P0 acceptance: mid-batch failures never lose the already-sent part —
+    every phone gets its own committed record (sent or failed)."""
+    print('[P0-r3] batch partial result: every phone persisted separately')
+    db = A.get_db()
+    db.execute("DELETE FROM sms_records"); db.execute("DELETE FROM short_links")
+    db.execute("DELETE FROM contacts"); db.execute("DELETE FROM sms_api_configs WHERE spid='probe-spid-r3'")
+    db.commit()
+    admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+    _configure_probe_api()
+    db.commit()
+
+    def fake_send_batch(pairs, config=None):
+        return {'code': 0, 'msg': 'OK', 'data': [
+            {'das': A.phone_to_das('+521234567893'), 'msgid': 'b-ok', 'state': 0},
+            {'das': A.phone_to_das('+521234567894'), 'msgid': '', 'state': 8},
+        ]}
+
+    orig_single, orig_batch = A.sms_api_send_single, A.sms_api_send_batch
+    A.sms_api_send_batch = fake_send_batch
+    try:
+        client, ok_login = _login_admin_client()
+        resp = client.post('/api/sms/send', json={
+            'phones': ['+521234567893', '+521234567894'],
+            'content': 'hola lote',
+            'contact_names': {},
+            'client_ref': 'ref-r3-batch-0001',
+        })
+        body = resp.get_json() or {}
+        recs = body.get('records') or []
+        rows = db.execute(
+            "SELECT phone, status, msgid FROM sms_records WHERE created_by=? ORDER BY phone",
+            (admin,)).fetchall()
+        by_phone = {dict(r)['phone']: dict(r) for r in rows}
+        st = sorted(r.get('status') for r in recs)
+        check('login ok + send 200', ok_login and resp.status_code == 200,
+              'login=%s status=%s body=%r' % (ok_login, resp.status_code, body))
+        check('response has sent+failed pair', st == ['failed', 'sent'], 'st=%r' % st)
+        check('db: ok phone sent with msgid', by_phone.get('+521234567893', {}).get('status') == 'sent'
+              and by_phone.get('+521234567893', {}).get('msgid') == 'b-ok',
+              'rows=%r' % (rows,))
+        check('db: failed phone recorded too', by_phone.get('+521234567894', {}).get('status') == 'failed',
+              'rows=%r' % (rows,))
+    finally:
+        A.sms_api_send_single, A.sms_api_send_batch = orig_single, orig_batch
+        try:
+            db.execute("DELETE FROM sms_records WHERE created_by=?", (admin,))
+            db.execute("DELETE FROM short_links")
+            db.execute("DELETE FROM sms_api_configs WHERE spid='probe-spid-r3'")
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_short_code_collision_never_reuses_other_url():
+    """P1-1: a code already mapped to a DIFFERENT original_url must never be
+    reused — the colliding URL gets a freshly generated code that resolves back
+    to itself; the historical mapping keeps working."""
+    print('[P1-r3] short-code collision: never reuse another URL\'s code')
+    db = A.get_db()
+    db.execute("DELETE FROM short_links")
+    db.commit()
+    url_b = 'https://example.com/pay/r3-url-B'
+    code_b = A._short_code_for_url(url_b)
+    # simulate another customer's URL already holding code_b
+    db.execute("INSERT INTO short_links (code, original_url, hit_count) VALUES (?,?,0)",
+               (code_b, 'https://example.com/pay/r3-url-A'))
+    db.commit()
+    try:
+        link = A.create_or_get_short_link(url_b, db=None, auto_commit=True)
+        used_code = link.rsplit('/l/', 1)[-1] if link.startswith('http') else ''
+        row = db.execute("SELECT original_url FROM short_links WHERE code=?", (used_code,)).fetchone()
+        row_a = db.execute("SELECT original_url FROM short_links WHERE code=?", (code_b,)).fetchone()
+        check('colliding URL got a NEW code (not the reused one)',
+              link.startswith('http') and used_code != code_b,
+              'link=%r used=%r code_b=%r' % (link, used_code, code_b))
+        check('new code resolves back to the correct URL',
+              row and row['original_url'] == url_b, 'row=%r' % (dict(row) if row else None))
+        check('historical code still routes to its original URL',
+              row_a and row_a['original_url'] == 'https://example.com/pay/r3-url-A',
+              'row_a=%r' % (dict(row_a) if row_a else None))
+    finally:
+        try:
+            db.execute("DELETE FROM short_links")
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_short_code_failure_returns_original_url():
+    """P1-2: when the code cannot be persisted (deterministic + all random
+    retries collide), the ORIGINAL url is returned — never a phantom /l/<code>
+    that would 404."""
+    print('[P1-r3] short-code persistence failure -> original url (no fake code)')
+    db = A.get_db()
+    db.execute("DELETE FROM short_links")
+    db.commit()
+    url_a = 'https://example.com/pay/r3-url-A'
+    c1 = A._short_code_for_url(url_a)
+    db.execute("INSERT INTO short_links (code, original_url, hit_count) VALUES (?, 'other-url', 0)", (c1,))
+    # random attempts always land on an already-taken code -> all 5 retries fail
+    db.execute("INSERT INTO short_links (code, original_url, hit_count) VALUES ('OCCUPIEDR3', 'taken-url', 0)")
+    db.commit()
+    orig_random = A._random_short_code
+    A._random_short_code = lambda length: 'OCCUPIEDR3'
+    try:
+        link = A.create_or_get_short_link(url_a, db=None, auto_commit=True)
+        check('failed allocation returns original url, never a fake short code',
+              link == url_a and '/l/' not in link, 'link=%r' % link)
+        # the colliding deterministic code is untouched
+        row = db.execute("SELECT original_url FROM short_links WHERE code=?", (c1,)).fetchone()
+        check('deterministic code slot untouched (history preserved)',
+              row and row['original_url'] == 'other-url', 'row=%r' % (dict(row) if row else None))
+    finally:
+        A._random_short_code = orig_random
+        try:
+            db.execute("DELETE FROM short_links")
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_auto_clear_locked_not_marked_done():
+    """P1-4: while another worker holds the maintenance lock, a scheduler run
+    reports status=locked, deletes NOTHING and does NOT persist the success
+    date — so other workers / later ticks will retry."""
+    print('[P1-r3] auto-clear locked -> status=locked, success NOT marked')
+    db = A.get_db()
+    db.execute("CREATE TABLE IF NOT EXISTS maintenance_locks (lock_name TEXT PRIMARY KEY, locked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+    db.execute("DELETE FROM contacts")
+    db.execute("DELETE FROM maintenance_locks WHERE lock_name='auto_clear_contacts'")
+    db.execute("DELETE FROM system_settings WHERE key LIKE 'auto_clear_%'")
+    db.commit()
+    db.execute("INSERT INTO maintenance_locks(lock_name) VALUES('auto_clear_contacts')")
+    db.commit()
+    try:
+        res = A.run_auto_clear_contacts('scheduler')
+        status = res.get('status') if isinstance(res, dict) else ''
+        success_date = A._setting_get('auto_clear_last_success_ve_date', '')
+        check('locked run reports status=locked', status == 'locked', 'res=%r' % (res,))
+        check('locked run does NOT persist success date', success_date == '',
+              'success_date=%r' % (success_date,))
+        # release the lock and retry: the SAME day still runs (nothing marked done)
+        db.execute("DELETE FROM maintenance_locks WHERE lock_name='auto_clear_contacts'")
+        db.commit()
+        res2 = A.run_auto_clear_contacts('scheduler')
+        status2 = res2.get('status') if isinstance(res2, dict) else ''
+        check('after lock release a scheduler retry actually runs (not skipped)',
+              status2 in ('success', 'already_done'),
+              'res2=%r' % (res2,))
+        # simulate the scheduler-loop guard decision: DONE only on success/already_done
+        mark_done = status2 in ('success', 'already_done')
+        check('loop marks DONE only for success/already_done', mark_done is True,
+              'status2=%r' % status2)
+    finally:
+        try:
+            db.execute("DELETE FROM maintenance_locks WHERE lock_name='auto_clear_contacts'")
+            db.execute("DELETE FROM system_settings WHERE key LIKE 'auto_clear_%'")
+            db.rollback()
+        except Exception:
+            pass
+
+
 def main():
     import voice_test_util as V
     V.setup_db()
@@ -495,6 +871,14 @@ def main():
             test_auto_clear_single_transaction_and_idempotency()
             test_quota_counts_delivered_and_cross_day()
             test_personal_limit_floor()
+            # Round-3 acceptance suite
+            test_two_phase_send_short_link_visible_before_provider()
+            test_send_client_ref_idempotent()
+            test_send_phase2_failure_keeps_pending_and_link()
+            test_send_batch_partial_result_persists()
+            test_short_code_collision_never_reuses_other_url()
+            test_short_code_failure_returns_original_url()
+            test_auto_clear_locked_not_marked_done()
         test_postgresql_live_when_configured()
     finally:
         V.teardown_db()

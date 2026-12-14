@@ -866,6 +866,7 @@ def init_db():
                 billed_segments INTEGER NOT NULL DEFAULT 1,
                 scheduled_at TIMESTAMP,
                 sent_at TIMESTAMP,
+                request_id VARCHAR(64) DEFAULT '',
                 created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
                 created_at TIMESTAMP NOT NULL DEFAULT NOW()
             );
@@ -1269,6 +1270,8 @@ def init_db():
             cur.execute("ALTER TABLE sms_records ADD COLUMN dr_checked_at TIMESTAMP")
         if not pg_column_exists('sms_records', 'delivered_at'):
             cur.execute("ALTER TABLE sms_records ADD COLUMN delivered_at TIMESTAMP")
+        if not pg_column_exists('sms_records', 'request_id'):
+            cur.execute("ALTER TABLE sms_records ADD COLUMN request_id VARCHAR(64) DEFAULT ''")
         if not pg_column_exists('sms_records', 'billed_segments'):
             cur.execute("ALTER TABLE sms_records ADD COLUMN billed_segments INTEGER NOT NULL DEFAULT 1")
             # One-time backfill: re-rate historical rows with the commercial rule.
@@ -1798,6 +1801,7 @@ def init_db():
                 billed_segments INTEGER NOT NULL DEFAULT 1,
                 scheduled_at TEXT,
                 sent_at TEXT,
+                request_id TEXT DEFAULT '',
                 created_by INTEGER,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
@@ -2496,7 +2500,7 @@ def init_db():
         # SQLite cannot ALTER a CHECK constraint, so when needed rebuild the table.
         try:
             cols = table_columns('sms_records')
-            need_cols = [c for c in ('api_config_id', 'dr_state', 'dr_checked_at', 'delivered_at') if c not in cols]
+            need_cols = [c for c in ('api_config_id', 'dr_state', 'dr_checked_at', 'delivered_at', 'request_id') if c not in cols]
             # Detect whether the live CHECK permits 'delivered'
             sql_src = db.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='sms_records'"
@@ -2505,7 +2509,12 @@ def init_db():
             need_rebuild = bool(need_cols) or ('delivered' not in sql_text)
             if need_rebuild:
                 for c in need_cols:
-                    default = "INTEGER DEFAULT 0" if c in ('api_config_id', 'dr_state') else "TEXT"
+                    if c in ('api_config_id', 'dr_state'):
+                        default = "INTEGER DEFAULT 0"
+                    elif c == 'request_id':
+                        default = "TEXT DEFAULT ''"
+                    else:
+                        default = "TEXT"
                     db.execute(f"ALTER TABLE sms_records ADD COLUMN {c} {default}")
                 # Rebuild to widen CHECK (preserve all rows/indexes are recreated separately)
                 db.execute("PRAGMA foreign_keys=OFF")
@@ -2526,6 +2535,7 @@ def init_db():
                         delivered_at TEXT,
                         scheduled_at TEXT,
                         sent_at TEXT,
+                        request_id TEXT DEFAULT '',
                         created_by INTEGER,
                         created_at TEXT NOT NULL DEFAULT (datetime('now'))
                     )
@@ -2534,10 +2544,10 @@ def init_db():
                     INSERT INTO sms_records
                       (id, phone, contact_name, content, status, msgid, api_code, api_msg,
                        api_config_id, dr_state, dr_checked_at, delivered_at,
-                       scheduled_at, sent_at, created_by, created_at)
+                       scheduled_at, sent_at, request_id, created_by, created_at)
                     SELECT id, phone, contact_name, content, status, msgid, api_code, api_msg,
                            api_config_id, dr_state, dr_checked_at, delivered_at,
-                           scheduled_at, sent_at, created_by, created_at
+                           scheduled_at, sent_at, COALESCE(request_id, ''), created_by, created_at
                     FROM sms_records_old
                 ''')
                 db.execute("DROP TABLE sms_records_old")
@@ -4232,6 +4242,11 @@ def _short_link_base():
         return ''
 
 
+def _random_short_code(length):
+    """Cryptographically random collision-resistant short code (no 0/O/1/l/I)."""
+    return ''.join(secrets.choice(SHORT_ALPHABET) for _ in range(length))
+
+
 def create_or_get_short_link(original_url, db=None, auto_commit=True):
     """Return a full short URL for an original http(s) link (reused if exists).
 
@@ -4244,6 +4259,14 @@ def create_or_get_short_link(original_url, db=None, auto_commit=True):
       request-scoped connection),
     - `auto_commit=False` keeps the caller's transaction open; the unique-key
       race on `code` is isolated with a SAVEPOINT so only this INSERT rewinds.
+
+    P1 (collision / phantom codes):
+    - The lookup reads `code, original_url`; a code already mapped to a
+      DIFFERENT original_url is never reused (no cross-customer redirects).
+    - Candidates: the deterministic URL-derived code first (historical codes
+      stay valid), then cryptographically random 12-16 char codes on collision.
+    - Bounded retries; on persistent failure the ORIGINAL url is returned
+      (safe degradation) — never a code that does not exist in the table.
     """
     url = (original_url or '').strip()
     if not url or not url.lower().startswith(('http://', 'https://')):
@@ -4254,17 +4277,15 @@ def create_or_get_short_link(original_url, db=None, auto_commit=True):
     if db is None:
         db = get_db()
     try:
-        code = _short_code_for_url(url)
+        # --- Candidate 1: deterministic code derived from the URL. ---
+        candidate = _short_code_for_url(url)
         row = db.execute(
-            "SELECT code FROM short_links WHERE code=?", (code,)
+            "SELECT code, original_url FROM short_links WHERE code=?", (candidate,)
         ).fetchone()
-        if row:
-            existing_code = row['code']
-        else:
-            # Isolate the insert behind a SAVEPOINT: a unique violation for the
-            # code (two requests hashing the same URL at once) then rewinds only
-            # this statement, leaving the caller's transaction (user row lock +
-            # pending insert rows) fully intact.
+        if row and row['original_url'] == url:
+            return f"{base}/l/{row['code']}"
+        if not row:
+            # Code free: try to insert it (unique race isolated by a SAVEPOINT).
             in_sp = False
             try:
                 db.execute("SAVEPOINT sp_shortlink")
@@ -4274,43 +4295,79 @@ def create_or_get_short_link(original_url, db=None, auto_commit=True):
             try:
                 db.execute(
                     "INSERT INTO short_links (code, original_url, hit_count) VALUES (?, ?, 0)",
-                    (code, url)
+                    (candidate, url)
                 )
-                existing_code = code
-            except Exception:
-                # Unique conflict (or transient error): rewind to the savepoint.
                 if in_sp:
                     try:
-                        db.execute("ROLLBACK TO sp_shortlink")
+                        db.execute("RELEASE sp_shortlink")
                     except Exception:
                         pass
-                    r2 = db.execute(
-                        "SELECT code FROM short_links WHERE original_url=?", (url,)
-                    ).fetchone()
-                    existing_code = r2['code'] if r2 else code
-                elif auto_commit:
-                    # Standalone call (no surrounding transaction): safe to
-                    # rollback the whole connection before re-selecting.
-                    db.rollback()
-                    r2 = db.execute(
-                        "SELECT code FROM short_links WHERE original_url=?", (url,)
-                    ).fetchone()
-                    existing_code = r2['code'] if r2 else code
-                else:
-                    # Caller manages the transaction but we could not create a
-                    # savepoint (should not happen: send flows always start one):
-                    # do NOT roll their transaction back; hand back the URL
-                    # unchanged so the send still proceeds.
-                    app.logger.warning('[shortlink] conflict inside external txn without savepoint; returning url as-is')
+                if auto_commit:
+                    db.commit()
+                return f"{base}/l/{candidate}"
+            except Exception:
+                # A concurrent request created this code while we were inserting.
+                if not in_sp:
+                    # Without a savepoint the caller's transaction may be aborted;
+                    # never keep issuing statements on it. Safe fallback: url.
+                    app.logger.warning('[shortlink] unique conflict without savepoint; returning url as-is')
                     return url
-            if in_sp:
                 try:
-                    db.execute("RELEASE sp_shortlink")
+                    db.execute("ROLLBACK TO sp_shortlink")
                 except Exception:
                     pass
-            if auto_commit:
-                db.commit()
-        return f"{base}/l/{existing_code}"
+                # Same URL may have been committed by the racing request.
+                r2 = db.execute(
+                    "SELECT code FROM short_links WHERE original_url=?", (url,)
+                ).fetchone()
+                if r2:
+                    if auto_commit:
+                        db.commit()
+                    return f"{base}/l/{r2['code']}"
+                # The deterministic code is genuinely taken by another URL: fall
+                # through to the random long-code path below.
+        # --- Candidate 2+: random long codes (12-16 chars), bounded retries. ---
+        for attempt in range(5):
+            candidate = _random_short_code(12 + (attempt % 5))
+            row = db.execute(
+                "SELECT code, original_url FROM short_links WHERE code=?", (candidate,)
+            ).fetchone()
+            if row:
+                if row['original_url'] == url:
+                    return f"{base}/l/{row['code']}"
+                continue  # code occupied by a different URL -> try the next one
+            in_sp = False
+            try:
+                db.execute("SAVEPOINT sp_shortlink")
+                in_sp = True
+            except Exception:
+                in_sp = False
+            try:
+                db.execute(
+                    "INSERT INTO short_links (code, original_url, hit_count) VALUES (?, ?, 0)",
+                    (candidate, url)
+                )
+                if in_sp:
+                    try:
+                        db.execute("RELEASE sp_shortlink")
+                    except Exception:
+                        pass
+                if auto_commit:
+                    db.commit()
+                return f"{base}/l/{candidate}"
+            except Exception:
+                if not in_sp:
+                    app.logger.warning('[shortlink] unique conflict without savepoint; returning url as-is')
+                    return url
+                try:
+                    db.execute("ROLLBACK TO sp_shortlink")
+                except Exception:
+                    pass
+                # Race lost; loop retries with another random code.
+        # Bounded attempts exhausted: never return a code that isn't in the table.
+        app.logger.warning(
+            '[shortlink] could not allocate a unique code for %s; returning original url (safe fallback)', url)
+        return url
     except Exception as e:
         app.logger.warning(f"[shortlink] create failed: {e}")
         return url
@@ -7993,6 +8050,23 @@ def send_sms():
     # envios concurrentes de la misma cuenta se serializan y no pueden ambos
     # pasar el chequeo del tope diario (evita el rebase del limite por TOCTOU).
     lock_user_row(db, g.user['id'])
+    # ---- Idempotency gate (client_ref -> sms_records.request_id) ----
+    # Network timeouts or UI retries must never double-send. Same
+    # (created_by, request_id) with a confirmed terminal record
+    # (sent/delivered) is a repeat -> skip; a 'pending' one means phase-1
+    # committed but the provider call didn't finish -> inform, never resend.
+    client_ref = (data.get('client_ref') or '').strip()[:64]
+    if client_ref:
+        dup = db.execute(
+            "SELECT id, status FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id DESC LIMIT 1",
+            (g.user['id'], client_ref)
+        ).fetchone()
+        if dup and dup['status'] in ('sent', 'delivered'):
+            db.rollback()
+            return jsonify({'message': 'Este envio ya fue completado (solicitud repetida).', 'records': [], 'errors': [], 'idempotent': True}), 200
+        if dup and dup['status'] == 'pending':
+            db.rollback()
+            return jsonify({'message': 'Este envio ya esta en proceso; puedes verificarlo en Registros SMS.', 'records': [], 'errors': [], 'idempotent': True, 'verifying': True}), 200
     # Limite diario: solo aplica a miembros de equipo. Se toma el valor mas
     # estricto (el menor positivo) entre el limite del equipo y el global.
     if g.user['role'] == 'team_member':
@@ -8021,38 +8095,30 @@ def send_sms():
             }), 404
     api_config_id = sms_config.get('id') if sms_config else None
     contact_cache = build_contact_template_cache(db, phones)
-    records = []
-    errors = []
+
+    # ============ PHASE 1 (transaction): lock + short links + pending records -> COMMIT ============
+    # Payment short links are created INSIDE this transaction (shorten_db=db,
+    # shorten_commit=False) and COMMITted together with the pending records, so
+    # by the time the operator receives the SMS the link already resolves (302).
+    # The COMMIT releases the user row lock; the pending rows keep the daily
+    # quota consumed (count_today_sms includes 'pending') so concurrent requests
+    # of the same account can't overshoot.
+    pending_records = []  # [{'id', 'phone', 'name', 'msg', 'bill_segments'}]
 
     if api_configured and len(phones) == 1:
         # Single SMS - use /sms/send endpoint
-        raw_phone = phones[0].strip()
+        raw_phone = (phones[0] or '').strip()
         phone = normalize_phone(raw_phone)
         name = contact_names.get(raw_phone, '') or contact_names.get(phone, '')
         msg = build_sms_message(content, raw_phone, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
         # Bill on the ACTUAL short-link wire text, keeping the original language class.
         bill_segments = sms_billing_segments_short(
             msg, build_sms_message_raw(raw_content, raw_phone, contact_names, contact_cache))
-        result = sms_api_send_single(phone, msg, sms_config)
-        api_code = result.get('code', -1)
-        api_msg = result.get('msg', '')
-        if api_code == 0:
-            msgid = ''
-            if result.get('data'):
-                msgid = result['data'].get('msgid', '')
-            db.execute(
-                "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, sent_at, created_by) VALUES (?, ?, ?, 'sent', ?, ?, ?, ?, ?, datetime('now'), ?)",
-                (phone, name, msg, msgid, api_code, api_msg, api_config_id, bill_segments, g.user['id'])
-            )
-            records.append({'phone': phone, 'status': 'sent', 'msgid': msgid})
-        else:
-            status_text = SMS_STATUS_CODES.get(api_code, api_msg)
-            db.execute(
-                "INSERT INTO sms_records (phone, contact_name, content, status, api_code, api_msg, api_config_id, billed_segments, sent_at, created_by) VALUES (?, ?, ?, 'failed', ?, ?, ?, ?, datetime('now'), ?)",
-                (phone, name, msg, api_code, f"Code {api_code}: {status_text}", api_config_id, bill_segments, g.user['id'])
-            )
-            records.append({'phone': phone, 'status': 'failed', 'error': status_text})
-            errors.append(f"{phone}: {status_text}")
+        cur = db.execute(
+            "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, request_id, created_by, created_at) VALUES (?, ?, ?, 'pending', '', 0, '', ?, ?, ?, ?, datetime('now'))",
+            (phone, name, msg, api_config_id, bill_segments, client_ref, g.user['id'])
+        )
+        pending_records.append({'id': cur.lastrowid, 'phone': phone, 'name': name, 'msg': msg, 'bill_segments': bill_segments})
 
     elif api_configured and len(phones) > 1:
         # Multiple SMS - use /sms/rsend endpoint (max 200 per batch)
@@ -8072,68 +8138,127 @@ def send_sms():
             phone_bill_segments[phone] = sms_billing_segments_short(
                 msg, build_sms_message_raw(raw_content, raw, contact_names, contact_cache))
 
-        # Split into batches of 200
-        for batch_start in range(0, len(phone_content_pairs), 200):
-            batch = phone_content_pairs[batch_start:batch_start + 200]
-            result = sms_api_send_batch(batch, sms_config)
-            api_code = result.get('code', -1)
-            api_msg = result.get('msg', '')
-
-            if api_code == 0 and result.get('data'):
-                # Map results back to phones. The API returns das in 0052... form,
-                # so build a lookup keyed by both das and the +52... normalized form.
-                result_map = {}
-                for item in result['data']:
-                    das_val = str(item.get('das', '') or '').strip()
-                    if das_val:
-                        plus_form = ('+' + das_val[2:]) if das_val.startswith('00') else ('+' + das_val)
-                        result_map[das_val] = item
-                        result_map[plus_form] = item
-
-                for phone, msg in batch:
-                    name = phone_name_map[phone][0]
-                    item = result_map.get(phone) or result_map.get(phone_to_das(phone)) or {}
-                    item_code = item.get('state', 0)
-                    msgid = str(item.get('msgid', '') or '')
-                    if item_code == 0:
-                        status = 'sent'
-                    else:
-                        status = 'failed'
-                    db.execute(
-                        "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, sent_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?)",
-                        (phone, name, msg, status, msgid, item_code, api_msg, api_config_id, phone_bill_segments.get(phone, 1), g.user['id'])
-                    )
-                    records.append({'phone': phone, 'status': status, 'msgid': msgid})
-                    if status == 'failed':
-                        errors.append(f"{phone}: {SMS_STATUS_CODES.get(item_code, 'Error desconocido')}")
-            else:
-                # Entire batch failed
-                status_text = SMS_STATUS_CODES.get(api_code, api_msg)
-                for phone, msg in batch:
-                    name = phone_name_map[phone][0]
-                    db.execute(
-                        "INSERT INTO sms_records (phone, contact_name, content, status, api_code, api_msg, api_config_id, billed_segments, sent_at, created_by) VALUES (?, ?, ?, 'failed', ?, ?, ?, ?, datetime('now'), ?)",
-                        (phone, name, msg, api_code, f"Code {api_code}: {status_text}", api_config_id, phone_bill_segments.get(phone, 1), g.user['id'])
-                    )
-                    records.append({'phone': phone, 'status': 'failed', 'error': status_text})
-                    errors.append(f"{phone}: {status_text}")
+        for phone, msg in phone_content_pairs:
+            name = phone_name_map[phone][0]
+            cur = db.execute(
+                "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, request_id, created_by, created_at) VALUES (?, ?, ?, 'pending', '', 0, '', ?, ?, ?, ?, datetime('now'))",
+                (phone, name, msg, api_config_id, phone_bill_segments.get(phone, 1), client_ref, g.user['id'])
+            )
+            pending_records.append({'id': cur.lastrowid, 'phone': phone, 'name': name, 'msg': msg, 'bill_segments': phone_bill_segments.get(phone, 1)})
     else:
-        # API not configured - simulate sending (for testing)
-        for phone in phones:
-            phone = phone.strip()
+        # API not configured - simulate sending (for testing). Still two-phase so
+        # the short links committed at the same point as the records.
+        for p in phones:
+            phone = (p or '').strip()
             if not phone:
                 continue
             name = contact_names.get(phone, '')
             msg = build_sms_message(content, phone, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
             bill_segments = sms_billing_segments_short(
                 msg, build_sms_message_raw(raw_content, phone, contact_names, contact_cache))
-            db.execute(
-                "INSERT INTO sms_records (phone, contact_name, content, status, api_msg, billed_segments, sent_at, created_by) VALUES (?, ?, ?, 'sent', ?, ?, datetime('now'), ?)",
-                (phone, name, msg, 'API no configurada - envio simulado', bill_segments, g.user['id'])
+            cur = db.execute(
+                "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, request_id, created_by, created_at) VALUES (?, ?, ?, 'pending', '', 0, '', ?, ?, ?, ?, datetime('now'))",
+                (phone, name, msg, api_config_id, bill_segments, client_ref, g.user['id'])
             )
-            records.append({'phone': phone, 'status': 'sent', 'simulated': True})
+            pending_records.append({'id': cur.lastrowid, 'phone': phone, 'name': name, 'msg': msg, 'bill_segments': bill_segments})
 
+    # COMMIT phase 1: pending records + short links become visible to other
+    # transactions immediately; the daily-quota/user row lock is released.
     db.commit()
+
+    # ============ PHASE 2 (provider): send + UPDATE records to sent/failed ============
+    # Every batch/record is COMMITted right after the provider result so a later
+    # failure never loses already-sent records; rows whose provider result is
+    # unknown/unreachable stay 'pending' (verifiable in Registros SMS).
+    records = []
+    errors = []
+
+    def _update_record(rid, status, msgid='', api_code=0, api_msg=''):
+        db.execute(
+            "UPDATE sms_records SET status=?, msgid=?, api_code=?, api_msg=?, sent_at=datetime('now') WHERE id=?",
+            (status, msgid, api_code, api_msg, rid)
+        )
+
+    try:
+        if api_configured and len(phones) == 1:
+            pr = pending_records[0]
+            result = sms_api_send_single(pr['phone'], pr['msg'], sms_config)
+            api_code = result.get('code', -1)
+            api_msg = result.get('msg', '')
+            if api_code == 0:
+                msgid = ''
+                if result.get('data'):
+                    msgid = result['data'].get('msgid', '')
+                _update_record(pr['id'], 'sent', msgid, api_code, api_msg)
+                db.commit()
+                records.append({'phone': pr['phone'], 'status': 'sent', 'msgid': msgid})
+            else:
+                status_text = SMS_STATUS_CODES.get(api_code, api_msg)
+                _update_record(pr['id'], 'failed', '', api_code, f"Code {api_code}: {status_text}")
+                db.commit()
+                records.append({'phone': pr['phone'], 'status': 'failed', 'error': status_text})
+                errors.append(f"{pr['phone']}: {status_text}")
+
+        elif api_configured and len(phones) > 1:
+            # Split into batches of 200
+            batch_pending = [pending_records[i:i + 200] for i in range(0, len(pending_records), 200)]
+            for pbatch in batch_pending:
+                result = sms_api_send_batch([(p['phone'], p['msg']) for p in pbatch], sms_config)
+                api_code = result.get('code', -1)
+                api_msg = result.get('msg', '')
+                if api_code == 0 and result.get('data'):
+                    # Map results back to phones. The API returns das in 0052... form,
+                    # so build a lookup keyed by both das and the +52... normalized form.
+                    result_map = {}
+                    for item in result['data']:
+                        das_val = str(item.get('das', '') or '').strip()
+                        if das_val:
+                            plus_form = ('+' + das_val[2:]) if das_val.startswith('00') else ('+' + das_val)
+                            result_map[das_val] = item
+                            result_map[plus_form] = item
+                    for p in pbatch:
+                        item = result_map.get(p['phone']) or result_map.get(phone_to_das(p['phone'])) or {}
+                        item_code = item.get('state', 0)
+                        msgid = str(item.get('msgid', '') or '')
+                        if item_code == 0:
+                            status = 'sent'
+                        else:
+                            status = 'failed'
+                        _update_record(p['id'], status, msgid, item_code, api_msg)
+                        records.append({'phone': p['phone'], 'status': status, 'msgid': msgid})
+                        if status == 'failed':
+                            emsg = SMS_STATUS_CODES.get(item_code, 'Error desconocido')
+                            errors.append(f"{p['phone']}: {emsg}")
+                else:
+                    # Entire batch failed
+                    status_text = SMS_STATUS_CODES.get(api_code, api_msg)
+                    for p in pbatch:
+                        _update_record(p['id'], 'failed', '', api_code, f"Code {api_code}: {status_text}")
+                        records.append({'phone': p['phone'], 'status': 'failed', 'error': status_text})
+                        errors.append(f"{p['phone']}: {status_text}")
+                db.commit()
+        else:
+            # Simulation mode: mark all pending rows as sent.
+            for p in pending_records:
+                _update_record(p['id'], 'sent', '', 0, 'API no configurada - envio simulado')
+                records.append({'phone': p['phone'], 'status': 'sent', 'simulated': True})
+            db.commit()
+    except Exception as e:
+        # Phase-2 failure: already-committed batches stay persisted; the rest
+        # remain 'pending' (operator-acknowledged-but-unconfirmed) and can be
+        # verified via Registros SMS. Never fabricate a success response.
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        app.logger.exception('send_sms phase-2 failure (user=%s)', g.user['username'])
+        return jsonify({
+            'error': 'Error de envio: %s. Las partes ya enviadas fueron guardadas; el resto quedo en estado pendiente (verifica en Registros SMS).' % str(e),
+            'records': records,
+            'errors': errors,
+            'pending': True,
+        }), 502
+
     # Log the action
     log_status = 'success' if not errors else ('partial' if records else 'error')
     log_send('send', json.dumps({'phones_count': len(records), 'user': g.user['username'], 'api_configured': api_configured, 'errors': errors[:5]}), log_status)
@@ -11107,7 +11232,8 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
                 lock_acquired = False
 
         if not lock_acquired:
-            return 0, 'Ya se esta ejecutando una limpieza'
+            return {'status': 'locked', 'deleted': 0,
+                    'details': 'Ya se esta ejecutando una limpieza'}
 
         # ---- Persistencia del ultimo exito (P1): reinicio / multi-worker ----
         # El loop de scheduler comprueba aqui, ya TRAS adquirir el lock de la
@@ -11120,7 +11246,8 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
         if not is_manual:
             last_done = _setting_get('auto_clear_last_success_ve_date', '')
             if last_done == ve_today:
-                return 0, 'Ya se ejecuto hoy (fecha persistida); se omite'
+                return {'status': 'already_done', 'deleted': 0,
+                        'details': 'Ya se ejecuto hoy (fecha persistida); se omite'}
 
         is_pg = get_db_type() == 'postgres'
         uncat_days = str(UNCATEGORIZED_RETENTION_DAYS)
@@ -11213,7 +11340,7 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
         details = f"Contactos expirados eliminados segun retencion por categoria: {count}; grupos conservados; disparado por: {triggered_by}"
         log_send('auto_clear_contacts', details, 'ok')
         app.logger.warning('auto_clear_contacts completed: %s', details)
-        return count, details
+        return {'status': 'success', 'deleted': count, 'details': details}
     except Exception as exc:
         db.rollback()
         try:
@@ -11264,10 +11391,21 @@ def _auto_clear_loop():
                     if (now.hour > h or (now.hour == h and now.minute >= m)) \
                             and today != _AUTO_CLEAR_DONE_VE:
                         try:
-                            run_auto_clear_contacts(triggered_by='scheduler')
-                            _AUTO_CLEAR_DONE_VE = today
+                            result = run_auto_clear_contacts(triggered_by='scheduler')
+                            # P1-04: only mark the VE day as DONE when the run
+                            # actually succeeded (or was already persisted by
+                            # another worker). A 'locked' skip or a 'failed'
+                            # exception must leave the cache empty so another
+                            # worker / later tick retries.
+                            status = result.get('status') if isinstance(result, dict) else ''
+                            if status in ('success', 'already_done'):
+                                _AUTO_CLEAR_DONE_VE = today
+                            elif status == 'locked':
+                                app.logger.info('[auto-clear] skipped: lock held by another worker; will retry')
+                            else:
+                                app.logger.warning('[auto-clear] run returned unexpected status %r', status)
                         except Exception as exc:
-                            app.logger.warning('[auto-clear] run failed: %s', exc)
+                            app.logger.warning('[auto-clear] run failed: %s (DONE not marked)', exc)
         except Exception as exc:
             app.logger.warning('[auto-clear] loop error: %s', exc)
         time.sleep(30)
@@ -11379,7 +11517,18 @@ def api_auto_clear_update():
 @admin_required
 def api_auto_clear_run_now():
     try:
-        count, details = run_auto_clear_contacts(triggered_by=f'admin:{session.get("user_id")}')
+        result = run_auto_clear_contacts(triggered_by=f'admin:{session.get("user_id")}')
+        if isinstance(result, dict):
+            status = result.get('status', '')
+            if status == 'locked':
+                return jsonify({'success': False, 'error': result.get('details', 'limpieza en curso')}), 409
+            if status == 'success':
+                return jsonify({'success': True, 'deleted': result.get('deleted', 0), 'status': status,
+                                'details': result.get('details', '')})
+            return jsonify({'success': True, 'deleted': result.get('deleted', 0), 'status': status,
+                            'details': result.get('details', '')})
+        # Backward compatibility for any direct tuple usage
+        count, details = result
         return jsonify({'success': True, 'deleted': count, 'details': details})
     except Exception as exc:
         return jsonify({'error': str(exc)}), 500
