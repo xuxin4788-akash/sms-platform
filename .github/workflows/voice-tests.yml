@@ -47,6 +47,6 @@ jobs:
           python tests/test_round6_fix.py
       - name: Run voice regressions on SQLite and PostgreSQL
         run: |
-          for suite in call_matching callback_db duplicate_callback postgresql regression timezone cache export retirement; do
+          for suite in call_matching callback_db duplicate_callback postgresql regression timezone cache export retirement methods; do
             python "tests/test_voice_${suite}.py"
           done

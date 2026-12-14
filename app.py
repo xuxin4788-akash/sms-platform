@@ -12272,7 +12272,7 @@ def infin8linx_get_records(config, starttime, endtime, page=1, perpage=50,
         'endtime': _fmt(endtime),
         'syncflag': int(syncflag or 1),
         'direction': int(direction or 3),
-        'callmethod': int(callmethod or 3),
+        'callmethod': int(3 if callmethod in (None, '') else callmethod),  # 0 includes manual calls
         'currentpage': curr,
         'itemsperpage': itpp,
         'extnumber': str(extnumber or ''),
@@ -12720,21 +12720,25 @@ def _voice_cdr_require_infinity(country=None):
     return cfg, None, None
 
 
+def _cdr_report_dates():
+    """All three Infinity reports default to the same seven Venezuela calendar days."""
+    today = (datetime.utcnow() - timedelta(hours=4)).date()
+    start = (request.args.get('date_from') or '').strip() or (today - timedelta(days=6)).isoformat()
+    end = (request.args.get('date_to') or '').strip() or today.isoformat()
+    return start, end, today.isoformat()
+
+
 @app.route('/api/voice/cdr', methods=['GET'])
 def voice_cdr_export():
     """话单明细（CDR，实时从 Infinity 拉取）：GET /api/voice/cdr
-    Params: date_from/date_to (YYYY-MM-DD, default today), ext (分机过滤),
+    Params: date_from/date_to (YYYY-MM-DD, default last 7 VE days), ext (分机过滤),
     country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
     page/per_page (JSON 分页), export=1 → 与 Infinity 后台话单同格式 CSV.
     公开只读（无需登录）——仍要求已配置 Infinity 语音 API 才返回数据."""
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
-    # Default to the Venezuela-calendar TODAY (UTC-4) so the page opens on the
-    # current day like the Infinity backend; the caller can widen the range.
-    _ve_today = (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
-    date_from = (request.args.get('date_from') or '').strip() or _ve_today
-    date_to = (request.args.get('date_to') or '').strip() or _ve_today
+    date_from, date_to, _ve_today = _cdr_report_dates()
     try:
         _from_k, _to_k = voice_filter_bounds(date_from, date_to)
     except ValueError:
@@ -12830,19 +12834,14 @@ def voice_cdr_export():
 def voice_extension_stats():
     """分机话务统计（按 日期+分机 分组，实时从 Infinity 拉取）：
     GET /api/voice/extension-stats
-    Params: date_from/date_to (YYYY-MM-DD, default today), ext 过滤,
+    Params: date_from/date_to (YYYY-MM-DD, default last 7 VE days), ext 过滤,
     country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
     export=1 → 与 Infinity 后台分机统计同格式 CSV.
     公开只读（无需登录）——仍要求已配置 Infinity 语音 API 才返回数据."""
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
-    # Same "last 7 days by default" behaviour as the CDR table so the stats
-    # page shows the most recent activity instead of an empty today.
-    _ve_today = (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
-    date_from = (request.args.get('date_from') or '').strip() or (
-        datetime.utcnow() - timedelta(hours=4, days=6)).strftime('%Y-%m-%d')
-    date_to = (request.args.get('date_to') or '').strip() or _ve_today
+    date_from, date_to, _ve_today = _cdr_report_dates()
     try:
         _from_k, _to_k = voice_filter_bounds(date_from, date_to)
     except ValueError:
@@ -12904,10 +12903,7 @@ def voice_extension_summary():
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
-    _ve_today = (datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')
-    date_from = (request.args.get('date_from') or '').strip() or (
-        datetime.utcnow() - timedelta(hours=4, days=6)).strftime('%Y-%m-%d')
-    date_to = (request.args.get('date_to') or '').strip() or _ve_today
+    date_from, date_to, _ve_today = _cdr_report_dates()
     try:
         _from_k, _to_k = voice_filter_bounds(date_from, date_to)
     except ValueError:
