@@ -60,6 +60,17 @@ class TimezoneAuditTest(unittest.TestCase):
         """Scheduled auto-clear must fire on Venezuela business time."""
         self.assertIn("now = datetime.utcnow() - timedelta(hours=4)", _SRC)
 
+    def test_pg_connection_forces_utc_session(self):
+        """PG NOW()/DEFAULT NOW() follows the server session timezone; the app
+        must pin every PG connection to UTC so storage stays naive UTC on any
+        host (SQLite datetime('now') is already always UTC)."""
+        # Pooled connection borrowed per request in get_db().
+        self.assertIn("pcur.execute(\"SET TIME ZONE 'UTC'\")", _SRC)
+        # init_db bootstrap connection.
+        self.assertIn('cur.execute("SET TIME ZONE \'UTC\'")', _SRC)
+        # Dedicated streaming-export connection.
+        self.assertIn('conn.cursor().execute("SET TIME ZONE \'UTC\'")', _SRC)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

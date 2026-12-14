@@ -611,6 +611,20 @@ def get_db():
                     pass
                 conn = pool.getconn()
                 conn.rollback()
+            # CRITICAL: storage must be naive UTC on every backend. SQLite
+            # datetime('now') is always UTC, but PG NOW() follows the server
+            # session timezone — force UTC per connection so the two backends
+            # behave identically regardless of where the DB host runs.
+            # (Re-applied on every borrow; SET is session-scoped and cheap.)
+            try:
+                pcur = conn.cursor()
+                pcur.execute("SET TIME ZONE 'UTC'")
+                pcur.close()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             conn.autocommit = False
             g.db = DBWrapper(conn, db_type)
             g._db_from_pool = True
@@ -650,6 +664,9 @@ def init_db():
         conn = psycopg2.connect(app.config['DATABASE_URL'])
         conn.autocommit = True
         cur = conn.cursor()
+        # Same UTC session rule as get_db(): the schema backfills and any
+        # DEFAULT NOW() value written during bootstrap must be naive UTC.
+        cur.execute("SET TIME ZONE 'UTC'")
         # Serialize the whole bootstrap across the many Gunicorn workers that
         # boot simultaneously. Workers queue on a session-level advisory lock;
         # the first one performs CREATE/migration/backfill, the rest wait and,
@@ -8204,6 +8221,7 @@ def export_sms_records():
         if get_db_type() == 'postgres':
             import psycopg2 as _pg
             conn = _pg.connect(DATABASE_URL)
+            conn.cursor().execute("SET TIME ZONE 'UTC'")
         else:
             import sqlite3 as _sqlite
             conn = _sqlite.connect(app.config['DATABASE'])
