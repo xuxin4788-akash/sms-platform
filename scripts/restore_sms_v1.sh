@@ -3,7 +3,7 @@
 set -euo pipefail
 mode=${1:-preview}
 case "$mode" in
-  preview) ;;
+  status|preview) ;;
   apply|undo)
     umask 077
     mkdir -p /opt/sms-platform-backup
@@ -12,7 +12,7 @@ case "$mode" in
     docker compose exec -T db pg_restore -f /dev/null < "$dump"
     echo "Backup: $dump"
     ;;
-  *) echo 'Usage: bash scripts/restore_sms_v1.sh [preview|apply|undo]' >&2; exit 2 ;;
+  *) echo 'Usage: bash scripts/restore_sms_v1.sh [status|preview|apply|undo]' >&2; exit 2 ;;
 esac
 
 docker compose exec -T app python - "$mode" <<'PY'
@@ -178,6 +178,22 @@ def execute(cur):
     require(cur.fetchone()[0], 'Recovery already running')
     cur.execute("SELECT to_regclass('public.sms_recovery_20261009_v1') IS NOT NULL")
     exists = cur.fetchone()[0]
+    if mode == 'status':
+        if exists:
+            cur.execute('''SELECT a.team, count(*), sum(a.segments),
+                        count(*) FILTER (WHERE s.id IS NULL OR s.billed_segments IS DISTINCT FROM a.segments
+                          OR s.created_by IS DISTINCT FROM
+                            CASE WHEN a.undone_at IS NULL THEN a.owner_id ELSE NULL END),
+                        count(a.undone_at)
+                        FROM sms_recovery_20261009_v1 a LEFT JOIN sms_records s ON s.id=a.sms_id
+                        GROUP BY a.team ORDER BY a.team''')
+            for team, n, segments, mismatch, undone in cur.fetchall():
+                print(team, 'ledger SMS', n, 'segments', segments, 'undone', undone, 'mismatches', mismatch)
+                require(not mismatch, 'Ledger no longer matches SMS records')
+        else:
+            print('No committed recovery ledger')
+        print('Period rows, segments, pending rows, pending segments:', totals(cur))
+        return
     require(exists == (mode=='undo'), 'Existing recovery ledger or no previous run to undo')
     check_teams(cur)
     before = totals(cur)
@@ -238,12 +254,35 @@ def execute(cur):
         SELECT team,(batch_time-interval '4 hours')::date FROM sms_recovery_20261009_v1
         GROUP BY 1,2 HAVING sum(segments)%5 <> 0) AS invalid''')
     require(cur.fetchone()[0]==0, 'Daily rounding mismatch')
-    cur.execute("DELETE FROM stats_cache")
     print('Period rows, segments, pending rows, pending segments:', before, '->',after)
 
+def refresh_cache():
+    # API requests upsert these rows continuously. Never invalidate them in
+    # the recovery snapshot or replay a committed recovery on a cache error.
+    import time
+    for attempt in range(3):
+        try:
+            with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as cache:
+                cache.set_session(isolation_level='READ COMMITTED')
+                with cache.cursor() as cur:
+                    cur.execute("SET LOCAL lock_timeout='2s'")
+                    cur.execute("SET LOCAL statement_timeout='5s'")
+                    cur.execute("DELETE FROM public.stats_cache")
+            print('Stats cache cleared')
+            return
+        except psycopg2.Error as exc:
+            print('Cache refresh failed:', exc.pgcode or type(exc).__name__, file=sys.stderr)
+            if attempt < 2:
+                time.sleep(attempt + 1)
+    print('WARNING: recovery committed. Do not repeat. Cached reports may lag 15 minutes.', file=sys.stderr)
+
+
+read_only = mode in ('preview', 'status')
 with psycopg2.connect(os.environ['DATABASE_URL']) as conn:
-    conn.set_session(isolation_level='REPEATABLE READ',readonly=mode=='preview')
+    conn.set_session(isolation_level='REPEATABLE READ', readonly=read_only)
     with conn.cursor() as cur:
         execute(cur)
-print(mode, 'OK')
+print(mode, 'OK', '' if read_only else '(committed)', flush=True)
+if not read_only:
+    refresh_cache()
 PY
