@@ -23,10 +23,9 @@ A team-oriented SMS marketing management platform with Spanish (es) UI. Built wi
 - **Styling**: Custom CSS with Inter font, blue-white theme
 - **Deployment**: Docker + docker-compose (PostgreSQL + Gunicorn + Nginx)
 
-## Git Workflow (SINGLE-TRACK, AUTO-PUSH)
+## Git Workflow (SINGLE-TRACK, MANUAL RELEASE)
 - **唯一主干分支为 `main`，不使用任何分支/功能线**：所有功能、修复、文档一律直接提交到 `main`（不创建、不切换、不保留任何其他分支）。`develop` 分支已废弃删除。
-- **Every code change MUST be committed AND pushed to `origin/main` automatically** — do not wait for the user to ask.
-- After finalizing any change and passing validation, `git push origin main` is mandatory before reporting completion. This also triggers the production webhook auto-deploy.
+- 禁止自动推送或自动部署。测试通过后保留本地提交，只有用户明确要求推送时才可推送。生产 Webhook 停用前，推送可能触发上线。
 ```
 .
 ├── app.py                 # Main Flask application (all routes + DB abstraction)
