@@ -480,6 +480,7 @@ def test_postgresql_live_when_configured():
               'results=%r' % (results,))
         check('PG only 1 record (FOR UPDATE serialization)', cnt == 1, 'cnt=%r' % cnt)
         test_dispatch_guards()
+        test_submission_billing()
     finally:
         if A._pg_pool is not None and A._pg_pool is not prev_pool:
             A._pg_pool.closeall()
@@ -1132,6 +1133,87 @@ def test_p0_same_ref_payload_change_rejected():
             pass
 
 
+def test_submission_billing():
+    """Use real APIs with a stub carrier and a fixed unit price on both DBs."""
+    from unittest.mock import patch
+    with A.app.app_context(), patch.object(A, 'is_sms_api_configured', return_value=True), \
+            patch.object(A, 'get_team_sms_config', return_value={'id': 1}), \
+            patch.object(A, 'get_sms_unit_price', return_value=0.25), \
+            patch.object(A, 'get_country_sms_unit_price', return_value=0.25), \
+            patch.object(A, 'sms_api_send_single') as single, patch.object(A, 'sms_api_send_batch') as batch:
+        db = A.get_db()
+        db.execute('DELETE FROM sms_records')
+        db.commit()
+        client, ok = _login_admin_client()
+        assert ok
+        uid = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+        a, b = '+521234567810', '+521234567811'
+        payload = dict(phones=[a, b], contact_names={a: 'x' * 161, b: 'hola'},
+                       content='{nombre}', client_ref='long-retry')
+        batch.return_value = dict(code=0, data=[dict(das=A.phone_to_das(a), state=10),
+                                               dict(das=A.phone_to_das(b), state=0, msgid='first')])
+        assert client.post('/api/sms/send', json=payload).status_code == 200
+        check('first submission includes long refusal and short success',
+              A.sms_segments_for_scope('created_by=?', [uid], db) == 3, '')
+        db.execute("UPDATE sms_records SET submitted_at='2025-05-06 03:59:59' WHERE phone=?", (a,))
+        db.commit()
+        single.return_value = dict(code=0, data={'msgid': 'second'})
+        assert client.post('/api/sms/send', json=payload).status_code == 200
+        assert client.post('/api/sms/send', json=payload).json['idempotent']
+        single.return_value = dict(code=-2, msg='timeout')
+        timed = dict(phones=[a], content='sms', client_ref='timeout-billing')
+        assert client.post('/api/sms/send', json=timed).status_code == 200
+        assert client.post('/api/sms/send', json=timed).json['verifying']
+        A.apply_delivery_reports(db, [dict(msgid='first', state=2)])
+        db.commit()
+        check('idempotency and delivery reports add no charge',
+              batch.call_count == 1 and single.call_count == 2 and
+              A.sms_segments_for_scope('created_by=?', [uid], db) == 6, '')
+        for status, code, msg in [('verifying', -2, 'timeout'), ('verifying', None, 'unknown'),
+                                   ('sent', 0, 'envio simulado'), ('pending', None, '')]:
+            db.execute("INSERT INTO sms_records (phone, content, created_by, status, api_code, api_msg) "
+                       "VALUES (?, 'old', ?, ?, ?, ?)", (b, uid, status, code, msg))
+        db.commit()
+        A.invalidate_stats_cache()
+        recon = A._sms_reconciliation_block(db, dict(id=uid, role='team_member'), None, None, None, [], -4, 'local')
+        check('historic timeout counts, unproven and simulated excluded',
+              (recon['billing_parts'], recon['billable_attempts'], recon['unproven']) == (7, 5, 1)
+              and sum(r['billing_parts'] for r in recon['by_day']) == 7, str(recon))
+        old = client.get('/api/admin/settlement?date_from=2025-05-05&date_to=2025-05-05').json['summary']
+        check('retry keeps original charge on its VE date', old['sms_segments'] == 2
+              and old['sms_cost'] == 0.50, str(old))
+        for _ in range(2):
+            summary = client.get('/api/admin/settlement').json['summary']
+            assert (summary['sms_total'], summary['sms_segments'], summary['sms_cost']) == (5, 7, 1.75), summary
+        stats = client.get('/api/admin/unified-stats').json['my_account']
+        check('account and settlement agree after repeated reads', stats['billed_segments'] == 7
+              and stats['total_cost'] == summary['sms_cost'], str(stats))
+        records = client.get('/api/sms/records?scope=own').json['records']
+        export = client.get('/api/sms/records/export?scope=own').data.decode('utf-8-sig')
+        rows = list(csv.reader(io.StringIO(export)))[1:]
+        check('record list and CSV include archived attempts once',
+              sum(r['billed_segments'] for r in records) == sum(int(r[8]) for r in rows) == 7, '')
+        db.execute("UPDATE sms_records SET billed_segments=1 WHERE request_id='long-retry' AND phone=?", (a,))
+        db.commit()
+        first = A.recompute_billed_segments_batch()
+        second = A.recompute_billed_segments_batch()
+        check('historical re-rating counts both attempts and is idempotent',
+              first['segments_delta_in_batch'] == 2 and first['new_segments_sum'] == 7
+              and second['changed'] == 0, str(first))
+        db.execute("INSERT INTO sms_records (phone, content, status) VALUES (?, 'pool', 'sent')", (a,))
+        db.commit()
+        summary = client.get('/api/admin/settlement').json['summary']
+        check('unassigned history included once without charging a user',
+              summary['unassigned_sms']['sms_segments'] == 1 and summary['sms_cost'] == 2, str(summary))
+        if A.OPENPYXL_AVAILABLE:
+            import openpyxl
+            sheet = openpyxl.load_workbook(io.BytesIO(client.get('/api/admin/export-teams').data)).active
+            check('Excel export matches assigned costs', sum(r[7].value for r in list(sheet.rows)[1:]) == 1.75, '')
+        db.execute('DELETE FROM sms_records')
+        db.commit()
+        A.invalidate_stats_cache()
+
+
 def test_dispatch_guards():
     from unittest.mock import patch
     import json
@@ -1387,6 +1469,7 @@ def main():
             test_sqlite_migration_preserves_billed_segments()
             test_sqlite_migration_preserves_billed_segments(delivered=True)
         test_dispatch_guards()
+        test_submission_billing()
         test_postgresql_live_when_configured()
     finally:
         V.teardown_db()

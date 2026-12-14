@@ -38,7 +38,7 @@
 | `simulated`（模拟） | `api_msg` 含 `simulado` |
 | `total` | 该范围内所有真实记录（排除 simulate） |
 | `delivery_rate`（送达率） | `delivered / submitted`，即**累计已送达 / 累计已受理**（不含 in_flight，因为尚未回执） |
-| `billing_parts` | `SUM(billed_segments)`（按发送时存储的分片数；**仅统计已确认状态 `sent`/`delivered`/`failed`，排除 `pending`/`verifying`**） |
+| `billing_parts` | `SUM(billed_segments)`（按 `sms_attempts` 中每次实际提交的分片数求和，含拒绝、超时和重发） |
 
 ### 1.2 时间口径（对账日分界 `report_tz`）
 - `carrier`：**UTC+8（北京时区）**，与运营商 Rileci 日报严格一致。
@@ -57,8 +57,10 @@
 
 ### 1.4 计费口径（分 national x billed_segments）
 - **单价解析优先级** `get_sms_unit_price_for(uid)`：国家价（`sms_billing_prices`，按账号生效国家）→ 否则 `sms_api_configs.unit_price` → 否则全局默认 `sms_unit_price`。
-- **计费量** = `SUM(billed_segments)`（每条记录存储片数，不再请求时重算，保证大表性能与一致性）。
-- **可计费状态**：`sent` / `delivered`（已发出才计；`pending`/`verifying` 未确认不计费、避免虚增）。
+- **计费量** = 对每个号码的每次实际提交，按最终下发文本的分片数累加。单价按账号当前生效国家解析。例：一个两段短信被拒后实际重发一次，计 4 段。送达回执、重复点击被拦截、模拟、未提交的排队任务均不产生额外费用。
+- **计费依据**：`sms_attempts` 只读视图对全部历史及新数据即时重算。当前提交按 `submitted_at` 识别，历史已发送、已送达、失败、带发送时间或超时/连接异常代码的待核实记录均计费。无提交证据的待核实记录不收费，计入 `unproven`。对账 `billable_attempts` 表示计费次数，`submitted` 仍表示受理数。每日发送限额计算不变。
+- **历史重发**：每次重试原子地把上一次明确拒绝归档到 `retry_history`。视图按原提交时间展开，缺失时依次用发送时间、原创建时间。无法恢复的旧重试不推算。视图中 `id` 沿用原记录，`retry_index` 为 0 表示当前记录，正值为归档顺序。历史原表不复制，不会重复发送或扣费。
+- **结算**：`sms_total` 为实际计费尝试数，`sms_segments` 为计费分片，`sms_segments_sent` 仅为发送成功部分。账户金额按分片乘单价保留两位后汇总。历史无主短信按原集中池定价规则单列 `unassigned_sms` 并计入平台总额，不分摊给账号。
 - 语言分片规则 `sms_billing_class` + `sms_billing_segments`：
   - `latin`（英文/印尼/纯 ASCII 西语，无重音）：单条 ≤160，拼接 153。
   - `cjk`（含 CJK）/ `spanish`（含重音西语字符）：单条 ≤70，拼接 67。
@@ -169,7 +171,7 @@
 | `total_failed` | `status='failed'` 的记录数 |
 | `total_all` | 所有短信记录数 |
 | 团队汇总 | admin 看全部团队（按 team_admin 聚合，member_count = 成员数+自己，sent/failed/total，rate=sent/total）；team_admin 只看自己团队 |
-| 时间过滤 | `date_from`/`date_to` 作用于 `sms_records.created_at` |
+| 时间过滤 | `date_from`/`date_to` 作用于 `sms_attempts.created_at`（各次提交的时间） |
 
 ---
 
@@ -196,7 +198,7 @@
 
 | 渠道 | 单价来源 | 计费单位 | 计费状态 |
 |------|---------|---------|---------|
-| SMS | 国家价 > 国家 api 配置 > 全局默认 | `SUM(billed_segments)` | `sent`/`delivered` |
+| SMS | 国家价 > 国家 api 配置 > 全局默认 | `SUM(sms_attempts.billed_segments)` | 每号码每次实际提交，含拒绝、超时、实际重试 |
 | 邮件 | `email_config.unit_price`（全局） | 1 封 = 1 单位 | 仅 `sent` |
 | 电话 / Webphone | 账号国家 `webphone_billing_prices`（/分钟） | ceil(秒/60) 分钟 | 已接通且 duration>0 |
 
