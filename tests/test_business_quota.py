@@ -642,10 +642,11 @@ def test_send_client_ref_idempotent():
 
 
 def test_send_phase2_failure_keeps_pending_and_link():
-    """P0 acceptance: provider accepts nothing but the DB update stage dies ->
-    already-committed short link stays valid (302) and the record survives as
-    'pending' (operator-acknowledged-but-unconfirmed)."""
-    print('[P0-r3] phase-2 failure: pending record + valid short link retained')
+    """P0/P0-03 acceptance: provider throws (timeout/socket) -> the outcome is
+    UNKNOWN, so the row lands 'verifying' (quota stays, never auto-resend),
+    the HTTP response is 200 with a 'verifying' record (not a fake failure),
+    and the already-committed short link stays valid (302)."""
+    print('[P0-r3] phase-2 failure: verifying record + valid short link retained')
     db = A.get_db()
     db.execute("DELETE FROM sms_records"); db.execute("DELETE FROM short_links")
     db.execute("DELETE FROM contacts"); db.execute("DELETE FROM sms_api_configs WHERE spid='probe-spid-r3'")
@@ -674,12 +675,16 @@ def test_send_phase2_failure_keeps_pending_and_link():
             "SELECT code FROM short_links WHERE original_url='https://example.com/pay/r3-fail'").fetchone()
         code = row['code'] if row else None
         rec = db.execute(
-            "SELECT status FROM sms_records WHERE created_by=? AND phone='+521234567892' ORDER BY id DESC LIMIT 1",
+            "SELECT status, api_code FROM sms_records WHERE created_by=? AND phone='+521234567892' ORDER BY id DESC LIMIT 1",
             (admin,)).fetchone()
         redir = client.get('/l/' + (code or 'missing'))
-        check('login ok + 502 returned', ok_login and resp.status_code == 502,
-              'login=%s status=%s' % (ok_login, resp.status_code))
-        check('record kept as pending', rec and rec['status'] == 'pending',
+        body = resp.get_json() or {}
+        check('login ok + 200 verifying response',
+              ok_login and resp.status_code == 200 and any(
+                  x.get('status') == 'verifying' for x in (body.get('records') or [])),
+              'login=%s status=%s body=%r' % (ok_login, resp.status_code, body))
+        check('record kept as verifying (unknown outcome, never failed)',
+              rec and rec['status'] == 'verifying',
               'rec=%r' % (dict(rec) if rec else None))
         check('short link still valid (302) after phase-2 failure',
               code is not None and redir.status_code == 302,
@@ -859,6 +864,387 @@ def test_auto_clear_locked_not_marked_done():
             pass
 
 
+def _round4_cleanup():
+    """Wipe probe rows created by the round-4 tests (idempotent)."""
+    db = A.get_db()
+    db.execute("DELETE FROM sms_records WHERE phone LIKE '+52%' OR phone LIKE '+5200%'")
+    db.execute("DELETE FROM short_links WHERE original_url LIKE '%r4%' OR original_url LIKE '%probe%'")
+    db.execute("DELETE FROM contacts WHERE name LIKE 'R4%'")
+    db.execute("DELETE FROM sms_api_configs WHERE spid='probe-spid-r3'")
+    db.commit()
+
+
+def test_p0_partial_batch_retry_does_not_resend_accepted():
+    """P0-02: 99 accepted + 1 refused -> retry with the SAME client_ref re-sends
+    ONLY the refused number. Accepted rows are REUSED (never duplicated) and the
+    provider is not called again for them (batch #2 carries just the failed one)."""
+    print('[P0-r4] partial-batch retry: accepted rows never re-sent')
+    db = A.get_db()
+    _round4_cleanup()
+    admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+    _configure_probe_api()
+    db.commit()
+    A_phone, B_phone = '+521234568001', '+521234568002'
+    batches = []
+    singles = []
+
+    def fake_send_batch(pairs, config=None):
+        batches.append([p for p, _ in pairs])
+        out = []
+        for ph, _ct in pairs:
+            if ph == A_phone:
+                out.append({'das': A.phone_to_das(ph), 'msgid': 'a-ok', 'state': 0})
+            elif ph == B_phone and len(batches) > 1:
+                out.append({'das': A.phone_to_das(ph), 'msgid': 'b-ok', 'state': 0})
+            else:
+                out.append({'das': A.phone_to_das(ph), 'msgid': '', 'state': 10})
+        return {'code': 0, 'msg': 'OK', 'data': out}
+
+    def fake_send_single(phone, content, config=None):
+        # a retry of ONE refused number routes through the single endpoint
+        singles.append(phone)
+        return {'code': 0, 'msg': 'OK', 'data': {'msgid': 'b-ok'}}
+
+    orig_single, orig_batch = A.sms_api_send_single, A.sms_api_send_batch
+    A.sms_api_send_batch = fake_send_batch
+    A.sms_api_send_single = fake_send_single
+    try:
+        client, ok_login = _login_admin_client()
+        payload = {'phones': [A_phone, B_phone], 'content': 'lote parcial r4',
+                   'contact_names': {}, 'client_ref': 'ref-p0-02-0001'}
+        r1 = client.post('/api/sms/send', json=payload)
+        b1 = r1.get_json() or {}
+        r2 = client.post('/api/sms/send', json=payload)
+        b2 = r2.get_json() or {}
+        rows = db.execute(
+            "SELECT phone, status, msgid FROM sms_records WHERE created_by=? AND request_id='ref-p0-02-0001' ORDER BY phone",
+            (admin,)).fetchall()
+        by_phone = {r['phone']: {'status': r['status'], 'msgid': r['msgid']} for r in rows}
+        check('login ok', ok_login, 'login=%s' % ok_login)
+        check('first submit sent+failed',
+              b1.get('records') and sorted(x['status'] for x in b1['records']) == ['failed', 'sent'],
+              'b1=%r' % (b1,))
+        check('retry submitted ONLY the failed number (single endpoint)',
+              len(batches) == 1 and singles == [B_phone],
+              'batches=%r singles=%r' % (batches, singles))
+        check('accepted row not re-created (one row per phone)',
+              len(rows) == 2 and by_phone[A_phone]['status'] in ('sent', 'delivered'),
+              'rows=%r' % (rows,))
+        check('retried number now sent with its msgid',
+              by_phone[B_phone]['status'] == 'sent' and by_phone[B_phone]['msgid'] == 'b-ok',
+              'by_phone=%r' % (by_phone,))
+        check('no duplicate quota rows vs first submit', len(rows) == 2, 'rows=%r' % (rows,))
+    finally:
+        A.sms_api_send_single, A.sms_api_send_batch = orig_single, orig_batch
+        try:
+            _round4_cleanup()
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_p0_timeout_maps_verifying_and_quota_kept():
+    """P0-03: operator timeout / connection loss -> every row lands 'verifying'
+    (NOT failed), the daily quota stays occupied, and a retry with the same
+    client_ref is refused as in-flight (no automatic re-submit)."""
+    print('[P0-r4] timeout: verifying status + quota kept + no auto-resend')
+    db = A.get_db()
+    _round4_cleanup()
+    admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+    _configure_probe_api()
+    db.commit()
+    A_phone, B_phone = '+521234568101', '+521234568102'
+    calls = {'n': 0}
+
+    def fake_send_batch(pairs, config=None):
+        calls['n'] += 1
+        raise ConnectionError('operador sin respuesta (timeout)')
+
+    orig_single, orig_batch = A.sms_api_send_single, A.sms_api_send_batch
+    A.sms_api_send_batch = fake_send_batch
+    try:
+        client, ok_login = _login_admin_client()
+        payload = {'phones': [A_phone, B_phone], 'content': 'timeout r4',
+                   'contact_names': {}, 'client_ref': 'ref-p0-03-0001'}
+        r1 = client.post('/api/sms/send', json=payload)
+        b1 = r1.get_json() or {}
+        r2 = client.post('/api/sms/send', json=payload)
+        b2 = r2.get_json() or {}
+        rows = db.execute("SELECT status, api_code FROM sms_records WHERE created_by=?", (admin,)).fetchall()
+        statuses = sorted(r['status'] for r in rows)
+        codes = sorted(r['api_code'] for r in rows)
+        used = A.count_today_sms(db, admin)
+        check('login ok', ok_login, 'login=%s' % ok_login)
+        check('records all verifying (never failed)', statuses == ['verifying', 'verifying'],
+              'statuses=%r' % statuses)
+        check('unknown-ish api_code persisted (timeout code)', codes and all(c in A.SMS_UNKNOWN_CODES for c in codes),
+              'codes=%r' % codes)
+        check('quota still occupied (verifying counts)', used >= 2, 'used=%r' % used)
+        check('retry not auto-re-sent (provider called once, verifying gate)',
+              calls['n'] == 1 and b2.get('verifying') is True and b2.get('idempotent') is True,
+              'calls=%r b2=%r' % (calls, b2))
+    finally:
+        A.sms_api_send_single, A.sms_api_send_batch = orig_single, orig_batch
+        try:
+            _round4_cleanup()
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_p1_batch_missing_number_is_verifying():
+    """P1: the operator omits a number from the batch response -> that number is
+    'verifying' with no msgid, never a silent success."""
+    print('[P1-r4] missing batch response -> verifying, never silent success')
+    db = A.get_db()
+    _round4_cleanup()
+    admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+    _configure_probe_api()
+    db.commit()
+    A_phone, B_phone = '+521234568201', '+521234568202'
+
+    def fake_send_batch(pairs, config=None):
+        return {'code': 0, 'msg': 'OK', 'data': [
+            {'das': A.phone_to_das(A_phone), 'msgid': 'a-ok', 'state': 0},
+            # B intentionally missing from the operator response
+        ]}
+
+    orig_single, orig_batch = A.sms_api_send_single, A.sms_api_send_batch
+    A.sms_api_send_batch = fake_send_batch
+    try:
+        client, ok_login = _login_admin_client()
+        resp = client.post('/api/sms/send', json={
+            'phones': [A_phone, B_phone], 'content': 'lote r4', 'contact_names': {},
+            'client_ref': 'ref-p1-03-0001'})
+        body = resp.get_json() or {}
+        rows = db.execute("SELECT phone, status, msgid FROM sms_records WHERE created_by=?", (admin,)).fetchall()
+        by_phone = {r['phone']: {'status': r['status'], 'msgid': r['msgid']} for r in rows}
+        check('login ok + 200', ok_login and resp.status_code == 200,
+              'login=%s status=%s' % (ok_login, resp.status_code))
+        check('returned number sent', by_phone.get(A_phone, {}).get('status') == 'sent',
+              'by_phone=%r' % (by_phone,))
+        check('missing number verifying (no msgid)',
+              by_phone.get(B_phone, {}).get('status') == 'verifying' and not by_phone.get(B_phone, {}).get('msgid'),
+              'rows=%r' % ([dict(r) for r in rows],))
+    finally:
+        A.sms_api_send_single, A.sms_api_send_batch = orig_single, orig_batch
+        try:
+            _round4_cleanup()
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_p1_stats_exclude_pending_and_verifying():
+    """P1: submitted / billing must exclude pending+verifying. 100 pending rows
+    -> 0 submitted; 80 flip to sent -> 80; 10 of those to verifying -> 70
+    submitted, with 20 pending + 10 verifying broken out separately and
+    billing_parts only counting the 70 confirmed rows."""
+    print('[P1-r4] stats: pending/verifying excluded from submitted + billing')
+    db = A.get_db()
+    db.execute("DELETE FROM sms_records"); db.execute("DELETE FROM short_links")
+    db.commit()
+    admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+    try:
+        for i in range(100):
+            db.execute(
+                "INSERT INTO sms_records (phone, content, status, api_code, billed_segments, request_id, created_by, created_at) "
+                "VALUES (?, 'stat r4', 'pending', NULL, ?, 'ref-stats-0001', ?, datetime('now'))",
+                ('+5200000%04d' % (1000 + i), (i % 3) + 1, admin))
+        db.commit()
+        user = dict(db.execute("SELECT * FROM users WHERE id=?", (admin,)).fetchone())
+        recon0 = A._sms_reconciliation_block(db, user, None, None, '', [], 0, 'local')
+        check('100 pending -> submitted 0', int(recon0['submitted'] or 0) == 0,
+              'sub=%r' % recon0['submitted'])
+        check('billing_parts 0 while nothing confirmed', int(recon0['billing_parts'] or 0) == 0,
+              'bp=%r' % recon0['billing_parts'])
+        db.execute("UPDATE sms_records SET status='sent', api_code=0 WHERE status='pending' "
+                   "AND id IN (SELECT id FROM sms_records ORDER BY id LIMIT 80)")
+        db.commit()
+        recon1 = A._sms_reconciliation_block(db, user, None, None, '', [], 0, 'local')
+        check('80 accepted -> submitted 80', int(recon1['submitted'] or 0) == 80,
+              'sub=%r' % recon1['submitted'])
+        db.execute("UPDATE sms_records SET status='verifying', api_code=0 WHERE status='sent' "
+                   "AND id IN (SELECT id FROM sms_records WHERE status='sent' ORDER BY id DESC LIMIT 10)")
+        db.commit()
+        recon2 = A._sms_reconciliation_block(db, user, None, None, '', [], 0, 'local')
+        check('after 10 verifying -> submitted 70', int(recon2['submitted'] or 0) == 70,
+              'sub=%r' % recon2['submitted'])
+        check('pending count 20 shown separately', int(recon2['pending'] or 0) == 20,
+              'pending=%r' % recon2['pending'])
+        check('verifying count 10 shown separately', int(recon2['verifying'] or 0) == 10,
+              'verifying=%r' % recon2['verifying'])
+        confirmed_sum = sum((i % 3) + 1 for i in range(70))  # ids 1..70 confirmed
+        check('billing_parts = confirmed segments only',
+              int(recon2['billing_parts'] or 0) == confirmed_sum,
+              'bp=%r want=%r' % (recon2['billing_parts'], confirmed_sum))
+    finally:
+        try:
+            db.execute("DELETE FROM sms_records")
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_p0_same_ref_payload_change_rejected():
+    """P0-02: the SAME client_ref with different content/recipients is a NEW
+    task -> HTTP 400 (never silently re-sent, overwritten or idempotent-acked)."""
+    print('[P0-r4] same client_ref, changed payload -> 400')
+    db = A.get_db()
+    _round4_cleanup()
+    admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+    _configure_probe_api()
+    db.commit()
+    A_phone, B_phone = '+521234568301', '+521234568302'
+
+    def fake_send_single(phone, content, config=None):
+        return {'code': 0, 'msg': 'OK', 'data': {'msgid': 'm-ok'}}
+
+    orig_single, orig_batch = A.sms_api_send_single, A.sms_api_send_batch
+    A.sms_api_send_single = fake_send_single
+    try:
+        client, ok_login = _login_admin_client()
+        base = {'phones': [A_phone], 'content': 'original r4',
+                'contact_names': {}, 'client_ref': 'ref-p0-04-0001'}
+        r1 = client.post('/api/sms/send', json=base)
+        changed_content = dict(base, content='otro contenido r4')
+        r2 = client.post('/api/sms/send', json=changed_content)
+        changed_phones = dict(base, phones=[B_phone])
+        r3 = client.post('/api/sms/send', json=changed_phones)
+        cnt = db.execute("SELECT COUNT(*) AS c FROM sms_records WHERE request_id='ref-p0-04-0001'",
+                         ()).fetchone()['c']
+        check('login ok + first send 200', ok_login and r1.status_code == 200,
+              'login=%s r1=%s' % (ok_login, r1.status_code))
+        check('changed content -> 400', r2.status_code == 400 and 'contenido' in (r2.get_json() or {}).get('error', ''),
+              'r2=%s b=%r' % (r2.status_code, r2.get_json()))
+        check('changed recipients -> 400', r3.status_code == 400 and 'destinatarios' in (r3.get_json() or {}).get('error', ''),
+              'r3=%s b=%r' % (r3.status_code, r3.get_json()))
+        check('no extra task record created', cnt == 1, 'cnt=%r' % cnt)
+    finally:
+        A.sms_api_send_single, A.sms_api_send_batch = orig_single, orig_batch
+        try:
+            _round4_cleanup()
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_pending_recovery_sweep():
+    """P1 crash-window recovery: a batch whose rows are ALL stale-pending is
+    safely re-submitted; a group mixed with a terminal sibling marks the
+    straggler 'verifying' (never re-sent); a FRESH pending row is untouched."""
+    print('[P1-r4] pending recovery sweep: stale resend / mixed verifying / fresh untouched')
+    db = A.get_db()
+    _round4_cleanup()
+    admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
+    _configure_probe_api()
+    db.commit()
+    stale = "datetime('now','-40 minutes')"
+    fresh = "datetime('now')"
+    for phone, ref, st, api_code, created in [
+        ('+521234568401', 'ref-rec-0001', 'pending', None, stale),
+        ('+521234568402', 'ref-rec-0001', 'pending', None, stale),
+        ('+521234568403', 'ref-rec-0002', 'pending', None, stale),
+        ('+521234568404', 'ref-rec-0002', 'sent', 0, fresh),
+        ('+521234568405', 'ref-rec-0003', 'pending', None, fresh),
+    ]:
+        db.execute(
+            "INSERT INTO sms_records (phone, content, status, api_code, msgid, billed_segments, request_id, created_by, created_at) "
+            "VALUES (?, 'rec r4', ?, ?, '', 1, ?, ?, " + created + ")",
+            (phone, st, api_code, ref, admin))
+    db.commit()
+    calls = {'n': 0, 'pairs': []}
+
+    def fake_send_batch(pairs, config=None):
+        calls['n'] += 1
+        calls['pairs'].append(sorted(p for p, _ in pairs))
+        return {'code': 0, 'msg': 'OK', 'data': [
+            {'das': A.phone_to_das(p), 'msgid': 'rec-ok-' + p[-2:], 'state': 0} for p, _ in pairs]}
+
+    orig_single, orig_batch = A.sms_api_send_single, A.sms_api_send_batch
+    A.sms_api_send_batch = fake_send_batch
+    try:
+        ret = A._sms_pending_recovery_once()
+        rows = db.execute(
+            "SELECT phone, status, msgid FROM sms_records WHERE request_id IN ('ref-rec-0001','ref-rec-0002','ref-rec-0003') ORDER BY phone",
+            ()).fetchall()
+        by_phone = {r['phone']: {'status': r['status'], 'msgid': r['msgid']} for r in rows}
+        check('stale all-pending batch re-submitted to provider',
+              calls['n'] == 1 and calls['pairs'][0] == ['+521234568401', '+521234568402'],
+              'calls=%r' % (calls,))
+        check('recovered rows now sent with msgid',
+              by_phone['+521234568401']['status'] == 'sent' and by_phone['+521234568402']['status'] == 'sent',
+              'a=%r' % ((by_phone.get('+521234568401', {}).get('status'), by_phone.get('+521234568402', {}).get('status')),))
+        check('mixed sibling -> verifying, terminal row untouched',
+              by_phone['+521234568403']['status'] == 'verifying' and by_phone['+521234568404']['status'] == 'sent',
+              'b=%r' % ((by_phone.get('+521234568403', {}).get('status'), by_phone.get('+521234568404', {}).get('status')),))
+        check('fresh pending row untouched', by_phone['+521234568405']['status'] == 'pending',
+              'c=%r' % (by_phone.get('+521234568405', {}).get('status'),))
+    finally:
+        A.sms_api_send_single, A.sms_api_send_batch = orig_single, orig_batch
+        try:
+            _round4_cleanup()
+            db.rollback()
+        except Exception:
+            pass
+
+
+def test_sqlite_migration_preserves_billed_segments():
+    """P1: upgrading a legacy SQLite database (CHECK without 'delivered', no
+    request_id) must rebuild sms_records while PRESERVING historical
+    billed_segments verbatim, add request_id, and allow 'verifying'."""
+    print('[P1-r4] sqlite migration rebuild preserves billed_segments')
+    import tempfile
+    import sqlite3 as _sq
+    orig_db = A.app.config['DATABASE']
+    fd, tmp = tempfile.mkstemp(suffix='.db')
+    os.close(fd)
+    try:
+        conn = _sq.connect(tmp)
+        conn.executescript('''
+            CREATE TABLE sms_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone TEXT NOT NULL,
+                contact_name TEXT DEFAULT '',
+                content TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sent','failed','scheduled')),
+                msgid TEXT DEFAULT '',
+                api_code INTEGER DEFAULT 0,
+                api_msg TEXT DEFAULT '',
+                billed_segments INTEGER NOT NULL DEFAULT 1,
+                created_by INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+        ''')
+        conn.execute(
+            "INSERT INTO sms_records (phone, content, status, api_code, billed_segments, created_by) "
+            "VALUES ('+520000009999','hist r4','sent',0,3,1)")
+        conn.commit()
+        conn.close()
+        A.app.config['DATABASE'] = tmp
+        with A.app.app_context():
+            A.init_db()
+        vconn = _sq.connect(tmp)
+        vconn.row_factory = _sq.Row
+        row = vconn.execute("SELECT billed_segments, request_id FROM sms_records WHERE phone='+520000009999'").fetchone()
+        cols = [r[1] for r in vconn.execute("PRAGMA table_info(sms_records)").fetchall()]
+        sql_text = (vconn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='sms_records'").fetchone() or [None])[0] or ''
+        vconn.close()
+        check('historical billed_segments=3 preserved by rebuild',
+              row is not None and int(row['billed_segments']) == 3,
+              'row=%r' % (dict(row) if row else None))
+        check('request_id column present after upgrade',
+              row is not None and 'request_id' in cols, 'cols=%r' % (cols,))
+        check('rebuilt CHECK allows delivered+verifying',
+              'delivered' in sql_text and 'verifying' in sql_text, 'sql=%r' % (sql_text[:200],))
+    finally:
+        A.app.config['DATABASE'] = orig_db
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
+
 def main():
     import voice_test_util as V
     V.setup_db()
@@ -879,6 +1265,14 @@ def main():
             test_short_code_collision_never_reuses_other_url()
             test_short_code_failure_returns_original_url()
             test_auto_clear_locked_not_marked_done()
+            # Round-4 acceptance suite
+            test_p0_partial_batch_retry_does_not_resend_accepted()
+            test_p0_timeout_maps_verifying_and_quota_kept()
+            test_p1_batch_missing_number_is_verifying()
+            test_p1_stats_exclude_pending_and_verifying()
+            test_p0_same_ref_payload_change_rejected()
+            test_pending_recovery_sweep()
+            test_sqlite_migration_preserves_billed_segments()
         test_postgresql_live_when_configured()
     finally:
         V.teardown_db()

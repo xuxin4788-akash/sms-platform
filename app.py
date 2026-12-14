@@ -855,7 +855,7 @@ def init_db():
                 phone VARCHAR(50) NOT NULL,
                 contact_name VARCHAR(255) DEFAULT '',
                 content TEXT NOT NULL,
-                status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'sent', 'failed', 'scheduled', 'delivered')),
+                status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'sent', 'failed', 'scheduled', 'delivered', 'verifying')),
                 msgid VARCHAR(255) DEFAULT '',
                 api_code INTEGER DEFAULT 0,
                 api_msg TEXT DEFAULT '',
@@ -1311,9 +1311,9 @@ def init_db():
                 WHERE conrelid='sms_records'::regclass AND conname=%s
             """, (conname,))
             defn = cur.fetchone()[0]
-            if 'delivered' not in defn:
+            if ('delivered' not in defn) or ('verifying' not in defn):
                 cur.execute(f'ALTER TABLE sms_records DROP CONSTRAINT "{conname}"')
-                cur.execute("ALTER TABLE sms_records ADD CONSTRAINT sms_records_status_check CHECK(status IN ('pending','sent','failed','scheduled','delivered'))")
+                cur.execute("ALTER TABLE sms_records ADD CONSTRAINT sms_records_status_check CHECK(status IN ('pending','sent','failed','scheduled','delivered','verifying'))")
         cur.execute("SELECT id FROM user_categories WHERE is_default=TRUE LIMIT 1")
         if cur.fetchone() is None:
             cur.execute(
@@ -1790,7 +1790,7 @@ def init_db():
                 phone TEXT NOT NULL,
                 contact_name TEXT DEFAULT '',
                 content TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'sent', 'failed', 'scheduled', 'delivered')),
+                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'sent', 'failed', 'scheduled', 'delivered', 'verifying')),
                 msgid TEXT DEFAULT '',
                 api_code INTEGER DEFAULT 0,
                 api_msg TEXT DEFAULT '',
@@ -2501,22 +2501,27 @@ def init_db():
         try:
             cols = table_columns('sms_records')
             need_cols = [c for c in ('api_config_id', 'dr_state', 'dr_checked_at', 'delivered_at', 'request_id') if c not in cols]
-            # Detect whether the live CHECK permits 'delivered'
             sql_src = db.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='sms_records'"
             ).fetchone()
             sql_text = (sql_src[0] if sql_src else '') or ''
-            need_rebuild = bool(need_cols) or ('delivered' not in sql_text)
+            # Plain ALTER-able columns are added in place, so a historical database
+            # that only lacks 'request_id' is NOT rebuilt: already-confirmed
+            # billing values (billed_segments) must never be recomputed by an
+            # ordinary upgrade.
+            for c in need_cols:
+                if c in ('api_config_id', 'dr_state'):
+                    default = "INTEGER DEFAULT 0"
+                elif c == 'request_id':
+                    default = "TEXT DEFAULT ''"
+                else:
+                    default = "TEXT"
+                db.execute(f"ALTER TABLE sms_records ADD COLUMN {c} {default}")
+            # Only the CHECK-TEXT is not ALTER-able: rebuild is required ONLY when
+            # the live CHECK forbids 'delivered' (legacy schema). The rebuild
+            # preserves every column, including billed_segments, verbatim.
+            need_rebuild = ('delivered' not in sql_text)
             if need_rebuild:
-                for c in need_cols:
-                    if c in ('api_config_id', 'dr_state'):
-                        default = "INTEGER DEFAULT 0"
-                    elif c == 'request_id':
-                        default = "TEXT DEFAULT ''"
-                    else:
-                        default = "TEXT"
-                    db.execute(f"ALTER TABLE sms_records ADD COLUMN {c} {default}")
-                # Rebuild to widen CHECK (preserve all rows/indexes are recreated separately)
                 db.execute("PRAGMA foreign_keys=OFF")
                 db.execute("ALTER TABLE sms_records RENAME TO sms_records_old")
                 db.execute('''
@@ -2525,7 +2530,7 @@ def init_db():
                         phone TEXT NOT NULL,
                         contact_name TEXT DEFAULT '',
                         content TEXT NOT NULL,
-                        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sent','failed','scheduled','delivered')),
+                        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sent','failed','scheduled','delivered','verifying')),
                         msgid TEXT DEFAULT '',
                         api_code INTEGER DEFAULT 0,
                         api_msg TEXT DEFAULT '',
@@ -2533,6 +2538,7 @@ def init_db():
                         dr_state INTEGER DEFAULT 0,
                         dr_checked_at TEXT,
                         delivered_at TEXT,
+                        billed_segments INTEGER NOT NULL DEFAULT 1,
                         scheduled_at TEXT,
                         sent_at TEXT,
                         request_id TEXT DEFAULT '',
@@ -2540,16 +2546,26 @@ def init_db():
                         created_at TEXT NOT NULL DEFAULT (datetime('now'))
                     )
                 ''')
-                db.execute('''
-                    INSERT INTO sms_records
-                      (id, phone, contact_name, content, status, msgid, api_code, api_msg,
-                       api_config_id, dr_state, dr_checked_at, delivered_at,
-                       scheduled_at, sent_at, request_id, created_by, created_at)
-                    SELECT id, phone, contact_name, content, status, msgid, api_code, api_msg,
-                           api_config_id, dr_state, dr_checked_at, delivered_at,
-                           scheduled_at, sent_at, COALESCE(request_id, ''), created_by, created_at
-                    FROM sms_records_old
-                ''')
+                old_cols = set(table_columns('sms_records_old'))
+                new_cols_list = ['id','phone','contact_name','content','status','msgid','api_code','api_msg',
+                                 'api_config_id','dr_state','dr_checked_at','delivered_at','billed_segments',
+                                 'scheduled_at','sent_at','request_id','created_by','created_at']
+                sel_expr = []
+                for c in new_cols_list:
+                    if c in old_cols:
+                        sel_expr.append(c)
+                    elif c == 'billed_segments':
+                        sel_expr.append('1')
+                    elif c == 'request_id':
+                        sel_expr.append("''")
+                    elif c in ('api_config_id', 'dr_state'):
+                        sel_expr.append('0')
+                    else:
+                        sel_expr.append("''")
+                db.execute(
+                    "INSERT INTO sms_records (" + ','.join(new_cols_list) + ") "
+                    "SELECT " + ','.join(sel_expr) + " FROM sms_records_old"
+                )
                 db.execute("DROP TABLE sms_records_old")
                 db.execute("PRAGMA foreign_keys=ON")
                 db.commit()
@@ -3166,13 +3182,13 @@ def sms_segments_for_scope(where, params, db=None, group=False):
 
     if group:
         rows = db.execute(
-            f"SELECT created_by, COALESCE(SUM(billed_segments),0) AS segs "
+            f"SELECT created_by, COALESCE(SUM(CASE WHEN status NOT IN ('pending','verifying') THEN billed_segments ELSE 0 END),0) AS segs "
             f"FROM sms_records WHERE ({where}) AND {_BILLING_REAL_ONLY} GROUP BY created_by",
             params
         ).fetchall()
         return {r['created_by']: int(r['segs'] or 0) for r in rows}
     row = db.execute(
-        f"SELECT COALESCE(SUM(billed_segments),0) AS segs FROM sms_records "
+        f"SELECT COALESCE(SUM(CASE WHEN status NOT IN ('pending','verifying') THEN billed_segments ELSE 0 END),0) AS segs FROM sms_records "
         f"WHERE ({where}) AND {_BILLING_REAL_ONLY}",
         params
     ).fetchone()
@@ -3206,7 +3222,7 @@ def sms_segment_breakdown(user_ids, date_filter_sql, date_params, db=None):
         return 0, 0, 0
     ph = ','.join('?' * len(user_ids))
     row = db.execute(
-        f"SELECT COALESCE(SUM(billed_segments),0) AS total, "
+        f"SELECT COALESCE(SUM(CASE WHEN status NOT IN ('pending','verifying') THEN billed_segments ELSE 0 END),0) AS total, "
         f"COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN billed_segments ELSE 0 END),0) AS sent, "
         f"COALESCE(SUM(CASE WHEN status='failed' THEN billed_segments ELSE 0 END),0) AS failed "
         f"FROM sms_records WHERE created_by IN ({ph}) {date_filter_sql} "
@@ -3227,7 +3243,7 @@ def sms_segment_breakdown_grouped(user_ids, date_filter_sql, date_params, db=Non
     ph = ','.join('?' * len(user_ids))
     rows = db.execute(
         f"SELECT created_by, "
-        f"COALESCE(SUM(billed_segments),0) AS total, "
+        f"COALESCE(SUM(CASE WHEN status NOT IN ('pending','verifying') THEN billed_segments ELSE 0 END),0) AS total, "
         f"COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN billed_segments ELSE 0 END),0) AS sent, "
         f"COALESCE(SUM(CASE WHEN status='failed' THEN billed_segments ELSE 0 END),0) AS failed "
         f"FROM sms_records WHERE created_by IN ({ph}) {date_filter_sql} "
@@ -7912,12 +7928,14 @@ def count_today_sms(db, user_id):
     un intervalo UTC semiabierto [VE hoy 00:00, VE mañana 00:00) convertido a
     UTC (04:00 -> 28:00) — NUNCA `date(created_at)=VE hoy`, que compara la fecha
     UTC con la fecha local y rompe el conteo entre 20:00-23:59 VE. Incluye
-    'delivered': la entrega posterior NO libera el cupo ya consumido (evita que
-    los acuses de la operadora reseteen el limite diario)."""
+    'delivered' y 'verifying': la entrega posterior NO libera el cupo ya consumido
+    (evita que los acuses de la operadora reseteen el limite diario), y un envio
+    con resultado desconocido (timeout) tampoco libera el cupo hasta que se
+    confirme el desenlace."""
     row = db.execute(
         "SELECT COUNT(*) as cnt FROM sms_records "
         "WHERE created_by=? AND " + _today_range_sql('created_at', db) +
-        " AND status IN ('sent','pending','delivered')",
+        " AND status IN ('sent','pending','delivered','verifying')",
         (user_id,)
     ).fetchone()
     return int(row['cnt']) if row and row['cnt'] else 0
@@ -8017,6 +8035,307 @@ def count_today_emails(db, user_id):
     return int(row['cnt']) if row and row['cnt'] else 0
 
 
+# Codes whose outcome is UNKNOWN (the operator may have accepted the message):
+# timeout, connection error, generic exception, or a malformed/empty response.
+SMS_UNKNOWN_CODES = (-2, -3, -4)
+
+
+def _retry_payload_check(db, rows, phones, content, contact_names, contact_cache):
+    """Idempotency payload guard (shared by all gate exits).
+
+    A retried request_id must reproduce the EXACT same recipients and wire
+    content (incl. short links) of the already-created rows; anything else is a
+    NEW task and must be rejected with HTTP 400 instead of being silently
+    re-sent or overwritten. Returns (ok, error_msg).
+    """
+    if len(rows) != len(phones):
+        return False, 'La solicitud repetida cambia los destinatarios; crea un nuevo envio.'
+    for r in rows:
+        raw_match = None
+        for rf in phones:
+            rfn = (rf or '').strip()
+            if rfn and (rfn == r['phone'] or normalize_phone(rfn) == r['phone']):
+                raw_match = rfn
+                break
+        if raw_match is None:
+            return False, 'La solicitud repetida cambia los destinatarios; crea un nuevo envio.'
+        wire = build_sms_message(content, raw_match, contact_names, contact_cache,
+                                 shorten_links=True, shorten_db=db, shorten_commit=False)
+        if wire != r['content']:
+            return False, 'La solicitud repetida cambia el contenido; crea un nuevo envio.'
+    return True, ''
+
+
+def _sms_status_from_code(code=None, msgid='', api_msg='', per_item=None, per_item_missing=False):
+    """Map a provider result to the canonical terminal classification.
+
+    Returns (status, msgid, display_msg) with status in
+    ('sent'|'failed'|'verifying'):
+      sent      - operator explicitly accepted with a message id (msgid)
+      verifying - outcome unknown: timeout/connection/exception, accepted
+                  without a msgid, or the operator omitted the result for this
+                  number. Occupies quota and is NEVER re-sent automatically.
+      failed    - operator explicitly refused (business code). per_item_missing
+                  forces the batch branch to treat an absent per-number result
+                  as 'verifying' instead of falling into the top-level (code
+                  based) classification.
+    """
+    if per_item_missing:
+        return 'verifying', '', 'El operador no reporto resultado para este numero; verifique'
+    if per_item is None:
+        if code == 0:
+            if msgid:
+                return 'sent', msgid, api_msg
+            return 'verifying', '', api_msg or 'Aceptado sin numero de mensaje; verifique con el operador'
+        if code in SMS_UNKNOWN_CODES:
+            return 'verifying', '', api_msg or 'Resultado no confirmado; verifique con el operador'
+        return 'failed', '', api_msg or ('Code %s' % code if code is not None else 'Error desconocido')
+    item = per_item
+    if item is None or not isinstance(item, dict):
+        return 'verifying', '', 'El operador no reporto resultado para este numero; verifique'
+    state = item.get('state')
+    if state is None:
+        return 'verifying', '', 'Respuesta del operador sin estado; verifique'
+    try:
+        state = int(state)
+    except (TypeError, ValueError):
+        return 'verifying', '', 'Estado del operador invalido; verifique'
+    if state == 0:
+        mid = str(item.get('msgid', '') or '').strip()
+        if mid:
+            return 'sent', mid, ''
+        return 'verifying', '', 'Aceptado sin numero de mensaje; verifique con el operador'
+    return 'failed', '', SMS_STATUS_CODES.get(state, 'Rechazado por el operador')
+
+
+def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
+    """Phase two of the send pipeline: call the provider for already-committed
+    'pending' rows and update each row to sent / failed / verifying.
+
+    Every batch is COMMITted right after its provider result so a mid-run crash
+    never loses already-persisted rows; rows whose outcome stays unknown become
+    'verifying' (quota stays occupied, never auto-resent). Returns (records,
+    errors). Used both by send_sms (fresh + retries) and the pending-recovery
+    sweep for the crash window between phase-1 COMMIT and the provider call.
+    """
+    records = []
+    errors = []
+
+    def _upd(rid, status, msgid, api_code, api_msg):
+        db.execute(
+            "UPDATE sms_records SET status=?, msgid=?, api_code=?, api_msg=?, sent_at=datetime('now') WHERE id=?",
+            (status, msgid, api_code, api_msg, rid)
+        )
+
+    if not pending_rows:
+        return records, errors
+
+    if api_configured and len(pending_rows) == 1:
+        p = pending_rows[0]
+        try:
+            res = sms_api_send_single(p['phone'], p['msg'], sms_config)
+        except Exception as e:  # never lose the row: classify as unknown
+            res = {'code': -4, 'msg': 'Error: %s' % str(e)}
+        code = res.get('code', -1)
+        mid = ''
+        if isinstance(res.get('data'), dict):
+            mid = str(res['data'].get('msgid', '') or '')
+        st, mid2, dmsg = _sms_status_from_code(code, mid, res.get('msg', '') or '')
+        _upd(p['id'], st, mid2, code, dmsg)
+        db.commit()
+        records.append({'phone': p['phone'], 'status': st, 'msgid': mid2})
+        if st == 'failed':
+            errors.append("%s: %s" % (p['phone'], dmsg))
+        return records, errors
+
+    if api_configured and len(pending_rows) > 1:
+        for pbatch in [pending_rows[i:i + 200] for i in range(0, len(pending_rows), 200)]:
+            try:
+                res = sms_api_send_batch([(p['phone'], p['msg']) for p in pbatch], sms_config)
+            except Exception as e:
+                res = {'code': -4, 'msg': 'Error: %s' % str(e)}
+            code = res.get('code', -1)
+            api_msg = res.get('msg', '') or ''
+            if code == 0 and isinstance(res.get('data'), list) and res['data']:
+                result_map = {}
+                for item in res['data']:
+                    das_val = str(item.get('das', '') or '').strip()
+                    if das_val:
+                        plus_form = ('+' + das_val[2:]) if das_val.startswith('00') else ('+' + das_val)
+                        result_map.setdefault(das_val, item)
+                        result_map.setdefault(plus_form, item)
+                for p in pbatch:
+                    item = result_map.get(p['phone'])
+                    if item is None:
+                        item = result_map.get(phone_to_das(p['phone']))
+                    st, mid2, dmsg = _sms_status_from_code(None, '', api_msg, per_item=item, per_item_missing=item is None)
+                    rcode = 0 if st == 'sent' else (int(item.get('state')) if (isinstance(item, dict) and item.get('state') is not None) else code)
+                    _upd(p['id'], st, mid2, rcode, dmsg)
+                    records.append({'phone': p['phone'], 'status': st, 'msgid': mid2})
+                    if st == 'failed':
+                        errors.append("%s: %s" % (p['phone'], dmsg))
+            elif code in SMS_UNKNOWN_CODES or code == 0:
+                # Whole batch outcome unknown (timeout/connection/exception) or an
+                # accepted but empty answer: never default to success / failure.
+                dmsg = api_msg or ('Tiempo de espera; verifique con el operador' if code in SMS_UNKNOWN_CODES else 'Respuesta del operador sin detalle; verifique')
+                for p in pbatch:
+                    _upd(p['id'], 'verifying', '', code, dmsg)
+                    records.append({'phone': p['phone'], 'status': 'verifying', 'msgid': ''})
+            else:
+                # Operator explicitly refused the whole batch (billing/reject code).
+                dmsg = SMS_STATUS_CODES.get(code, api_msg or 'Error desconocido')
+                for p in pbatch:
+                    _upd(p['id'], 'failed', '', code, dmsg)
+                    records.append({'phone': p['phone'], 'status': 'failed', 'msgid': ''})
+                    errors.append("%s: %s" % (p['phone'], dmsg))
+            db.commit()
+        return records, errors
+
+    # Simulation mode (provider not configured) - only used for FRESH sends.
+    for p in pending_rows:
+        _upd(p['id'], 'sent', '', 0, 'API no configurada - envio simulado')
+        records.append({'phone': p['phone'], 'status': 'sent', 'simulated': True})
+    db.commit()
+    return records, errors
+
+
+# ============================================================
+# Pending SMS recovery (crash window between phase-1 COMMIT and
+# the provider call of a two-phase send)
+# ------------------------------------------------------------
+# phase-1 commits 'pending' rows + short links BEFORE the provider is called.
+# If the process dies / restarts in between, those rows stay 'pending' forever.
+# The sweep below runs every RECOVERY_INTERVAL_SECONDS and only ever re-submits
+# a batch whose rows are ALL still pending AND older than RECOVERY_STALE_MIN
+# minutes (phase-2 almost certainly never ran -> re-send is SAFE; the quota was
+# occupied the whole time and never moves). Groups whose siblings reached any
+# other status (sent/delivered/failed/verifying) have an UNKNOWN operator
+# outcome (phase-2 partially ran) so those stragglers are marked 'verifying' -
+# never blindly re-sent. A per-row api_msg claim marker makes the sweep safe
+# across gunicorn's multiple workers: claimed rows are never double-processed,
+# and a claim older than RECOVERY_STALE_MIN from a crashed worker is taken over.
+# ============================================================
+RECOVERY_STALE_MIN = 30
+RECOVERY_INTERVAL_SECONDS = 300
+
+
+def _claim_pending_row(db, rid, now_ts=None):
+    """Atomically mark a pending row as being recovered. Returns True on success.
+
+    The claim lives in api_msg ('__rec_claim__<unix>_<nonce>'); provider results
+    overwrite it, so terminal rows never keep the marker. A row can only be
+    claimed while its api_msg is still EMPTY, and an update whose rowcount is 0
+    means another worker won the race. A claim older than RECOVERY_STALE_MIN is
+    considered orphaned (crashed worker) and can be taken over via the exact
+    api_msg match so only one worker actually takes it.
+    """
+    now_ts = now_ts or int(time.time())
+    claim = '__rec_claim__%d_%s' % (now_ts, secrets.token_hex(4))
+    cur = db.execute(
+        "UPDATE sms_records SET api_msg=? WHERE id=? AND status='pending' AND COALESCE(api_msg,'')=''",
+        (claim, rid)
+    )
+    if cur.rowcount:
+        return True
+    row = db.execute("SELECT api_msg FROM sms_records WHERE id=?", (rid,)).fetchone()
+    if not row:
+        return False
+    m = re.match(r'^__rec_claim__(\d{10})', row['api_msg'] or '')
+    if not m:
+        return False
+    if now_ts - int(m.group(1)) >= RECOVERY_STALE_MIN * 60:
+        cur = db.execute(
+            "UPDATE sms_records SET api_msg=? WHERE id=? AND api_msg=?",
+            (claim, rid, row['api_msg'])
+        )
+        return bool(cur.rowcount)
+    return False
+
+
+def _sms_pending_recovery_once():
+    """One recovery sweep pass. Returns the number of rows processed."""
+    db = get_db()
+    deadline_sql = ("NOW() - INTERVAL '%d minutes'" % RECOVERY_STALE_MIN
+                    if db.db_type == 'postgres'
+                    else "datetime('now','-%d minutes')" % RECOVERY_STALE_MIN)
+    rows = db.execute(
+        "SELECT id, created_by, request_id, phone, content, billed_segments, api_msg"
+        " FROM sms_records"
+        " WHERE status='pending' AND request_id<>'' AND created_at <= " + deadline_sql +
+        " ORDER BY created_by, request_id, id"
+    ).fetchall()
+    if not rows:
+        return 0
+    groups = {}
+    for r in rows:
+        groups.setdefault((r['created_by'], r['request_id']), []).append(r)
+
+    processed = 0
+    for (uid, request_id), raw_pend in groups.items():
+        # shape rows into the same records dicts _sms_phase2_send expects
+        pend_rows = [
+            {'id': r['id'], 'phone': r['phone'], 'name': '',
+             'msg': r['content'], 'bill_segments': r['billed_segments']}
+            for r in raw_pend
+        ]
+        siblings = db.execute(
+            "SELECT status FROM sms_records WHERE created_by=? AND request_id=?",
+            (uid, request_id)
+        ).fetchall()
+        others = [s['status'] for s in siblings if s['status'] != 'pending']
+        if others:
+            # Phase-2 partially ran or siblings reached terminal/verifying: the
+            # outcome for these pendings is NOT provably "never sent" -> verify.
+            for r in pend_rows:
+                if _claim_pending_row(db, r['id']):
+                    db.execute(
+                        "UPDATE sms_records SET status='verifying', msgid='', api_code=NULL,"
+                        " api_msg='Resultado no confirmado; verificado por recuperacion' WHERE id=?",
+                        (r['id'],)
+                    )
+                    db.commit()
+                    processed += 1
+                else:
+                    db.rollback()
+            continue
+        # Every row still 'pending' and stale -> phase-2 never ran -> SAFE resend.
+        claim_ok = True
+        for r in pend_rows:
+            if not _claim_pending_row(db, r['id']):
+                claim_ok = False
+                break
+        if not claim_ok:
+            db.rollback()
+            continue
+        try:
+            api_configured = is_sms_api_configured(uid)
+            sms_config = get_team_sms_config(uid)
+            recs, errs = _sms_phase2_send(db, pend_rows, api_configured, sms_config)
+            processed += len(pend_rows)
+        except Exception:
+            # Provider call (or DB write) died mid-run: outcome unknown -> verify.
+            app.logger.exception("pending recovery send failed for request %s", request_id)
+            for r in pend_rows:
+                db.execute(
+                    "UPDATE sms_records SET status='verifying', msgid='', api_code=NULL,"
+                    " api_msg='Resultado no confirmado; recuperacion interrumpida'"
+                    " WHERE id=? AND status='pending'",
+                    (r['id'],)
+                )
+            db.commit()
+            processed += len(pend_rows)
+    return processed
+
+
+def _sms_pending_recovery_loop():
+    while True:
+        time.sleep(RECOVERY_INTERVAL_SECONDS)
+        try:
+            _sms_pending_recovery_once()
+        except Exception:
+            app.logger.exception('SMS pending recovery sweep failed')
+
+
 @app.route('/api/sms/send', methods=['POST'])
 @login_required
 def send_sms():
@@ -8051,32 +8370,79 @@ def send_sms():
     # pasar el chequeo del tope diario (evita el rebase del limite por TOCTOU).
     lock_user_row(db, g.user['id'])
     # ---- Idempotency gate (client_ref -> sms_records.request_id) ----
-    # Network timeouts or UI retries must never double-send. Same
-    # (created_by, request_id) with a confirmed terminal record
-    # (sent/delivered) is a repeat -> skip; a 'pending' one means phase-1
-    # committed but the provider call didn't finish -> inform, never resend.
+    # Network timeouts / UI retries must NEVER double-send. The gate looks at
+    # EVERY row of the request (never LIMIT 1):
+    #   any pending/verifying        -> in-flight / unconfirmed: inform, never resend
+    #   all terminal & successful    -> completed repeat: idempotent response
+    #   mixed sent/delivered+failed  -> retry ONLY the failed numbers (accepted
+    #                                   rows stay untouched; rows are REUSED, no
+    #                                   new insert, no double billing/quota)
+    #   same request_id, different content/recipients -> HTTP 400 (new task)
     client_ref = (data.get('client_ref') or '').strip()[:64]
+    contact_cache = build_contact_template_cache(db, phones)
+    retry_targets = []
     if client_ref:
-        dup = db.execute(
-            "SELECT id, status FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id DESC LIMIT 1",
+        past = db.execute(
+            "SELECT id, phone, status, content, billed_segments FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id",
             (g.user['id'], client_ref)
-        ).fetchone()
-        if dup and dup['status'] in ('sent', 'delivered'):
-            db.rollback()
-            return jsonify({'message': 'Este envio ya fue completado (solicitud repetida).', 'records': [], 'errors': [], 'idempotent': True}), 200
-        if dup and dup['status'] == 'pending':
-            db.rollback()
-            return jsonify({'message': 'Este envio ya esta en proceso; puedes verificarlo en Registros SMS.', 'records': [], 'errors': [], 'idempotent': True, 'verifying': True}), 200
+        ).fetchall()
+        if past:
+            has_unconfirmed = any(r['status'] in ('pending', 'verifying') for r in past)
+            success_rows = [r for r in past if r['status'] in ('sent', 'delivered')]
+            failed_rows = [r for r in past if r['status'] == 'failed']
+            if has_unconfirmed:
+                # In-flight / unconfirmed: NEVER resend. Payload drift becomes a
+                # NEW task -> HTTP 400; an exact repeat only waits for the
+                # outcome (verifying response, no provider call).
+                ok_p, err_p = _retry_payload_check(db, past, phones, content, contact_names, contact_cache)
+                if not ok_p:
+                    db.rollback()
+                    return jsonify({'error': err_p}), 400
+                db.rollback()
+                return jsonify({'message': 'Este envio ya esta en proceso o en verificacion; revisalo en Registros SMS antes de reintentar.', 'records': [], 'errors': [], 'idempotent': True, 'verifying': True}), 200
+            if success_rows and not failed_rows:
+                # Entire request already completed: an EXACT repeat is an
+                # idempotent no-op; changed recipients/content is a NEW task.
+                ok_p, err_p = _retry_payload_check(db, past, phones, content, contact_names, contact_cache)
+                if not ok_p:
+                    db.rollback()
+                    return jsonify({'error': err_p}), 400
+                db.rollback()
+                return jsonify({'message': 'Este envio ya fue completado (solicitud repetida).', 'records': [], 'errors': [], 'idempotent': True}), 200
+            if failed_rows:
+                # Retry ONLY the refused numbers after verifying the wire payload
+                # of each: accepted rows stay untouched (rows are REUSED, no new
+                # insert, no double billing/quota).
+                for r in failed_rows:
+                    raw_match = None
+                    for rf in phones:
+                        rfn = (rf or '').strip()
+                        if rfn and (rfn == r['phone'] or normalize_phone(rfn) == r['phone']):
+                            raw_match = rfn
+                            break
+                    if raw_match is None:
+                        db.rollback()
+                        return jsonify({'error': 'La solicitud repetida cambia los destinatarios; crea un nuevo envio.'}), 400
+                    wire = build_sms_message(content, raw_match, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
+                    if wire != r['content']:
+                        db.rollback()
+                        return jsonify({'error': 'La solicitud repetida cambia el contenido; crea un nuevo envio.'}), 400
+                retry_targets = [
+                    {'id': r['id'], 'phone': r['phone'], 'name': '', 'msg': r['content'], 'bill_segments': r['billed_segments']}
+                    for r in failed_rows
+                ]
+    send_delta = len(retry_targets) if retry_targets else len(phones)
     # Limite diario: solo aplica a miembros de equipo. Se toma el valor mas
     # estricto (el menor positivo) entre el limite del equipo y el global.
+    # (Las filas reactivadas de un reintento vuelven a ocupar cupo diario.)
     if g.user['role'] == 'team_member':
         eff_limit = effective_daily_sms_limit(db, g.user)
         if eff_limit > 0:
             used = count_today_sms(db, g.user['id'])
-            if used + len(phones) > eff_limit:
+            if used + send_delta > eff_limit:
                 return jsonify({
                     'error': 'Limite diario alcanzado: ya enviaste %s de %s SMS hoy. Este envio requiere %s numero(s).'
-                             % (used, eff_limit, len(phones))
+                             % (used, eff_limit, send_delta)
                 }), 429
     api_configured = is_sms_api_configured(g.user['id'])
     sms_config = get_team_sms_config(g.user['id'])
@@ -8093,8 +8459,11 @@ def send_sms():
             return jsonify({
                 'error': 'No hay configuracion SMS para el pais (%s) de este equipo. Contacta al Administrador del Sistema.' % country.upper()
             }), 404
+    if retry_targets and not api_configured:
+        return jsonify({
+            'error': 'No hay proveedor SMS configurado; no se puede reenviar el lote. Verifica en Registros SMS.'
+        }), 503
     api_config_id = sms_config.get('id') if sms_config else None
-    contact_cache = build_contact_template_cache(db, phones)
 
     # ============ PHASE 1 (transaction): lock + short links + pending records -> COMMIT ============
     # Payment short links are created INSIDE this transaction (shorten_db=db,
@@ -8105,7 +8474,19 @@ def send_sms():
     # of the same account can't overshoot.
     pending_records = []  # [{'id', 'phone', 'name', 'msg', 'bill_segments'}]
 
-    if api_configured and len(phones) == 1:
+    if retry_targets:
+        # Retry path: reactivate the previously-FAILED rows as 'pending' (their
+        # ids, wire content and billed_segments are preserved and stay billed the
+        # same way) and COMMIT so the quota is re-occupied before the provider
+        # call. Accepted rows of the same request are NOT touched.
+        for r in retry_targets:
+            db.execute(
+                "UPDATE sms_records SET status='pending', api_code=NULL, api_msg='', msgid='', sent_at=NULL WHERE id=?",
+                (r['id'],)
+            )
+        pending_records = retry_targets
+
+    elif api_configured and len(phones) == 1:
         # Single SMS - use /sms/send endpoint
         raw_phone = (phones[0] or '').strip()
         phone = normalize_phone(raw_phone)
@@ -8114,8 +8495,11 @@ def send_sms():
         # Bill on the ACTUAL short-link wire text, keeping the original language class.
         bill_segments = sms_billing_segments_short(
             msg, build_sms_message_raw(raw_content, raw_phone, contact_names, contact_cache))
+        # A phase-1 row starts with api_code=NULL: it was submitted to the provider
+        # only after COMMIT, so it must never count as "accepted" (billing/report)
+        # while still pending.
         cur = db.execute(
-            "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, request_id, created_by, created_at) VALUES (?, ?, ?, 'pending', '', 0, '', ?, ?, ?, ?, datetime('now'))",
+            "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, request_id, created_by, created_at) VALUES (?, ?, ?, 'pending', '', NULL, '', ?, ?, ?, ?, datetime('now'))",
             (phone, name, msg, api_config_id, bill_segments, client_ref, g.user['id'])
         )
         pending_records.append({'id': cur.lastrowid, 'phone': phone, 'name': name, 'msg': msg, 'bill_segments': bill_segments})
@@ -8141,7 +8525,7 @@ def send_sms():
         for phone, msg in phone_content_pairs:
             name = phone_name_map[phone][0]
             cur = db.execute(
-                "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, request_id, created_by, created_at) VALUES (?, ?, ?, 'pending', '', 0, '', ?, ?, ?, ?, datetime('now'))",
+                "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, request_id, created_by, created_at) VALUES (?, ?, ?, 'pending', '', NULL, '', ?, ?, ?, ?, datetime('now'))",
                 (phone, name, msg, api_config_id, phone_bill_segments.get(phone, 1), client_ref, g.user['id'])
             )
             pending_records.append({'id': cur.lastrowid, 'phone': phone, 'name': name, 'msg': msg, 'bill_segments': phone_bill_segments.get(phone, 1)})
@@ -8157,7 +8541,7 @@ def send_sms():
             bill_segments = sms_billing_segments_short(
                 msg, build_sms_message_raw(raw_content, phone, contact_names, contact_cache))
             cur = db.execute(
-                "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, request_id, created_by, created_at) VALUES (?, ?, ?, 'pending', '', 0, '', ?, ?, ?, ?, datetime('now'))",
+                "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, request_id, created_by, created_at) VALUES (?, ?, ?, 'pending', '', NULL, '', ?, ?, ?, ?, datetime('now'))",
                 (phone, name, msg, api_config_id, bill_segments, client_ref, g.user['id'])
             )
             pending_records.append({'id': cur.lastrowid, 'phone': phone, 'name': name, 'msg': msg, 'bill_segments': bill_segments})
@@ -8168,85 +8552,16 @@ def send_sms():
 
     # ============ PHASE 2 (provider): send + UPDATE records to sent/failed ============
     # Every batch/record is COMMITted right after the provider result so a later
-    # failure never loses already-sent records; rows whose provider result is
-    # unknown/unreachable stay 'pending' (verifiable in Registros SMS).
+    # failure never loses already-persisted rows; rows whose outcome stays
+    # unknown become 'verifying' (quota stays occupied, never auto-resent).
     records = []
     errors = []
-
-    def _update_record(rid, status, msgid='', api_code=0, api_msg=''):
-        db.execute(
-            "UPDATE sms_records SET status=?, msgid=?, api_code=?, api_msg=?, sent_at=datetime('now') WHERE id=?",
-            (status, msgid, api_code, api_msg, rid)
-        )
-
     try:
-        if api_configured and len(phones) == 1:
-            pr = pending_records[0]
-            result = sms_api_send_single(pr['phone'], pr['msg'], sms_config)
-            api_code = result.get('code', -1)
-            api_msg = result.get('msg', '')
-            if api_code == 0:
-                msgid = ''
-                if result.get('data'):
-                    msgid = result['data'].get('msgid', '')
-                _update_record(pr['id'], 'sent', msgid, api_code, api_msg)
-                db.commit()
-                records.append({'phone': pr['phone'], 'status': 'sent', 'msgid': msgid})
-            else:
-                status_text = SMS_STATUS_CODES.get(api_code, api_msg)
-                _update_record(pr['id'], 'failed', '', api_code, f"Code {api_code}: {status_text}")
-                db.commit()
-                records.append({'phone': pr['phone'], 'status': 'failed', 'error': status_text})
-                errors.append(f"{pr['phone']}: {status_text}")
-
-        elif api_configured and len(phones) > 1:
-            # Split into batches of 200
-            batch_pending = [pending_records[i:i + 200] for i in range(0, len(pending_records), 200)]
-            for pbatch in batch_pending:
-                result = sms_api_send_batch([(p['phone'], p['msg']) for p in pbatch], sms_config)
-                api_code = result.get('code', -1)
-                api_msg = result.get('msg', '')
-                if api_code == 0 and result.get('data'):
-                    # Map results back to phones. The API returns das in 0052... form,
-                    # so build a lookup keyed by both das and the +52... normalized form.
-                    result_map = {}
-                    for item in result['data']:
-                        das_val = str(item.get('das', '') or '').strip()
-                        if das_val:
-                            plus_form = ('+' + das_val[2:]) if das_val.startswith('00') else ('+' + das_val)
-                            result_map[das_val] = item
-                            result_map[plus_form] = item
-                    for p in pbatch:
-                        item = result_map.get(p['phone']) or result_map.get(phone_to_das(p['phone'])) or {}
-                        item_code = item.get('state', 0)
-                        msgid = str(item.get('msgid', '') or '')
-                        if item_code == 0:
-                            status = 'sent'
-                        else:
-                            status = 'failed'
-                        _update_record(p['id'], status, msgid, item_code, api_msg)
-                        records.append({'phone': p['phone'], 'status': status, 'msgid': msgid})
-                        if status == 'failed':
-                            emsg = SMS_STATUS_CODES.get(item_code, 'Error desconocido')
-                            errors.append(f"{p['phone']}: {emsg}")
-                else:
-                    # Entire batch failed
-                    status_text = SMS_STATUS_CODES.get(api_code, api_msg)
-                    for p in pbatch:
-                        _update_record(p['id'], 'failed', '', api_code, f"Code {api_code}: {status_text}")
-                        records.append({'phone': p['phone'], 'status': 'failed', 'error': status_text})
-                        errors.append(f"{p['phone']}: {status_text}")
-                db.commit()
-        else:
-            # Simulation mode: mark all pending rows as sent.
-            for p in pending_records:
-                _update_record(p['id'], 'sent', '', 0, 'API no configurada - envio simulado')
-                records.append({'phone': p['phone'], 'status': 'sent', 'simulated': True})
-            db.commit()
+        records, errors = _sms_phase2_send(db, pending_records, api_configured, sms_config)
     except Exception as e:
         # Phase-2 failure: already-committed batches stay persisted; the rest
-        # remain 'pending' (operator-acknowledged-but-unconfirmed) and can be
-        # verified via Registros SMS. Never fabricate a success response.
+        # remain 'pending' (verifiable in Registros SMS). Never fabricate a
+        # success response.
         try:
             db.rollback()
         except Exception:
@@ -8265,9 +8580,14 @@ def send_sms():
 
     sent_count = sum(1 for r in records if r['status'] == 'sent')
     failed_count = sum(1 for r in records if r['status'] == 'failed')
+    verifying_count = sum(1 for r in records if r['status'] == 'verifying')
     result_msg = f'{sent_count} mensaje(s) enviado(s)'
+    if verifying_count > 0:
+        result_msg += f', {verifying_count} en verificacion'
     if failed_count > 0:
         result_msg += f', {failed_count} fallido(s)'
+    if retry_targets:
+        result_msg = 'Reintento: ' + result_msg
     if not api_configured:
         result_msg += ' (modo simulacion - API no configurada)'
 
@@ -8814,12 +9134,16 @@ def sms_statistics():
     # ---------------------------------------------------------------
     # Provider-reconciliation view (carrier-style accounting).
     #  - excludes simulated sends (never reached the provider)
-    #  - submitted = api_code=0 (provider accepted the message)
+    #  - submitted = api_code=0 AND status NOT IN ('pending','verifying')
+    #    (provider accepted the message; pending/verifying rows never counted)
     #  - delivered = status 'delivered' (final DR state=1)
     #  - in_flight = status 'sent' (accepted, DR not yet final)
+    #  - pending   = not yet submitted to the provider (or awaiting recovery)
+    #  - verifying = outcome unknown (timeout / lost response / missing msgid)
     #  - rejected  = api_code<>0 (provider refused at submit time)
-    #  - billing_parts = commercial language rule (Chinese/Spanish 70/67;
-    #    English/Indonesian Latin 160/153)
+    #  - billing_parts = SUM(billed_segments) EXCLUDING pending/verifying, so
+    #    unsubmitted/unknown rows never inflate accepted costs; commercial
+    #    language rule (Chinese/Spanish 70/67; English/Indonesian Latin 160/153)
     # Bucketed by business-timezone local day.
     # ---------------------------------------------------------------
     recon = None
@@ -8847,7 +9171,7 @@ def sms_statistics():
         tday = (datetime.utcnow() + timedelta(hours=_py_offset)).strftime('%Y-%m-%d')
         today_row = db.execute(
             f"""SELECT
-                  COALESCE(SUM(CASE WHEN r.api_code=0 THEN 1 ELSE 0 END),0) AS accepted,
+                  COALESCE(SUM(CASE WHEN r.api_code=0 AND r.status NOT IN ('pending','verifying') THEN 1 ELSE 0 END),0) AS accepted,
                   COUNT(*) AS total
                 FROM sms_records r
                 WHERE coalesce(r.api_msg,'') NOT LIKE '%simulado%'
@@ -8954,7 +9278,7 @@ def _sms_hourly_series(db, user, day, rtz_offset, account_filter='', account_par
     rows = db.execute(
         f"""SELECT {_halfhour_bucket_expr(dtcol, rtz_offset)} AS bucket,
                    COUNT(*) AS total,
-                   COALESCE(SUM(CASE WHEN r.api_code=0 THEN 1 ELSE 0 END),0) AS submitted
+                   COALESCE(SUM(CASE WHEN r.api_code=0 AND r.status NOT IN ('pending','verifying') THEN 1 ELSE 0 END),0) AS submitted
             FROM sms_records r
             WHERE coalesce(r.api_msg,'') NOT LIKE '%simulado%'
               AND {tz_date_expr(dtcol, rtz_offset)} = ?
@@ -9018,11 +9342,13 @@ def _sms_reconciliation_block(db, user, date_from, date_to, account_filter, acco
     recon_sql = f"""
         SELECT
           count(*) AS total,
-          coalesce(sum(CASE WHEN r.api_code=0 THEN 1 ELSE 0 END),0) AS submitted,
+          coalesce(sum(CASE WHEN r.api_code=0 AND r.status NOT IN ('pending','verifying') THEN 1 ELSE 0 END),0) AS submitted,
           coalesce(sum(CASE WHEN r.status='delivered' THEN 1 ELSE 0 END),0) AS delivered,
           coalesce(sum(CASE WHEN r.status='sent' THEN 1 ELSE 0 END),0) AS in_flight,
           coalesce(sum(CASE WHEN r.api_code<>0 THEN 1 ELSE 0 END),0) AS rejected,
           coalesce(sum(CASE WHEN r.status='failed' THEN 1 ELSE 0 END),0) AS failed,
+          coalesce(sum(CASE WHEN r.status='pending' THEN 1 ELSE 0 END),0) AS pending,
+          coalesce(sum(CASE WHEN r.status='verifying' THEN 1 ELSE 0 END),0) AS verifying,
           coalesce(sum(CASE WHEN coalesce(r.api_msg,'') LIKE '%simulado%' THEN 1 ELSE 0 END),0) AS simulated
         FROM sms_records r
         WHERE {' AND '.join(rwhere)} {recon_scope}{recon_acct}
@@ -9031,7 +9357,7 @@ def _sms_reconciliation_block(db, user, date_from, date_to, account_filter, acco
     # Billable segments come from the stored billed_segments column (SUM), so no
     # per-row Python recomputation happens at request time (fast on large tables).
     billing_row = db.execute(
-        f"""SELECT COALESCE(SUM(r.billed_segments),0) AS segs
+        f"""SELECT COALESCE(SUM(CASE WHEN r.status NOT IN ('pending','verifying') THEN r.billed_segments ELSE 0 END),0) AS segs
             FROM sms_records r
             WHERE {' AND '.join(rwhere)} {recon_scope}{recon_acct}""",
         rparams + scope_r_params + acct_r_params
@@ -9044,6 +9370,8 @@ def _sms_reconciliation_block(db, user, date_from, date_to, account_filter, acco
         'in_flight': recon_row['in_flight'],
         'rejected': recon_row['rejected'],
         'failed': recon_row['failed'],
+        'pending': recon_row['pending'],
+        'verifying': recon_row['verifying'],
         'simulated': recon_row['simulated'],
         'billing_parts': billing_total,
     }
@@ -9054,11 +9382,13 @@ def _sms_reconciliation_block(db, user, date_from, date_to, account_filter, acco
         f"""
         SELECT {tz_date_expr(dtcol, rtz_offset)} AS dia,
           count(*) AS total,
-          coalesce(sum(CASE WHEN r.api_code=0 THEN 1 ELSE 0 END),0) AS submitted,
+          coalesce(sum(CASE WHEN r.api_code=0 AND r.status NOT IN ('pending','verifying') THEN 1 ELSE 0 END),0) AS submitted,
           coalesce(sum(CASE WHEN r.status='delivered' THEN 1 ELSE 0 END),0) AS delivered,
           coalesce(sum(CASE WHEN r.status='sent' THEN 1 ELSE 0 END),0) AS in_flight,
           coalesce(sum(CASE WHEN r.api_code<>0 THEN 1 ELSE 0 END),0) AS rejected,
-          coalesce(sum(r.billed_segments),0) AS billing_parts
+          coalesce(sum(CASE WHEN r.status='pending' THEN 1 ELSE 0 END),0) AS pending,
+          coalesce(sum(CASE WHEN r.status='verifying' THEN 1 ELSE 0 END),0) AS verifying,
+          coalesce(sum(CASE WHEN r.status NOT IN ('pending','verifying') THEN r.billed_segments ELSE 0 END),0) AS billing_parts
         FROM sms_records r
         WHERE {' AND '.join(rwhere)} {recon_scope}{recon_acct}
         GROUP BY 1 ORDER BY 1
@@ -9068,7 +9398,8 @@ def _sms_reconciliation_block(db, user, date_from, date_to, account_filter, acco
     recon['by_day'] = [
         {'date': (None if x['dia'] is None else str(x['dia'])), 'total': x['total'], 'submitted': x['submitted'],
          'delivered': x['delivered'], 'in_flight': x['in_flight'],
-         'rejected': x['rejected'], 'billing_parts': int(x['billing_parts'] or 0)}
+         'rejected': x['rejected'], 'pending': x['pending'], 'verifying': x['verifying'],
+         'billing_parts': int(x['billing_parts'] or 0)}
         for x in recon_series
     ]
     recon['report_tz'] = report_tz
@@ -9740,7 +10071,7 @@ def get_unified_stats():
                        COUNT(id) AS total,
                        COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END), 0) AS sent,
                        COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), 0) AS failed,
-                       COALESCE(SUM(CASE WHEN {_real} THEN billed_segments ELSE 0 END), 0) AS seg_total,
+                       COALESCE(SUM(CASE WHEN {_real} AND status NOT IN ('pending','verifying') THEN billed_segments ELSE 0 END), 0) AS seg_total,
                        COALESCE(SUM(CASE WHEN status IN ('sent','delivered') AND {_real} THEN billed_segments ELSE 0 END), 0) AS seg_sent,
                        COALESCE(SUM(CASE WHEN status='failed' AND {_real} THEN billed_segments ELSE 0 END), 0) AS seg_failed
                 FROM sms_records
@@ -9861,7 +10192,7 @@ def get_unified_stats():
                 COALESCE(SUM(CASE WHEN r.status IN ('sent','delivered') THEN 1 ELSE 0 END), 0) AS sent,
                 COALESCE(SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END), 0) AS failed,
                 COALESCE(COUNT(r.id), 0) AS total,
-                COALESCE(SUM(r.billed_segments), 0) AS segments,
+                COALESCE(SUM(CASE WHEN r.status NOT IN ('pending','verifying') THEN r.billed_segments ELSE 0 END), 0) AS segments,
                 COALESCE(SUM(CASE WHEN r.status IN ('sent','delivered') THEN r.billed_segments ELSE 0 END), 0) AS seg_sent,
                 COALESCE(SUM(CASE WHEN r.status='failed' THEN r.billed_segments ELSE 0 END), 0) AS seg_failed
             FROM sms_records r
@@ -10055,7 +10386,7 @@ def admin_settlement():
         SELECT created_by,
                COUNT(*) AS total,
                COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END),0) AS sent,
-               COALESCE(SUM(billed_segments),0) AS segments,
+               COALESCE(SUM(CASE WHEN status NOT IN ('pending','verifying') THEN billed_segments ELSE 0 END),0) AS segments,
                COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN billed_segments ELSE 0 END),0) AS segments_sent
         FROM sms_records sr
         WHERE 1=1 {sc} AND COALESCE(sr.api_msg,'') NOT LIKE '%simulado%'
@@ -18604,6 +18935,12 @@ app.logger.info('Email queue worker thread started')
 _retention_thread = threading.Thread(target=sms_retention_loop, name='sms-retention', daemon=True)
 _retention_thread.start()
 app.logger.info('SMS retention worker thread started')
+
+# Pending SMS recovery worker (two-phase send crash window). Runs every
+# RECOVERY_INTERVAL_SECONDS; claim markers keep multi-worker gunicorn safe.
+_pending_recovery_thread = threading.Thread(target=_sms_pending_recovery_loop, name='sms-pending-recovery', daemon=True)
+_pending_recovery_thread.start()
+app.logger.info('SMS pending recovery worker thread started')
 
 
 # ============================================================

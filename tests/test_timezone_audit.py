@@ -97,9 +97,11 @@ class TimezoneAuditTest(unittest.TestCase):
             self.fail(f"UTC-date vs VE-date quota bug still present at line {line}")
 
     def test_sms_quota_counts_delivered(self):
-        """P0-02: `delivered` (DR received) must keep consuming the daily quota;
-        count_today_sms filters must include it."""
-        self.assertIn("status IN ('sent','pending','delivered')", _SRC)
+        """P0-02: `delivered` (DR received) and `verifying` (outcome unknown,
+        P0-03) must keep consuming the daily quota; count_today_sms filters must
+        include both (pending already was)."""
+        self.assertIn("status IN ('sent','pending','delivered','verifying')", _SRC)
+        self.assertIn("_sms_status_from_code", _SRC)
 
     def test_email_send_locks_before_counter(self):
         """P0-03: send_email must row-lock the account BEFORE reading the daily

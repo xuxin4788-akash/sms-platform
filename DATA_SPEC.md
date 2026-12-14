@@ -28,15 +28,17 @@
 
 | 指标 | 口径（逐行判定） |
 |------|-----------------|
-| `submitted`（已提交/受理） | `api_code = 0`（运营商受理） |
+| `submitted`（已提交/受理） | `api_code = 0` **且 `status NOT IN ('pending','verifying')`**（运营商明确受理；未提交/结果未知不虚增） |
 | `delivered`（已送达） | `status = 'delivered'`（最终状态 DR=1） |
 | `in_flight`（发送中） | `status = 'sent'`（已受理，DR 未回执） |
-| `rejected`（被拒） | `api_code <> 0`（提交时被拒） |
-| `failed`（失败） | `status = 'failed'` |
+| `rejected`（被拒） | `api_code <> 0`（提交时被拒；`NULL` 自动排除） |
+| `failed`（失败） | `status = 'failed'`（运营商明确拒绝） |
+| `pending`（待发送） | `status = 'pending'`（phase-1 已提交、运营商未调用；单独展示） |
+| `verifying`（待核实） | `status = 'verifying'`（结果未知：超时/连接异常/运营商漏回号码/无 msgid；**占用额度，禁自动重发**；单独展示） |
 | `simulated`（模拟） | `api_msg` 含 `simulado` |
 | `total` | 该范围内所有真实记录（排除 simulate） |
 | `delivery_rate`（送达率） | `delivered / submitted`，即**累计已送达 / 累计已受理**（不含 in_flight，因为尚未回执） |
-| `billing_parts` | `SUM(billed_segments)`，按发送时存储的分片数 |
+| `billing_parts` | `SUM(billed_segments)`（按发送时存储的分片数；**仅统计已确认状态 `sent`/`delivered`/`failed`，排除 `pending`/`verifying`**） |
 
 ### 1.2 时间口径（对账日分界 `report_tz`）
 - `carrier`：**UTC+8（北京时区）**，与运营商 Rileci 日报严格一致。
@@ -50,13 +52,13 @@
 
 ### 1.3 顶部 KPI 与"今日发送"
 - 有日期/账号过滤 → 直接取对账块数字。
-- 无过滤 → `Enviados Hoy` = 所选 report_tz 下**当日被受理（api_code=0）**的条数。
+- 无过滤 → `Enviados Hoy` = 所选 report_tz 下**当日被受理（`api_code=0` 且 `status NOT IN ('pending','verifying')`）**的条数。
 - 顶层 KPI 与对账面板**使用同一组数字**（历史曾出现"成功率口径不一"问题，现已统一）。
 
 ### 1.4 计费口径（分 national x billed_segments）
 - **单价解析优先级** `get_sms_unit_price_for(uid)`：国家价（`sms_billing_prices`，按账号生效国家）→ 否则 `sms_api_configs.unit_price` → 否则全局默认 `sms_unit_price`。
 - **计费量** = `SUM(billed_segments)`（每条记录存储片数，不再请求时重算，保证大表性能与一致性）。
-- **可计费状态**：`sent` / `delivered`（已发出才计）。
+- **可计费状态**：`sent` / `delivered`（已发出才计；`pending`/`verifying` 未确认不计费、避免虚增）。
 - 语言分片规则 `sms_billing_class` + `sms_billing_segments`：
   - `latin`（英文/印尼/纯 ASCII 西语，无重音）：单条 ≤160，拼接 153。
   - `cjk`（含 CJK）/ `spanish`（含重音西语字符）：单条 ≤70，拼接 67。
@@ -247,7 +249,7 @@
   - 邮件：`role not in ('admin','team_admin')`（team_member + 自定义角色）。
   - 成员须有有效 `team_creator_id`，否则团队限额不匹配 = 实际无限制（属配置问题）。
 - **计数口径（当天已用）**：按**委内瑞拉本地日**，用 `_today_range_sql('created_at')` 生成 **naive-UTC 半开区间** `[VE今日00:00, VE次日00:00)` 即 `[当日04:00 UTC, 次日04:00 UTC)`（SQLite/PG 同构），**不再**用 `date(created_at) = ve_today_expr()`（左边 UTC 日期、右边 VE 日期，20:00–23:59 VE 的记录会漏算/错算当日额度）。
-  - SMS 计 `status IN ('sent','pending','delivered')`（**含 delivered**：已受理短信号在回执送达后不得释放当日额度；含 simulated，因其也写 sent）；
+  - SMS 计 `status IN ('sent','pending','delivered','verifying')`（**含 delivered**：已受理短信号在回执送达后不得释放当日额度；**含 verifying**：超时/结果未知同样不释放额度、防原发后重发；含 simulated，因其也写 sent）；
   - 邮件计 `status IN ('sent','simulated','pending')`，退订/投诉名单地址不占额度。
 - **判定**：`used + 本批数量 > limit` → HTTP **429**，整批拒绝（不会部分发送）。单批另有限制：SMS ≤ 500 号码/次。
 - **并发安全（防 TOCTOU）**：多 Gunicorn worker 下，先 `SELECT id FROM users WHERE id=? FOR UPDATE` 取该账户行锁（提交时释放），再读计数，使同一账户的并发发送串行，避免两个请求同时看到"未满额"而合计超限。SQLite 无需锁（单 writer）。

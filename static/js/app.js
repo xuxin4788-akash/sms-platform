@@ -86,10 +86,68 @@ async function api(url, options = {}) {
 // Utilities
 // ============================================================
 // Idempotency key for SMS sends: survives UI retries so a repeated submit never
-// double-sends (server dedupes on sms_records.request_id).
+// double-sends (server dedupes on sms_records.request_id). A fresh UUID on every
+// click would make each retry look like a NEW task after a network timeout, and
+// the operator-accepted SMS would be sent again. Instead the ref is bound to
+// (recipients + content) and kept in sessionStorage until the server reports a
+// TERMINAL result, so:
+//   - 10 rapid clicks / retries after a timeout  -> same ref, server dedupes
+//   - page refresh keeps unconfirmed tasks alive -> same ref is restored
+//   - changing recipients or content             -> new ref (a new task)
 function newClientRef() {
     if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
     return 'r' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+}
+function smsPayloadKey(phones, content) {
+    const norm = (phones || []).map(p => String(p || '').replace(/\s+/g, '')).filter(Boolean).sort();
+    let h = 0;
+    const src = norm.concat(String(content || ''));
+    for (let i = 0; i < src.length; i++) {
+        const s = src[i];
+        for (let j = 0; j < s.length; j++) { h = ((h << 5) - h + s.charCodeAt(j)) | 0; }
+    }
+    return 'sms_' + (h >>> 0).toString(36) + '_' + norm.length;
+}
+function getSmsClientRef(phones, content) {
+    const key = smsPayloadKey(phones, content);
+    let ref = null;
+    try { ref = sessionStorage.getItem('sms_ref_' + key); } catch (e) { /* storage unavailable */ }
+    if (!ref) {
+        ref = newClientRef();
+        try { sessionStorage.setItem('sms_ref_' + key, ref); } catch (e) { /* storage unavailable */ }
+    }
+    return ref;
+}
+function commitSmsClientRef(phones, content) {
+    // Terminal outcome -> the task identity is no longer needed.
+    try { sessionStorage.removeItem('sms_ref_' + smsPayloadKey(phones, content)); } catch (e) { /* ignore */ }
+}
+// Shared SMS send response parser (all three entry points use it). The backend
+// returns {records:[{phone,status,msgid}], errors:[...], idempotent?, verifying?};
+// quick-send used to read `result.results` which never exists -> always 0.
+function countSmsResults(data) {
+    const out = { sent: 0, failed: 0, verifying: 0, idempotent: !!data.idempotent, verifyingBatch: !!data.verifying, pendingToo: 0, errors: data.errors || [] };
+    (data.records || []).forEach(function(r) {
+        if (r.status === 'sent' || r.status === 'delivered') out.sent += 1;
+        else if (r.status === 'verifying' || r.status === 'pending') { out.verifying += 1; out.pendingToo += r.status === 'pending' ? 1 : 0; }
+        else if (r.status === 'failed') out.failed += 1;
+    });
+    return out;
+}
+function showSmsSendToast(data, fallbackMsg) {
+    const c = countSmsResults(data);
+    const parts = [];
+    if (c.sent) parts.push(c.sent + ' aceptado' + (c.sent === 1 ? '' : 's'));
+    if (c.verifying) parts.push(c.verifying + ' en verificacion');
+    if (c.failed) parts.push(c.failed + ' rechazado' + (c.failed === 1 ? '' : 's'));
+    if (c.idempotent) parts.push(data.verifying ? 'ya en proceso/verificacion (envio repetido)' : 'ya completado (envio repetido)');
+    let type = 'success';
+    if (c.failed > 0 && c.sent === 0 && c.verifying === 0) type = 'error';
+    else if ((c.failed > 0 && c.verifying > 0) || c.verifying > 0 || c.verifyingBatch) type = 'warning';
+    else if (c.failed > 0) type = 'warning';
+    const text = parts.length ? parts.join(', ') : (fallbackMsg || data.message || 'Envio procesado');
+    if (c.errors && c.errors.length) showToast(text + ' | ' + c.errors.slice(0, 3).join('; '), type);
+    else showToast(text, type);
 }
 function escapeHtml(str) {
     if (!str) return '';
@@ -265,6 +323,7 @@ function getStatusBadge(status) {
         delivered: '<span class="badge badge-green">Entregado</span>',
         failed: '<span class="badge badge-red">Fallido</span>',
         pending: '<span class="badge badge-yellow">Pendiente</span>',
+        verifying: '<span class="badge badge-orange">En verificacion</span>',
         scheduled: '<span class="badge badge-blue">Programado</span>'
     };
     return map[status] || '<span class="badge badge-gray">' + escapeHtml(status) + '</span>';
@@ -2357,16 +2416,9 @@ async function handleSendSMS() {
     smsSending = true;
     if (sendBtn) { sendBtn.disabled = true; sendBtn.style.opacity = '0.6'; sendBtn.style.cursor = 'not-allowed'; }
     try {
-        var data = await api('/api/sms/send', { method: 'POST', body: { phones: phones, content: content, contact_names: contactNames, client_ref: newClientRef() } });
-        var sentCount = (data.records || []).filter(function(r) { return r.status === 'sent'; }).length;
-        var failCount = (data.records || []).filter(function(r) { return r.status === 'failed'; }).length;
-        if (failCount > 0 && sentCount > 0) {
-            showToast(data.message + (data.errors && data.errors.length > 0 ? ' | ' + data.errors.slice(0, 3).join('; ') : ''), 'warning');
-        } else if (failCount > 0 && sentCount === 0) {
-            showToast(data.message + (data.errors && data.errors.length > 0 ? ' | ' + data.errors.slice(0, 3).join('; ') : ''), 'error');
-        } else {
-            showToast(data.message, 'success');
-        }
+        const clientRef = getSmsClientRef(phones, content);
+        var data = await api('/api/sms/send', { method: 'POST', body: { phones: phones, content: content, contact_names: contactNames, client_ref: clientRef } });
+        showSmsSendToast(data, data.message);
         state.sendPhones = [];
         document.getElementById('send-content').value = '';
         document.getElementById('send-template').value = '';
@@ -2414,7 +2466,7 @@ async function renderRecords(container) {
 
         container.innerHTML =
             '<h1 class="mb-4" style="font-size:22px;font-weight:700;">Mis Registros SMS</h1>' +
-            '<div class="card"><div class="card-body" style="padding-bottom:0;"><div class="toolbar"><div style="display:flex;gap:8px;flex:1;"><input type="text" class="search-input" placeholder="Buscar por numero, nombre, usuario o contenido..." value="' + escapeHtml(state.records.search) + '" onkeyup="handleRecordSearch(event)" style="flex:1;"><button onclick="triggerRecordSearch()" style="padding:8px 16px;background:#2563EB;color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:14px;">Buscar</button></div><select onchange="handleRecordStatusFilter(this.value)"><option value="">Todos los estados</option><option value="delivered"' + (state.records.status==='delivered'?' selected':'') + '>Entregado</option><option value="sent"' + (state.records.status==='sent'?' selected':'') + '>Aceptado</option><option value="failed"' + (state.records.status==='failed'?' selected':'') + '>Fallido</option><option value="pending"' + (state.records.status==='pending'?' selected':'') + '>Pendiente</option><option value="scheduled"' + (state.records.status==='scheduled'?' selected':'') + '>Programado</option></select><input type="date" lang="es" value="' + state.records.dateFrom + '" onchange="handleRecordDateFrom(this.value)" title="Fecha desde"><input type="date" lang="es" value="' + state.records.dateTo + '" onchange="handleRecordDateTo(this.value)" title="Fecha hasta"><button class="btn btn-primary btn-sm" onclick="setRecordsToday()">Hoy</button><button class="btn btn-secondary btn-sm" onclick="clearRecordsFilters()">Limpiar</button><button class="btn btn-secondary btn-sm" id="records-export-btn" onclick="exportSmsRecords()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Descargar</button></div></div><div class="table-container"><table><thead><tr><th>Fecha</th><th>Usuario</th><th>Telefono</th><th>Nombre</th><th>Contenido</th><th>Estado</th><th title="Segmentos de facturacion (regla por idioma: 70 car. espanol/chino, 160 ingles/indonesio)">Segm.</th><th title="Caracteres del contenido enviado">Carac.</th><th>Detalles API</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + renderPagination(data, 'records') + '</div>';
+            '<div class="card"><div class="card-body" style="padding-bottom:0;"><div class="toolbar"><div style="display:flex;gap:8px;flex:1;"><input type="text" class="search-input" placeholder="Buscar por numero, nombre, usuario o contenido..." value="' + escapeHtml(state.records.search) + '" onkeyup="handleRecordSearch(event)" style="flex:1;"><button onclick="triggerRecordSearch()" style="padding:8px 16px;background:#2563EB;color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:14px;">Buscar</button></div><select onchange="handleRecordStatusFilter(this.value)"><option value="">Todos los estados</option><option value="delivered"' + (state.records.status==='delivered'?' selected':'') + '>Entregado</option><option value="sent"' + (state.records.status==='sent'?' selected':'') + '>Aceptado</option><option value="failed"' + (state.records.status==='failed'?' selected':'') + '>Fallido</option><option value="pending"' + (state.records.status==='pending'?' selected':'') + '>Pendiente</option><option value="verifying"' + (state.records.status==='verifying'?' selected':'') + '>En verificacion</option><option value="scheduled"' + (state.records.status==='scheduled'?' selected':'') + '>Programado</option></select><input type="date" lang="es" value="' + state.records.dateFrom + '" onchange="handleRecordDateFrom(this.value)" title="Fecha desde"><input type="date" lang="es" value="' + state.records.dateTo + '" onchange="handleRecordDateTo(this.value)" title="Fecha hasta"><button class="btn btn-primary btn-sm" onclick="setRecordsToday()">Hoy</button><button class="btn btn-secondary btn-sm" onclick="clearRecordsFilters()">Limpiar</button><button class="btn btn-secondary btn-sm" id="records-export-btn" onclick="exportSmsRecords()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Descargar</button></div></div><div class="table-container"><table><thead><tr><th>Fecha</th><th>Usuario</th><th>Telefono</th><th>Nombre</th><th>Contenido</th><th>Estado</th><th title="Segmentos de facturacion (regla por idioma: 70 car. espanol/chino, 160 ingles/indonesio)">Segm.</th><th title="Caracteres del contenido enviado">Carac.</th><th>Detalles API</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + renderPagination(data, 'records') + '</div>';
     } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
 }
 
@@ -5392,19 +5444,17 @@ async function submitQuickSend() {
         phones: quickSendPhones,
         content,
         contact_names: {},
-        client_ref: newClientRef(),
+        client_ref: getSmsClientRef(quickSendPhones, content),
     };
     const sendBtn = document.getElementById('quick-send-btn');
     smsSending = true;
     if (sendBtn) { sendBtn.disabled = true; sendBtn.style.opacity = '0.6'; sendBtn.style.cursor = 'not-allowed'; }
     try {
         const result = await api('/api/sms/send', { method: 'POST', body });
-        const successCount = (result.results || []).filter(r => r.success).length;
-        const failCount = (result.results || []).length - successCount;
+        showSmsSendToast(result, 'Envio procesado');
         if (result.warnings && result.warnings.length) {
             console.warn('SMS warnings:', result.warnings);
         }
-        showToast(`Enviado: ${successCount} exitoso(s)${failCount ? `, ${failCount} fallido(s)` : ''}`, failCount ? 'warning' : 'success');
         closeQuickSend();
         if (typeof loadSmsData === 'function' && (location.hash || '').includes('records')) loadSmsData();
     } catch (e) {
@@ -5772,11 +5822,9 @@ async function submitQuickSms() {
     try {
         const result = await api('/api/sms/send', {
             method: 'POST',
-            body: { phones: qsRecipients, content, contact_names: {}, client_ref: newClientRef() },
+            body: { phones: qsRecipients, content, contact_names: {}, client_ref: getSmsClientRef(qsRecipients, content) },
         });
-        const successCount = (result.results || []).filter(r => r.success).length;
-        const failCount = (result.results || []).length - successCount;
-        showToast(`Enviado: ${successCount} exitoso(s)${failCount ? `, ${failCount} fallido(s)` : ''}`, failCount ? 'warning' : 'success');
+        showSmsSendToast(result, 'Envio procesado');
         closeQuickSms();
         if (typeof loadSmsData === 'function' && (location.hash || '').includes('records')) loadSmsData();
     } catch (e) {
