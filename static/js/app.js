@@ -186,6 +186,17 @@ function formatDay(dayStr) {
     return s;
 }
 
+// Normalize a datetime-local value ('2026-12-14T00:00' — seconds omitted on
+// whole hours) into 'YYYY-MM-DD HH:MM:SS' before sending to the CDR APIs.
+function normalizeCdrTime(value) {
+    if (!value) return '';
+    var s = String(value).replace('T', ' ');
+    s = s.trim();
+    if (s.length === 16) s += ':00';          // yyyy-mm-dd hh:mm  → :00
+    else if (s.length === 10) s += ' 00:00:00'; // bare date → start of day
+    return s;
+}
+
 function formatCost(value) {
     const n = Number(value);
     const safe = isFinite(n) ? n : 0;
@@ -4366,9 +4377,9 @@ async function renderVoiceCdr(container) {
             (data.country ? '<span class="badge header-badge" style="background:var(--primary);color:#fff;margin-left:8px;">' + escapeHtml(data.country) + '</span>' : '') +
             '<div class="filter-row filter-row-multi">' +
             countrySelectCdr() +
-            '<input type="datetime-local" lang="es" step="1" class="form-control" style="max-width:200px;" value="' + ((state.voiceCdr.dateFrom || '').replace(' ', 'T')) + '" onchange="state.voiceCdr.dateFrom=this.value?this.value.replace(\'T\',\' \'):\'\';state.voiceCdr.page=1">' +
+            '<input type="datetime-local" lang="es" step="1" class="form-control" style="max-width:200px;" value="' + ((state.voiceCdr.dateFrom || '').replace(' ', 'T')) + '" onchange="state.voiceCdr.dateFrom=normalizeCdrTime(this.value);state.voiceCdr.page=1">' +
             '<span class="text-secondary filter-sep" style="white-space:nowrap;">a (UTC-4)</span>' +
-            '<input type="datetime-local" lang="es" step="1" class="form-control" style="max-width:200px;" value="' + ((state.voiceCdr.dateTo || '').replace(' ', 'T')) + '" onchange="state.voiceCdr.dateTo=this.value?this.value.replace(\'T\',\' \'):\'\';state.voiceCdr.page=1">' +
+            '<input type="datetime-local" lang="es" step="1" class="form-control" style="max-width:200px;" value="' + ((state.voiceCdr.dateTo || '').replace(' ', 'T')) + '" onchange="state.voiceCdr.dateTo=normalizeCdrTime(this.value);state.voiceCdr.page=1">' +
             '<input type="text" class="form-control" style="max-width:120px;" placeholder="分机" value="' + escapeHtml(state.voiceCdr.ext || '') + '" onchange="state.voiceCdr.ext=this.value;state.voiceCdr.page=1">' +
             '<input type="text" class="form-control" style="max-width:140px;" placeholder="被叫号码" value="' + escapeHtml(state.voiceCdr.dest || '') + '" onchange="state.voiceCdr.dest=this.value;state.voiceCdr.page=1">' +
             '<select class="form-control" style="max-width:110px;" onchange="state.voiceCdr.direccion=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
@@ -4452,7 +4463,10 @@ async function renderVoiceCdr(container) {
                 return '<option value="' + n + '"' + sel + '>' + n + ' / p&aacute;g</option>';
             }).join('') + '</select>';
 
-        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">呼叫记录（' + (data.total || 0) + ' 条，与 Infinity 后台一致）</h3></div><div class="card-body"><div class="table-container" style="overflow-x:auto;"><table style="min-width:1180px;font-size:12.5px;"><thead><tr>' +
+        var truncWarn = data.truncated
+            ? '<div class="alert alert-warning" style="margin:0 0 12px;font-size:13px;">数据已截断：运营商共 <strong>' + (data.provider_total || 0) + '</strong> 条，仅拉取展示前 <strong>' + (data.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，以保证统计与运营商后台一致。</div>'
+            : '';
+        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">呼叫记录（' + (data.total || 0) + ' 条，与 Infinity 后台一致）</h3></div><div class="card-body">' + truncWarn + '<div class="table-container" style="overflow-x:auto;"><table style="min-width:1180px;font-size:12.5px;"><thead><tr>' +
             VOICE_CDR_HEADERS.map(function (h) { return '<th>' + h + '</th>'; }).join('') +
             '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
             '<div class="pagination" style="padding:12px 4px 0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">' +
@@ -4630,7 +4644,10 @@ async function renderVoiceCdrStats(container) {
                     '<td><button class="btn btn-secondary btn-sm" onclick="voiceCdrStatsDrillDown(\'' + r.fecha + '\',\'' + extq + '\')">详情</button></td>' +
                     '</tr>';
             }).join('');
-        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">通话统计（按日期+分机汇总，对应 Infinity 后台）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + rows.length + ' 行</span></div><div class="card-body"><div class="table-container"><table><thead><tr>' +
+        var truncWarn = data.truncated
+            ? '<div class="alert alert-warning" style="margin:0 0 12px;font-size:13px;">数据已截断：运营商共 <strong>' + (data.provider_total || 0) + '</strong> 条话单，仅拉取前 <strong>' + (data.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，否则统计可能与运营商后台不一致。</div>'
+            : '';
+        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">通话统计（按日期+分机汇总，对应 Infinity 后台）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + rows.length + ' 行</span></div><div class="card-body">' + truncWarn + '<div class="table-container"><table><thead><tr>' +
             '<th>No</th><th>日期</th><th>分机号码</th><th style="text-align:right;">呼叫总数</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th><th style="text-align:right;">接通率</th><th style="text-align:right;">通话总时长</th><th style="text-align:center;">操作</th>' +
             '</tr></thead><tbody>' + tRows + '</tbody></table></div></div></div>';
 
@@ -6260,7 +6277,7 @@ async function loadVoiceRecords() {
                 } else {
                     actions = '<span class="text-secondary text-sm">simulada</span>';
                 }
-                return '<tr><td class="text-sm text-secondary">' + formatDate(r.created_at) + '</td><td>' + escapeHtml(r.phone) + '</td><td>' + escapeHtml(r.contact_name || '-') + '</td><td class="text-sm">' + escapeHtml(r.ext_used || '-') + '</td><td class="text-sm" style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escapeHtml(r.script) + '">' + escapeHtml(r.script) + '</td><td>' + getVoiceStatusBadge(r.status) + '</td><td class="text-sm">' + formatDuration(r.duration) + '</td><td class="text-sm text-secondary">' + escapeHtml(r.sender_full_name || r.sender_username || '-') + '</td><td style="white-space:nowrap;">' + actions + (r.error_msg ? '<div class="text-secondary text-sm" title="' + escapeHtml(r.error_msg) + '" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#DC2626;">' + escapeHtml(r.error_msg) + '</div>' : '') + '</td></tr>';
+                return '<tr><td class="text-sm text-secondary">' + escapeHtml(r.created_at || '-') + '</td><td>' + escapeHtml(r.phone) + '</td><td>' + escapeHtml(r.contact_name || '-') + '</td><td class="text-sm">' + escapeHtml(r.ext_used || '-') + '</td><td class="text-sm" style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escapeHtml(r.script) + '">' + escapeHtml(r.script) + '</td><td>' + getVoiceStatusBadge(r.status) + '</td><td class="text-sm">' + formatDuration(r.duration) + '</td><td class="text-sm text-secondary">' + escapeHtml(r.sender_full_name || r.sender_username || '-') + '</td><td style="white-space:nowrap;">' + actions + (r.error_msg ? '<div class="text-secondary text-sm" title="' + escapeHtml(r.error_msg) + '" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#DC2626;">' + escapeHtml(r.error_msg) + '</div>' : '') + '</td></tr>';
             }).join('');
         container.innerHTML =
             '<div class="table-container"><table><thead><tr><th>Fecha</th><th>Telefono</th><th>Nombre</th><th>Ext.</th><th>Guion</th><th>Estado</th><th>Duracion</th><th>Operador</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
@@ -6734,7 +6751,11 @@ function renderExtensionSummaryBody() {
     }).join('');
     var activeToday = (d.rows || []).filter(function(r) { return r.today_total > 0; }).length;
     var noRec = (d.rows || []).filter(function(r) { return r.recorded_count > 0; }).length;
+    var truncWarn = d.truncated
+        ? '<div class="alert alert-warning" style="margin-bottom:12px;font-size:13px;">数据已截断：运营商共 <strong>' + (d.provider_total || 0) + '</strong> 条话单，仅拉取前 <strong>' + (d.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，否则汇总可能与运营商后台不一致。</div>'
+        : '';
     body.innerHTML =
+        truncWarn +
         '<div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:16px;">' +
             '<div class="stat-mini"><div class="stat-num">' + d.total + '</div><div class="stat-label">分机总数</div></div>' +
             '<div class="stat-mini"><div class="stat-num" style="color:var(--success);">' + activeToday + '</div><div class="stat-label">今日活跃</div></div>' +

@@ -12339,35 +12339,72 @@ _VOICE_CDR_HANGUP_LABEL = {'10040': '主叫挂机', '10041': '被叫挂机'}
 _VOICE_CDR_METHOD_LABEL = {'0': '任意', '1': '内部分机', '2': '手拨',
                            '3': 'API呼叫', '4': '双呼', '5': '预测外呼', '6': 'IVR/群呼'}
 _VOICE_CDR_MAX_ROWS = 50000
+# In-process short cache for identical GetBill walks (same country domain +
+# window + extension within TTL). The three CDR pages (table / extension stats
+# / extension summary) frequently re-request the same span, and each walk can
+# re-pull thousands of rows. A callback (/api/voice/cdr POST) invalidates the
+# matching country's cache.
+_voice_cdr_cache = {}
+VOICE_CDR_CACHE_TTL = 30  # seconds; hit TTL kept short so refreshes stay fresh
+
+
+def _voice_invalidate_cdr_cache(country=None):
+    """Drop cached GetBill walks for a country (or all when country is None).
+    Called by the CDR callback so a pushed record surfaces immediately."""
+    if country is None:
+        _voice_cdr_cache.clear()
+        return
+    cc = normalize_country(country)
+    if not cc or not hasattr(cc, 'lower'):
+        _voice_cdr_cache.clear()
+        return
+    cc = cc.lower()
+    for k in [k for k in _voice_cdr_cache if k[0] == cc]:
+        _voice_cdr_cache.pop(k, None)
 
 
 def _infinity_walk_records(config, start, end, extnumber=''):
     """Pull every CDR bill in the [start, end] window from Infinity by paging
     through App.Sip_Cdr.GetBill until totalitems is covered.
-    Returns (bills, error): bills is the flat list of raw record dicts."""
+    Returns (bills, error, meta): bills is the flat list of raw record dicts,
+    meta carries {'total': provider_total_items, 'fetched': len(bills),
+    'truncated': bool, 'cached': bool} so callers can surface truncation."""
+    cfg_key = (config or {}).get('api_domain') or (config or {}).get('domain') or (config or {}).get('name') or 'default'
+    cache_key = (normalize_country((config or {}).get('country')), str(cfg_key), start, end, extnumber)
+    now = time.time()
+    hit = _voice_cdr_cache.get(cache_key)
+    if hit and (now - hit['ts']) < VOICE_CDR_CACHE_TTL:
+        return hit['bills'], '', {'total': hit['total'], 'fetched': len(hit['bills']),
+                                  'truncated': hit['truncated'], 'cached': True}
     bills, total, err = infin8linx_get_records(
         config, start, end, page=1, perpage=1000, syncflag=3,
         direction=3, callmethod=0, extnumber=extnumber)
     if err:
-        return [], err
+        return [], err, {}
     if not bills or total <= 0:
-        return bills or [], ''
+        meta = {'total': int(total or 0), 'fetched': len(bills or []), 'truncated': False, 'cached': False}
+        _voice_cdr_cache[cache_key] = {'ts': now, 'bills': bills or [], 'total': meta['total'], 'truncated': False}
+        return bills or [], '', meta
     items = list(bills or [])
     page = 1
+    truncated = False
     while len(items) < min(total, _VOICE_CDR_MAX_ROWS):
         page += 1
         more, _, e2 = infin8linx_get_records(
             config, start, end, page=page, perpage=1000, syncflag=3,
             direction=3, callmethod=0, extnumber=extnumber)
         if e2:
-            return items, e2
+            return items, e2, {}
         if not more:
             break
         items.extend(more)
         if len(items) > _VOICE_CDR_MAX_ROWS:
             items = items[:_VOICE_CDR_MAX_ROWS]
+            truncated = True
             break
-    return items, ''
+    meta = {'total': int(total or 0), 'fetched': len(items), 'truncated': truncated, 'cached': False}
+    _voice_cdr_cache[cache_key] = {'ts': now, 'bills': items, 'total': meta['total'], 'truncated': truncated}
+    return items, '', meta
 
 
 def _voice_cdr_csv(filename, headers, rows):
@@ -12508,8 +12545,10 @@ def _voice_cdr_window(date_from, date_to):
 
 def _voice_ve_bounds(date_from, date_to):
     """Parse [date_from, date_to] (VE calendar) into aware VE datetimes.
-    Accepts 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS'. For a bare date the range
-    covers the whole calendar day. Returns (start_aware, end_exclusive)."""
+    Accepts 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS' / 'YYYY-MM-DDTHH:MM[:SS]'
+    (seconds optional, matches browser <input type=datetime-local>). For a bare
+    date the range covers the whole calendar day. Returns (start_aware,
+    end_exclusive); raises ValueError on unparseable input."""
     def _parse(v, is_start):
         s = (v or '').strip()
         if len(s) == 10:
@@ -12518,18 +12557,41 @@ def _voice_ve_bounds(date_from, date_to):
                 return dt.replace(tzinfo=VE_TZ)
             return dt.replace(tzinfo=VE_TZ) + timedelta(days=1)
         try:
-            dt = datetime.strptime(s[:19], '%Y-%m-%d %H:%M:%S')
+            dt = datetime.fromisoformat(s)  # 兼容 '2026-12-14T00:00'（无秒）/空格分隔/Z/+00:00
         except ValueError:
-            try:
-                dt = datetime.strptime(s, '%Y-%m-%dT%H:%M:%S')
-            except ValueError:
-                return None
-        return dt.replace(tzinfo=VE_TZ)
+            return None
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(VE_TZ)  # 显式时区按字面换算到 VE
+        else:
+            dt = dt.replace(tzinfo=VE_TZ)
+        return dt
     start = _parse(date_from, True)
     end = _parse(date_to, False)
     if start is None or end is None:
         raise ValueError('Formato de fecha/hora invalido')
     return start, end
+
+
+def voice_filter_bounds(date_from, date_to):
+    """统一记录过滤边界（三个 CDR 接口共用）。
+
+    把 [date_from, date_to]（VE 日历，YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS）转成
+    两个 'YYYY-MM-DD HH:MM:SS' 字符串用于逐行比较（含端点）：
+    - 裸日期 date_to 视为整日 [00:00:00, 23:59:59]，end 回踩 1 秒，避免
+      字符串比较时整日（如 '2026-12-14'）短于完整时间导致当天数据全被过滤；
+    - 秒级 date_to 为精确终值，保持含该秒（不做 -1s）；
+    - date_to 早于 date_from 时抛 ValueError。
+    """
+    start, end = _voice_ve_bounds(date_from, date_to)
+    # _voice_ve_bounds 对裸日期 end 返回次日 00:00（开区间），回踩 1 秒 → 23:59:59
+    if len((date_to or '').strip()) == 10:
+        end -= timedelta(seconds=1)
+    if end < start:
+        raise ValueError('Rango de fechas invalido (date_to >= date_from)')
+    return (
+        start.strftime('%Y-%m-%d %H:%M:%S'),
+        end.strftime('%Y-%m-%d %H:%M:%S')
+    )
 
 
 def _voice_cdr_require_infinity(country=None):
@@ -12568,24 +12630,18 @@ def voice_cdr_export():
     date_from = (request.args.get('date_from') or '').strip() or _ve_today
     date_to = (request.args.get('date_to') or '').strip() or _ve_today
     try:
-        _voice_ve_bounds(date_from, date_to)
+        _from_k, _to_k = voice_filter_bounds(date_from, date_to)
     except ValueError:
         return jsonify({'error': 'Formato de fecha/hora invalido (YYYY-MM-DD [HH:MM:SS])'}), 400
-    if date_to < date_from:
-        return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
     ext = (request.args.get('ext') or '').strip()
     dest = (request.args.get('dest') or '').strip()
     answered = (request.args.get('answered') or '').strip()  # si/no/'' = all
     direccion_filter = (request.args.get('direccion') or '').strip()  # 1/2/'' = all
     metodo_filter = (request.args.get('metodo') or '').strip()  # 1..6/'' = all
     w_start, w_end = _voice_cdr_window(date_from, date_to)
-    bills, err = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
+    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
     if err:
         return jsonify({'error': err}), 502
-    # VE day filter key: prefix compare for bare dates, full compare for second
-    # precision. Rows keep the exact requested range (seconds included).
-    _from_k = date_from[:19] if len(date_from) > 10 else date_from
-    _to_k = date_to[:19] if len(date_to) > 10 else date_to
     rows = []
     for b in bills:
         b = b or {}
@@ -12652,6 +12708,10 @@ def voice_cdr_export():
         'countries': voice_cdr_countries(),
         'total': len(rows), 'page': page, 'per_page': per_page,
         'records': rows[start_i:start_i + per_page],
+        # 截断提示：运营商总记录数 / 实际拉取数（翻页时可能超过 5 万条上限）
+        'provider_total': cdr_meta.get('total', 0),
+        'fetched': cdr_meta.get('fetched', len(rows)),
+        'truncated': cdr_meta.get('truncated', False),
     })
 
 
@@ -12673,20 +12733,16 @@ def voice_extension_stats():
         datetime.utcnow() - timedelta(hours=4, days=6)).strftime('%Y-%m-%d')
     date_to = (request.args.get('date_to') or '').strip() or _ve_today
     try:
-        _voice_ve_bounds(date_from, date_to)
+        _from_k, _to_k = voice_filter_bounds(date_from, date_to)
     except ValueError:
         return jsonify({'error': 'Formato de fecha/hora invalido (YYYY-MM-DD [HH:MM:SS])'}), 400
-    if date_to < date_from:
-        return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
     ext = (request.args.get('ext') or '').strip()
     w_start, w_end = _voice_cdr_window(date_from, date_to)
-    bills, err = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
+    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
     if err:
         return jsonify({'error': err}), 502
     from collections import defaultdict
     agg = defaultdict(lambda: {'total': 0, 'contestadas': 0, 'seg': 0})
-    _from_k = date_from[:19] if len(date_from) > 10 else date_from
-    _to_k = date_to[:19] if len(date_to) > 10 else date_to
     for b in bills:
         b = b or {}
         ve_start = _voice_ts_to_ve(b.get('starttime'))
@@ -12716,7 +12772,10 @@ def voice_extension_stats():
     return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
                     'country': cfg.get('country') or '',
                     'countries': voice_cdr_countries(),
-                    'total': len(rows), 'rows': rows})
+                    'total': len(rows), 'rows': rows,
+                    'provider_total': cdr_meta.get('total', 0),
+                    'fetched': cdr_meta.get('fetched', len(rows)),
+                    'truncated': cdr_meta.get('truncated', False)})
 
 
 @app.route('/api/voice/extension-summary', methods=['GET'])
@@ -12737,14 +12796,12 @@ def voice_extension_summary():
         datetime.utcnow() - timedelta(hours=4, days=6)).strftime('%Y-%m-%d')
     date_to = (request.args.get('date_to') or '').strip() or _ve_today
     try:
-        _voice_ve_bounds(date_from, date_to)
+        _from_k, _to_k = voice_filter_bounds(date_from, date_to)
     except ValueError:
         return jsonify({'error': 'Formato de fecha/hora invalido (YYYY-MM-DD [HH:MM:SS])'}), 400
-    if date_to < date_from:
-        return jsonify({'error': 'date_to debe ser mayor o igual que date_from'}), 400
     ext = (request.args.get('ext') or '').strip()
     w_start, w_end = _voice_cdr_window(date_from, date_to)
-    bills, err = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
+    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext)
     if err:
         return jsonify({'error': err}), 502
     from collections import defaultdict
@@ -12752,8 +12809,6 @@ def voice_extension_summary():
         'total': 0, 'contestadas': 0, 'seg': 0, 'recorded': 0,
         'today_total': 0, 'today_answered': 0, 'last_active': '',
     })
-    _from_k = date_from[:19] if len(date_from) > 10 else date_from
-    _to_k = date_to[:19] if len(date_to) > 10 else date_to
     for b in bills:
         b = b or {}
         ve_start = _voice_ts_to_ve(b.get('starttime'))
@@ -12793,7 +12848,10 @@ def voice_extension_summary():
                     'country': cfg.get('country') or '',
                     'countries': voice_cdr_countries(),
                     've_today': _ve_today,
-                    'total': len(rows), 'rows': rows})
+                    'total': len(rows), 'rows': rows,
+                    'provider_total': cdr_meta.get('total', 0),
+                    'fetched': cdr_meta.get('fetched', len(rows)),
+                    'truncated': cdr_meta.get('truncated', False)})
 
 
 def infin8linx_hangup(config, extnumber):
@@ -13120,11 +13178,17 @@ def voice_query_status(call_sid, config=None):
             if not vcfg:
                 return None
             try:
+                # DB enrolled UTC naive → interpret as UTC, then build the
+                # GetBill window in the OPERATOR's local offset (default +8)
+                # so the ±6h window really covers the call on Infinity's side.
                 t0 = datetime.strptime(str(rec['initiated_at'])[:19], '%Y-%m-%d %H:%M:%S')
             except (ValueError, TypeError):
                 return None
-            start = (t0 - timedelta(hours=6)).strftime('%Y-%m-%d %H:%M:%S')
-            end = (datetime.now() + timedelta(hours=1)).strftime('%Y-%m-%d %H:%M:%S')
+            t0_utc = t0.replace(tzinfo=timezone.utc)
+            op_tz = timezone(timedelta(hours=_voice_server_tz_hours()))
+            t0_op = t0_utc.astimezone(op_tz)
+            start = (t0_op - timedelta(hours=6)).strftime('%Y-%m-%d %H:%M:%S')
+            end = (datetime.now(timezone.utc) + timedelta(hours=1)).astimezone(op_tz).strftime('%Y-%m-%d %H:%M:%S')
             bills, total, err = infin8linx_get_records(
                 vcfg, start, end, page=1, perpage=50, syncflag=3,
                 direction=3, callmethod=3,
@@ -13149,15 +13213,19 @@ def voice_query_status(call_sid, config=None):
             status = _map_infinity_cdr_status(bill)
             final_status = 'completed' if status == 'answered' else status
             try:
-                duration = int(bill.get('billsec') or bill.get('duration') or 0)
+                # 通话时长只认 billsec（未接通=0），不能回退到等待时长 duration
+                duration = max(0, int(bill.get('billsec') or 0))
             except (TypeError, ValueError):
                 duration = 0
             try:
                 cause = int(bill.get('hangupcause') or 0)
             except (TypeError, ValueError):
                 cause = 0
+            # 运营商返回的真实结束时间（与 CDR 回调同一转换口径：Infinity 本地
+            # +8 → UTC naive），供写库时优先使用，避免用刷新时刻覆盖真实结束。
+            finished_at_utc = _parse_cdr_datetime(bill.get('endtime'))
             return {'status': final_status, 'duration': duration, 'price': 0.0,
-                    'hangupcause': cause}
+                    'hangupcause': cause, 'finished_at_utc': finished_at_utc}
         except Exception:
             return None
     return None
@@ -13996,6 +14064,13 @@ def voice_cdr_callback():
                                customuuid or dest or provider_uuid, cb_country or '-')
             return jsonify({'ok': True, 'matched': False}), 200
 
+        # A final CDR arrived → invalidate the GetBill short cache for this
+        # country so the CDR pages surface the new record immediately.
+        try:
+            _voice_invalidate_cdr_cache(cb_country or (row['country'] if 'country' in row.keys() else '') or None)
+        except Exception:
+            pass
+
         rid = row['id']
         record_country = normalize_country(
             row['country'] if ('country' in row.keys() and row['country']) else '')
@@ -14430,14 +14505,25 @@ def voice_query_status_route():
             'message': 'No se pudo consultar el estado en tiempo real con Infinity.'
         }), 200
     db = get_db()
-    db.execute(
-        "UPDATE voice_records SET status=?, duration=?, price=?, "
-        "finished_at=CASE WHEN ? IN ('completed','failed','no-answer','busy','canceled') THEN datetime('now') ELSE finished_at END "
-        "WHERE call_sid=?",
-        (info['status'], info['duration'], info['price'], info['status'], call_sid)
-    )
+    # 结束时间优先级：运营商真实 endtime → 已存在的 finished_at → 保持 NULL
+    # （绝不拿刷新时刻 datetime('now') 覆盖真实结束时间；终态更新使用
+    #  运营商返回值，避免下午刷新把上午的通话记成下午结束。）
+    fin_ts = info.get('finished_at_utc')
+    new_status = info['status']
+    if fin_ts:
+        db.execute(
+            "UPDATE voice_records SET status=?, duration=?, price=?, "
+            "finished_at=? WHERE call_sid=?",
+            (new_status, info['duration'], info['price'], fin_ts, call_sid)
+        )
+    else:
+        db.execute(
+            "UPDATE voice_records SET status=?, duration=?, price=?, "
+            "finished_at=COALESCE(finished_at, NULL) WHERE call_sid=?",
+            (new_status, info['duration'], info['price'], call_sid)
+        )
     db.commit()
-    return jsonify({'success': True, 'status': info['status'], 'duration': info['duration'], 'price': info['price']})
+    return jsonify({'success': True, 'status': new_status, 'duration': info['duration'], 'price': info['price']})
 
 
 @app.route('/api/config/voice', methods=['GET'])
