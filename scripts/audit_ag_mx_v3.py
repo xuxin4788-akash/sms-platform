@@ -242,7 +242,7 @@ def audit(cur):
     print('READ ONLY - reference costs only, no changes')
 
 
-if __name__=='__main__':
+if __name__=='__main__' and sys.argv[1:] != ['phase4']:
     with psycopg2.connect(os.environ['DATABASE_URL']) as conn:
         conn.set_session(readonly=True,isolation_level='REPEATABLE READ')
         with conn.cursor() as cur:
