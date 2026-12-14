@@ -3918,7 +3918,8 @@ function changeVoiceAccount(key, field, value) {
     st[field] = value;
     if (field === 'teamId') st.accountId = '';
     if (key === 'voiceCdr') st.page = 1;
-    var render = key === 'voiceCdr' ? renderVoiceCdr : renderVoiceCdrStats;
+    var render = {voiceCdr: renderVoiceCdr, voiceCdrStats: renderVoiceCdrStats,
+                  voiceSummary: renderExtensionStats}[key];
     render(document.getElementById('page-content'));
 }
 
@@ -5927,7 +5928,7 @@ function renderExtensions(content) {
                 EXT_COUNTRIES.map(function(c) {
                     return '<button type="button" data-exttab="' + c.code + '" class="btn btn-' + (c.code === extState.country ? 'primary' : 'ghost') + '" style="min-width:130px;">' + c.label + '</button>';
                 }).join('') +
-                '<button type="button" class="btn btn-ghost" style="margin-left:auto;" title="Refrescar" onclick="extState.forceRefresh=1;loadExtensionSummary()">刷新</button>' +
+                '<button type="button" class="btn btn-ghost" style="margin-left:auto;" title="Refrescar" onclick="loadExtensions()">刷新</button>' +
             '</div>' +
             '<div id="ext-body" style="padding:20px;"><div class="loading">Cargando...</div></div>' +
         '</div>';
@@ -5944,6 +5945,9 @@ function renderExtensions(content) {
 // 分机话务统计（独立页 #/extension-stats）：呼叫次数/接通率/时长/最后通话(VE)
 // ============================================================
 function renderExtensionStats(content) {
+    if (!state.voiceSummary || state.voiceSummary.country !== extState.country) {
+        state.voiceSummary = {country: extState.country};
+    }
     content.innerHTML =
         '<div class="flex-between" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;">' +
             '<h1 style="margin:0;">分机话务统计（Estadisticas de Extensiones）</h1>' +
@@ -5959,8 +5963,9 @@ function renderExtensionStats(content) {
                 EXT_COUNTRIES.map(function(c) {
                     return '<button type="button" data-exttab="' + c.code + '" class="btn btn-' + (c.code === extState.country ? 'primary' : 'ghost') + '" style="min-width:130px;">' + c.label + '</button>';
                 }).join('') +
+                '<button type="button" class="btn btn-ghost" style="margin-left:auto;" onclick="state.voiceSummary.forceRefresh=1;renderExtensionStats(document.getElementById(\'page-content\'))">刷新</button>' +
             '</div>' +
-            '<div id="ext-body" style="padding:20px;"><div class="loading">Cargando...</div></div>' +
+            '<div id="extension-summary-body" style="padding:20px;"><div class="loading">Cargando...</div></div>' +
         '</div>';
     content.querySelectorAll('[data-exttab]').forEach(function(btn) {
         btn.addEventListener('click', function() {
@@ -5973,31 +5978,30 @@ function renderExtensionStats(content) {
 
 // 截图①：话单分机（按 CDR 实时聚合的活跃分机视图）
 function loadExtensionSummary() {
-    var target = document.getElementById('ext-body');
-    var admin = state.user && state.user.role === 'admin';
-    var url = (admin ? '/api/admin' : '/api') + '/voice/extension-summary?country=' + encodeURIComponent(extState.country);
-    if (extState.forceRefresh) { url += '&refresh=1'; extState.forceRefresh = 0; }
+    var target = document.getElementById('extension-summary-body');
+    var st = state.voiceSummary;
+    var params = new URLSearchParams({country: st.country});
+    if (st.forceRefresh) { params.set('refresh', '1'); st.forceRefresh = 0; }
+    var url = voiceReportUrl('extension-summary', st, params);
     api(url).then(function(d) {
-        if (!target || target !== document.getElementById('ext-body')) return;
-        extState.data = d;
-        renderExtensionSummaryBody();
+        if (!target || target !== document.getElementById('extension-summary-body')) return;
+        renderExtensionSummaryBody(d);
     }).catch(function(e) {
-        var body = document.getElementById('ext-body');
+        var body = document.getElementById('extension-summary-body');
         if (body && body === target) body.innerHTML = '<div class="alert alert-danger">' + escapeHtml(e.message || 'Error al cargar') + '</div>';
     });
 }
 
-function renderExtensionSummaryBody() {
-    var body = document.getElementById('ext-body');
-    if (!body || !extState.data) return;
-    var d = extState.data;
-    var showAccounts = state.user && state.user.role === 'admin';
+function renderExtensionSummaryBody(d) {
+    var body = document.getElementById('extension-summary-body');
+    if (!body) return;
+    var showAccounts = voiceAdminView();
     var rows = (d.rows || []).map(function(r, i) {
         var rateColor = r.tasa >= 60 ? '#059669' : '#D97706';
         return '<tr>' +
             '<td class="text-secondary">' + (i + 1) + '</td>' +
             '<td style="font-weight:600;">' + escapeHtml(r.extension) + '</td>' +
-            (showAccounts ? '<td>' + escapeHtml(r.account || (r.binding === 'conflict' ? '绑定冲突' : '未匹配')) + '</td>' : '') +
+            voiceAccountCells(r) +
             '<td style="text-align:right;">' + r.total + '</td>' +
             '<td style="text-align:right;color:#059669;font-weight:600;">' + r.contestadas + '</td>' +
             '<td style="text-align:right;color:#DC2626;">' + r.no_contestadas + '</td>' +
@@ -6014,6 +6018,9 @@ function renderExtensionSummaryBody() {
         ? '<div class="alert alert-warning" style="margin-bottom:12px;font-size:13px;">数据已截断：运营商共 <strong>' + (d.provider_total || 0) + '</strong> 条话单，仅拉取前 <strong>' + (d.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，否则汇总可能与运营商后台不一致。</div>'
         : '';
     body.innerHTML =
+        (showAccounts ? '<div class="filter-row filter-row-multi mb-3">' +
+            voiceAccountFilters(d, 'voiceSummary') +
+            '<button type="button" class="btn btn-ghost btn-sm" onclick="changeVoiceAccount(\'voiceSummary\',\'teamId\',\'\')">清空筛选</button></div>' : '') +
         truncWarn +
         '<div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:16px;">' +
             '<div class="stat-mini"><div class="stat-num">' + d.total + '</div><div class="stat-label">分机总数</div></div>' +
@@ -6022,14 +6029,13 @@ function renderExtensionSummaryBody() {
         '</div>' +
         '<div style="background:#EFF6FF;border:1px solid #BFDBFE;color:#1E40AF;border-radius:8px;padding:10px 14px;font-size:12.5px;line-height:1.6;margin-bottom:16px;">' +
             '统计日期：' + escapeHtml(d.date_from) + '（委内瑞拉时间 UTC−4，按呼叫开始时间）。' +
-            (showAccounts ? '账户显示当前绑定，换绑前的通话仍按分机汇总。' : '') +
             'Infinity 后台的「注册状态/分机密码/注册节点」为运营商私密字段，无法经 API 读取，此处以话单活跃度近似（今日有呼叫 = 活跃）。' +
         '</div>' +
         '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-            '<th>No</th><th>分机号码</th>' + (showAccounts ? '<th>当前员工账户</th>' : '') + '<th style="text-align:right;">总呼叫</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th>' +
+            '<th>No</th><th>分机号码</th>' + (showAccounts ? '<th>所属团队</th><th>员工账户</th>' : '') + '<th style="text-align:right;">总呼叫</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th>' +
             '<th style="text-align:right;">接通率</th><th style="text-align:right;">总时长(秒)</th><th style="text-align:right;">今日呼叫</th><th style="text-align:right;">录音数</th><th>最后通话(VE)</th>' +
         '</tr></thead><tbody>' +
-            (rows || '<tr><td colspan="' + (showAccounts ? 11 : 10) + '" style="text-align:center;color:var(--text-muted);padding:24px;">该国家今日无通话记录。</td></tr>') +
+            (rows || '<tr><td colspan="' + (showAccounts ? 12 : 10) + '" style="text-align:center;color:var(--text-muted);padding:24px;">当前筛选条件下今日无通话记录。</td></tr>') +
         '</tbody></table></div>';
 }
 

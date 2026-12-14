@@ -13050,7 +13050,7 @@ def voice_extension_summary(include_accounts=False):
         return err_resp, err_code
     country = normalize_country(cfg.get('country'))
     requested = normalize_country(request.args.get('country'))
-    if requested and requested != country:
+    if (include_accounts and not country) or (requested and requested != country):
         return jsonify({'error': 'No hay configuracion Infinity para este pais'}), 400
     date_from, date_to, _ve_today = _cdr_report_dates()
     try:
@@ -13104,12 +13104,13 @@ def voice_extension_summary(include_accounts=False):
         'recorded_count': v['recorded'],
     } for k, v in agg.items()]
     rows.sort(key=lambda r: (-r['total'], r['extension']))
-    if include_accounts and rows:
-        _extension_account_labels(rows, country)
+    extra = {}
+    if include_accounts:
+        rows, extra = _filter_voice_accounts(rows, country)
     return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
                     'country': cfg.get('country') or '',
                     'countries': voice_cdr_countries(),
-                    've_today': _ve_today,
+                    've_today': _ve_today, **extra,
                     'total': len(rows), 'rows': rows,
                     'provider_total': cdr_meta.get('total', 0),
                     'fetched': cdr_meta.get('fetched', len(rows)),

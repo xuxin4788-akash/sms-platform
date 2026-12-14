@@ -95,7 +95,7 @@ class CallMethods(unittest.TestCase):
         with patch.object(a, 'datetime', FixedTime), patch.object(a, '_voice_server_tz_hours', return_value=8), \
                 patch.object(a, '_voice_cdr_require_infinity', return_value=({'country':'mx'},None,None)), \
                 patch.object(a, '_infinity_walk_records', return_value=(bills,None,{})):
-            for report, key, count in [('cdr','records',2), ('extension-stats','rows',1)]:
+            for report, key, count in [('cdr','records',2), ('extension-stats','rows',1), ('extension-summary','rows',1)]:
                 client = a.app.test_client()
                 url = '/api/admin/voice/' + report + '?country=mx'
                 self.assertEqual(client.get(url).status_code, 401)
@@ -120,10 +120,18 @@ class CallMethods(unittest.TestCase):
                     self.assertEqual((row['total'],row['duracion_total_seg']), (2,20))
                 self.assertEqual(client.get(url+f'&team_id=none&account_id={uid}').json['total'], 0)
                 self.assertEqual(client.get(url+'&account_id=unassigned').json[key][0]['extension'],'004')
-                export = client.get(scoped+'&export=1')
-                lines = list(csv.reader(io.StringIO(export.data.decode('utf-8-sig'))))
-                self.assertEqual(len(lines), count+1)
-                self.assertEqual(lines[1][2:4], ['AK-MX','one'])
+                if report == 'extension-summary':
+                    self.assertEqual(data['teams'][str(team)], 'AK-MX')
+                    self.assertEqual(row['today_total'], 2)
+                    team_only = client.get(url+f'&team_id={team}').json
+                    self.assertEqual(team_only['total'], 2)
+                    self.assertEqual({r['account'] for r in team_only['rows']}, {'one','two'})
+                    self.assertEqual(client.get(url+f'&account_id={uid}').json['total'], 1)
+                else:
+                    export = client.get(scoped+'&export=1')
+                    lines = list(csv.reader(io.StringIO(export.data.decode('utf-8-sig'))))
+                    self.assertEqual(len(lines), count+1)
+                    self.assertEqual(lines[1][2:4], ['AK-MX','one'])
                 public = url.replace('/admin','')
                 self.assertNotIn('accounts', client.get(public).json)
                 self.assertNotIn('account', client.get(public).json[key][0])

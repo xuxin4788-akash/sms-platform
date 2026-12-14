@@ -1,0 +1,47 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+
+test('extension summary scopes cards and employees, resets filters and hides private fields', async () => {
+    const source = fs.readFileSync(path.join(__dirname, '../static/js/app.js'), 'utf8');
+    const page = {querySelectorAll: () => []};
+    const body = {};
+    const state = {user: {role: 'admin'}};
+    const urls = [];
+    const row = {extension: '9001', team: 'AK-MX', account: 'one', total: 2, today_total: 2,
+        recorded_count: 1, tasa: 50, contestadas: 1, no_contestadas: 1, duracion_total_seg: 10};
+    const ctx = vm.createContext({
+        state, URLSearchParams, escapeHtml: String, EXT_COUNTRIES: [], extState: {country: 'mx'},
+        document: {getElementById: id => id === 'page-content' ? page : body},
+        renderVoiceCdr() {}, renderVoiceCdrStats() {},
+        async api(url) {
+            urls.push(url);
+            const rows = url.includes('account_id=') ? [row] : [row, {...row, recorded_count: 0}];
+            return {rows, total: rows.length, teams: {17: 'AK-MX'}, accounts: {32: 'one'}};
+        }
+    });
+    vm.runInContext(source.slice(source.indexOf('function voiceAdminView('),
+        source.indexOf('function voiceCdrExtUrl(')), ctx);
+    vm.runInContext(source.slice(source.indexOf('function renderExtensionStats('),
+        source.indexOf('function loadExtensions(')), ctx);
+    const cards = () => [...body.innerHTML.matchAll(/class="stat-num"[^>]*>(\d+)/g)].map(m => Number(m[1]));
+    await ctx.renderExtensionStats(page);
+    assert.deepEqual(cards(), [2, 2, 1]);
+    assert.match(body.innerHTML, /<td>AK-MX<\/td><td>one<\/td>/);
+    await ctx.changeVoiceAccount('voiceSummary', 'teamId', '17');
+    await ctx.changeVoiceAccount('voiceSummary', 'accountId', '32');
+    assert.match(urls.at(-1), /admin\/voice\/extension-summary\?country=mx&team_id=17&account_id=32/);
+    assert.deepEqual(cards(), [1, 1, 1]);
+    await ctx.changeVoiceAccount('voiceSummary', 'teamId', '');
+    assert.equal(urls.at(-1), '/api/admin/voice/extension-summary?country=mx');
+    await ctx.changeVoiceAccount('voiceSummary', 'teamId', '17');
+    ctx.extState.country = 'co';
+    await ctx.renderExtensionStats(page);
+    assert.equal(urls.at(-1), '/api/admin/voice/extension-summary?country=co');
+    state.user = null;
+    await ctx.renderExtensionStats(page);
+    assert.equal(urls.at(-1), '/api/voice/extension-summary?country=co');
+    assert.doesNotMatch(body.innerHTML, /所属团队|员工账户|AK-MX/);
+});
