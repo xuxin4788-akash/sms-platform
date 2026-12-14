@@ -4402,8 +4402,9 @@ async function renderVoiceCdr(container) {
                 var method = VOICE_CDR_METHOD_LABEL[String(r.metodo)] || r.metodo || '-';
                 var ops = '';
                 if (r.grabacion && loggedIn) {
-                    var g = window.encodeURIComponent(r.grabacion);
-                    var c = window.encodeURIComponent(data.country || state.voiceCdr.country || '');
+                    // encodeURIComponent 不转义单引号，须再替换一次以保证 onclick 字符串安全
+                    var g = window.encodeURIComponent(r.grabacion).replace(/'/g, '%27');
+                    var c = window.encodeURIComponent(data.country || state.voiceCdr.country || '').replace(/'/g, '%27');
                     ops = '<div style="display:flex;gap:6px;white-space:nowrap;">' +
                         '<button class="btn btn-secondary btn-sm" title="下载录音" onclick="voiceCdrDownloadRecord(decodeURIComponent(\'' + g + '\'), decodeURIComponent(\'' + c + '\'))">下载</button>' +
                         '<button class="btn btn-primary btn-sm" title="播放录音" onclick="voiceCdrPlayRecord(decodeURIComponent(\'' + g + '\'), decodeURIComponent(\'' + c + '\'))">播放</button>' +
@@ -4417,8 +4418,8 @@ async function renderVoiceCdr(container) {
                     '<td>' + escapeHtml(r.destinatario || '-') + '</td>' +
                     '<td>' + escapeHtml(r.caller || '-') + '</td>' +
                     '<td>' + escapeHtml(r.extension || '-') + '</td>' +
-                    '<td>' + dir + '</td>' +
-                    '<td>' + method + '</td>' +
+                    '<td>' + escapeHtml(dir) + '</td>' +
+                    '<td>' + escapeHtml(method) + '</td>' +
                     '<td class="text-sm">' + escapeHtml(r.inicio || '-') + '</td>' +
                     '<td class="text-sm">' + escapeHtml(r.respuesta || '-') + '</td>' +
                     '<td class="text-sm">' + escapeHtml(r.fin || '-') + '</td>' +
@@ -4447,7 +4448,7 @@ async function renderVoiceCdr(container) {
 function voiceCdrStatsDrillDown(fecha, ext) {
     state.voiceCdr.dateFrom = fecha;
     state.voiceCdr.dateTo = fecha;
-    state.voiceCdr.ext = ext;
+    state.voiceCdr.ext = decodeURIComponent(ext || '');
     state.voiceCdr.page = 1;
     state.voiceCdr.dest = '';
     state.voiceCdr.answered = '';
