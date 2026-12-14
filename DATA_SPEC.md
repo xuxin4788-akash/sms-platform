@@ -58,8 +58,10 @@
 ### 1.4 计费口径（分 national x billed_segments）
 - **单价解析优先级** `get_sms_unit_price_for(uid)`：国家价（`sms_billing_prices`，按账号生效国家）→ 否则 `sms_api_configs.unit_price` → 否则全局默认 `sms_unit_price`。
 - **计费量** = 对每个号码的每次实际提交，按最终下发文本的分片数累加。单价按账号当前生效国家解析。例：一个两段短信被拒后实际重发一次，计 4 段。送达回执、重复点击被拦截、模拟、未提交的排队任务均不产生额外费用。
-- **计费依据**：`sms_attempts` 只读视图对全部历史及新数据即时重算。当前提交按 `submitted_at` 识别，历史已发送、已送达、失败、带发送时间或超时/连接异常代码的待核实记录均计费。无提交证据的待核实记录不收费，计入 `unproven`。对账 `billable_attempts` 表示计费次数，`submitted` 仍表示受理数。每日发送限额计算不变。
+- **计费依据**：`sms_attempts` 只读视图对全部历史及新数据即时重算。**只有运营商实际收到请求的提交才计费**：`status IN ('sent','delivered','failed')`（明确受理/送达/拒绝），或 `status='verifying' AND api_code=-2`（**超时**：请求已离开本网络但无回执）。**连接失败（-3）、意外异常（-4）、运营商漏回号码（0/NULL 无 msgid）、pending 排队中一律不计费**，计入 `unproven`——即便历史行被写入过 `submitted_at` 也不计费（该列仅供展示时间戳，不再驱动计费）。对账 `billable_attempts` 表示计费次数，`submitted` 仍表示受理数。`-3/-4` 返回路径由 `not_submitted` 标记，`record_submission` 不再写入 `submitted_at`，与视图口径双保险。每日发送限额计算不变（见 §8，`failed` 计当天已用）。
 - **历史重发**：每次重试原子地把上一次明确拒绝归档到 `retry_history`。视图按原提交时间展开，缺失时依次用发送时间、原创建时间。无法恢复的旧重试不推算。视图中 `id` 沿用原记录，`retry_index` 为 0 表示当前记录，正值为归档顺序。历史原表不复制，不会重复发送或扣费。
+- **停用通道/停用账号**：`sms_api_configs.is_active=0` 的通道对发送路径不可见（`get_sms_config_for_country` 只返回启用行；存在停用行时发送返回 503 "canal desactivado"，超管也不会静默降级到 simulation）。`users.is_active=0` 的账号无法登录发送，后台 pending 恢复线程也跳过其整组记录，不调用运营商。
+- **历史自动重算**：启动时后台线程按当前语言分片规则（见下）对全部历史重算一次 `billed_segments`，用 `system_settings['sms_billing_rule_version']`（当前 `v6-approved-latin-160-spanish-cjk-70`）做版本哨兵——同一版本只重算一次，重算本身幂等（仅更新变化的行，重复执行金额不变）。PostgreSQL 下多 worker 用 advisory lock 保证只有一个实例重算。超管仍可随时手动调 `/api/sms/recompute-billing` 强制重算。
 - **结算**：`sms_total` 为实际计费尝试数，`sms_segments` 为计费分片，`sms_segments_sent` 仅为发送成功部分。账户金额按分片乘单价保留两位后汇总。历史无主短信按原集中池定价规则单列 `unassigned_sms` 并计入平台总额，不分摊给账号。
 - 语言分片规则 `sms_billing_class` + `sms_billing_segments`：
   - `latin`（英文/印尼/纯 ASCII 西语，无重音）：单条 ≤160，拼接 153。
@@ -252,7 +254,7 @@
   - 成员须有有效 `team_creator_id`，否则团队限额不匹配 = 实际无限制（属配置问题）。
 - **计数口径（当天已用）**：按**委内瑞拉本地日**，用 `_today_range_sql` 生成 **naive-UTC 半开区间** `[VE今日00:00, VE次日00:00)` 即 `[当日04:00 UTC, 次日04:00 UTC)`（SQLite/PG 同构），**不再**用 `date(created_at) = ve_today_expr()`（左边 UTC 日期、右边 VE 日期，20:00–23:59 VE 的记录会漏算/错算当日额度）。
   - SMS 以 `COALESCE(quota_reserved_at,created_at)` 计日。只有明确提交被拒且无消息 ID、无回执的号码可在原请求内重试，重新占用当日额度，保留原始创建时间和 `retry_history`。恢复任务仅可提交当天、同配置、带任务令牌的 `queued` 记录。提交前先持久化 `dispatching`，中断后结果未知转待核实。旧版待处理记录同样转待核实。
-  - SMS 计 `status IN ('sent','pending','delivered','verifying')`（**含 delivered**：已受理短信号在回执送达后不得释放当日额度；**含 verifying**：超时/结果未知同样不释放额度、防原发后重发；含 simulated，因其也写 sent）；
+  - SMS 计 `status IN ('sent','pending','delivered','verifying','failed')`（**含 delivered**：已受理短信号在回执送达后不得释放当日额度；**含 verifying**：超时/结果未知同样不释放额度、防原发后重发；**含 failed**：运营商明确拒绝也是真实提交，每次实际提交（含重试期再次提交）都占用额度，防止用户反复重发失败短信无限积累计费却不消耗额度；含 simulated，因其也写 sent）；
   - 邮件按 `_today_range_sql('created_at')` 计日，计 `status IN ('sent','simulated','pending')`，退订/投诉名单地址不占额度。
 - **判定**：`used + 本批数量 > limit` → HTTP **429**，整批拒绝（不会部分发送）。单批另有限制：SMS ≤ 500 号码/次，标准化后重复的号码整批拒绝。
 - **并发安全（防 TOCTOU）**：多 Gunicorn worker 下，先 `SELECT id FROM users WHERE id=? FOR UPDATE` 取该账户行锁（提交时释放），再读计数，使同一账户的并发发送串行，避免两个请求同时看到"未满额"而合计超限。SQLite 通过 `BEGIN IMMEDIATE` 在读额度前获取写锁。

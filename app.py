@@ -696,6 +696,15 @@ def _sms_attempt_view(execute, postgres):
     """Read-only projection over all history. A retry atomically moves the
     previous refusal to retry_history; it must stay in its original period.
     Current queued/uncertain rows remain visible even when not billable.
+
+    Billing CASE (P0 behavior fix): a submission is only billable when the
+    provider actually received the request — `sent` / `delivered` / `failed`
+    (explicitly accepted / delivered / refused) or `verifying` with a
+    TIMEOUT (-2, the request left our network but no response arrived).
+    Connection failures (-3), unexpected exceptions (-4), unanswered receipts
+    (0/NULL, no msgid) and pending rows are unproven and NOT billed, even if
+    a legacy `submitted_at` was written for them (that column no longer
+    drives billing — it only feeds the display timestamps).
     """
     if postgres:
         create = "CREATE OR REPLACE VIEW"
@@ -704,7 +713,10 @@ def _sms_attempt_view(execute, postgres):
         field = lambda k: f"(h.item->>'{k}')"
         stamp = lambda t: f"CAST(NULLIF({t}, '') AS timestamp)"
     else:
-        create = "CREATE VIEW IF NOT EXISTS"
+        # SQLite cannot ALTER a view; DROP+recreate so every deploy re-applies
+        # the CURRENT billing CASE instead of keeping a stale definition.
+        execute("DROP VIEW IF EXISTS sms_attempts")
+        create = "CREATE VIEW"
         expand = "CROSS JOIN json_each(s.retry_history) h"
         number = "h.key+1"
         field = lambda k: f"json_extract(h.value, '$.{k}')"
@@ -720,8 +732,8 @@ def _sms_attempt_view(execute, postgres):
                COALESCE(submitted_at,sent_at) AS sent_at, 0 AS retry_index,
                CASE WHEN LOWER(COALESCE(api_msg,'')) LIKE '%simulado%'
                          OR (api_code=-1 AND api_msg='API SMS no configurada') THEN 0
-                    WHEN submitted_at IS NOT NULL OR status IN ('sent','delivered','failed')
-                      OR (status='verifying' AND (sent_at IS NOT NULL OR api_code IN (-2,-3,-4)))
+                    WHEN status IN ('sent','delivered','failed')
+                      OR (status='verifying' AND api_code=-2)
                     THEN billed_segments ELSE 0 END AS billed_segments
         FROM sms_records
         UNION ALL
@@ -3706,13 +3718,19 @@ def _sms_row_matches_country(config, cc):
 
 
 def get_sms_config_for_country(country):
-    """Return the sms_api_configs row (as dict) matching `country`, or None."""
+    """Return the sms_api_configs row (as dict) matching `country`, or None.
+
+    Only ACTIVE channels are returned: a channel that was toggled off in the
+    admin panel must never be used for sending (P0-2: "disabled channel still
+    sends"). Rows with a mismatched `is_active` are invisible to the send
+    path so the caller rejects (404/503) instead of silently falling back.
+    """
     db = get_db()
     cc = normalize_country(country)
     if not cc:
         return None
     rows = db.execute(
-        "SELECT * FROM sms_api_configs ORDER BY id"
+        "SELECT * FROM sms_api_configs WHERE is_active=1 ORDER BY id"
     ).fetchall()
     config = next((c for c in rows if _sms_row_matches_country(c, cc)), None)
     if not config:
@@ -4506,11 +4524,16 @@ def sms_api_send_single(phone, content, config=None):
         result = resp.json()
         return result
     except http_requests.exceptions.Timeout:
+        # Request WAS sent to the carrier but no response arrived -> billable.
         return {'code': -2, 'msg': 'Tiempo de espera agotado', 'data': None}
     except http_requests.exceptions.ConnectionError:
-        return {'code': -3, 'msg': 'Error de conexion con el proveedor', 'data': None}
+        # No network request reached the carrier (bad domain / refused host):
+        # nothing was submitted -> caller must NOT persist submitted_at and the
+        # billing view must NOT charge this row (api_code=-3 -> unproven).
+        return {'code': -3, 'msg': 'Error de conexion con el proveedor', 'data': None, 'not_submitted': True}
     except Exception as e:
-        return {'code': -4, 'msg': f'Error: {str(e)}', 'data': None}
+        # Unexpected error: submission cannot be proven either way -> never bill.
+        return {'code': -4, 'msg': f'Error: {str(e)}', 'data': None, 'not_submitted': True}
 
 def sms_api_send_batch(phone_content_pairs, config=None):
     """Send multiple SMS via the API (max 200 per request).
@@ -4551,11 +4574,14 @@ def sms_api_send_batch(phone_content_pairs, config=None):
         result = resp.json()
         return result
     except http_requests.exceptions.Timeout:
+        # Request WAS sent to the carrier but no response arrived -> billable.
         return {'code': -2, 'msg': 'Tiempo de espera agotado', 'data': None}
     except http_requests.exceptions.ConnectionError:
-        return {'code': -3, 'msg': 'Error de conexion con el proveedor', 'data': None}
+        # No network request reached the carrier -> nothing submitted -> never bill.
+        return {'code': -3, 'msg': 'Error de conexion con el proveedor', 'data': None, 'not_submitted': True}
     except Exception as e:
-        return {'code': -4, 'msg': f'Error: {str(e)}', 'data': None}
+        # Unexpected error: submission cannot be proven either way -> never bill.
+        return {'code': -4, 'msg': f'Error: {str(e)}', 'data': None, 'not_submitted': True}
 
 def sms_api_query_status(msgids, config=None):
     """Query SMS delivery status.
@@ -7984,7 +8010,8 @@ def effective_daily_sms_limit(db, user):
 
 
 def count_today_sms(db, user_id):
-    """SMS contabilizados hoy para un usuario (enviados + pendientes + entregados).
+    """SMS contabilizados hoy para un usuario (enviados + pendientes + entregados
+    + verificando + rechazados).
 
     quota_reserved_at (o created_at para filas antiguas) usa UTC naive. El
     cupo diario se computa contra el dia calendario de Venezuela (UTC-4), usando
@@ -7994,11 +8021,14 @@ def count_today_sms(db, user_id):
     'delivered' y 'verifying': la entrega posterior NO libera el cupo ya consumido
     (evita que los acuses de la operadora reseteen el limite diario), y un envio
     con resultado desconocido (timeout) tampoco libera el cupo hasta que se
-    confirme el desenlace."""
+    confirme el desenlace. Incluye 'failed': un rechazo explicito de la operadora
+    es una SUMA REAL enviada — cada intento de envio (aceptado, pendiente,
+    entregado o rechazado) consume cupo, impidiendo que un usuario acumule
+    facturacion reenviando lotes rechazados sin agotar su limite diario."""
     row = db.execute(
         "SELECT COUNT(*) as cnt FROM sms_records "
         "WHERE created_by=? AND " + _today_range_sql('COALESCE(quota_reserved_at,created_at)', db) +
-        " AND status IN ('sent','pending','delivered','verifying')",
+        " AND status IN ('sent','pending','delivered','verifying','failed')",
         (user_id,)
     ).fetchone()
     return int(row['cnt']) if row and row['cnt'] else 0
@@ -8338,7 +8368,11 @@ def _sms_pending_recovery_once():
     processed = 0
     for (uid, config_id, token), group in groups.items():
         cfg = get_team_sms_config(uid) if uid and token and config_id else None
-        valid = cfg and cfg.get('id') == config_id and is_sms_api_configured(uid)
+        # P1-3: a DEACTIVATED account must never be re-sent by the recovery
+        # sweep — users.is_active gates the whole group (no operator call).
+        user = get_db().execute("SELECT is_active FROM users WHERE id=?", (uid,)).fetchone()
+        user_active = bool(user and user['is_active'])
+        valid = user_active and cfg and cfg.get('id') == config_id and is_sms_api_configured(uid)
         queued = []
         for r in group:
             if valid and r['dispatch_state'] == 'queued' and r['current_day']:
@@ -8466,6 +8500,16 @@ def send_sms():
                 'error': 'Este equipo no tiene un pais asignado. El Administrador del Sistema debe definir el pais del Administrador de Equipo (Mexico/Colombia/Peru/Argentina).'
             }), 404
         if not sms_config:
+            # P0-2: distinguish a channel that exists but was disabled from a
+            # country that never had a row — both reject, but the message and
+            # HTTP code say why (503 vs 404).
+            country_rows = db.execute(
+                "SELECT * FROM sms_api_configs WHERE is_active=0"
+            ).fetchall()
+            if any(_sms_row_matches_country(c, country) for c in country_rows):
+                return jsonify({
+                    'error': 'El canal de SMS esta desactivado para el pais (%s). Contacta al Administrador del Sistema.' % country.upper()
+                }), 503
             return jsonify({
                 'error': 'No hay configuracion SMS para el pais (%s) de este equipo. Contacta al Administrador del Sistema.' % country.upper()
             }), 404
@@ -8473,6 +8517,15 @@ def send_sms():
         return jsonify({
             'error': 'No hay proveedor SMS configurado; no se puede reenviar el lote. Verifica en Registros SMS.'
         }), 503
+    # P0-2: channels exist but none is active — an admin must NOT silently fall
+    # back to simulation (fake "success" while the channel is disabled). Only a
+    # truly fresh install with ZERO channel rows keeps the sim/test path.
+    if not api_configured:
+        has_any_config = db.execute("SELECT 1 FROM sms_api_configs LIMIT 1").fetchone()
+        if has_any_config:
+            return jsonify({
+                'error': 'El canal de SMS esta desactivado. Activa una configuracion SMS para poder enviar.'
+            }), 503
     api_config_id = sms_config.get('id') if sms_config else None
 
     # ============ PHASE 1 (transaction): lock + short links + pending records -> COMMIT ============
@@ -12179,6 +12232,73 @@ def recompute_billed_segments_batch(max_records=50000, last_id=0):
             cur.close()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Automatic historical re-rating on startup (P1-4)
+# ---------------------------------------------------------------------------
+# The billing view now charges ONLY real submissions (-2 timeouts etc.). To
+# make history follow the current rule without an admin clicking the manual
+# endpoint, every worker boot drains the recompute loop once and records the
+# rule version it applied. It is strictly idempotent (only rows whose segment
+# count changes are updated), so a re-run changes nothing — amounts stay
+# identical. PG workers serialize via an advisory lock; SQLite is single-
+# process. Skipped entirely when the recorded version already matches.
+BILLING_RULE_VERSION_KEY = 'sms_billing_rule_version'
+BILLING_RULE_VERSION = 'v6-approved-latin-160-spanish-cjk-70'
+
+
+def _auto_billing_recompute_once():
+    """Run at startup: re-rate history under the current billing rule once.
+
+    Uses system_settings[sms_billing_rule_version] as a fence so N restarts do
+    not re-scan a large table every time. The recompute itself is idempotent —
+    repeated execution leaves amounts unchanged (only changed rows are
+    updated), which the acceptance criteria explicitly require.
+    """
+    try:
+        with app.app_context():
+            db = get_db()
+            try:
+                row = db.execute(
+                    "SELECT value FROM system_settings WHERE key=?", (BILLING_RULE_VERSION_KEY,)
+                ).fetchone()
+            except Exception:
+                row = None
+            if row and str(row['value'] or '') == BILLING_RULE_VERSION:
+                return
+            is_pg = get_db_type() == 'postgres'
+            if is_pg:
+                got = db.execute(
+                    "SELECT pg_try_advisory_lock(hashtext('sms_platform_auto_billing'))"
+                ).fetchone()
+                if not (got and got[0]):
+                    return  # another worker is already re-rating
+                try:
+                    _drain_billing_recompute()
+                finally:
+                    db.execute("SELECT pg_advisory_unlock(hashtext('sms_platform_auto_billing'))")
+            else:
+                _drain_billing_recompute()
+    except Exception:
+        app.logger.exception('auto billing recompute failed')
+
+
+def _drain_billing_recompute():
+    db = get_db()
+    last_id = 0
+    while True:
+        try:
+            res = recompute_billed_segments_batch(max_records=50000, last_id=last_id)
+        except Exception:
+            db.rollback()
+            raise
+        if res.get('done'):
+            break
+        last_id = res.get('next_last_id', last_id)
+    _setting_set(BILLING_RULE_VERSION_KEY, BILLING_RULE_VERSION)
+    invalidate_stats_cache()
+    app.logger.info('Auto SMS billing recompute finished (rule=%s)', BILLING_RULE_VERSION)
 
 
 @app.route('/api/sms/recompute-billing', methods=['POST'])
@@ -18951,6 +19071,14 @@ app.logger.info('SMS retention worker thread started')
 _pending_recovery_thread = threading.Thread(target=_sms_pending_recovery_loop, name='sms-pending-recovery', daemon=True)
 _pending_recovery_thread.start()
 app.logger.info('SMS pending recovery worker thread started')
+
+# Automatic historical billing re-rate on startup (P1-4): applies the current
+# segmentation rule to existing rows once (version-fenced, idempotent, multi-
+# worker safe via advisory lock) so 161-char history moves from 1 to 2 parts
+# without an admin clicking the manual endpoint.
+_billing_recompute_thread = threading.Thread(target=_auto_billing_recompute_once, name='sms-billing-autorecompute', daemon=True)
+_billing_recompute_thread.start()
+app.logger.info('Auto SMS billing recompute worker thread started')
 
 
 # ============================================================
