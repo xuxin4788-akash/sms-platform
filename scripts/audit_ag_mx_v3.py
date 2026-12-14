@@ -23,8 +23,8 @@ def show(label, groups):
     return sms, seg
 
 
-def replay(cur):
-    data = load(cur, team_mode=True)
+def replay(cur, applying=False):
+    data = load(cur, team_mode=True, applying=applying)
     details = data[2]
     check(sum(v[2] for t,v in details.items() if START<=t<END)==25584, 'Pending pool changed')
     cur.execute("""SELECT a.batch_time,a.kind,count(*),sum(a.segments),
@@ -142,7 +142,7 @@ def check_billing(cur, details, timestamps):
     print('Pool and archive rate 0.004, candidate billing verified')
 
 
-def collect(cur, data, done):
+def collect(cur, data, done, members=None):
     used,batches,details,logs,targets,(meta,invalid,contiguous) = data
     cur.execute("""SELECT s.created_at,min(u.username)
         FROM sms_records s LEFT JOIN users u ON u.id=s.created_by
@@ -165,6 +165,8 @@ def collect(cur, data, done):
             safe = t in contiguous and bisect_left(invalid,t)==bisect_right(invalid,t+MINUTE)
             if safe:
                 eligible.add(t)
+                if members is not None:
+                    members[t] = (t,)
             groups.append(Group(t,'strict_hold' if safe else 'strict_review',n,seg))
     restored = {r[1] for r in used.values()}
     seen, competitors = set(), Counter()
@@ -181,6 +183,8 @@ def collect(cur, data, done):
         qty,seg = len(focus)*n,sum(details[t][1] for t in focus)
         if reason=='AG_MX_candidate':
             eligible.update(focus)
+            if members is not None:
+                members[ts] = tuple(focus)
             groups.append(Group(ts,'team_hold',qty,seg))
         elif reason=='other_or_unknown_login':
             outside = {meta[n][i][1] for i in idx if meta[n][i][1] not in CAP}
@@ -191,6 +195,8 @@ def collect(cur, data, done):
             result = resolve(times,idx,logs[n],meta[n],scope,details,owners,used,done,invalid,contiguous)
             if result=='forced_AG':
                 eligible.update(focus)
+                if members is not None:
+                    members[ts] = tuple(focus)
             groups.append(Group(ts,result,qty,seg))
     check(not eligible.intersection(done),'Already recovered')
     check_billing(cur,details,eligible)
