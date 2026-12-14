@@ -12933,8 +12933,49 @@ def voice_extension_stats():
                     'truncated': cdr_meta.get('truncated', False)})
 
 
+def _extension_account_labels(rows, country):
+    """Resolve the current binding only. Never attribute earlier calls to a new user."""
+    from collections import defaultdict
+    db = get_db()
+    fallback = resolve_extension_pool_country(db=db)
+    users = defaultdict(dict)
+    pool = defaultdict(set)
+    for user in db.execute("""
+        SELECT u.id, u.username, u.extnumber, u.country, leader.country AS leader_country
+        FROM users u LEFT JOIN users leader ON leader.id=u.team_creator_id
+        WHERE u.is_active=1 AND u.deleted_at IS NULL AND TRIM(u.extnumber)<>''
+    """).fetchall():
+        cc = normalize_country(user['country']) or normalize_country(user['leader_country']) or fallback
+        if cc == country:
+            key = _normalize_extnumber(user['extnumber']).lower()
+            if key:
+                users[key][user['id']] = user['username']
+    for binding in db.execute("""
+        SELECT extnumber, assigned_to FROM extensions
+        WHERE country=? AND assigned_to IS NOT NULL
+    """, (country,)).fetchall():
+        pool[_normalize_extnumber(binding['extnumber']).lower()].add(binding['assigned_to'])
+    for row in rows:
+        key = _normalize_extnumber(row['extension']).lower()
+        matches = users[key]
+        if len(matches) == 1 and (not pool[key] or pool[key] == set(matches)):
+            row['account'] = next(iter(matches.values()))
+            row['binding'] = 'matched'
+        else:
+            row['account'] = None
+            row['binding'] = 'conflict' if matches or pool[key] else 'unassigned'
+
+
+@app.route('/api/admin/voice/extension-summary', methods=['GET'])
+@admin_required
+def admin_voice_extension_summary():
+    response = app.make_response(voice_extension_summary(include_accounts=True))
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
+
+
 @app.route('/api/voice/extension-summary', methods=['GET'])
-def voice_extension_summary():
+def voice_extension_summary(include_accounts=False):
     """话单分机汇总（Extensiones · 复现 Infinity 分机管理表）：GET /api/voice/extension-summary
     Params: country (mx/co/pe), date_from/date_to (YYYY-MM-DD, default today in Venezuela),
     ext filter. 公开只读（无需登录）——仍要求已配置 Infinity 语音 API.
@@ -12946,6 +12987,10 @@ def voice_extension_summary():
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
+    country = normalize_country(cfg.get('country'))
+    requested = normalize_country(request.args.get('country'))
+    if requested and requested != country:
+        return jsonify({'error': 'No hay configuracion Infinity para este pais'}), 400
     date_from, date_to, _ve_today = _cdr_report_dates()
     try:
         _from_k, _to_k = voice_filter_bounds(date_from, date_to)
@@ -12998,6 +13043,8 @@ def voice_extension_summary():
         'recorded_count': v['recorded'],
     } for k, v in agg.items()]
     rows.sort(key=lambda r: (-r['total'], r['extension']))
+    if include_accounts and rows:
+        _extension_account_labels(rows, country)
     return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
                     'country': cfg.get('country') or '',
                     'countries': voice_cdr_countries(),

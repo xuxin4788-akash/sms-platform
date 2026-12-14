@@ -5917,14 +5917,17 @@ function renderExtensionStats(content) {
 
 // 截图①：话单分机（按 CDR 实时聚合的活跃分机视图）
 function loadExtensionSummary() {
-    var url = '/api/voice/extension-summary?country=' + encodeURIComponent(extState.country);
+    var target = document.getElementById('ext-body');
+    var admin = state.user && state.user.role === 'admin';
+    var url = (admin ? '/api/admin' : '/api') + '/voice/extension-summary?country=' + encodeURIComponent(extState.country);
     if (extState.forceRefresh) { url += '&refresh=1'; extState.forceRefresh = 0; }
     api(url).then(function(d) {
+        if (!target || target !== document.getElementById('ext-body')) return;
         extState.data = d;
         renderExtensionSummaryBody();
     }).catch(function(e) {
         var body = document.getElementById('ext-body');
-        if (body) body.innerHTML = '<div class="alert alert-danger">' + escapeHtml(e.message || 'Error al cargar') + '</div>';
+        if (body && body === target) body.innerHTML = '<div class="alert alert-danger">' + escapeHtml(e.message || 'Error al cargar') + '</div>';
     });
 }
 
@@ -5932,11 +5935,13 @@ function renderExtensionSummaryBody() {
     var body = document.getElementById('ext-body');
     if (!body || !extState.data) return;
     var d = extState.data;
+    var showAccounts = state.user && state.user.role === 'admin';
     var rows = (d.rows || []).map(function(r, i) {
         var rateColor = r.tasa >= 60 ? '#059669' : '#D97706';
         return '<tr>' +
             '<td class="text-secondary">' + (i + 1) + '</td>' +
             '<td style="font-weight:600;">' + escapeHtml(r.extension) + '</td>' +
+            (showAccounts ? '<td>' + escapeHtml(r.account || (r.binding === 'conflict' ? '绑定冲突' : '未匹配')) + '</td>' : '') +
             '<td style="text-align:right;">' + r.total + '</td>' +
             '<td style="text-align:right;color:#059669;font-weight:600;">' + r.contestadas + '</td>' +
             '<td style="text-align:right;color:#DC2626;">' + r.no_contestadas + '</td>' +
@@ -5960,14 +5965,15 @@ function renderExtensionSummaryBody() {
             '<div class="stat-mini"><div class="stat-num" style="color:var(--primary);">' + noRec + '</div><div class="stat-label">有录音</div></div>' +
         '</div>' +
         '<div style="background:#EFF6FF;border:1px solid #BFDBFE;color:#1E40AF;border-radius:8px;padding:10px 14px;font-size:12.5px;line-height:1.6;margin-bottom:16px;">' +
-            '今日（' + escapeHtml(d.date_from) + ' → ' + escapeHtml(d.date_to) + '，委内瑞拉当地时间）有 CDR 记录的分机汇总。' +
+            '统计日期：' + escapeHtml(d.date_from) + '（委内瑞拉时间 UTC−4，按呼叫开始时间）。' +
+            (showAccounts ? '账户显示当前绑定，换绑前的通话仍按分机汇总。' : '') +
             'Infinity 后台的「注册状态/分机密码/注册节点」为运营商私密字段，无法经 API 读取，此处以话单活跃度近似（今日有呼叫 = 活跃）。' +
         '</div>' +
         '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-            '<th>No</th><th>分机号码</th><th style="text-align:right;">总呼叫</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th>' +
+            '<th>No</th><th>分机号码</th>' + (showAccounts ? '<th>当前员工账户</th>' : '') + '<th style="text-align:right;">总呼叫</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th>' +
             '<th style="text-align:right;">接通率</th><th style="text-align:right;">总时长(秒)</th><th style="text-align:right;">今日呼叫</th><th style="text-align:right;">录音数</th><th>最后通话(VE)</th>' +
         '</tr></thead><tbody>' +
-            (rows || '<tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:24px;">该国家今日无通话记录。</td></tr>') +
+            (rows || '<tr><td colspan="' + (showAccounts ? 11 : 10) + '" style="text-align:center;color:var(--text-muted);padding:24px;">该国家今日无通话记录。</td></tr>') +
         '</tbody></table></div>';
 }
 
