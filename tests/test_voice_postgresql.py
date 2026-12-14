@@ -11,10 +11,9 @@ The fix binds a REAL datetime/None from Python (`_parse_cdr_datetime` →
 naive UTC datetime → `_voice_db_dt`) and uses `COALESCE(col, ?)`, so the
 placeholder type matches the column type.
 
-This test is NOT a source-string grep: when DATABASE_URL points at a real
-PostgreSQL it opens a live connection and runs the exact DDL + UPDATE shapes
-used by the callback; when no PG is available it exits with SKIP (exit 0) —
-the SQLite + SQL-shape checks below still run everywhere.
+Set TEST_POSTGRES_URL to a dedicated test database with CREATE SCHEMA
+permissions. The same Flask requests run on SQLite and a fresh PostgreSQL
+schema. Missing configuration is fatal on CI, optional for local runs.
 
 Run:  python tests/test_voice_postgresql.py
 """
@@ -67,8 +66,8 @@ def test_timestamp_value_is_real_datetime():
             A._voice_db_dt(None) is None)
 
 
-def test_sqlite_end_to_end_callback_landing():
-    """End-to-end on the sandbox SQLite: insert an initiated row, fire a REAL
+def test_end_to_end_callback_landing():
+    """End-to-end on the sandbox database: insert an initiated row, fire a REAL
     callback through the Flask route, then assert the DB row got completed and
     the timestamps are the converted ones (proves the whole chain, not a mock)."""
     app = V.A
@@ -104,81 +103,120 @@ def test_sqlite_end_to_end_callback_landing():
     V.check('record_file set', row and row['record_file'] == 'rec-1214-01.mp3')
     V.check('hangupcause stored', row and row['hangupcause'] == 101)
     V.check('duration = billsec', row and row['duration'] == 42)
-    V.check('answer_at = 12:00:00 UTC', row and (row['answer_at'] or '')[:19] == '2026-12-14 12:00:00',
+    V.check('answer_at = 12:00:00 UTC', row and str(row['answer_at'])[:19] == '2026-12-14 12:00:00',
             'answer_at=%r' % (row['answer_at'] if row else None))
-    V.check('finished_at = 12:00:45 UTC', row and (row['finished_at'] or '')[:19] == '2026-12-14 12:00:45',
+    V.check('finished_at = 12:00:45 UTC', row and str(row['finished_at'])[:19] == '2026-12-14 12:00:45',
             'finished_at=%r' % (row['finished_at'] if row else None))
     V.check('country = mx', row and row['country'] == 'mx')
 
 
+def test_correlation_and_completion():
+    from unittest.mock import patch
+    A = V.A
+    rid = V.insert_voice_record(customuuid='local', provider_uuid='remote', call_sid='INF-local',
+                                initiated_at='2026-12-14 04:05:00', country='ar')
+    bill = dict(customuuid='local', uuid='remote', destnumber='5215500000000', extnumber='1001',
+                endtime='2026-12-14 12:05:32', billsec=30)
+    before = dict(V.fetch_record(rid))
+    for changes, country in [({'uuid': 'wrong'}, 'ar'), ({'customuuid': 'wrong'}, 'ar'),
+                             ({'customuuid': 'other', 'uuid': 'other'}, 'ar'),
+                             ({'extnumber': '9999'}, 'ar'), ({}, 'mx')]:
+        data = dict(bill, **changes)
+        for post in (V.post_cdr, V.post_cdr_status):
+            res = post(dict(data, status='answer', callee=bill['destnumber']), country).get_json()
+            V.check('conflict rejected %s %s %s' % (post.__name__, changes, country),
+                    res.get('matched') is False and dict(V.fetch_record(rid)) == before, str(res))
+    client = A.app.test_client()
+    with V.default_ctx() as db:
+        user = db.execute("SELECT id FROM users WHERE role='admin' LIMIT 1").fetchone()
+        db.execute("UPDATE users SET session_token=? WHERE id=?", ('test-session', user['id']))
+        db.commit()
+    with client.session_transaction() as session:
+        session.update(user_id=user['id'], session_token='test-session')
+
+    def query(*bills):
+        cfg = dict(provider='infin8linx', country='ar')
+        with patch.object(A, 'get_voice_config', return_value=cfg), \
+             patch.object(A, 'resolve_voice_config', return_value=cfg), \
+             patch.object(A, 'infin8linx_get_records', return_value=(bills, len(bills), '')):
+            result = client.post('/api/voice/query-status', json={'call_sid': 'INF-local'})
+            assert result.status_code == 200, result.data
+            return result.get_json()
+
+    for bills in [(dict(bill, customuuid='other', uuid='other', billsec=99),),
+                  (dict(bill, uuid='other'),), (bill, bill), (dict(bill, country='mx'),)]:
+        res = query(*bills)
+        V.check('query rejected ambiguous or conflicting bill', res.get('live_status_supported') is False
+                and dict(V.fetch_record(rid)) == before, str(res))
+    partial = dict(customuuid='local', uuid='remote')
+    for fields in [{}, {'billsec': 0}, {'billsec': None}, {'billsec': 'bad'}, {'billsec': -1}]:
+        res = V.post_cdr(dict(partial, **fields), 'ar').get_json()
+        V.check('missing/invalid seconds remain provisional', res.get('incomplete')
+                and V.fetch_record(rid)['status'] == 'initiated', str(res))
+    res = query(partial)
+    V.check('partial query cannot finalize', res.get('incomplete') and res.get('status') == 'initiated')
+    res = V.post_cdr(bill, 'ar').get_json()
+    row = V.fetch_record(rid)
+    V.check('late complete bill settles call', row['status'] == 'completed' and row['duration'] == 30
+            and str(row['finished_at']) == '2026-12-14 04:05:32', str(res))
+    res = query(dict(bill, billsec=99))
+    V.post_cdr(partial, 'ar')
+    V.check('late query and incomplete push preserve confirmed duration',
+            res.get('duration') == 30 and V.fetch_record(rid)['duration'] == 30, str(res))
+    missed = V.insert_voice_record(customuuid='missed', country='ar')
+    V.post_cdr(dict(bill, customuuid='missed', uuid='missed-id', billsec=0), 'ar')
+    V.post_cdr(dict(bill, customuuid='missed', uuid='missed-id'), 'ar')
+    row = V.fetch_record(missed)
+    V.check('confirmed no-answer stays final', row['status'] == 'no-answer' and row['duration'] == 0)
+    other = V.insert_voice_record(customuuid='second', initiated_at='2026-12-14 04:05:00', country='ar')
+    fallback = dict(bill, customuuid='0', uuid='new')
+    V.check('unique composite learns new UUID', V.post_cdr(fallback, 'ar').get_json().get('matched')
+            and V.fetch_record(other)['provider_uuid'] == 'new')
+    settled = dict(V.fetch_record(other))
+    res = V.post_cdr(dict(bill, uuid='new'), 'ar').get_json()
+    V.check('IDs resolving to two records rejected', res.get('matched') is False
+            and dict(V.fetch_record(other)) == settled)
+    for key in ('third', 'fourth'):
+        V.insert_voice_record(customuuid=key, initiated_at='2026-12-14 04:05:00', country='ar')
+    for end in ('2026-12-14 12:05:32', '2026-12-14 13:05:32'):
+        res = V.post_cdr(dict(fallback, uuid='unbound', endtime=end), 'ar').get_json()
+        V.check('ambiguous or stale fallback rejected', res.get('matched') is False, str(res))
+
+
 def test_postgresql_live_when_configured():
-    """When DATABASE_URL points at a real PostgreSQL, prove the exact callback
-    UPDATE shape executes without the COALESCE type error and that datetime /
-    None bindings round-trip. Skipped (exit 0) when no PG is configured."""
-    url = os.environ.get('DATABASE_URL', '').strip()
-    if not url or 'postgres' not in url:
-        print('  SKIP  PostgreSQL live test (set DATABASE_URL to a real PG to run)')
+    """Never use the application DSN. Bootstrap a disposable, isolated schema."""
+    import uuid
+    url = os.environ.get('TEST_POSTGRES_URL', '').strip()
+    if not url:
+        if os.environ.get('CI') or os.environ.get('REQUIRE_POSTGRES_TESTS'):
+            raise RuntimeError('TEST_POSTGRES_URL required for PostgreSQL integration')
+        print('  SKIP  PostgreSQL live test (set TEST_POSTGRES_URL)')
         return
+    if not url.startswith(('postgresql://', 'postgres://')):
+        raise ValueError('TEST_POSTGRES_URL must be a PostgreSQL URL')
     import psycopg2
+    schema = 'voice_test_' + uuid.uuid4().hex
+    A = V.A
+    previous_url, previous_pool = A.app.config['DATABASE_URL'], A._pg_pool
+    conn = psycopg2.connect(url)
+    conn.autocommit = True
     try:
-        conn = psycopg2.connect(url)
-    except Exception as exc:  # pragma: no cover
-        print('  SKIP  PostgreSQL unreachable: %r' % exc)
-        return
-    cur = conn.cursor()
-    try:
-        cur.execute('DROP TABLE IF EXISTS __voice_pg_probe')
-        cur.execute("""
-            CREATE TABLE __voice_pg_probe (
-                id SERIAL PRIMARY KEY,
-                provider_uuid VARCHAR(64) DEFAULT '',
-                hangupcause INTEGER DEFAULT 0,
-                answer_at TIMESTAMP,
-                finished_at TIMESTAMP,
-                callback_received_at TIMESTAMP,
-                record_file VARCHAR(255) DEFAULT ''
-            )
-        """)
-        conn.commit()
-        # P0-01 fixed shape: COALESCE(col, ?) with real datetime/None bindings.
-        cur.execute("""
-            UPDATE __voice_pg_probe SET
-              provider_uuid = COALESCE(NULLIF(provider_uuid, ''), NULLIF(%s, '')),
-              record_file   = COALESCE(NULLIF(record_file, ''), NULLIF(%s, '')),
-              hangupcause   = COALESCE(NULLIF(hangupcause, 0), NULLIF(%s, 0), 0),
-              answer_at     = COALESCE(answer_at, %s),
-              finished_at   = COALESCE(finished_at, %s),
-              callback_received_at = %s
-            WHERE id = %s
-        """, ('inf-uuid-probe', 'rec-probe.mp3', 101,
-              datetime.datetime(2026, 12, 14, 12, 0, 0),
-              datetime.datetime(2026, 12, 14, 12, 0, 45),
-              datetime.datetime(2026, 12, 14, 12, 0, 46), 1))
-        conn.commit()
-        cur.execute('SELECT provider_uuid, answer_at, finished_at FROM __voice_pg_probe WHERE id=1')
-        r = cur.fetchone()
-        V.check('PG: COALESCE(old-first) executes without type error', r is not None)
-        V.check('PG: answer_at round-trips as timestamp',
-                r and r[1] == datetime.datetime(2026, 12, 14, 12, 0, 0), 'got %r' % (r[1] if r else None))
-        # Missing time (None) also works → NULL preserved.
-        cur.execute("""
-            UPDATE __voice_pg_probe SET
-              answer_at = COALESCE(answer_at, %s), finished_at = COALESCE(finished_at, %s)
-            WHERE id = 1
-        """, (None, None))
-        conn.commit()
-        cur.execute('SELECT answer_at, finished_at FROM __voice_pg_probe WHERE id=1')
-        r2 = cur.fetchone()
-        V.check('PG: existing timestamps NOT overwritten by NULL',
-                r2 and r2[0] == datetime.datetime(2026, 12, 14, 12, 0, 0)
-                and r2[1] == datetime.datetime(2026, 12, 14, 12, 0, 45))
+        with conn.cursor() as cur:
+            cur.execute('CREATE SCHEMA ' + schema)
+        A._pg_pool = None
+        A.app.config['DATABASE_URL'] = url + ('&' if '?' in url else '?') + 'options=-csearch_path%3D' + schema
+        A.init_db()
+        with V.default_ctx() as db:
+            assert db.db_type == 'postgres' and db.execute('SELECT current_schema() AS name').fetchone()['name'] == schema
+        print('  LIVE PostgreSQL integration')
+        test_end_to_end_callback_landing()
+        test_correlation_and_completion()
     finally:
-        try:
-            cur.execute('DROP TABLE IF EXISTS __voice_pg_probe')
-            conn.commit()
-        except Exception:
-            pass
-        cur.close()
+        if A._pg_pool is not None and A._pg_pool is not previous_pool:
+            A._pg_pool.closeall()
+        A.app.config['DATABASE_URL'], A._pg_pool = previous_url, previous_pool
+        with conn.cursor() as cur:
+            cur.execute('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE')
         conn.close()
 
 
@@ -187,7 +225,8 @@ def main():
     try:
         test_callback_no_longer_emits_type_mismatch_pattern()
         test_timestamp_value_is_real_datetime()
-        test_sqlite_end_to_end_callback_landing()
+        test_end_to_end_callback_landing()
+        test_correlation_and_completion()
         test_postgresql_live_when_configured()
     finally:
         V.teardown_db()

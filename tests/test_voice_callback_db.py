@@ -136,7 +136,7 @@ def test_duplicate_complete_does_not_overwrite():
                 'answertime': '2026-12-14 13:00:05', 'endtime': '2026-12-14 13:02:05'})
     r = V.post_cdr(dup, country='mx')
     body = r.get_json()
-    V.check('duplicate 200 + deduped', r.status_code == 200 and body.get('deduped') is True,
+    V.check('conflicting duplicate rejected', r.status_code == 200 and body.get('matched') is False,
             'status=%s body=%s' % (r.status_code, json.dumps(body)))
     row = V.fetch_record(rid)
     V.check('uuid NOT overwritten (old-first)', (row['provider_uuid'] or '') == 'uuid-keep-1',
