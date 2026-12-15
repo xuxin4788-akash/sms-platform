@@ -1044,7 +1044,7 @@ function buildHourlySvg(hourly) {
     var n = slots.length; // 48
     function xAt(i) { return padL + (n <= 1 ? 0 : i * plotW / (n - 1)); }
     function yAt(v) { return padT + (1 - (v || 0) / maxV) * plotH; }
-    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;" role="img" aria-label="Envios por hora">';
+    var svg = '<svg data-ui viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;" role="img" aria-label="Envios por hora">';
     // horizontal gridlines + y labels (5 steps)
     var steps = 4;
     for (var g = 0; g <= steps; g++) {
@@ -3267,7 +3267,7 @@ async function renderMyAccount(container) {
         var myBilled = myAcct.billed_segments != null ? myAcct.billed_segments : (myAcct.total || 0);
         var myCost = myAcct.total_cost != null ? Number(myAcct.total_cost) : (Number(myAcct.total || 0) * Number(data.unit_price || 0));
         var billingNote = Number(data.unit_price) > 0 ? ('Costo por SMS facturado: ' + formatPrice(data.unit_price)) : 'Costo por SMS no configurado';
-        var html = filterHtml + '<div class="card mb-4"><div class="card-header card-header-wrap"><span style="font-size:20px;"></span><h3 style="margin:0;">Resumen de Cuenta</h3><span class="badge badge-primary header-badge">' + escapeHtml(state.user.username) + '</span></div><div class="card-body"><div class="stats-grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));">' + statCard('Total SMS', myAcct.total || 0) + statCard('SMS Facturados', myBilled, '#0F766E') + statCard('Enviados', myAcct.sent || 0, 'var(--success)') + statCard('Fallidos', myAcct.failed || 0, 'var(--danger)') + statCard('Costo Total', formatCost(myCost), 'var(--primary)') + statCard('Tasa de Exito', myRate + '%') + '</div><table class="info-table"><tbody><tr><td class="info-label">SMS Pendientes</td><td class="info-value">' + (myAcct.pending || 0) + '</td></tr><tr><td class="info-label">Facturacion</td><td class="info-value">' + billingNote + ' <span class="text-secondary">(se cobra por segmento: 70 con acentos o CJK, 160 sin acentos; exitoso o fallido)</span></td></tr></tbody></table></div></div>';
+        var html = filterHtml + '<div class="card mb-4"><div class="card-header card-header-wrap"><span style="font-size:20px;"></span><h3 style="margin:0;">Resumen de Cuenta</h3><span class="badge badge-primary header-badge" translate="no">' + escapeHtml(state.user.username) + '</span></div><div class="card-body"><div class="stats-grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));">' + statCard('Total SMS', myAcct.total || 0) + statCard('SMS Facturados', myBilled, '#0F766E') + statCard('Enviados', myAcct.sent || 0, 'var(--success)') + statCard('Fallidos', myAcct.failed || 0, 'var(--danger)') + statCard('Costo Total', formatCost(myCost), 'var(--primary)') + statCard('Tasa de Exito', myRate + '%') + '</div><table class="info-table"><tbody><tr><td class="info-label" data-ui>SMS Pendientes</td><td class="info-value">' + (myAcct.pending || 0) + '</td></tr><tr><td class="info-label" data-ui>Facturacion</td><td class="info-value" data-ui>' + billingNote + ' <span class="text-secondary">(se cobra por segmento: 70 con acentos o CJK, 160 sin acentos; exitoso o fallido)</span></td></tr></tbody></table></div></div>';
 
         if (window.MobileNative && MobileNative.getFloatingPlugin && MobileNative.getFloatingPlugin()) {
             html += '<div class="card mb-4"><div class="card-header"><h3 style="margin:0;">Widget flotante</h3></div>' +
@@ -3369,7 +3369,7 @@ async function renderMyTeam(container) {
                         '<td style="text-align:right;color:var(--primary);font-weight:600;" title="Precio por SMS facturado (por pais)">' + formatPrice(Number(mem.unit_price) || 0) + '</td>' +
                         '<td style="text-align:right;color:var(--primary);font-weight:600;">' + formatCost(Number(mem.cost) || 0) + '</td>' +
                         '<td style="text-align:right;"><span class="badge ' + rateBadge + '">' + rate + '%</span></td>' +
-                        '<td class="text-secondary text-sm">' + (mem.last_activity ? timeAgo(mem.last_activity) : 'Sin actividad') + '</td>' +
+                        '<td data-ui class="text-secondary text-sm">' + (mem.last_activity ? timeAgo(mem.last_activity) : 'Sin actividad') + '</td>' +
                         '</tr>';
                 }).join('');
             // Phone (Infinity) per-account rows: dialed, connected, duration.
@@ -3465,7 +3465,7 @@ async function renderAllTeams(container) {
                 var costVal = t.total_cost != null
                     ? Number(t.total_cost)
                     : (Number(t.total) || 0) * Number(data.unit_price || 0);
-                return '<tr><td>' + nameCell + '</td><td style="text-align:center;">' + t.member_count + '</td><td style="text-align:right;font-weight:600;">' + t.total + '</td><td style="text-align:right;font-weight:600;color:#0F766E;" title="SMS facturados por segmento (70 con acentos o CJK, 160 sin acentos)">' + (t.billed_segments != null ? t.billed_segments : t.total) + '</td><td style="text-align:right;color:var(--success);">' + t.sent + '</td><td style="text-align:right;color:var(--danger);">' + t.failed + '</td><td style="text-align:right;" title="Precio medio por SMS facturado (por pais)">' + formatPrice(Number(t.unit_price) || 0) + '</td><td style="text-align:right;color:var(--primary);font-weight:600;">' + formatCost(costVal) + '</td><td style="text-align:right;font-weight:600;" title="Correos realmente enviados (excluye simulados, pendientes, fallidos)">' + (t.email_sent || 0) + '</td><td style="text-align:right;color:var(--primary);" title="Suma de las tarifas aplicadas al enviar">' + formatCost(Number(t.email_cost) || 0) + '</td><td style="text-align:right;color:var(--primary);">' + (t.today || 0) + '</td><td style="text-align:right;"><span class="badge ' + rateClass + '">' + r + '%</span></td></tr>';
+                return '<tr><td' + (['admin','unassigned'].includes(t.unit_role) ? ' data-ui' : '') + '>' + nameCell + '</td><td style="text-align:center;">' + t.member_count + '</td><td style="text-align:right;font-weight:600;">' + t.total + '</td><td style="text-align:right;font-weight:600;color:#0F766E;" title="SMS facturados por segmento (70 con acentos o CJK, 160 sin acentos)">' + (t.billed_segments != null ? t.billed_segments : t.total) + '</td><td style="text-align:right;color:var(--success);">' + t.sent + '</td><td style="text-align:right;color:var(--danger);">' + t.failed + '</td><td style="text-align:right;" title="Precio medio por SMS facturado (por pais)">' + formatPrice(Number(t.unit_price) || 0) + '</td><td style="text-align:right;color:var(--primary);font-weight:600;">' + formatCost(costVal) + '</td><td style="text-align:right;font-weight:600;" title="Correos realmente enviados (excluye simulados, pendientes, fallidos)">' + (t.email_sent || 0) + '</td><td style="text-align:right;color:var(--primary);" title="Suma de las tarifas aplicadas al enviar">' + formatCost(Number(t.email_cost) || 0) + '</td><td style="text-align:right;color:var(--primary);">' + (t.today || 0) + '</td><td style="text-align:right;"><span class="badge ' + rateClass + '">' + r + '%</span></td></tr>';
             }).join('');
             var visibleTeams = allTeamsList.filter(function(t){ return t.unit_role !== 'unassigned'; }).length;
             html += '<div class="card mb-4"><div class="card-header card-header-wrap"><h3 style="margin:0;">Equipos</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + visibleTeams + ' equipos</span></div><div class="card-body"><div class="table-container"><table><thead><tr><th>Equipo</th><th style="text-align:center;">Miembros</th><th style="text-align:right;">Total SMS</th><th style="text-align:right;" title="SMS facturados por segmento (70 con acentos o CJK, 160 sin acentos)">SMS Fact.</th><th style="text-align:right;">Enviados</th><th style="text-align:right;">Fallidos</th><th style="text-align:right;" title="Precio medio por SMS facturado (por pais)">Precio</th><th style="text-align:right;">Costo</th><th style="text-align:right;" title="Correos realmente enviados (excluye simulados, pendientes, fallidos)">Correos</th><th style="text-align:right;" title="Costo de correos (precio global x enviados)">Costo Correo</th><th style="text-align:right;">Hoy</th><th style="text-align:right;">Exito</th></tr></thead><tbody>' + teamRows + '</tbody></table></div></div></div>';
@@ -3530,7 +3530,7 @@ async function renderActivityFeed(container) {
             let extra = '';
             if (r.kind === 'phone') {
                 const dur = Math.round((r.duration_sec || 0) / 60 * 10) / 10;
-                extra = '<div class="cell-sub muted">' + (r.answered ? 'Contestada' : 'Sin respuesta') +
+                extra = '<div class="cell-sub muted"><span data-ui>' + (r.answered ? 'Contestada' : 'Sin conexión') + '</span>' +
                     (dur ? ' · ' + dur + ' min' : '') + (r.country ? ' · ' + escapeHtml(r.country) : '') + '</div>';
             } else if (r.kind === 'sms') {
                 extra = r.content ? '<div class="cell-sub muted">' + escapeHtml(r.content) + '</div>' : '';
@@ -3538,7 +3538,7 @@ async function renderActivityFeed(container) {
                 const rep = (r.reply_count == null) ? '' :
                     (r.reply_count > 0 ? 'Con respuesta' : 'Sin respuesta');
                 extra = '<div class="cell-sub muted">' + escapeHtml(r.content || '') +
-                    (rep ? ' · <span class="' + (r.reply_count > 0 ? 'text-success' : '') + '">' + rep + '</span>' : '') + '</div>';
+                    (rep ? ' · <span data-ui class="' + (r.reply_count > 0 ? 'text-success' : '') + '">' + rep + '</span>' : '') + '</div>';
             }
             return '<tr>' +
                 '<td>' + kindBadge(r.kind) + ' <span class="cell-sub">#' + r.id + '</span></td>' +
@@ -3682,7 +3682,7 @@ async function compareVoiceReports(route, from, to) {
 
 function combinedPreviewHtml(combined) {
     if (!combined) return '';
-    const line = r => '<tr><td>'+escapeHtml(r.label)+'</td><td>'+r.sms_cost+'</td><td>'+r.mail_cost+
+    const line = r => '<tr><td data-ui>'+escapeHtml(r.label)+'</td><td>'+r.sms_cost+'</td><td>'+r.mail_cost+
         '</td><td>'+r.legacy_cost+'</td><td>'+r.infinity+'</td><td><strong>'+r.combined+'</strong></td></tr>';
     return '<h4>Simulación consolidada · USD</h4>'+
         '<p class="text-secondary">Infinity sustituye la voz local (USD '+combined.excluded_local_voice+
@@ -3708,7 +3708,7 @@ function employeeVoiceHtml(group) {
 
 function voicePreviewHtml(preview) {
     if (!preview?.total) return '';
-    const row = (label,r) => '<tr><td>'+escapeHtml(label)+'</td><td>'+r.calls+'</td><td>'+r.connected+
+    const row = (label,r) => '<tr><td data-ui>'+escapeHtml(label)+'</td><td>'+r.calls+'</td><td>'+r.connected+
         '</td><td>'+r.seconds+'</td><td>'+r.rated_seconds+'</td><td>'+r.estimate_usd+'</td></tr>';
     return '<h4>Consumo de voz · Países con tarifa</h4>' +
         (preview.incomplete.length ? '<p class="alert alert-warning">Cobertura parcial o sin datos · '+
@@ -3737,7 +3737,7 @@ function infinityBasisHtml(routes, from, to, preview) {
                 (route.outbound_only ? ' · solo salientes' : '') : ' · Tarifa pendiente';
             if (route.status === 'not_synced') return '<p class="alert alert-warning">'+cc+tariff+' · Sin sincronización confirmada</p>';
             const range = 'Archivo desde '+escapeHtml(route.first)+' hasta '+escapeHtml(route.until)+' (fin excluido)';
-            if (route.status === 'outside') return '<p class="alert alert-warning">'+cc+tariff+' · Periodo fuera del archivo. '+range+'</p>';
+            if (route.status === 'outside') return '<p class="alert alert-warning">'+cc+tariff+' · Periodo fuera del archivo. <span>'+range+'</span></p>';
             const totals = Array(6).fill(0);
             const charge = g => cells([g.rated_seconds ?? '—', g.estimate_usd ?? '—']);
             let inbound = 0, review = 0;
@@ -3747,7 +3747,7 @@ function infinityBasisHtml(routes, from, to, preview) {
                 const nums = values(g);
                 nums.forEach((n,i) => totals[i] += n);
                 const team = g.state === 'matched' ? g.owner_name+' (#'+g.owner_id+')' : labels[g.state] || 'Revisar';
-                return '<tr><td>'+escapeHtml(team)+'</td><td>'+(g.employees || '—')+'</td>'+cells(nums)+charge(g)+'</tr>';
+                return '<tr><td data-ui>'+escapeHtml(team)+'</td><td>'+(g.employees || '—')+'</td>'+cells(nums)+charge(g)+'</tr>';
             }).join('');
             return '<h4>'+cc+tariff+' · '+(route.status === 'partial' ? 'Cobertura parcial' : 'Periodo cubierto')+'</h4>' +
                 '<p class="text-secondary">'+range+'</p>' +
@@ -3875,7 +3875,7 @@ function renderSettlementLines(el,data) {
         const entries = new Map(list.map(r=>[r[key],key==='country' ? r.country : label(r[key+'Label'],r[key])]));
         select.replaceChildren(new Option(title,''),...[...entries].sort((a,b)=>a[1].localeCompare(b[1])).map(([v,t])=>new Option(t,v)));
     }
-    const tableRow = (cells,tag='td') => '<tr>'+cells.map(c=>'<'+tag+'>'+escapeHtml(String(c))+'</'+tag+'>').join('')+'</tr>';
+    const tableRow = (cells,tag='td') => '<tr>'+cells.map((c,i)=>'<'+tag+(i<3?' data-ui':'')+'>'+escapeHtml(String(c))+'</'+tag+'>').join('')+'</tr>';
     el.querySelector('thead').innerHTML=tableRow(headers,'th');
     options(country,'Todos los países',rows,'country');
     function draw(resetTeam=false,resetEmployee=false) {
@@ -3975,7 +3975,7 @@ async function renderSettlement(container) {
         }
         html += '<div class="card mb-4"><div class="card-header"><h3>Costos por país de la cuenta</h3></div>' +
             '<div class="table-container"><table><thead><tr><th>País</th><th>SMS</th><th>Voz</th><th>Cargos históricos</th><th>Correo</th><th>Total</th></tr></thead><tbody>' +
-            (data.countries || []).map(r => '<tr><td>' + escapeHtml(r.country) + '</td>' +
+            (data.countries || []).map(r => '<tr><td data-ui>' + escapeHtml(r.country) + '</td>' +
                 ['sms_cost','voice_cost','legacy_cost','mail_cost','total_cost'].map(k=>'<td>'+formatCost(r[k])+'</td>').join('') +
                 '</tr>').join('') + '</tbody></table></div></div>';
 
@@ -3994,7 +3994,7 @@ async function renderSettlement(container) {
         if (data.outside_teams) teamDisplay.push({...data.outside_teams, team_name:'Cuentas fuera de equipos'});
         if (data.pool?.sms_total) teamDisplay.push({...data.pool, team_name:'SMS sin asignar'});
         var teamRows = teamDisplay.map(function(t) {
-            return '<tr><td><strong>' + escapeHtml(t.team_name || t.team_username) + '</strong><br><small class="text-secondary">' + escapeHtml(t.team_username || '-') + '</small></td>' +
+            return '<tr><td' + (t.team_id == null ? ' data-ui' : '') + '><strong>' + escapeHtml(t.team_name || t.team_username) + '</strong><br><small class="text-secondary">' + escapeHtml(t.team_username || '-') + '</small></td>' +
                 '<td style="text-align:center;">' + t.member_count + '</td>' +
                 '<td style="text-align:right;">' + t.sms_total + '</td><td style="text-align:right;">' + t.sms_segments + '</td><td style="text-align:right;color:#2563EB;font-weight:600;" title="SMS facturados (segmentos) x precio del pais">' + formatCost(t.sms_cost) + '</td>' +
                 '<td style="text-align:right;">' + t.voice_completed + '</td><td style="text-align:right;color:#7C3AED;" title="Voz: duracion completada">' + durFmt(t.voice_duration) + '</td><td style="text-align:right;color:#7C3AED;">' + formatCost(t.voice_cost) + '</td>' +
@@ -4013,7 +4013,7 @@ async function renderSettlement(container) {
         // ---- By account ----
         var acctRows = accounts.map(function(a) {
             return '<tr><td><strong>' + escapeHtml(a.full_name || a.username) + '</strong><br><small class="text-secondary">' + escapeHtml(a.username) + (a.archived ? ' · Archivado' : '') + (a.role ? ' · ' + escapeHtml(a.role) : '') + '</small></td>' +
-                '<td style="text-align:center;">' + escapeHtml(teamNames.get(a.team_id) || 'Sin equipo') + '</td><td>' + escapeHtml((a.country || '—').toUpperCase()) + '</td>' +
+                '<td style="text-align:center;">' + (teamNames.get(a.team_id) ? escapeHtml(teamNames.get(a.team_id)) : '<span data-ui>Sin equipo</span>') + '</td><td>' + escapeHtml((a.country || '—').toUpperCase()) + '</td>' +
                 '<td style="text-align:right;">' + a.sms_total + '</td><td style="text-align:right;">' + a.sms_segments + '</td><td style="text-align:right;color:#2563EB;font-weight:600;">' + formatCost(a.sms_cost) + '</td>' +
                 '<td style="text-align:right;">' + a.voice_completed + '</td><td style="text-align:right;color:#7C3AED;">' + formatCost(a.voice_cost) + '</td>' +
                 '<td style="text-align:right;">' + formatCost(a.legacy_cost) + '</td>' +
@@ -4189,7 +4189,7 @@ function showOverdueDetail(userId) {
     var rows = (a.overdue_list || []).map(function(o) {
         return '<tr><td><strong>' + escapeHtml(o.name) + '</strong><br><small class="text-secondary">' + escapeHtml(o.phone) + '</small></td>' +
             '<td>' + formatFullDate(o.promised_at) + '</td>' +
-            '<td style="color:#DC2626;font-weight:600;">+' + o.overdue_days + ' dias</td>' +
+            '<td data-ui style="color:#DC2626;font-weight:600;">+' + o.overdue_days + ' dias</td>' +
             '<td class="text-secondary text-sm">' + escapeHtml(o.note || '-') + '</td></tr>';
     }).join('');
     showModal(title, '<div class="table-container"><table><thead><tr><th>Contacto</th><th>Prometido para</th><th>Atraso</th><th>Nota</th></tr></thead><tbody>' +
@@ -4625,7 +4625,7 @@ async function renderVoiceCdr(container) {
         var curP = data.page || 1, lastP = totalPages;
         var winStart = Math.max(1, Math.min(curP - 2, lastP - 4)), winEnd = Math.min(lastP, winStart + 4);
         for (var pn = winStart; pn <= winEnd; pn++) pageBtns += pageNumBtn(pn);
-        var perSel = '<select class="form-control" style="width:84px;display:inline-block;" onchange="state.voiceCdr.perPage=Number(this.value);state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
+        var perSel = '<select data-ui class="form-control" style="width:112px;display:inline-block;" onchange="state.voiceCdr.perPage=Number(this.value);state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
             [10, 20, 50, 100].map(function (n) {
                 var sel = (state.voiceCdr.perPage || 10) === n ? ' selected' : '';
                 return '<option value="' + n + '"' + sel + '>' + n + ' / p&aacute;g</option>';
@@ -5386,7 +5386,7 @@ async function renderConfig(container) {
         }
 
         var ac = results[2] || {};
-        html += '<div class="card mb-4"><div class="card-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;"><div><h2 style="margin:0;">Retencion de contactos</h2><p class="text-secondary" style="margin:4px 0 0;font-size:13px;">La limpieza diaria elimina los contactos vencidos segun la categoria de cada empleado; los empleados sin categoria conservan sus contactos solo 1 dia.</p></div><a class="btn btn-primary btn-sm" href="#/retention">Configurar categorias</a></div><div class="card-body"><div class="mt-1 text-sm" style="display:grid;gap:6px;"><span>Ultima ejecucion: <strong>' + (ac.last_run_at ? escapeHtml(ac.last_run_at) : 'Nunca') + '</strong></span><span>Contactos eliminados la ultima vez: <strong>' + (ac.last_run_count || 0) + '</strong></span><span>Estado: <strong>' + escapeHtml(ac.last_run_status || 'pendiente') + '</strong></span></div></div></div>';
+        html += '<div class="card mb-4"><div class="card-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;"><div><h2 style="margin:0;">Retencion de contactos</h2><p class="text-secondary" style="margin:4px 0 0;font-size:13px;">La limpieza diaria elimina los contactos vencidos segun la categoria de cada empleado; los empleados sin categoria conservan sus contactos solo 1 dia.</p></div><a class="btn btn-primary btn-sm" href="#/retention">Configurar categorias</a></div><div class="card-body"><div class="mt-1 text-sm" style="display:grid;gap:6px;"><span>Ultima ejecucion: <strong>' + (ac.last_run_at ? escapeHtml(ac.last_run_at) : 'Sin ejecuciones') + '</strong></span><span>Contactos eliminados la ultima vez: <strong>' + (ac.last_run_count || 0) + '</strong></span><span>Estado: <strong>' + escapeHtml(ac.last_run_status || 'pendiente') + '</strong></span></div></div></div>';
 
         html += '<div class="card"><div class="card-header"><h2>Registros de Actividad</h2></div><div class="table-container"><table><thead><tr><th>Fecha</th><th>Accion</th><th>Detalles</th><th>Estado</th></tr></thead><tbody>' + logRows + '</tbody></table></div></div>';
         container.innerHTML = html;
@@ -6327,7 +6327,7 @@ async function renderUnifiedConfig(container) {
         // independently permissioned via the sidebar menu.
         container.innerHTML =
             '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Configuracion de APIs</h1></div>' +
-            '<div class="alert alert-info mb-4"><div class="card-body" style="padding:12px;">SMS y Voz se configuran juntos aqui, agrupados por <strong>pais</strong> (Mexico/Colombia/Peru). Cada pais usa sus propias credenciales e infiere el proveedor: con URL+AppID+AccessKey se activa <strong>Infinity</strong>; si faltan, las llamadas quedan deshabilitadas. El Correo (SMTP) se configura aparte, abajo.</div></div>' +
+            '<div class="alert alert-info mb-4"><div class="card-body" style="padding:12px;">SMS y Voz se configuran juntos aqui, agrupados por <strong>País</strong> (Mexico/Colombia/Peru). Cada pais usa sus propias credenciales e infiere el proveedor: con URL+AppID+AccessKey se activa <strong>Infinity</strong>; si faltan, las llamadas quedan deshabilitadas. El Correo (SMTP) se configura aparte, abajo.</div></div>' +
             countryBlocks +
             '<div id="unified-email-body"></div>';
 
@@ -6824,7 +6824,7 @@ function renderRetentionCategories() {
             : '';
         return '<tr>' +
             '<td style="font-weight:600;">' + escapeHtml(c.name) + (isDefault ? ' <span class="badge badge-blue">por defecto</span>' : '') + '</td>' +
-            '<td>' + retentionLabel(c.retention_days) + '</td>' +
+            '<td data-ui>' + retentionLabel(c.retention_days) + '</td>' +
             '<td>' + (count !== null ? count : '-') + '</td>' +
             '<td style="text-align:right;white-space:nowrap;">' + actions + '</td>' +
         '</tr>';
@@ -6841,7 +6841,7 @@ function renderRetentionAutoClear() {
     var body = document.querySelector('#retention-clear-card .card-body');
     if (!body || !retentionState.autoClear) return;
     var cfg = retentionState.autoClear;
-    var lastRun = cfg.last_run_at ? formatDate(cfg.last_run_at) : 'Nunca';
+    var lastRun = cfg.last_run_at ? formatDate(cfg.last_run_at) : 'Sin ejecuciones';
     var checked = cfg.enabled ? 'checked' : '';
     var statusLine = cfg.last_run_status && cfg.last_run_status !== 'ok'
         ? '<span style="color:var(--danger);">' + escapeHtml(cfg.last_run_status) + '</span>'
@@ -6895,7 +6895,7 @@ function showCategoryModal(id) {
     var body =
         '<form id="category-form" onsubmit="saveCategory(event, ' + (id || 'null') + ')">' +
             '<div class="form-group"><label>Nombre de la categoria</label><input type="text" name="name" class="form-control" required maxlength="100" value="' + nameVal + '" placeholder="Ej. Ventas, Cobranza, Administrador"></div>' +
-            '<div class="form-group"><label>Dias de retencion de contactos</label><select name="retention_days" class="form-control" required>' + retentionDaysOptions(daysVal) + '</select><small style="color:var(--text-secondary);">Cuantos dias se conservan los contactos de los empleados de esta categoria (de 1 a 7 dias).</small></div>' +
+            '<div class="form-group"><label>Dias de retencion de contactos</label><select data-ui name="retention_days" class="form-control" required>' + retentionDaysOptions(daysVal) + '</select><small style="color:var(--text-secondary);">Cuantos dias se conservan los contactos de los empleados de esta categoria (de 1 a 7 dias).</small></div>' +
             '<div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Guardar</button></div>' +
         '</form>';
     showModal(title, body);

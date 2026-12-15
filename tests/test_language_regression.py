@@ -1,0 +1,133 @@
+"""Bilingual UI regression. Uses a disposable SQLite database and local Chromium."""
+import shutil
+import threading
+import unittest
+
+from werkzeug.serving import make_server
+
+try:
+    from playwright.sync_api import sync_playwright, expect
+except ImportError:
+    sync_playwright = None
+
+
+@unittest.skipUnless(sync_playwright and shutil.which('chromium'), 'requires Playwright and Chromium')
+class LanguageRegression(unittest.TestCase):
+    def test_language_round_trip(self):
+        import voice_test_util as V
+        a = V.setup_db()
+        self.addCleanup(V.teardown_db)
+        with a.app.app_context():
+            db = a.get_db()
+            password = a.hash_password('sample123')
+            db.execute("UPDATE users SET password_hash=? WHERE role='admin'", (password,))
+            for name in ('leader', 'other'):
+                db.execute("INSERT INTO users(username,password_hash,role,country) VALUES (?,?,'team_admin','mx')",
+                           (name, password))
+            for name, role, team in [('worker', 'team_member', 'leader'), ('observer', 'data_agent', 'leader'),
+                                     ('outside', 'data_agent', 'other')]:
+                db.execute("""INSERT INTO users(username,password_hash,role,team_creator_id)
+                              SELECT ?,?,?,id FROM users WHERE username=?""", (name, password, role, team))
+            db.execute('''INSERT INTO email_records(created_by,recipient_email,subject,body,status)
+                SELECT id,'worker@example.com','Example','<b>body</b>','sent' FROM users WHERE username='worker' ''')
+            db.execute("INSERT INTO voice_configs(name,country) VALUES('test','mx') ON CONFLICT(country) DO NOTHING")
+            db.execute('''UPDATE voice_configs SET provider='infin8linx',api_domain='test.invalid',
+                voice_appid='demo',voice_accesskey='demo',is_active=1 WHERE country='mx' ''')
+            src = a.infinity_archive.source(a.get_voice_config('mx'))
+            day = a.infinity_archive.utcnow() - a.timedelta(hours=4)
+            lo,hi = a.ve_day_utc_bounds(day.date().isoformat(),day.date().isoformat())
+            db.execute("INSERT INTO infinity_progress VALUES (?,'mx',?,?)",(src,lo,hi))
+            db.execute('''INSERT INTO infinity_cdr
+                SELECT ?,'test','mx',?,'700',0,0,'{"extnumber":"700"}','matched',
+                       id,username,team_creator_id,'leader' FROM users WHERE username='worker' ''',
+                (src,a.infinity_archive.stamp(a.infinity_archive.utcnow())))
+            db.commit()
+        server = make_server('127.0.0.1', 0, a.app, threaded=True)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+            page = browser.new_page()
+            errors, writes = [], []
+            page.on('pageerror', lambda e: errors.append(str(e)))
+            page.route('https://**/*', lambda route: route.abort())
+            page.goto(f'http://127.0.0.1:{server.server_port}/', wait_until='domcontentloaded')
+            page.fill('#login-username', 'admin')
+            page.fill('#login-password', 'sample123')
+            page.press('#login-password', 'Enter')
+            page.click('[data-page="users"]')
+            picker = page.locator('.topbar .language-picker')
+
+            def intercept(route):
+                if route.request.method != 'GET':
+                    writes.append(route.request.url)
+                    route.abort()
+                elif route.request.url.endswith('/api/config/auto-clear'):
+                    route.fulfill(json=dict(enabled=False, last_run_at=None))
+                elif route.request.url.endswith('/api/config/email'):
+                    route.fulfill(json=dict(is_active=False, configured=True, provider='ses'))
+                elif '/api/email/statistics' in route.request.url:
+                    route.fulfill(json={**route.fetch().json(), 'paused': True, 'configured': True})
+                else:
+                    route.continue_()
+
+            page.route('**/api/**', intercept)
+            controls = page.locator('#page-content input, #page-content select, #page-content textarea')
+
+            def state():
+                return controls.evaluate_all("""xs => xs.map(x => [x.id, x.name, x.value,
+                    x.checked, x.disabled, x.options ? [...x.options].map(o => o.value) : null])""")
+
+            cases = [
+                ('dashboard', 'Envios por hora', '每小时发送量'),
+                ('send', 'Escriba su mensaje aqui...', '请输入消息…'),
+                ('voice-cdr', '10 / pág', '每页 10 条'),
+                ('voice-cdr-stats', 'Extensión 700 · 1 llamadas', '分机 700：1 次，接通 0 次'),
+                ('extension-stats', 'Fecha:', '统计日期：'),
+                ('voice-monitor', 'Llamadas pendientes sin registro final', '挂起呼叫（超过'),
+                ('email', 'Pausado. Los correos pendientes', '已暂停。恢复服务后'),
+                ('my-account', 'SMS Pendientes', '待处理短信'),
+                ('my-team', 'Sin actividad', '无活动'),
+                ('all-teams', 'SMS sin cuenta asignada', '未分配账户的短信'),
+                ('settlement', 'minuto iniciado por llamada', '每通按分钟向上取整'),
+                ('work-quality', 'dias. Verde', '天。绿色表示'),
+                ('activity', 'Sin respuesta', '无回复'),
+                ('api-config', 'Pausado. Al reactivar SMTP', '已暂停。重新启用 SMTP'),
+                ('email-senders', 'Cada APP se configura', '为每个应用配置发件地址'),
+                ('extensions', 'No hay extensiones.', '暂无分机'),
+                ('email-pricing', 'El precio se guarda', '实际发送每封邮件时保存单价'),
+                ('retention', 'Sin ejecuciones', '尚未执行'),
+                ('ai-assist', 'Pega codigo', '粘贴代码'),
+            ]
+            for route, es, zh in cases:
+                with self.subTest(route=route):
+                    page.evaluate('r => location.hash = "#/" + r', route)
+                    for i, (lang, label) in enumerate([('es', es), ('zh', zh), ('es', es)]):
+                        picker.select_option(lang)
+                        page.wait_for_function("""label => {
+                            const root = document.querySelector('#page-content');
+                            return root.textContent.includes(label) ||
+                                [...root.querySelectorAll('[title],[placeholder],[aria-label]')].some(
+                                    x => [x.title,x.placeholder,x.getAttribute('aria-label')]
+                                        .some(v => v?.includes(label)));
+                        }""", arg=label, timeout=4000)
+                        if route == 'api-config':
+                            expect(page.locator('#em-active')).not_to_be_checked()
+                        if not i:
+                            before = state()
+                        else:
+                            self.assertEqual(state(), before)
+                            self.assertEqual(page.url.split('#/')[-1], route)
+
+            # Names and message bodies may coincide with actual menu labels.
+            page.evaluate("""() => document.querySelector('#page-content').insertAdjacentHTML(
+                'beforeend','<table id="fixture"><tr><td>Guardar</td></tr></table>' +
+                '<textarea id="draft" placeholder="Escriba su mensaje aqui...">Guardar</textarea>')""")
+            picker.select_option('zh')
+            expect(page.locator('#draft')).to_have_attribute('placeholder', '请输入消息…')
+            expect(page.locator('#draft')).to_have_value('Guardar')
+            expect(page.locator('#fixture td')).to_have_text('Guardar')
+            self.assertEqual(errors, [])
+            self.assertEqual(writes, [])
+            browser.close()

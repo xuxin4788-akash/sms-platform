@@ -9,7 +9,7 @@
     const attrs = ['placeholder','aria-label','title','data-label'];
     const observerOptions = {childList:true, subtree:true, characterData:true,
         attributes:true, attributeFilter:attrs};
-    const skip = 'script,style,svg,textarea,pre,code,.reply-body,.preview-content,[translate=no],[contenteditable],#user-name,.agent-picker:not([data-columns]) div';
+    const skip = 'script,style,svg:not([data-ui]),pre,code,.reply-body,.preview-content,[translate=no],[contenteditable],#user-name,.agent-picker:not([data-columns]) div';
     const mixed = {
         'Voz (电呼)':'语音电话','Configuracion de Voz (电呼)':'语音配置',
         '分机账号（Extensiones）':'分机账号','Ver estadisticas de extensiones (话务统计)':'查看分机统计',
@@ -17,6 +17,35 @@
         'Volver a cuentas de extension (分机账号)':'返回分机账号'
     };
     const patterns = [
+        [/^分机 (.+)：(\d+) 次，接通 (\d+) 次$/, 'Extensión $1 · $2 llamadas, $3 conectadas'],
+        [/^统计日期：([\d-]+)（委内瑞拉时间 UTC−4，按呼叫开始时间）。Infinity 后台的「注册状态\/分机密码\/注册节点」为运营商私密字段，无法经 API 读取，此处以话单活跃度近似（今日有呼叫 = 活跃）。$/, 'Fecha: $1 (inicio de llamada en Venezuela, UTC−4). La API de Infinity no ofrece estado, contraseña ni nodo de registro. Se considera activa una extensión con llamadas hoy.'],
+        [/^最近 (\d+) 分钟内无挂起呼叫，话单链路正常。$/, 'Sin llamadas pendientes en los últimos $1 minutos. Recepción de registros normal.'],
+        [/^挂起呼叫（超过 (\d+) 分钟未回单）$/, 'Llamadas pendientes sin registro final durante más de $1 minutos'],
+        [/^条（单次上限 (\d+)）。请缩小时间范围后重试，.*。$/, 'registros (máximo $1 por consulta). Reduzca el intervalo y vuelva a consultar para evitar diferencias con el operador.'],
+        [/^(\d\d:\d\d): (\d+) envios$/, null, '$1：发送 $2 次'],
+        [/^Limite diario: (\d+) SMS\/usuario$/, null, '每日限额：每人 $1 条短信'],
+        [/^Costo por SMS facturado: ([\d.]+)$/, null, '每计费段单价：$1'],
+        [/^Administrador \((.+)\)$/, null, '管理员（$1）'],
+        [/^([+]?\d+) dias?$/, null, '$1 天'],
+        [/^Hace (-?\d+)s$/, null, '$1 秒前'],
+        [/^Hace (\d+)m$/, null, '$1 分钟前'],
+        [/^Hace (\d+)h$/, null, '$1 小时前'],
+        [/^Hace (\d+)d$/, null, '$1 天前'],
+        [/^El precio se guarda al enviar cada correo real\. Los cambios solo afectan a envíos futuros, incluidos los pendientes\. Para los correos anteriores sin precio individual se conserva la tarifa de referencia de USD ([\d.]+) por correo\.$/, null, '实际发送每封邮件时保存单价。调价只影响后续发送的邮件，包括待发送邮件。未记录单独价格的历史邮件仍按每封 $1 美元的参考价计算。'],
+        [/^Infinity sustituye la voz local \(USD ([\d.]+)\)\. Se conserva la telefonía anterior\. La voz sin equipo solo se suma a la plataforma\. Los importes oficiales no cambian\.$/, null, 'Infinity 替代本地语音（$1 美元），保留旧话机费用。未分配团队的语音仅计入平台试算。正式结算金额不变。'],
+        [/^Archivo desde ([\d: .-]+) hasta ([\d: .-]+) \(fin excluido\)$/, null, '归档范围 $1 至 $2（不含结束时刻）'],
+        [/^Detalle por empleado · (.+) · (\d+)$/, null, '员工明细 · $1 · $2 人'],
+        [/^Total ([A-Z]{2})$/, null, '$1 合计'],
+        [/^Simulación de mi equipo · USD ([\d.]+)$/, null, '本团队试算 · $1 美元'],
+        [/^Los tres informes coinciden · (\d+) llamadas$/, null, '三份报表一致 · $1 通电话'],
+        [/^Ajuste por redondeo de la plataforma · USD ([-\d.]+)$/, null, '平台舍入调整 · $1 美元'],
+        [/^Cobertura parcial o sin datos · (.+)$/, null, '部分覆盖或暂无数据 · $1'],
+        [/^Cobertura parcial · ([A-Z, ]+)$/, null, '部分覆盖 · $1'],
+        [/^Conectadas sin tarifa por dirección · (\d+)$/, null, '通话方向未配置费率的接通次数 · $1'],
+        [/^Sin tarifa · Entrantes con duración (\d+) · Dirección por revisar (\d+)$/, null, '无费率 · 有时长的呼入 $1 次 · 方向待核实 $2 次'],
+        [/^(\d+) segmentos de cuenta sin tarifa SMS$/, null, '$1 段短信未配置账户费率'],
+        [/^Fuera de la liquidación por falta de cuenta · (\d+) correos enviados y (\d+) llamadas conectadas$/, null, '因缺少归属账户未计入结算 · 已发送邮件 $1 封，已接通电话 $2 次'],
+        [/^Incluido en el total sin asignar a cuentas individuales · (\d+) intentos SMS · (\d+) segmentos · (.+)$/, null, '已计入总额，尚未分配至个人账户 · $1 次短信提交 · $2 段 · $3'],
         [/^Permisos de cuenta, menú, servicios y datos · Página (\d+)$/,null,'账户、菜单、服务与数据权限 · 第 $1 页'],
         [/^¿Archivar (\d+) usuario\(s\)\? Se bloqueará el acceso y se conservarán el historial y el equipo\.$/,null,'归档 $1 个用户吗？将禁止登录并保留历史记录和团队归属。'],
         [/^Se importaran (\d+) contacto\(s\) del telefono\. Continuar\?$/,null,'将从手机导入 $1 位联系人。继续吗？'],
@@ -54,7 +83,8 @@
         [/^呼叫记录（(\d+) 条）$/, 'Registro de llamadas ($1)'],
         [/^(\d+) 条 · 第 (\d+) \/ (\d+) 页$/, '$1 registros · Página $2 / $3'],
         [/^Solo agentes asignados · Infinity · ([\d: -]*) VE · 仅显示已授权且通话时归属明确的话单 ·$/, 'Solo agentes asignados · Infinity · $1 VE · Solo llamadas con asignación verificada al inicio ·', '仅限已分配员工 · Infinity · $1 VE · 仅显示通话时归属明确的话单 ·'],
-        [/^Infinity 归档 · 已同步至 ([\d: -]+)（委内瑞拉时间，不含该秒）(。仅统计已同步部分。)?$/, 'Archivo Infinity · Sincronizado hasta $1 (hora de Venezuela, límite excluido)'],
+        [/^Infinity 归档 · 已同步至 ([\d: -]+)（委内瑞拉时间，不含该秒）。仅统计已同步部分。$/, 'Archivo Infinity · Sincronizado hasta $1 (hora de Venezuela, límite excluido). Solo se incluye la parte sincronizada.'],
+        [/^Infinity 归档 · 已同步至 ([\d: -]+)（委内瑞拉时间，不含该秒）$/, 'Archivo Infinity · Sincronizado hasta $1 (hora de Venezuela, límite excluido)'],
         [/^(\d+) de (\d+) seleccionados$/, null, '已选择 $1 / $2 项'],
         [/^(\d+) registros$/,null,'$1 条记录'],
         [/^(\d+) \/ pág$/,null,'每页 $1 条'],
@@ -67,6 +97,17 @@
         if (!s) return text;
         const failure = s.match(/^(HTTP \d+: )(.+)$/);
         if (failure && Object.hasOwn(labels,failure[2])) return failure[1]+translate(failure[2]);
+        if (lang==='zh') {
+            const country=s.match(/^Cargar extensiones para (.+)$|^Sin configuracion SMS para (.+)\.$/);
+            if (country) {
+                const name=country[1] || country[2];
+                const label=Object.hasOwn(labels,name) ? labels[name] : name;
+                return country[1] ? '上传分机 · '+label : label+'未配置短信。';
+            }
+            if (/^[A-Z]{2} · (USD [\d.]+\/min|Tarifa pendiente) · /.test(s)) {
+                return s.split(' · ').map(part => Object.hasOwn(labels,part) ? labels[part] : part).join(' · ');
+            }
+        }
         const base = s.replace(/ [↑↓]$/, '');
         let value;
         if (Object.hasOwn(labels,base)) {
@@ -83,12 +124,19 @@
         return value ? text.replace(s,()=>value) : text;
     }
     window.panelText = translate;
+    const statusLabels = {
+        sent:['Enviado','已发送'], delivered:['Entregado','已送达'], failed:['Fallido','失败'],
+        pending:['Pendiente','待处理'], suppressed:['Suprimido','已抑制'], completed:['Completada','已完成'],
+        initiated:['Iniciada','已发起'], busy:['Ocupado','忙线'], canceled:['Cancelada','已取消'],
+        'no-answer':['Sin respuesta','未接听'], answered:['Contestada','已接通'], ringing:['Sonando','振铃中']
+    };
     function update(node, name, current) {
         if (!current) return;
         const memory = originals.get(node);
         const last = memory?.get(name);
         const source = last?.shown===current ? last.source : current;
-        const shown = translate(source);
+        const shown = !name && node.parentElement.matches('.badge-status') && Object.hasOwn(statusLabels,source)
+            ? statusLabels[source][lang==='zh' ? 1 : 0] : translate(source);
         if (shown===current && !last) return;
         if (!memory) originals.set(node,new Map());
         originals.get(node).set(name,{source,shown});
@@ -100,13 +148,14 @@
     function localize(node) {
         if (node.nodeType===Node.TEXT_NODE) {
             const el=node.parentElement;
-            if (!el || !node.data.trim() || el.closest(skip)) return;
+            if (!el || el.matches('textarea,#ai-output') || !node.data.trim() || el.closest(skip)) return;
             // Never localize record values, employee names or free-form message content.
             if (el.closest('td') && !el.closest('button,td[colspan],.badge,[data-ui]')) return;
             if (el.matches('option') && (!el.hasAttribute('value') ||
-                (/^\d+$/.test(el.value) && !el.closest('[data-ui]') && !/^\d+ \/ pág$/.test(el.textContent)))) return;
+                (/^\d+$/.test(el.value) && !el.closest('[data-ui]')))) return;
             update(node,'',node.data);
         } else if (node.nodeType===Node.ELEMENT_NODE && !node.closest(skip)) {
+            // Textarea child nodes hold the default value. Only localize UI attributes.
             for (const name of attrs) update(node,name,node.getAttribute(name));
             if (node.matches('input[lang]')) node.lang=document.documentElement.lang;
         }
