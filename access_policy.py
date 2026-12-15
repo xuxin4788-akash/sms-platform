@@ -111,7 +111,7 @@ MANAGER_SCOPE = """ FROM users m JOIN users t ON t.id=m.team_creator_id
             AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
 
 
-def overview_data(db, uid, team, lo, hi, routes, can_export, *, manager=False, selected=(), export=False):
+def overview_data(db, uid, team, lo, hi, routes, can_export, *, manager=False, selected=(), export=False, counts_only=False):
     """Only service activity for currently assigned members, no settlement fields."""
     import infinity_archive as archive
     from collections import defaultdict
@@ -152,15 +152,36 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, manager=False, s
         cap = 'read_'+service
         if not any(cap in rights[mid] for mid in people):
             continue
-        extra = ',SUM(r.billed_segments) AS segments,COUNT(DISTINCT NULLIF(r.phone,\'\')) AS unique_sms' if service=='sms' else ''
-        ok = "r.status IN ('sent','delivered')" if service=='sms' else "r.status='sent'"
-        sql = f"""SELECT r.created_by AS id,COUNT(*) AS {service},
-            SUM(CASE WHEN {ok} THEN 1 ELSE 0 END) AS {service}_ok,
-            SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END) AS {service}_failed {extra}
-            FROM {REPORTS[cap][0]} r WHERE r.created_at>=? AND r.created_at<?
-            AND r.created_by IN (SELECT m.id {scope} AND a.capability=?)
-            GROUP BY r.created_by"""
-        for result in db.execute(sql,(lo,hi,*params,cap)).fetchall():
+        # Recheck the live grants in the aggregation statement, even when
+        # the caller has already restricted the member selection.
+        source = f"""{REPORTS[cap][0]} r WHERE r.created_at>=? AND r.created_at<?
+            AND r.created_by IN (SELECT m.id {scope} AND a.capability=?)"""
+        args = (lo,hi,*params,cap)
+        if selected:
+            source += " AND r.created_by IN (" + ",".join("?" for _ in people) + ")"
+            args += tuple(people)
+        if counts_only:
+            # Quality only consumes action totals. No distinct or billing work.
+            sql = f"SELECT r.created_by AS id, COUNT(*) AS {service} FROM {source} GROUP BY r.created_by"
+        elif service == 'sms' and db.db_type == 'postgres':
+            # Exact distinct destinations, with narrow hash groups instead of
+            # sorting the full attempt payload (including billing expressions).
+            sql = f"""SELECT id, SUM(n) AS sms, SUM(ok) AS sms_ok, SUM(failed) AS sms_failed,
+                       SUM(segments) AS segments, COUNT(phone) AS unique_sms
+                FROM (SELECT r.created_by AS id, NULLIF(r.phone,'') AS phone,
+                        COUNT(*) AS n, COUNT(*) FILTER (WHERE r.status IN ('sent','delivered')) AS ok,
+                        COUNT(*) FILTER (WHERE r.status='failed') AS failed,
+                        SUM(r.billed_segments) AS segments
+                      FROM {source} GROUP BY r.created_by,NULLIF(r.phone,'')) per_phone
+                GROUP BY id"""
+        else:
+            extra = ",SUM(r.billed_segments) AS segments,COUNT(DISTINCT NULLIF(r.phone,'')) AS unique_sms" if service=='sms' else ''
+            ok = "r.status IN ('sent','delivered')" if service=='sms' else "r.status='sent'"
+            sql = f"""SELECT r.created_by AS id,COUNT(*) AS {service},
+                SUM(CASE WHEN {ok} THEN 1 ELSE 0 END) AS {service}_ok,
+                SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END) AS {service}_failed {extra}
+                FROM {source} GROUP BY r.created_by"""
+        for result in db.execute(sql,args).fetchall():
             row = people.get(result['id'])
             if row and service in row:
                 row.update({k:int(result[k] or 0) for k in result.keys() if k!='id'})

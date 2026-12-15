@@ -9427,151 +9427,148 @@ def get_unified_stats():
             agg_ids = team_ids
         agg_ph = ','.join('?' * len(agg_ids)) or 'NULL'
 
-        team_stats = db.execute(f"""
-            SELECT
-                COUNT(DISTINCT u.id) as member_count,
-                COALESCE(SUM(CASE WHEN r.status IN ('sent','delivered') THEN 1 ELSE 0 END), 0) as sent,
-                COALESCE(SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END), 0) as failed,
-                COALESCE(SUM(CASE WHEN r.status IN ('pending','scheduled') THEN 1 ELSE 0 END), 0) as pending,
-                COALESCE(COUNT(r.id), 0) as total
-            FROM users u
-            LEFT JOIN sms_attempts r ON r.created_by = u.id {date_filter_r}
-            WHERE u.id IN ({agg_ph})
-        """, date_params + agg_ids).fetchone()
+        # Reuse the period totals for both panels. Only a system admin needs
+        # the full map (the all-teams panel ignores the account selector).
+        sms_scope = 'created_by IS NOT NULL' if role == 'admin' else f'created_by IN ({agg_ph})'
+        sms_args = [] if role == 'admin' else agg_ids
+        real = "LOWER(COALESCE(api_msg,'')) NOT LIKE '%simulado%'"
+        sms_by_uid = {r['uid']: dict(r) for r in db.execute(f"""
+            SELECT created_by AS uid, COUNT(id) AS total, MAX(created_at) AS last_activity,
+                   SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END) AS sent,
+                   SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
+                   SUM(CASE WHEN status IN ('pending','scheduled') THEN 1 ELSE 0 END) AS pending,
+                   SUM(CASE WHEN {real} THEN billed_segments ELSE 0 END) AS seg_total,
+                   SUM(CASE WHEN status IN ('sent','delivered') AND {real} THEN billed_segments ELSE 0 END) AS seg_sent,
+                   SUM(CASE WHEN status='failed' AND {real} THEN billed_segments ELSE 0 END) AS seg_failed
+            FROM sms_attempts WHERE {sms_scope} {date_filter} GROUP BY created_by
+        """, sms_args + date_params).fetchall()}
+        member_rows = []
+        for u in db.execute(f"""
+            SELECT id, username, full_name, role, extnumber, country
+            FROM users WHERE id IN ({agg_ph}) ORDER BY username ASC
+        """, agg_ids).fetchall():
+            row = dict(u)
+            row.update(sms_by_uid.get(u['id'], dict(total=0, sent=0, failed=0, pending=0,
+                       last_activity=None, seg_total=0, seg_sent=0, seg_failed=0)))
+            member_rows.append(row)
+        member_rows.sort(key=lambda r: -r['total'])
+        team_stats = {k: sum(m[k] for m in member_rows)
+                      for k in ('total', 'sent', 'failed', 'pending')}
 
-        if team_stats:
-            team_name = team_name_default or 'Mi Equipo'
-            daily_limit = 0
-            if role == 'team_admin':
-                if not admin_row:
-                    admin_row = db.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
-                if admin_row:
-                    team_name = f"Equipo de {admin_row['username']}"
-                daily_limit = business_policy.load(db, user_id).get('sms_cap', 0)
-            elif role == 'admin':
-                team_name = 'Todos los Equipos'
+        team_name = team_name_default or 'Mi Equipo'
+        daily_limit = 0
+        if role == 'team_admin':
+            if not admin_row:
+                admin_row = db.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+            if admin_row:
+                team_name = f"Equipo de {admin_row['username']}"
+            daily_limit = business_policy.load(db, user_id).get('sms_cap', 0)
+        elif role == 'admin':
+            team_name = 'Todos los Equipos'
 
-            # When an account is selected, show that account name in the header.
-            if filter_uid is not None:
-                fu = db.execute("SELECT username, full_name FROM users WHERE id = ?", (filter_uid,)).fetchone()
-                if fu:
-                    team_name = fu['full_name'] or fu['username']
+        # When an account is selected, show that account name in the header.
+        if filter_uid is not None:
+            fu = db.execute("SELECT username, full_name FROM users WHERE id = ?", (filter_uid,)).fetchone()
+            if fu:
+                team_name = fu['full_name'] or fu['username']
 
-            # "Hoy" card: when a date range is applied show sent count within the
-            # selected period instead of the real-world today; otherwise today.
-            if date_from or date_to:
-                period_row = db.execute(f"""
-                    SELECT COUNT(*) as cnt FROM sms_attempts
-                    WHERE created_by IN ({agg_ph}) {date_filter}
-                """, agg_ids + date_params).fetchone()
-                today_count = period_row['cnt'] if period_row else 0
-            else:
-                today_filter_simple = "AND " + _today_range_sql('created_at', db)
-                today_row = db.execute(f"""
-                    SELECT COUNT(*) as cnt FROM sms_attempts
-                    WHERE created_by IN ({agg_ph}) {today_filter_simple}
-                """, agg_ids).fetchone()
-                today_count = today_row['cnt'] if today_row else 0
-
-            # Last activity (ignore date filter so the field stays meaningful)
-            last_row = db.execute(f"""
-                SELECT MAX(created_at) as last_at FROM sms_attempts
-                WHERE created_by IN ({agg_ph})
+        # "Hoy" card: when a date range is applied show sent count within the
+        # selected period instead of the real-world today; otherwise today.
+        if date_from or date_to:
+            today_count = team_stats['total']
+        else:
+            today_filter_simple = "AND " + _today_range_sql('created_at', db)
+            today_row = db.execute(f"""
+                SELECT COUNT(*) as cnt FROM sms_attempts
+                WHERE created_by IN ({agg_ph}) {today_filter_simple}
             """, agg_ids).fetchone()
-            last_activity = last_row['last_at'] if last_row and last_row['last_at'] else None
+            today_count = today_row['cnt'] if today_row else 0
 
-            # Per-account breakdown for every account in the (possibly filtered) scope.
-            member_rows = db.execute(f"""
-                SELECT u.id, u.username, u.full_name, u.role, u.extnumber, u.country,
-                       COALESCE(SUM(CASE WHEN r.status IN ('sent','delivered') THEN 1 ELSE 0 END), 0) AS sent,
-                       COALESCE(SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END), 0) AS failed,
-                       COALESCE(SUM(CASE WHEN r.status IN ('pending','scheduled') THEN 1 ELSE 0 END), 0) AS pending,
-                       COALESCE(COUNT(r.id), 0) AS total,
-                       MAX(r.created_at) AS last_activity
-                FROM users u
-                LEFT JOIN sms_attempts r ON r.created_by = u.id {date_filter_r}
-                WHERE u.id IN ({agg_ph})
-                GROUP BY u.id
-                ORDER BY total DESC, u.username ASC
-            """, date_params + agg_ids).fetchall()
-            # Per-account voice (phone) stats: dialed = total calls, answered =
-            # completed, talk_time = summed duration of completed calls (seconds).
-            v_date_filter, v_date_params = _date_range_sql('v.initiated_at', date_from, date_to)
-            voice_member_rows = db.execute(f"""
-                SELECT v.created_by AS uid,
-                       COUNT(v.id) AS calls,
-                       COALESCE(SUM(CASE WHEN v.status='completed' THEN 1 ELSE 0 END), 0) AS answered,
-                       COALESCE(SUM(CASE WHEN v.status='completed' THEN COALESCE(v.duration,0) ELSE 0 END), 0) AS talk
-                FROM voice_records v
-                WHERE v.created_by IN ({agg_ph}) {v_date_filter}
-                GROUP BY v.created_by
-            """, agg_ids + v_date_params).fetchall()
-            voice_by_uid = {r['uid']: r for r in voice_member_rows}
-            team_calls = sum((r['calls'] or 0) for r in voice_member_rows)
-            team_answered = sum((r['answered'] or 0) for r in voice_member_rows)
-            team_talk = sum((r['talk'] or 0) for r in voice_member_rows)
+        # Last activity (ignore date filter so the field stays meaningful)
+        last_row = db.execute(f"""
+            SELECT created_at AS last_at FROM sms_attempts
+            WHERE created_by IN ({agg_ph}) AND created_at IS NOT NULL
+            ORDER BY created_at DESC LIMIT 1
+        """, agg_ids).fetchone()
+        last_activity = last_row['last_at'] if last_row and last_row['last_at'] else None
 
-            members = []
-            seg_by_uid = sms_segment_breakdown_grouped(agg_ids, date_filter, date_params, db=db)
-            for m in member_rows:
-                m_total = m['total'] or 0
-                m_sent = m['sent'] or 0
-                m_price = _price_for(m['id'])
-                m_seg = seg_by_uid.get(m['id'], {'total': 0, 'sent': 0, 'failed': 0})
-                v = voice_by_uid.get(m['id'])
-                m_calls = (v['calls'] if v else 0) or 0
-                m_answered = (v['answered'] if v else 0) or 0
-                m_talk = (v['talk'] if v else 0) or 0
-                members.append({
-                    'id': m['id'], 'archived': m['id'] in archived,
-                    'username': m['username'],
-                    'full_name': m['full_name'] or '',
-                    'role': m['role'],
-                    'extnumber': m['extnumber'] or '',
-                    'country': normalize_country(m['country']) if m['country'] else '',
-                    'total': m_total,
-                    'sent': m_sent,
-                    'failed': m['failed'] or 0,
-                    'pending': m['pending'] or 0,
-                    'billed_segments': m_seg['total'],
-                    'sent_segments': m_seg['sent'],
-                    'failed_segments': m_seg['failed'],
-                    'today': m_total,
-                    'unit_price': m_price,
-                    'rate': round((m_sent / m_total * 100), 1) if m_total > 0 else 0,
-                    'cost': round(m_seg['total'] * m_price, 2),
-                    'calls': m_calls,
-                    'answered': m_answered,
-                    'talk_time': int(m_talk or 0),
-                    'last_activity': m['last_activity'],
-                })
+        # Per-account voice (phone) stats: dialed = total calls, answered =
+        # completed, talk_time = summed duration of completed calls (seconds).
+        v_date_filter, v_date_params = _date_range_sql('v.initiated_at', date_from, date_to)
+        voice_member_rows = db.execute(f"""
+            SELECT v.created_by AS uid,
+                   COUNT(v.id) AS calls,
+                   COALESCE(SUM(CASE WHEN v.status='completed' THEN 1 ELSE 0 END), 0) AS answered,
+                   COALESCE(SUM(CASE WHEN v.status='completed' THEN COALESCE(v.duration,0) ELSE 0 END), 0) AS talk
+            FROM voice_records v
+            WHERE v.created_by IN ({agg_ph}) {v_date_filter}
+            GROUP BY v.created_by
+        """, agg_ids + v_date_params).fetchall()
+        voice_by_uid = {r['uid']: r for r in voice_member_rows}
+        team_calls = sum((r['calls'] or 0) for r in voice_member_rows)
+        team_answered = sum((r['answered'] or 0) for r in voice_member_rows)
+        team_talk = sum((r['talk'] or 0) for r in voice_member_rows)
 
-            # Team billed segments (sum of each account's segments) for the card.
-            team_billed = sum(mm['billed_segments'] for mm in members)
+        members = []
+        for m in member_rows:
+            m_total = m['total'] or 0
+            m_sent = m['sent'] or 0
+            m_price = _price_for(m['id'])
+            m_seg = {k: int(m['seg_'+k] or 0) for k in ('total','sent','failed')}
+            v = voice_by_uid.get(m['id'])
+            m_calls = (v['calls'] if v else 0) or 0
+            m_answered = (v['answered'] if v else 0) or 0
+            m_talk = (v['talk'] if v else 0) or 0
+            members.append({
+                'id': m['id'], 'archived': m['id'] in archived,
+                'username': m['username'],
+                'full_name': m['full_name'] or '',
+                'role': m['role'],
+                'extnumber': m['extnumber'] or '',
+                'country': normalize_country(m['country']) if m['country'] else '',
+                'total': m_total,
+                'sent': m_sent,
+                'failed': m['failed'] or 0,
+                'pending': m['pending'] or 0,
+                'billed_segments': m_seg['total'],
+                'sent_segments': m_seg['sent'],
+                'failed_segments': m_seg['failed'],
+                'today': m_total,
+                'unit_price': m_price,
+                'rate': round((m_sent / m_total * 100), 1) if m_total > 0 else 0,
+                'cost': round(m_seg['total'] * m_price, 2),
+                'calls': m_calls,
+                'answered': m_answered,
+                'talk_time': int(m_talk or 0),
+                'last_activity': m['last_activity'],
+            })
 
-            # Team card cost = sum of each account's per-country cost (scope+period).
-            team_cost = round(sum(mm['cost'] for mm in members), 2)
+        # Team billed segments (sum of each account's segments) for the card.
+        team_billed = sum(mm['billed_segments'] for mm in members)
 
-            my_team_data = {
-                'team_name': team_name,
-                'member_count': len(set(agg_ids) - archived),
-                'total': team_stats['total'],
-                'sent': team_stats['sent'],
-                'failed': team_stats['failed'],
-                'pending': team_stats['pending'],
-                'today': today_count,
-                'daily_limit': daily_limit,
-                'last_activity': last_activity,
-                'filtered': bool(date_from or date_to or filter_uid is not None),
-                'members': members,
-                'billed_segments': team_billed,
-                'total_cost': team_cost,
-                'calls': team_calls,
-                'answered': team_answered,
-                'talk_time': int(team_talk or 0),
-                'unit_price': _price_for(account_user_id),
-                'rate': round((team_stats['sent'] / team_stats['total'] * 100), 1) if team_stats['total'] > 0 else 0
-            }
+        # Team card cost = sum of each account's per-country cost (scope+period).
+        team_cost = round(sum(mm['cost'] for mm in members), 2)
+
+        my_team_data = {
+            'team_name': team_name,
+            'member_count': len(set(agg_ids) - archived),
+            'total': team_stats['total'],
+            'sent': team_stats['sent'],
+            'failed': team_stats['failed'],
+            'pending': team_stats['pending'],
+            'today': today_count,
+            'daily_limit': daily_limit,
+            'last_activity': last_activity,
+            'filtered': bool(date_from or date_to or filter_uid is not None),
+            'members': members,
+            'billed_segments': team_billed,
+            'total_cost': team_cost,
+            'calls': team_calls,
+            'answered': team_answered,
+            'talk_time': int(team_talk or 0),
+            'unit_price': _price_for(account_user_id),
+            'rate': round((team_stats['sent'] / team_stats['total'] * 100), 1) if team_stats['total'] > 0 else 0
+        }
     # 3. All Teams stats (admin only).
     #
     # The page lists one row per "team unit": every team_admin becomes a team
@@ -9584,25 +9581,6 @@ def get_unified_stats():
     if role == 'admin':
         unit_price = get_sms_unit_price(db)
 
-        # ---- Grouped one-pass aggregation (was: ~7 full scans PER team unit,
-        # which 504'd the page behind nginx on production-size tables) ----
-        # (1) Per-account SMS aggregates in the window: message counts include
-        # simulated rows (as before); segment sums exclude them (billing rule).
-        _real = "LOWER(COALESCE(api_msg,'')) NOT LIKE '%simulado%'"
-        sms_by_uid = {}
-        for r in db.execute(f"""
-                SELECT created_by AS uid,
-                       COUNT(id) AS total,
-                       COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END), 0) AS sent,
-                       COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), 0) AS failed,
-                       COALESCE(SUM(CASE WHEN {_real} THEN billed_segments ELSE 0 END), 0) AS seg_total,
-                       COALESCE(SUM(CASE WHEN status IN ('sent','delivered') AND {_real} THEN billed_segments ELSE 0 END), 0) AS seg_sent,
-                       COALESCE(SUM(CASE WHEN status='failed' AND {_real} THEN billed_segments ELSE 0 END), 0) AS seg_failed
-                FROM sms_attempts
-                WHERE created_by IS NOT NULL {date_filter}
-                GROUP BY created_by
-            """, list(date_params)).fetchall():
-            sms_by_uid[r['uid']] = {k: int(r[k] or 0) for k in ('total', 'sent', 'failed', 'seg_total', 'seg_sent', 'seg_failed')}
         # (2) Today's sends per account (single grouped, sargable scan).
         _today_cond = _today_range_sql('created_at', db)
         today_by_uid = {}
@@ -10191,16 +10169,37 @@ def _quality_touches(db, routes, contacts, now):
             if key in keys:
                 result[key] = max(result.get(key, ''), _utc_to_ve(row['ts']))
 
+    def matched(table, column, keys):
+        # Only group destinations that can match an existing owner/contact.
+        # Preserve Python's Unicode normalization: non-ASCII values use a
+        # per-owner sentinel and are verified by collect() without SQL folding.
+        join = ''
+        args = [cutoff, until]
+        if db.db_type == 'postgres':
+            normalized = (
+                "CASE WHEN translate(r.phone,'0123456789+','')='' THEN right(replace(r.phone,'+',''),10) "
+                "ELSE right(regexp_replace(r.phone, '[^0-9]', '', 'g'), 10) END"
+                if column == 'phone' else
+                "lower(btrim(r.recipient_email, chr(32)||chr(9)||chr(10)||chr(11)||chr(12)||chr(13)||"
+                "chr(28)||chr(29)||chr(30)||chr(31)) COLLATE \"C\")"
+            )
+            wanted = keys | {(uid, '') for uid, _ in keys}
+            join = f"""
+                JOIN jsonb_to_recordset(?::jsonb) AS k(owner_id integer, destination_key text)
+                  ON k.owner_id=r.created_by AND k.destination_key =
+                     CASE WHEN octet_length(r.{column})=length(r.{column})
+                          THEN {normalized} ELSE '' END"""
+            args.insert(0, json.dumps([dict(owner_id=u, destination_key=d) for u,d in wanted]))
+        return db.execute(f"""SELECT r.created_by AS uid, r.{column} AS destination,
+                     MAX(r.created_at) AS ts FROM {table} r {join}
+                     WHERE r.created_at>=? AND r.created_at<? AND r.created_by IS NOT NULL
+                     GROUP BY r.created_by,r.{column}""", args)
+
     if emails:
-        collect(db.execute("""SELECT created_by AS uid, recipient_email AS destination,
-                    MAX(created_at) AS ts FROM email_records
-                    WHERE created_at>=? AND created_at<? AND created_by IS NOT NULL
-                    GROUP BY created_by,recipient_email""", (cutoff, until)),
-                emails, last_mail, lambda value: (value or '').strip().lower())
+        collect(matched('email_records', 'recipient_email', emails), emails, last_mail,
+                lambda value: (value or '').strip().lower())
     if phones:
-        collect(db.execute("""SELECT created_by AS uid,phone AS destination,MAX(created_at) AS ts
-                    FROM sms_attempts WHERE created_at>=? AND created_at<? AND created_by IS NOT NULL
-                    GROUP BY created_by,phone""", (cutoff, until)), phones, last_phone, _phone_digits_tail)
+        collect(matched('sms_attempts', 'phone', phones), phones, last_phone, _phone_digits_tail)
         dest = ("c.raw_json::jsonb->>'destnumber'" if db.db_type == 'postgres'
                 else "json_extract(c.raw_json,'$.destnumber')")
         for cfg in routes:
@@ -10237,7 +10236,7 @@ def admin_work_quality():
     lo, hi = ve_day_utc_bounds(date_from, date_to)
     routes = _real_infin8linx_rows()
     people, coverage, windows = access_policy.overview_data(
-        db, None, None, lo, hi, lambda: routes, False, manager=True)
+        db, None, None, lo, hi, lambda: routes, False, manager=True, counts_only=True)
     users = db.execute("""SELECT u.id,u.username,u.full_name,u.role,u.team_creator_id,u.extnumber,b.voice_country AS explicit_voice,
             COALESCE(NULLIF(b.voice_country,''),NULLIF(u.country,''),t.country) AS voice_country
         FROM users u JOIN users t ON t.id=u.team_creator_id
