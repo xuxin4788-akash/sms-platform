@@ -153,6 +153,18 @@ class BusinessPermissions(base.PolicyTest):
             self.assertEqual(a.sms_cost_for_scope('created_by=?', [user], db=db), 0.20)
             self.assertEqual(a.sms_cost_for_scope("created_by=? AND request_id='quota_retry'", [user], db=db), 0.08)
             self.assertEqual(db.execute("SELECT team_creator_id FROM users WHERE id=?", (user,)).fetchone()['team_creator_id'], team)
+        if a.get_db_type() == 'postgres':
+            import io
+            from contextlib import redirect_stdout
+            with a.app.app_context(), redirect_stdout(io.StringIO()) as output:
+                with self.assertRaisesRegex(RuntimeError,'mail pause'):
+                    a.audit_member_routes()
+                a.get_db().execute('INSERT INTO email_config(is_active) VALUES(FALSE)')
+                a.get_db().commit()
+                self.assertEqual(a.audit_member_routes(),0,output.getvalue())
+                self.assertIn(f'quota team/member {team} {user} co total used 3 country used 2 remaining 0',output.getvalue())
+                self.assertIn(f'without team [{unassigned}] policy mismatches []',output.getvalue())
+                self.assertIn('ar configured matched members 1',output.getvalue())
         ops = '/api/admin/operations'
         for view in ('audit','staff','channels'):
             for client in (member,leader,observer):
