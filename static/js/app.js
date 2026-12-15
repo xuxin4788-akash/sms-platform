@@ -2618,7 +2618,11 @@ async function showEditUserModal(id) {
     var u = (window._users || []).find(function(usr) { return usr.id === id; });
     if (!u) return;
     var extHtml;
-    if (u.extnumber) {
+    if (u.assigned_voice_country) {
+        extHtml = '<div class="form-group"><label>Telefonía · ' + escapeHtml(u.assigned_voice_country.toUpperCase()) +
+            '</label><span class="badge badge-blue">' + escapeHtml(u.extnumber || '') +
+            '</span> <small>Para cambiar o liberar esta extensión, abre Permisos → Servicios.</small></div>';
+    } else if (u.extnumber) {
         extHtml = '<div class="form-group"><label>Extension / Telefono asignado</label><div style="display:flex;align-items:center;gap:10px;"><span class="badge badge-blue" style="font-size:14px;padding:6px 12px;">' + escapeHtml(u.extnumber) + '</span><button type="button" class="btn btn-secondary btn-sm" onclick="releaseUserExtension(' + id + ')">Liberar extension</button></div><small class="text-secondary">El numero lo asigna el sistema y no se puede editar manualmente.</small></div>';
     } else {
         extHtml = '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" name="assign_extension" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar una extension/telefono automaticamente</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais. Si no hay disponibles, pida al administrador del sistema que agregue mas.</small></div>';
@@ -2688,9 +2692,11 @@ async function handleEditUser(event, id) {
 }
 
 async function releaseUserExtension(id) {
+    const account = (window._users || []).find(u => u.id === id);
+    if (!account?.extnumber) return;
     if (!confirm('Seguro que deseas liberar la extension/telefono de este usuario? Volvera al pool y quedara disponible para otro agente.')) return;
     try {
-        await api('/api/users/' + id, { method: 'PUT', body: { release_extension: true } });
+        await api('/api/users/' + id, { method: 'PUT', body: { release_extension: true, expected_extension: account.extnumber } });
         hideModal(); showToast('Extension liberada', 'success'); renderUsers(document.getElementById('page-content'));
     } catch (err) { showToast(err.message, 'error'); }
 }

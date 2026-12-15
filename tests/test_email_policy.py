@@ -57,3 +57,15 @@ class EmailPause(base.PolicyTest):
                 self.assertEqual(a._process_email_queue_once(), 1)
                 self.assertEqual(a._process_email_queue_once(), 0)
             self.assertEqual(smtp.return_value.send_message.call_count, 2)
+
+        # With the worker and a simultaneous application request holding
+        # separate connections, a delivery thread must still see revocation.
+        with a.app.app_context():
+            if a.get_db().db_type == 'postgres':
+                from concurrent.futures import ThreadPoolExecutor
+                transport = a._PersistentSmtp(a.get_email_config())
+                with a.app.app_context(), ThreadPoolExecutor(1) as pool:
+                    a.get_db()
+                    self.assertTrue(pool.submit(transport._still_active).result(timeout=5))
+                    save(is_active=False)
+                    self.assertFalse(pool.submit(transport._still_active).result(timeout=5))

@@ -584,18 +584,19 @@ class CursorWrapper:
 # process, so a module-level pool is safe and avoids opening a fresh TCP
 # connection (DNS + handshake + backend startup) on every request.
 _pg_pool = None
+_pg_init_lock = threading.Lock()
+
 
 def _get_pg_pool():
     global _pg_pool
-    if _pg_pool is None:
-        import psycopg2.pool
-        # sync worker handles one request at a time, so minconn=1 reuses a single
-        # warm connection; maxconn=2 leaves small headroom. Each worker keeps its
-        # own process-level pool, so total PG connections ≈ workers × maxconn.
-        _pg_pool = psycopg2.pool.SimpleConnectionPool(
-            1, 2, app.config['DATABASE_URL']
-        )
-    return _pg_pool
+    with _pg_init_lock:
+        if _pg_pool is None:
+            import psycopg2.pool
+            # A sync worker also runs queue, delivery status and maintenance
+            # threads. Keep one idle connection and allow four concurrent loans.
+            _pg_pool = psycopg2.pool.ThreadedConnectionPool(1, 4, app.config['DATABASE_URL'])
+        return _pg_pool
+
 
 def get_db():
     if 'db' not in g:
@@ -3675,7 +3676,7 @@ def allocate_extension(exclude_id=None, country=None, catalog_only=False):
     _extensions_mark_assigned(ext, user_id, country) after the user is created.
     """
     import random as _random
-    _extensions_seed_from_config()
+    _extensions_seed_from_config(commit=False)
     country = normalize_country(country)
     if _extensions_table_ready():
         picked = _extensions_allocate(country, exclude_id=exclude_id)
@@ -3731,7 +3732,7 @@ def _extensions_table_ready():
     return row is not None
 
 
-def _extensions_seed_from_config(force=False):
+def _extensions_seed_from_config(force=False, *, commit=True):
     """Import legacy pool strings (ext_pool_mx/co/pe, voice_extnumber) into the
     extensions table on first use. Idempotent: only seeds when the table is empty
     (or force=True). Already-assigned extensions (found in users.extnumber) are
@@ -3770,11 +3771,12 @@ def _extensions_seed_from_config(force=False):
                 "INSERT INTO extensions (extnumber, country, assigned_to) VALUES (?,?,?)",
                 (norm, country, owner['id'] if owner else None)
             )
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def _extensions_allocate(country, exclude_id=None):
-    """Pick and atomically mark a free extension for the country from the
+    """Pick a candidate. The caller must claim it atomically in the
     extensions catalog. Returns the extension string or '' if none available.
     """
     import random as _random
@@ -3801,42 +3803,28 @@ def _extensions_allocate(country, exclude_id=None):
     return ext
 
 
-def _extensions_mark_assigned(extnumber, user_id, country):
-    """Link an extension row to a user after allocation."""
-    if not _extensions_table_ready() or not extnumber:
-        return
+def _extensions_mark_assigned(extnumber, user_id, country, *, allow_legacy=False):
+    """Claim a candidate inside the user's transaction. Never overwrite another owner."""
     db = get_db()
     country = normalize_country(country)
     norm = _normalize_extnumber(extnumber)
-    row = db.execute(
-        "SELECT id FROM extensions WHERE LOWER(TRIM(extnumber))=LOWER(?) AND country=?",
-        (norm, country)
-    ).fetchone()
-    if row:
-        eid = row['id'] if not isinstance(row, tuple) else row[0]
-        db.execute("UPDATE extensions SET assigned_to=? WHERE id=?", (user_id, eid))
-        db.commit()
-    else:
-        # Auto-register an extension that came from the legacy pool string.
-        owner = _find_user_by_extnumber(norm)
-        db.execute(
-            "INSERT INTO extensions (extnumber, country, assigned_to) VALUES (?,?,?)",
-            (norm, country, user_id if not owner else owner['id'])
-        )
-        db.commit()
+    if not norm or _find_user_by_extnumber(norm, exclude_id=user_id):
+        return False
+    if allow_legacy:
+        db.execute("""INSERT INTO extensions(extnumber,country)
+                      SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM extensions
+                      WHERE country=? AND LOWER(TRIM(extnumber))=LOWER(?))
+                      ON CONFLICT(extnumber,country) DO NOTHING""", (norm,country,country,norm))
+    claimed = db.execute("""UPDATE extensions SET assigned_to=?
+        WHERE country=? AND LOWER(TRIM(extnumber))=LOWER(?) AND assigned_to IS NULL""",
+        (user_id,country,norm))
+    return claimed.rowcount == 1
 
 
-def _extensions_release(extnumber):
-    """Clear assigned_to for an extension when a user releases it."""
-    if not _extensions_table_ready() or not extnumber:
-        return
-    db = get_db()
-    norm = _normalize_extnumber(extnumber)
-    db.execute(
-        "UPDATE extensions SET assigned_to=NULL WHERE LOWER(TRIM(extnumber))=LOWER(?)",
-        (norm,)
-    )
-    db.commit()
+def _extensions_release(extnumber, user_id):
+    get_db().execute("""UPDATE extensions SET assigned_to=NULL
+        WHERE assigned_to=? AND LOWER(TRIM(extnumber))=LOWER(?)""",
+        (user_id, _normalize_extnumber(extnumber)))
 
 
 def apply_template_vars(text, phone, contact_names=None, contact_cache=None, shorten_links=False, shorten_db=None, shorten_commit=True):
@@ -4735,11 +4723,12 @@ def list_users():
         SELECT u.id, u.username, u.full_name, u.role, u.permissions, u.team_creator_id,
                u.is_active, u.created_at, u.updated_at,
                u.last_login_ip, u.last_login_at, u.extnumber, u.country,
-               u.category_id,
+               u.category_id, ba.voice_country AS assigned_voice_country,
                c.name AS category_name, c.retention_days AS category_retention_days,
                tc.username AS team_creator_name, tc.full_name AS team_creator_fullname,
                tc.role AS team_creator_role, tc.country AS team_creator_country
         FROM users u
+        LEFT JOIN business_access ba ON ba.uid=u.id
         LEFT JOIN users tc ON u.team_creator_id = tc.id
         LEFT JOIN user_categories c ON u.category_id = c.id
     """
@@ -4756,9 +4745,9 @@ def list_users():
         where_sql = " WHERE " + " AND ".join(where_clauses) if where_clauses else ""
         users = db.execute(base_select + where_sql + " ORDER BY u.created_at DESC", params).fetchall()
     else:
-        # Team admin sees all team members (team_creator_id = current['id'] OR same team)
-        where_clauses = ["u.deleted_at IS NULL", "(u.team_creator_id = ? OR (u.team_creator_id IN (SELECT team_creator_id FROM users WHERE id = ?) AND u.team_creator_id IS NOT NULL))"]
-        params = [current['id'], current['id']]
+        # Only direct members, even if a legacy leader still has a parent.
+        where_clauses = ["u.deleted_at IS NULL", "u.team_creator_id = ?", "u.role NOT IN ('admin','team_admin')"]
+        params = [current['id']]
         if role_filter:
             where_clauses.append("u.role = ?")
             params.append(role_filter)
@@ -4907,9 +4896,10 @@ def create_user():
         (username, hash_password(password), full_name, role, team_creator_id, extnumber, country or None, category_id)
     )
     new_user_id = cur.lastrowid
-    EXPORTABLE_PASSWORDS[int(new_user_id)] = password
-    if extnumber:
-        _extensions_mark_assigned(extnumber, new_user_id, country)
+    if extnumber and not _extensions_mark_assigned(extnumber, new_user_id, country,
+                                                   allow_legacy=not team_creator_id):
+        db.rollback()
+        return jsonify(error='Extensión no disponible. Inténtelo de nuevo.'), 409
     # If creating a team_admin, create team_config (API follows country, so no
     # manual api_config_id is stored).
     if role == 'team_admin':
@@ -4918,6 +4908,7 @@ def create_user():
             (new_user_id,)
         )
     db.commit()
+    EXPORTABLE_PASSWORDS[int(new_user_id)] = password
     response = {'message': 'Usuario creado exitosamente'}
     if generated_password:
         response['generated_password'] = generated_password
@@ -4939,7 +4930,7 @@ def update_user(user_id):
         pass
     elif current['role'] == 'team_admin':
         # Team admin can only edit their own team members
-        if user['team_creator_id'] != current['id']:
+        if user['role'] in ('admin', 'team_admin') or user['team_creator_id'] != current['id']:
             return jsonify({'error': 'Solo puede editar miembros de su propio equipo'}), 403
         # Cannot change role
         if 'role' in data and data['role'] != user['role']:
@@ -4992,8 +4983,16 @@ def update_user(user_id):
         return jsonify(error='Cree una cuenta independiente para Data Agent'), 400
     if next_role == 'data_agent' and (not new_team or data.get('assign_extension')):
         return jsonify(error='Data Agent requiere un equipo y no admite extensión'), 400
+    if next_role == 'team_admin' and user['role'] != next_role and new_team is not None:
+        updates.append('team_creator_id=NULL')
+        new_team = None
     changed_scope = next_role != user['role'] or new_team != user['team_creator_id']
     if changed_scope:
+        old_policy = business_policy.load(db, user_id)
+        if old_policy:
+            if old_policy.get('extension'):
+                return jsonify(error='Libere la extensión desde Permisos antes de cambiar el equipo o rol.'), 409
+            access_policy.audit(db, current['id'], user_id, user['team_creator_id'] or user_id, old_policy, {})
         db.execute('DELETE FROM business_access WHERE uid=?', (user_id,))
     if changed_scope or not is_active:
         access_policy.revoke(db, user_id, current['id'])
@@ -5022,14 +5021,7 @@ def update_user(user_id):
         # Miembro / rol personalizado: el pais quedara atado al lider del equipo.
         # Resolvemos el team_creator_id final (el asignado en esta edicion si el
         # admin lo cambio, si no el que tiene ahora guardado).
-        final_leader = None
-        if current['role'] == 'admin' and ('team_creator_id' in data or 'equipo_id' in data):
-            raw_team = data.get('team_creator_id', data.get('equipo_id', None))
-            if raw_team is not None and str(raw_team).strip().isdigit():
-                final_leader = int(raw_team)
-        if final_leader is None:
-            final_leader = user['team_creator_id']
-        leader_country = _leader_country(db, final_leader)
+        leader_country = _leader_country(db, new_team)
         updates.append("country=?")
         params.append(leader_country or None)
     # Categoria del empleado (retencion de contactos). Se permite asignar o
@@ -5057,6 +5049,8 @@ def update_user(user_id):
     if (wants_assign or wants_release) and business_policy.load(db,user_id).get('extension'):
         return jsonify(error='Gestione la extensión desde Permisos'), 409
     if wants_release:
+        if 'expected_extension' in data and data['expected_extension'] != user['extnumber']:
+            return jsonify(error='La extensión cambió. Actualice la página.'), 409
         released_ext = _normalize_extnumber(user['extnumber'] if 'extnumber' in user.keys() else None)
         updates.append("extnumber=?")
         params.append(None)
@@ -5081,11 +5075,12 @@ def update_user(user_id):
     params.append(user_id)
     if not db.execute(f"UPDATE users SET {', '.join(updates)} WHERE id=? AND deleted_at IS NULL", params).rowcount:
         return jsonify({'error': 'Usuario no encontrado'}), 404
-    db.commit()
     if released_ext:
-        _extensions_release(released_ext)
-    if new_ext:
-        _extensions_mark_assigned(new_ext, user_id, new_ext_country)
+        _extensions_release(released_ext, user_id)
+    if new_ext and not _extensions_mark_assigned(new_ext, user_id, new_ext_country,
+                                                 allow_legacy=not new_team):
+        db.rollback()
+        return jsonify(error='Extensión no disponible. Inténtelo de nuevo.'), 409
     # Regla estricta de herencia: si el pais de un Administrador de Equipo cambia,
     # todos los Miembros de Equipo y roles personalizados que gestiona siguen SIEMPRE
     # ese pais. Se actualiza en cascada para mantener la vinculacion estricta.
@@ -5094,7 +5089,7 @@ def update_user(user_id):
         new_leader_country = normalize_country(data.get('country')) if 'country' in data else None
         if new_leader_country and new_leader_country != old_country:
             db.execute("UPDATE users SET country=? WHERE team_creator_id=? AND deleted_at IS NULL", (new_leader_country, user_id))
-            db.commit()
+    db.commit()
     return jsonify({'message': 'Usuario actualizado'})
 
 def _archive_user(db, uid, actor_id):
@@ -5178,7 +5173,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
     created = []
     errors = []
     existing_users = set(r['username'].lower() for r in db.execute("SELECT username FROM users").fetchall())
-    _extensions_seed_from_config()
+    _extensions_seed_from_config(commit=False)
     use_catalog = _extensions_table_ready()
     # Extensions already taken (active users / catalog assignments).
     taken_extensions = set()
@@ -5269,14 +5264,16 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             extnumber = chosen
             taken_extensions.add(_normalize_extnumber(chosen).lower())
 
+        # Validate before opening the per-row savepoint.
+        if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
+            errors.append({'index': idx, 'username': username, 'error': 'El equipo ya no existe'})
+            continue
+        db.execute("SAVEPOINT create_account")
         try:
             # Categoria: por fila o la default de la creacion masiva; si no, la default global.
             row_cat = resolve_category_id(u.get('category_id'))
             if row_cat is None:
                 row_cat = bulk_category_id
-            if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
-                errors.append({'index': idx, 'username': username, 'error': 'El equipo ya no existe'})
-                continue
             db.execute(
                 "INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, country, category_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (username, hash_password(password), full_name, role, team_creator_id, extnumber, country or None, row_cat)
@@ -5288,9 +5285,9 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
                     "INSERT INTO team_config (team_admin_id, daily_sms_limit) VALUES (?, 100)",
                     (new_user_id,)
                 )
-            EXPORTABLE_PASSWORDS[int(new_user_id)] = password
-            if extnumber:
-                _extensions_mark_assigned(extnumber, new_user_id, country)
+            if extnumber and not _extensions_mark_assigned(extnumber, new_user_id, country,
+                                                           allow_legacy=not use_catalog):
+                raise ValueError('Extensión no disponible. Inténtelo de nuevo.')
             created.append({
                 'id': new_user_id,
                 'username': username,
@@ -5304,9 +5301,14 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             })
             seen_usernames.add(uname_lower)
         except Exception as e:
+            db.execute("ROLLBACK TO SAVEPOINT create_account")
             errors.append({'index': idx, 'username': username, 'error': 'Error al crear: ' + str(e)})
+        finally:
+            db.execute("RELEASE SAVEPOINT create_account")
 
     db.commit()
+    for item in created:
+        EXPORTABLE_PASSWORDS[int(item['id'])] = item['password']
     return created, errors, role
 
 
@@ -5571,7 +5573,7 @@ def _users_for_export(current_user):
             SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
                    u.team_creator_id, u.last_login_ip, u.last_login_at, u.extnumber
             FROM users u
-            WHERE u.deleted_at IS NULL AND (u.id=? OR u.team_creator_id=?)
+            WHERE u.deleted_at IS NULL AND (u.id=? OR (u.team_creator_id=? AND u.role NOT IN ('admin','team_admin')))
             ORDER BY u.id
         """, (current_user['id'], current_user['id'])).fetchall()
     else:
@@ -13562,6 +13564,21 @@ def voice_query_status(call_sid, config=None):
 
 # ----- Voice API routes -----
 
+def _voice_binding_valid(db, user, country, route):
+    """Retain legacy uncatalogued phones, reject conflicting catalogue ownership."""
+    number = _normalize_extnumber(user.get('extnumber'))
+    if not number:
+        return False
+    if route.get('extension'):
+        return bool(db.execute(
+            'SELECT id FROM extensions WHERE id=? AND assigned_to=? AND country=? AND extnumber=?',
+            (route['extension'], user['id'], country, number)).fetchone())
+    rows = db.execute("""SELECT country, assigned_to FROM extensions
+                         WHERE LOWER(TRIM(extnumber))=LOWER(?)""", (number,)).fetchall()
+    return not rows or any(r['country'] in (country, '') and r['assigned_to'] in (None, user['id'])
+                           for r in rows)
+
+
 @app.route('/api/voice/call', methods=['POST'])
 @login_required
 def voice_place_call_route():
@@ -13584,15 +13601,12 @@ def voice_place_call_route():
     # call ALWAYS follows the team admin (administrador de equipo) that manages
     # the account; the system admin has no team and uses the global config.
     caller_country = get_user_api_country(g.user) if hasattr(g, 'user') else ''
+    route = {}
     if g.user['role'] == 'team_member':
         route = business_policy.member(get_db(), g.user)
         caller_country = route['voice_country']
         if data.get('expected_country', caller_country) != caller_country:
             return jsonify(error='Cambió el país de telefonía. Actualice la página antes de llamar.'), 409
-        if route.get('extension') and not get_db().execute(
-                'SELECT id FROM extensions WHERE id=? AND assigned_to=? AND country=? AND extnumber=?',
-                (route['extension'],g.user['id'],caller_country,g.user['extnumber'])).fetchone():
-            return jsonify(error='Extensión no disponible. Revise Permisos.'), 409
     # Las cuentas no-admin deben seguir el pais de su Administrador de Equipo.
     # Si el equipo no tiene pais, o ese pais no tiene fila de voz configurada,
     # no se cae en fallback ni en la config global: se rechaza con 404.
@@ -13624,6 +13638,9 @@ def voice_place_call_route():
     if not caller_ext:
         return jsonify({'error': 'No tienes una extension/telefono fijo asignado. Contacta a un administrador para asignar tu extension antes de realizar llamadas.'}), 403
     db = get_db()
+    if g.user['role'] != 'admin' and not _voice_binding_valid(
+            db, g.user, caller_country, route):
+        return jsonify(error='Extensión no disponible. Revise Permisos.'), 409
     phones, contact_names = _routed_recipients(phones, contact_names, caller_country)
     contact_cache = build_contact_template_cache(db, phones)
     results = []
@@ -13780,6 +13797,8 @@ def voice_statistics():
     configured = is_voice_configured(caller_country)
     # Con infin8linx, el agente debe tener extension fija propia para llamar.
     can_call = route.get('voice', True) and configured and bool(caller_ext)
+    if can_call and g.user['role'] != 'admin':
+        can_call = _voice_binding_valid(db, g.user, caller_country, route)
     if g.user['role'] not in ('admin', 'team_member'):
         team = g.user['id'] if g.user['role']=='team_admin' else g.user.get('team_creator_id')
         can_call = can_call and business_policy.home_allowed(business_policy.load(db,team),'voice',get_user_api_country(g.user))
@@ -14907,7 +14926,8 @@ def delete_extension(ext_id):
         if agent:
             name = agent['full_name'] if 'full_name' in agent.keys() and agent['full_name'] else (agent['username'] if not isinstance(agent, tuple) else agent[0])
         return jsonify({'error': f'La extension esta asignada a {name}. Liberela primero desde el usuario.'}), 409
-    db.execute("DELETE FROM extensions WHERE id=?", (ext_id,))
+    if not db.execute("DELETE FROM extensions WHERE id=? AND assigned_to IS NULL", (ext_id,)).rowcount:
+        return jsonify(error='La extensión cambió. Actualice la página.'), 409
     db.commit()
     return jsonify({'message': 'Extension eliminada'})
 
@@ -16252,11 +16272,14 @@ class _PersistentSmtp:
         server.login(cfg['username'].strip(), cfg.get('password') or '')
         self.server = server
 
+    # Bound simultaneous short-lived status reads to one loan per process.
+    _status_lock = threading.Lock()
+
     def _still_active(self):
         # A pause can occur during rate limiting, login or reconnect.
         # Do not share the queue coordinator's connection between threads.
         try:
-            with app.app_context():
+            with self._status_lock, app.app_context():
                 current = get_email_config()
                 return is_email_configured(current) and current['updated_at'] == self.cfg['updated_at']
         except Exception:
