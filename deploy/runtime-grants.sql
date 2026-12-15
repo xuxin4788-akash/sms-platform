@@ -31,6 +31,25 @@ INSERT INTO mail_billing_baseline(id,micros)
     VALUES (1,CAST(ROUND(COALESCE((SELECT unit_price FROM email_config ORDER BY id LIMIT 1),0)*1000000) AS BIGINT))
     ON CONFLICT(id) DO NOTHING;
 GRANT SELECT ON mail_billing_baseline TO sms_runtime;
+-- BEGIN INFINITY TABLES
+CREATE TABLE IF NOT EXISTS infinity_bindings (
+    observed_at TIMESTAMP PRIMARY KEY, bindings TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS infinity_cdr (
+    source TEXT NOT NULL, call_key TEXT NOT NULL, country TEXT NOT NULL,
+    started_at TIMESTAMP NOT NULL, extension TEXT NOT NULL,
+    answered INTEGER NOT NULL, seconds INTEGER NOT NULL, raw_json TEXT NOT NULL,
+    binding TEXT NOT NULL, account_id INTEGER, account_name TEXT, team_id INTEGER, team_name TEXT,
+    PRIMARY KEY (source,call_key)
+);
+CREATE INDEX IF NOT EXISTS infinity_cdr_time ON infinity_cdr(started_at,source,call_key);
+CREATE TABLE IF NOT EXISTS infinity_progress (
+    source TEXT PRIMARY KEY, country TEXT NOT NULL, first_start TIMESTAMP NOT NULL,
+    through_utc TIMESTAMP NOT NULL
+);
+-- END INFINITY TABLES
+GRANT SELECT, INSERT ON infinity_cdr, infinity_bindings TO sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON infinity_progress TO sms_runtime;
 GRANT SELECT ON sms_attempts TO sms_runtime;
 GRANT SELECT, INSERT ON access_history, send_logs, explicit_menu TO sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON users, email_config, email_fixed_template, email_records,

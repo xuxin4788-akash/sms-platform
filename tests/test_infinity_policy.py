@@ -1,0 +1,99 @@
+"""Use synthetic GetBill data with both databases. No provider calls."""
+from datetime import datetime, timedelta
+from unittest.mock import patch
+
+import test_access_policy as base
+import infinity_archive as archive
+
+
+class ArchiveTest(base.PolicyTest):
+    def check_policy(self, a):
+        start = datetime(2026,12,14,4)
+        with a.app.app_context(), patch.object(a,'_voice_server_tz_hours',return_value=8):
+            db = a.get_db()
+            db.execute("UPDATE users SET session_token='test' WHERE role='admin'")
+            admin = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+            def add(name,ext='',team=None):
+                return db.execute("""INSERT INTO users(username,password_hash,role,country,
+                    team_creator_id,extnumber,session_token) VALUES (?,'!',?,'mx',?,?,'test')""",
+                    (name,'team_member' if team else 'team_admin',team,ext)).lastrowid
+            team = add('alpha')
+            worker = add('alice','700',team)
+            bob = add('bob','',add('beta'))
+            db.execute("INSERT INTO extensions(extnumber,country,assigned_to) VALUES('700','mx',?)",(worker,))
+            db.execute("INSERT INTO voice_configs(name,country) VALUES('test','mx') ON CONFLICT(country) DO NOTHING")
+            db.execute("""UPDATE voice_configs SET provider='infin8linx',api_domain='test.invalid',
+                voice_appid='demo',voice_accesskey='demo',is_active=1 WHERE country='mx'""")
+            with patch.object(archive,'utcnow',return_value=start+timedelta(seconds=1)):
+                db.commit()
+            db.execute("UPDATE users SET extnumber='' WHERE id=?",(worker,))
+            db.execute("UPDATE users SET extnumber='700' WHERE id=?",(bob,))
+            db.execute("UPDATE extensions SET assigned_to=? WHERE country='mx' AND extnumber='700'",(bob,))
+            with patch.object(archive,'utcnow',return_value=start+timedelta(seconds=3)):
+                db.commit()
+            db.execute("UPDATE users SET extnumber='700' WHERE id=?",(worker,))
+            with patch.object(archive,'utcnow',return_value=start+timedelta(seconds=4)):
+                db.commit()
+            cfg = a.get_voice_config('mx')
+            def row(i):
+                return dict(uuid=str(i+1),starttime=f'2026-12-14 12:00:0{i}',extnumber='700',
+                            destnumber='private-number',billsec=10 if i==2 else 0,
+                            answertime='2026-12-14 12:00:03' if i==2 else '')
+            rows = [row(i) for i in (0,2,3,4)]
+            rows[0].pop('uuid')
+            now = start+timedelta(minutes=15)
+            def run(bills,total=4):
+                with patch.object(a,'_infinity_walk_records',return_value=(bills,'',dict(total=total))) as get:
+                    archive.sync_one(a,db,cfg,now)
+                    self.assertEqual(get.call_args.args[1:3],('2026-12-14 12:00:00','2026-12-14 12:12:59'))
+            with self.assertRaises(archive.InvalidWindow):
+                run(rows[:1])
+            first = db.execute('SELECT first_start,through_utc FROM infinity_progress').fetchone()
+            self.assertEqual(first['first_start'],first['through_utc'])
+            run(rows)
+            run(rows)
+            got = db.execute("SELECT * FROM infinity_cdr ORDER BY started_at").fetchall()
+            self.assertEqual([(r['binding'],r['account_name'],r['team_name']) for r in got],
+                             [('unknown',None,None),('matched','alice','alpha'),
+                              ('matched','bob','beta'),('conflict',None,None)])
+            self.assertIn('private-number',got[0]['raw_json'])
+            self.assertEqual(db.execute('SELECT COUNT(*) AS n FROM voice_records').fetchone()['n'],0)
+            now += timedelta(minutes=10)
+            for bad in ([row(5)], [row(5)]*4, rows[:3]+[dict(row(5),starttime='invalid')]):
+                with self.assertRaises(archive.InvalidWindow):
+                    run(bad)
+            through = db.execute('SELECT through_utc FROM infinity_progress').fetchone()['through_utc']
+            self.assertEqual(datetime.fromisoformat(str(through)),start+timedelta(minutes=13))
+            # A partial response via the real pagination code must not move the cursor.
+            with patch.object(a,'infin8linx_get_records',side_effect=[([row(5)],2,''),([],2,'')]):
+                with self.assertRaises(archive.InvalidWindow):
+                    archive.sync_one(a,db,cfg,now)
+            self.assertEqual(db.execute('SELECT through_utc FROM infinity_progress').fetchone()['through_utc'],through)
+            archive.store(a,db,dict(cfg,country='co'),[row(2)],start,now)
+            # Synthetic fixture matching DATA_SPEC section 12.
+            bills = []
+            for ext,n,yes,secs in [('1001',30,23,135),('1002',29,23,75),('1005',17,13,40),
+                                    ('1006',53,36,261),('1011',40,22,184)]:
+                for j in range(n):
+                    bills.append(dict(row(2),uuid=ext+'-'+str(j),extnumber=ext,
+                                      answertime='2026-12-14 12:00:03' if j<yes else '',
+                                      billsec=secs if j==0 else 0))
+            archive.store(a,db,dict(cfg,country='ar'),bills,start,now)
+        client = a.app.test_client()
+        url = '/api/admin/operations?view=archive&date_from=2026-12-14&date_to=2026-12-14'
+        for uid in (worker,team,admin):
+            with client.session_transaction() as sess:
+                sess.update(user_id=uid,session_token='test')
+            result = client.get(url)
+            if uid != admin:
+                self.assertEqual(result.status_code,403)
+        self.assertEqual(result.status_code,200)
+        self.assertEqual(result.json['total'],174)
+        self.assertEqual(result.json['matched'],2)
+        self.assertNotIn('private-number',result.get_data(as_text=True))
+        self.assertTrue(result.cache_control.no_store)
+        self.assertEqual(client.get(url+'&q=alpha').json['rows'][0]['start'],'2026-12-14 00:00:02')
+        self.assertEqual(client.get(url+'&q=bob').json['total'],1)
+        report = client.get(url+'&q=ar').json
+        self.assertEqual((report['total'],report['answered'],report['seconds']),(169,117,695))
+        self.assertTrue(report['more'])

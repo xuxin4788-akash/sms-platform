@@ -303,6 +303,9 @@ def install_operations(api):
                     row['oldest'] = api._utc_to_ve(row['oldest'])
             return jsonify(rows=rows, mail_paused=api.email_paused(api.get_email_config()))
         page = request.args.get('page',1,type=int)
+        if view == 'archive' and 1 <= page <= 100000:
+            from infinity_archive import report
+            return jsonify(report(api,db,lo,hi,page,request.args.get('q','').strip().lower()[:100]))
         if view != 'audit' or not 1 <= page <= 100000:
             return jsonify(error='Filtro no válido'),400
         search = request.args.get('q','').strip().lower()[:100]

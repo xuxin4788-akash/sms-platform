@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Infinity CDR archive every ten minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=10min
+Unit=sms-infinity.service
+
+[Install]
+WantedBy=timers.target

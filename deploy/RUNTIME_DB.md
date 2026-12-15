@@ -34,3 +34,12 @@ sms_runtime 有业务读写权限，能读取应用所需的敏感配置。角�
 仅标准路径 /opt/sms-platform 会安装 sms-verified-backup.timer。每天 UTC 06:30（委内瑞拉 02:30）备份，停机错过的任务会在下次启动时补跑。检查 `systemctl list-timers sms-verified-backup.timer` 和 `journalctl -u sms-verified-backup.service`。用 `systemctl disable --now sms-verified-backup.timer` 停用后续定时任务。不会启动 GitHub 自动更新。
 
 本机备份位于 /opt/sms-platform-backup/daily，含业务敏感信息，限制目录及文件权限。仅恢复演练成功的备份生成 .sha256 文件。任务不自动删除旧文件；按容量安排保留策略和异地加密副本。备份盘可用空间不足数据库大小四倍加 1 GiB 时提前退出。若 Docker 使用独立磁盘，还需单独留出恢复空间。备份只覆盖应用数据库，不含 PostgreSQL 角色、环境文件、证书或外部附件。
+
+## Infinity 归档
+
+在已验收的暂停、零单价、无待发邮件的 33b499d 运行环境，手动运行
+`bash deploy/rollout-infinity.sh "$(git rev-parse HEAD)"`。首次部署复用邮件保护脚本并安装独立定时器。
+如果部署成功但运营商拉取失败，查看 `journalctl -u sms-infinity.service -n 30 --no-pager`。
+仅重试同步用 `systemctl start sms-infinity.service`，停止定时拉取用
+`systemctl disable --now sms-infinity.timer`，不删除数据。定时任务不执行 git 或部署操作。
+原始话单包含个人信息，按生产数据库权限管理，仅向管理员显示必要字段。未配置自动清理。

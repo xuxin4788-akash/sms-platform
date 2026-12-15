@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from functools import wraps
 import access_policy
 import business_policy
+import infinity_archive
 import sys
 from flask import Flask, request, jsonify, render_template, session, g, send_from_directory, send_file, redirect, Response
 from flask_cors import CORS
@@ -482,10 +483,18 @@ class DBWrapper:
     def __init__(self, conn, db_type):
         self.conn = conn
         self.db_type = db_type
+        self.binding_change = False
 
     def execute(self, query, params=None):
         if params is None:
             params = ()
+        # Capture the final state once per application transaction, never an
+        # intermediate unbind/rebind. Ignore login/session and quota writes.
+        if re.match(r'\s*(?:INSERT\s+INTO|DELETE\s+FROM|UPDATE)\s+(?:extensions|business_access)\b',query,re.I) or (
+                re.match(r'\s*(?:INSERT\s+INTO|DELETE\s+FROM|UPDATE)\s+users\b',query,re.I)
+                and re.search(r'\b(extnumber|role|team_creator_id|country|is_active|deleted_at|username)\b',
+                              re.split(r'\bWHERE\b',query,1,flags=re.I)[0],re.I)):
+            self.binding_change = True
         if self.db_type == 'postgres':
             # Convert SQLite placeholders to PostgreSQL.
             # IMPORTANT: psycopg2 treats '%' as a format character whenever params
@@ -493,12 +502,10 @@ class DBWrapper:
             # inline LIKE '%simulado%') must be doubled to '%%' FIRST, otherwise a
             # sequence like '%s' is mistaken for an extra placeholder ->
             # "IndexError: tuple index out of range" (PG only; SQLite ignores it).
-            import re
             pg_query = query.replace('%', '%%')
             pg_query = pg_query.replace('?', '%s')
             pg_query = pg_query.replace("datetime('now')", "NOW()")
             # PostgreSQL BOOLEAN columns: SQLite uses 1/0 integers, PG needs TRUE/FALSE
-            import re
             pg_query = re.sub(r'\bis_active\s*=\s*1\b', 'is_active = TRUE', pg_query, flags=re.IGNORECASE)
             pg_query = re.sub(r'\bis_active\s*=\s*0\b', 'is_active = FALSE', pg_query, flags=re.IGNORECASE)
             # Convert params: if query touches is_active via placeholder, coerce int to bool
@@ -531,9 +538,13 @@ class DBWrapper:
             self.conn.executescript(script)
 
     def commit(self):
+        if self.binding_change:
+            infinity_archive.capture(sys.modules[__name__],self)
         self.conn.commit()
+        self.binding_change = False
 
     def rollback(self):
+        self.binding_change = False
         try:
             self.conn.rollback()
         except Exception:
@@ -1555,6 +1566,7 @@ def init_db():
                 pass
         access_policy.init_policy(DBWrapper(conn, "postgres"))
         _init_mail_billing(DBWrapper(conn, "postgres"))
+        infinity_archive.init(DBWrapper(conn, "postgres"))
         # Release the bootstrap session-level advisory lock so the next worker
         # waiting on it can proceed (the connection close would also release it).
         try:
@@ -2795,6 +2807,7 @@ def init_db():
 
         access_policy.init_policy(DBWrapper(db, "sqlite"))
         _init_mail_billing(DBWrapper(db, "sqlite"))
+        infinity_archive.init(DBWrapper(db, "sqlite"))
         db.close()
 
 # ============================================================
@@ -17370,12 +17383,17 @@ with app.app_context():
         db.execute('SELECT uid FROM business_access LIMIT 0')
         db.execute('SELECT billed_micros FROM email_records LIMIT 0')
         _mail_baseline(db)
+        db.execute('SELECT call_key FROM infinity_cdr LIMIT 0')
     elif db_mode in ('legacy', 'migrate'):
         init_db()
         if db_mode == 'migrate':
             sys.exit(0)  # One-off maintenance process. Never start background workers.
     else:
         raise RuntimeError('Unknown SMS_DB_MODE')
+
+    # One-shot systemd job. Never start the other delivery/retention workers.
+    if __name__ == '__main__' and sys.argv[1:] == ['sync-infinity']:
+        sys.exit(infinity_archive.sync(sys.modules[__name__]))
 
 # Start daily auto-clear worker after the database is ready. In production,
 # Gunicorn imports this module once per worker; the advisory/SQLite lock

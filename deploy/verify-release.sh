@@ -11,7 +11,7 @@ echo "检查服务器提交 $head"
 db=$(docker compose ps -q db)
 [[ $(docker inspect -f '{{.State.Health.Status}}' "$db") == healthy ]] || fail "数据库未就绪"
 [[ -z $(docker port "$db") ]] || fail "数据库存在对外端口"
-for file in app.py business_policy.py access_policy.py templates/index.html static/js/{app,access,mobile}.js static/css/style.css; do
+for file in app.py infinity_archive.py business_policy.py access_policy.py templates/index.html static/js/{app,access,mobile}.js static/css/style.css; do
     ref=$(git show "$head:$file" | sha256sum | cut -d' ' -f1)
     [[ $(sha256sum "$file" | cut -d' ' -f1) == "$ref" ]] || fail "工作区 $file"
     service=app
@@ -36,6 +36,9 @@ with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as conn:
         cur.execute('SELECT quota_country,billed_segments FROM sms_attempts LIMIT 0')
         cur.execute('SELECT subject_id,team_id,capability,resource FROM access_grants LIMIT 0')
         cur.execute('SELECT uid,settings FROM business_access LIMIT 0')
+        cur.execute('SELECT call_key,account_id,team_id FROM infinity_cdr LIMIT 0')
+        cur.execute('SELECT observed_at FROM infinity_bindings LIMIT 0')
+        cur.execute('SELECT through_utc FROM infinity_progress LIMIT 0')
         cur.execute('SELECT billed_micros FROM email_records LIMIT 0')
         cur.execute('SELECT micros FROM mail_billing_baseline WHERE id=1')
         print('历史邮件固定参考单价 USD', cur.fetchone()[0] / 1000000)

@@ -1,0 +1,10 @@
+[Unit]
+Description=Archive Infinity GetBill records
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/sms-platform
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/env docker compose exec -T app python -B app.py sync-infinity
+TimeoutStartSec=12min

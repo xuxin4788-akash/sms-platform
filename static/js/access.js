@@ -289,7 +289,7 @@ function renderOperations(container, view = 'staff') {
         '<button class="btn btn-secondary" id="ops-back">Volver a Usuarios</button></div>' +
         '<div class="card" style="padding:18px"><form class="filter-row filter-row-multi">' +
         '<select aria-label="Vista" class="form-control" name="view"><option value="staff">Rutas y límites</option>' +
-        '<option value="audit">Auditoría de permisos</option><option value="channels">Estado de canales</option></select>' +
+        '<option value="audit">Auditoría de permisos</option><option value="channels">Estado de canales</option><option value="archive">Infinity · Historial CDR</option></select>' +
         '<label>Desde (VE)<input class="form-control" name="start" type="date" required></label>' +
         '<label>Hasta (VE)<input class="form-control" name="end" type="date" required></label>' +
         '<input type="search" class="form-control" name="q" aria-label="Buscar cuenta o equipo" placeholder="Cuenta o equipo">' +
@@ -320,6 +320,15 @@ function renderOperations(container, view = 'staff') {
                 cells = r => [r.is_active ? '<input type="checkbox" aria-label="Seleccionar cuenta '+r.id+'" data-member="'+r.id+'">' : '',text(r.team),text(r.username)+(r.is_active ? '' : ' · Inactivo'),route(r,'voice'),text(r.extnumber || '—'),
                     route(r,'sms'),text(r.channel || 'Sin canal'),cap(r.country_cap),cap(r.total_cap),r.mail ? 'Permitido' : 'Bloqueado',cap(r.sms_limit)+' / '+cap(r.mail_limit),
                     '<button class="btn btn-secondary btn-sm" data-uid="'+r.id+'">Permisos</button>'];
+            } else if (view === 'archive') {
+                columns = ['Inicio VE','País','Extensión','Equipo','Cuenta','Vínculo','Conectada','Segundos'];
+                note = 'GetBill · Página '+page+' · '+data.total+' llamadas · '+data.matched+
+                    ' con cuenta · '+data.answered+' conectadas · '+data.seconds+' s · Hasta (VE) '+
+                    (data.progress.map(r=>text(r.country)+' '+text(r.until)).join(' / ') || '—')+
+                    '. Sin historial previo no se asigna la cuenta actual. No afecta a la liquidación.';
+                const labels = {unknown:'Sin historial',matched:'Verificado',conflict:'Revisar',unassigned:'Sin asignar'};
+                cells = r => [text(r.start),text(r.country),text(r.extension),text(r.team_name),text(r.account_name),
+                    text(labels[r.binding]),r.answered ? 'Sí' : 'No',r.seconds];
             } else if (view === 'audit') {
                 columns = ['Fecha VE','Operador','Cuenta','Equipo','Cambios'];
                 note = 'Permisos de cuenta, menú, servicios y datos · Página ' + page;
@@ -340,7 +349,7 @@ function renderOperations(container, view = 'staff') {
                     '<tr><td colspan="'+columns.length+'">Sin registros</td></tr>')+'</tbody></table></div>';
             if (view === 'staff') bulkStaffControls(output,rows,load);
             output.querySelectorAll('[data-uid]').forEach(b=>b.onclick=()=>showPermModal(Number(b.dataset.uid),()=>load(page)));
-            if (view === 'audit') {
+            if (view === 'audit' || view === 'archive') {
                 for (const [offset,label] of [[-1,'Anterior'],[1,'Siguiente']]) {
                     if (offset < 0 ? page === 1 : !data.more) continue;
                     const button = document.createElement('button');
@@ -359,6 +368,7 @@ function renderOperations(container, view = 'staff') {
             input.disabled = view === 'staff';
             input.parentElement.style.display = input.disabled ? 'none' : '';
         }
+        q.placeholder = view === 'archive' ? 'Equipo, cuenta, país o extensión' : 'Cuenta o equipo';
         q.style.display = view === 'channels' ? 'none' : '';
         load();
     };

@@ -1,0 +1,194 @@
+"""Isolated GetBill archive. All persisted timestamps are naive UTC."""
+import hashlib
+import json
+from bisect import bisect_right
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+
+class InvalidWindow(Exception):
+    """Only static, non-sensitive reasons may be written to the service log."""
+
+
+def init(db):
+    script = (Path(__file__).parent / 'deploy/runtime-grants.sql').read_text()
+    ddl = script.split('-- BEGIN INFINITY TABLES')[1].split('-- END INFINITY TABLES')[0]
+    for sql in ddl.split(';'):
+        if sql.strip():
+            db.execute(sql)
+    db.commit()
+
+
+def stamp(dt):
+    return dt.isoformat(' ', timespec='microseconds')
+
+
+def utcnow():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def capture(api, db):
+    """Record changed assignments inside the same transaction as admin edits."""
+    if db.db_type == 'postgres':
+        db.execute('SELECT pg_advisory_xact_lock(78431101)')
+    users = defaultdict(list)
+    for r in db.execute("""SELECT u.id,u.username,u.role,u.extnumber,
+            COALESCE(b.voice_country,NULLIF(u.country,''),t.country) AS country,
+            t.id AS team_id,t.username AS team_name
+        FROM users u LEFT JOIN business_access b ON b.uid=u.id
+        LEFT JOIN users t ON t.id=u.team_creator_id AND t.role='team_admin'
+            AND t.is_active=1 AND t.deleted_at IS NULL
+        WHERE u.is_active=1 AND u.deleted_at IS NULL AND TRIM(u.extnumber)<>''""").fetchall():
+        num = api._normalize_extnumber(r['extnumber']).lower()
+        users[(api.normalize_country(r['country']),num)].append(r)
+    pool = defaultdict(list)
+    for r in db.execute('SELECT country,extnumber,assigned_to FROM extensions').fetchall():
+        num = api._normalize_extnumber(r['extnumber']).lower()
+        pool[(api.normalize_country(r['country']),num)].append(r['assigned_to'])
+    state = {}
+    for cc, num in users.keys() | pool.keys():
+        if not cc or not num:
+            continue
+        candidates, owners = users[cc,num], pool[cc,num]
+        key = cc + ':' + num
+        if len(candidates) == 1 and owners == [candidates[0]['id']]:
+            u = candidates[0]
+            if u['role'] == 'team_member' and u['team_id']:
+                state[key] = [u['id'],u['username'],u['team_id'],u['team_name']]
+                continue
+        if candidates or any(owners):
+            state[key] = 'conflict'
+    data = json.dumps(state, sort_keys=True)
+    prev = db.execute('SELECT bindings FROM infinity_bindings ORDER BY observed_at DESC LIMIT 1').fetchone()
+    if not prev or prev['bindings'] != data:
+        db.execute('INSERT INTO infinity_bindings(observed_at,bindings) VALUES(?,?)',(stamp(utcnow()),data))
+
+
+def source(cfg):
+    fields = [cfg['country'],cfg['api_domain'].strip().lower(),cfg['voice_appid'].strip()]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def store(api, db, cfg, bills, start, end):
+    """Validate the entire window before advancing the checkpoint. End is exclusive."""
+    cc, src = cfg['country'], source(cfg)
+    history = db.execute("""SELECT * FROM infinity_bindings WHERE observed_at>=? AND observed_at<?
+        OR observed_at=(SELECT MAX(observed_at) FROM infinity_bindings WHERE observed_at<?)
+        ORDER BY observed_at""",(stamp(start),stamp(end),stamp(start))).fetchall()
+    times = [datetime.fromisoformat(str(r['observed_at'])) for r in history]
+    maps = [json.loads(r['bindings']) for r in history]
+    batch = {}
+    for b in bills:
+        dt = api._parse_cdr_datetime(b.get('starttime'))
+        if not dt or not start <= dt < end or api.normalize_country(str(b.get('country') or '')) not in ('',cc):
+            raise InvalidWindow('invalid window')
+        ext = api._normalize_extnumber(b.get('extnumber')).lower()
+        uuid = api._voice_id(b.get('uuid'))
+        # Without a provider UUID use stable call attributes only (not duration/recording).
+        identity = ['uuid',uuid] if uuid else ['fields',stamp(dt),ext] + [
+            str(b.get(k) or '').strip() for k in ('customuuid','disnumber','destnumber','direction','callmethod')]
+        key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        if key in batch:
+            raise InvalidWindow('ambiguous or duplicated provider page')
+        pos = bisect_right(times,dt)-1
+        match = maps[pos].get(cc+':'+ext,'unassigned') if pos >= 0 else 'unknown'
+        owner = match if isinstance(match,list) else [None]*4
+        status = 'matched' if owner[0] else match
+        seconds = int(b.get('billsec') or 0)
+        if not 0 <= seconds <= 2147483647:
+            raise InvalidWindow('invalid billsec')
+        batch[key] = (src,key,cc,stamp(dt),ext,int(bool(str(b.get('answertime') or '').strip())),
+                      seconds,json.dumps(b,ensure_ascii=False,sort_keys=True),status,*owner)
+    sql = """INSERT INTO infinity_cdr(source,call_key,country,started_at,extension,answered,seconds,
+            raw_json,binding,account_id,account_name,team_id,team_name)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source,call_key) DO NOTHING"""
+    if batch:
+        if db.db_type == 'postgres':
+            from psycopg2.extras import execute_batch
+            with db.conn.cursor() as cur:
+                execute_batch(cur,sql.replace('?', '%s'),batch.values(),page_size=250)
+        else:
+            db.conn.executemany(sql,batch.values())
+    db.execute("""INSERT INTO infinity_progress(source,country,first_start,through_utc) VALUES(?,?,?,?)
+                ON CONFLICT(source) DO UPDATE SET through_utc=excluded.through_utc
+                WHERE excluded.through_utc>infinity_progress.through_utc""",(src,cc,stamp(start),stamp(end)))
+    db.commit()
+
+
+def sync_one(api,db,cfg,now):
+    src = source(cfg)
+    prev = db.execute('SELECT * FROM infinity_progress WHERE source=?',(src,)).fetchone()
+    # Leave time for calls to finish. Revisit recent starts for delayed CDRs.
+    until = now.replace(microsecond=0) - timedelta(minutes=2)
+    midnight = (now-timedelta(hours=4)).replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(hours=4)
+    if prev:
+        checkpoint = datetime.fromisoformat(str(prev['through_utc']))
+        start = max(datetime.fromisoformat(str(prev['first_start'])),checkpoint-timedelta(hours=2))
+        until = min(until,checkpoint+timedelta(hours=12))
+    else:
+        start = midnight
+        # Persist the lower bound even on a failed first fetch across midnight.
+        db.execute('''INSERT INTO infinity_progress(source,country,first_start,through_utc)
+                      VALUES(?,?,?,?) ON CONFLICT(source) DO NOTHING''',
+                   (src,cfg['country'],stamp(start),stamp(start)))
+        db.commit()
+    if until <= start:
+        return 0
+    offset = timedelta(hours=api._voice_server_tz_hours())
+    def provider_time(dt):
+        return (dt+offset).strftime('%Y-%m-%d %H:%M:%S')
+    db.commit()
+    rows, error, meta = api._infinity_walk_records(cfg,provider_time(start),
+        provider_time(until-timedelta(seconds=1)),force_refresh=True)
+    if error or meta.get('truncated') or len(rows) != meta.get('total'):
+        raise InvalidWindow('incomplete provider window')
+    current = api.get_voice_config(cfg['country'])
+    if not api._infinity_ready(current) or source(current) != src:
+        raise InvalidWindow('route changed')
+    store(api,db,cfg,rows,start,until)
+    return len(rows)
+
+
+def sync(api):
+    db = api.get_db()
+    capture(api,db)
+    db.commit()
+    configs = [api._voice_cfg_to_dict(r) for r in api._real_infin8linx_rows()]
+    failed = 0
+    if not configs:
+        print('Infinity: no active configured sources', flush=True)
+    for cfg in configs:
+        cc = api.normalize_country(cfg['country'])
+        if not cc or cc != cfg['country']:
+            failed += 1
+            print('Infinity configuration without canonical country')
+            continue
+        try:
+            count = sync_one(api,db,cfg,utcnow())
+            print('Infinity',cc,'window rows',count,flush=True)
+        except Exception as exc:
+            db.rollback()
+            failed += 1
+            reason = str(exc) if isinstance(exc, InvalidWindow) else type(exc).__name__
+            print('Infinity',cc,'sync failed',reason,flush=True)
+    return int(bool(failed))
+
+
+def report(api, db, lo, hi, page, search):
+    where = "started_at>=? AND started_at<?"
+    args = [lo,hi]
+    if search:
+        where += " AND (LOWER(account_name) LIKE ? OR LOWER(team_name) LIKE ? OR extension LIKE ? OR country=?)"
+        args += ['%'+search+'%']*3 + [search]
+    totals = db.execute(f"""SELECT COUNT(*) AS total,COUNT(account_id) AS matched,
+        COALESCE(SUM(answered),0) AS answered,COALESCE(SUM(seconds),0) AS seconds
+        FROM infinity_cdr WHERE {where}""",args).fetchone()
+    rows = db.execute(f"""SELECT started_at,country,extension,account_name,team_name,binding,answered,seconds
+        FROM infinity_cdr WHERE {where} ORDER BY started_at DESC,source,call_key LIMIT 51 OFFSET ?""",
+        args+[(page-1)*50]).fetchall()
+    progress = db.execute('SELECT country,through_utc FROM infinity_progress ORDER BY country').fetchall()
+    return dict(dict(totals),more=len(rows)>50,
+                progress=[dict(country=p['country'],until=api._utc_to_ve(p['through_utc'])) for p in progress],
+                rows=[dict({k:r[k] for k in r.keys() if k != 'started_at'},
+                           start=api._utc_to_ve(r['started_at'])) for r in rows[:50]])
