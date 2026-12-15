@@ -225,6 +225,16 @@ class ArchiveTest(base.PolicyTest):
                 a.get_db().execute("INSERT INTO email_config(is_active,unit_price) VALUES(FALSE,0)")
                 a.get_db().commit()
                 self.assertEqual(archive.audit_day(a,'2026-12-14'),0)
+                from scripts.audit_overview_scope import helpers, audit_voice_window
+                api = helpers(a.get_db().conn)
+                lo = datetime(2026,12,14,4)
+                hi = lo + timedelta(days=1)
+                self.assertEqual(audit_voice_window(api,lo,hi),0)
+                with patch.dict(archive.PREVIEW_RATES, mx=('0.06',60)):
+                    self.assertGreater(audit_voice_window(api,lo,hi),0)
+                a.get_db().execute("UPDATE infinity_cdr SET team_id=NULL WHERE binding='matched'")
+                self.assertGreater(audit_voice_window(api,lo,hi),0)
+                a.get_db().rollback()
         # Same extension passes from Alice to Bob, then becomes disputed.
         # Public routes may aggregate the calls but must never expose either owner.
         with patch.object(a,'_infinity_walk_records',side_effect=AssertionError('unexpected live fetch')):

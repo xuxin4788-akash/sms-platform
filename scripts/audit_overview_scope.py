@@ -166,7 +166,118 @@ def reconcile(api, day, members, own, teams, reference, require):
         print('NOTICE no in-scope calls; no positive voice activity tested')
 
 
-def check(conn, *, simulate_teams=False, compare=False, date=None):
+def audit_voice_window(api, start, stop):
+    """Recompute contract amounts from raw CDR and compare at all three levels."""
+    from collections import Counter, defaultdict
+    from decimal import Decimal, ROUND_HALF_UP
+    from types import SimpleNamespace
+    import infinity_archive as archive
+
+    db = api['get_db']()
+    def local(ts):
+        return (datetime.fromisoformat(str(ts))-timedelta(hours=4)).isoformat(' ', timespec='seconds')
+
+    def usd(weight):
+        return (weight/60).quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP)
+
+    adapter = SimpleNamespace(_real_infin8linx_rows=api['_real_infin8linx_rows'], _utc_to_ve=local)
+    lo, hi = archive.stamp(start), archive.stamp(stop)
+    routes = archive.settlement_basis(adapter, db, lo, hi)
+    print('VE [', local(start), ',', local(stop), ')')
+    prices = {'mx':'0.05', 'pe':'0.009', 'ar':'0.18', 'co':'0.01'}
+    overall, assigned = Decimal(0), Decimal(0)
+    errors = covered = total_calls = 0
+    for cfg, route in zip(adapter._real_infin8linx_rows(), routes, strict=True):
+        cc = cfg['country']
+        print(cc, route['status'], 'archive VE', route.get('first'), 'to', route.get('until'))
+        if route['status'] not in ('partial','covered'):
+            continue
+        if cc not in prices:
+            print('NOTICE missing contract', cc)
+            errors += 1
+            continue
+        covered += 1
+        price = Decimal(prices[cc])
+        errors += int(route['country'] != cc or Decimal(route['usd_per_minute']) != price
+                      or route['increment_seconds'] != (60 if cc == 'mx' else 1))
+        rows = db.execute("""SELECT c.binding,c.account_id,c.account_name,c.team_id,c.team_name,
+            c.seconds,c.answered,c.raw_json::jsonb->>'billsec' AS duration,
+            c.raw_json::jsonb->>'answertime' AS answer,c.raw_json::jsonb->>'direction' AS direction,
+            (SELECT COALESCE(bindings::jsonb -> (c.country||':'||c.extension), '"unassigned"'::jsonb)
+             FROM infinity_bindings WHERE observed_at<=c.started_at
+             ORDER BY observed_at DESC LIMIT 1) AS evidence
+            FROM infinity_cdr c JOIN infinity_progress p ON p.source=c.source AND p.country=c.country
+            WHERE c.source=? AND c.country=? AND c.started_at>=? AND c.started_at<?
+            AND c.started_at>=p.first_start AND c.started_at<p.through_utc""",
+            (archive.source(cfg),cc,lo,hi))
+        actual = defaultdict(Counter)
+        owner_errors = raw_errors = 0
+        while (r := rows.fetchone()) is not None:
+            evidence = r['evidence']
+            state = 'matched' if isinstance(evidence,list) else ('unknown' if evidence is None else evidence)
+            owner = [r[k] for k in ('account_id','account_name','team_id','team_name')]
+            valid = (all(owner) and owner == evidence if state == 'matched'
+                     else state in ('unknown','conflict','unassigned') and all(x is None for x in owner))
+            owner_errors += int(not valid or state != r['binding'])
+            seconds = int(r['duration'] or 0)
+            answered = int(bool((r['answer'] or '').strip()))
+            raw_errors += int(seconds < 0 or (answered,seconds) != (r['answered'],r['seconds']))
+            positive = answered and seconds > 0
+            direction = (r['direction'] or '').strip() if cc == 'co' else '2'
+            rated = seconds if positive and direction == '2' else 0
+            if cc == 'mx':
+                rated = ((rated+59)//60)*60
+            key = (r['binding'],r['team_id'],r['team_name'],r['account_id'])
+            actual[key].update(calls=1, connected=answered, seconds=seconds,
+                               connected_seconds=seconds*answered, zero_seconds=int(answered and not seconds),
+                               rated_seconds=rated, inbound_excluded=int(positive and direction == '1'),
+                               direction_review=int(positive and direction not in ('1','2')))
+        def matches(item, metrics):
+            return (all(item[k] == v for k,v in metrics.items())
+                    and Decimal(item['estimate_usd']) == usd(price*metrics['rated_seconds']))
+
+        seen = set()
+        mismatches = 0
+        for group in route['groups']:
+            subtotal = Counter()
+            for staff in group['staff'] or [group]:
+                key = (group['state'],group['owner_id'],group['owner_name'],staff.get('account_id'))
+                if key not in actual or key in seen:
+                    mismatches += 1
+                    continue
+                seen.add(key)
+                subtotal.update(actual[key])
+                mismatches += int(not matches(staff,actual[key]))
+            mismatches += int(not matches(group,subtotal))
+        mismatches += len(set(actual)-seen)
+        country = Counter()
+        groups = defaultdict(Counter)
+        for (state,team,_,_), metrics in actual.items():
+            country.update(metrics)
+            groups[state,team].update(metrics)
+        for (state,team), metrics in groups.items():
+            amount = price*metrics['rated_seconds']
+            if state == 'matched':
+                assigned += amount
+            print(cc, state, 'team', team, dict(metrics), 'USD', usd(amount))
+        weight = price*country['rated_seconds']
+        overall += weight
+        total_calls += country['calls']
+        mismatches += int(route['rated_seconds'] != country['rated_seconds']
+                          or Decimal(route['estimate_usd']) != usd(weight))
+        errors += owner_errors + raw_errors + mismatches
+        print(cc, 'calls', country['calls'], 'rated', country['rated_seconds'], 'USD', usd(weight),
+              'owner/raw/preview differences', owner_errors, raw_errors, mismatches)
+    if covered:
+        print('Covered calls', total_calls, 'USD', usd(overall), 'assigned', usd(assigned),
+              'unmatched', usd(overall-assigned))
+    if not total_calls:
+        print('NOTICE no calls to verify in this window')
+    print('Window errors', errors)
+    return errors
+
+
+def check(conn, *, simulate_teams=False, compare=False, date=None, split=None):
     api = helpers(conn)
     db = api['get_db']()
     snap = db.execute("""SELECT CURRENT_TIMESTAMP AT TIME ZONE 'America/Caracas' AS ve,
@@ -175,6 +286,17 @@ def check(conn, *, simulate_teams=False, compare=False, date=None):
     print('VE', snap['ve'], 'read_only', snap['ro'], 'mail_paused', snap['paused'])
     if snap['ro'] != 'on' or not snap['paused']:
         raise RuntimeError('STOP: check read-only mode and mail status')
+    if split:
+        if split >= snap['ve']:
+            raise SystemExit('Use a past VE cutoff')
+        utc = timedelta(hours=4)
+        print('BASELINE')
+        errors = audit_voice_window(api, split.replace(hour=0,minute=0,second=0)+utc, split+utc)
+        print('NEW CALLS')
+        errors += audit_voice_window(api, split+utc, snap['ve']+utc)
+        if errors:
+            raise SystemExit('Review voice differences')
+        return
     day = date or snap['ve'].date().isoformat()
     print('Report VE day', day)
     users = db.execute("""SELECT id,username,role,team_creator_id,permissions
@@ -300,7 +422,11 @@ if __name__ == '__main__':
                         help='Also compare ungranted team scopes in memory, without changing permissions')
     parser.add_argument('--reconcile', action='store_true')
     parser.add_argument('--day', type=lambda s: datetime.strptime(s, '%Y-%m-%d').date().isoformat())
+    parser.add_argument('--voice-split', type=lambda s: datetime.strptime(s, '%Y-%m-%d %H:%M:%S'),
+                        help='Only check archived calls before and since this VE cutoff')
     args = parser.parse_args()
+    if args.voice_split and (args.day or args.reconcile or args.simulate_teams):
+        parser.error('--voice-split is a separate audit')
     try:
         conn = psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5)
     except psycopg2.Error:
@@ -310,7 +436,8 @@ if __name__ == '__main__':
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = '30s'")
             cur.execute("SET LOCAL lock_timeout = '3s'")
-        check(conn, simulate_teams=args.simulate_teams, compare=args.reconcile, date=args.day)
+        check(conn, simulate_teams=args.simulate_teams, compare=args.reconcile, date=args.day,
+              split=args.voice_split)
     except psycopg2.Error as exc:
         raise SystemExit('Database check failed, SQLSTATE ' + str(exc.pgcode)) from None
     finally:
