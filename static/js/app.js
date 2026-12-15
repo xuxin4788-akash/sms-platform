@@ -677,6 +677,7 @@ function showMainApp() {
                      'records', 'email', 'email-records', 'email-replies', 'my-account'];
         }
     }
+    document.getElementById('agent-home').style.display = role==='data_agent' ? 'flex' : 'none';
     applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement, state.user.agent_voice);
     if (role === 'data_agent') {
         closeSidebar();
@@ -759,15 +760,18 @@ function navigateTo(page) {
     previous.replaceWith(content);
     if (state.user && state.user.role === 'data_agent') {
         closeSidebar();
-        if (!state.user.agent_voice || !['voice-cdr','voice-cdr-stats','extension-stats'].includes(page))
-            return renderAgentReport(content, page);
+        if (!state.user.agent_voice || page !== 'voice-cdr') page = 'agent-report';
     }
     state.currentPage = page;
     document.querySelectorAll('.nav-item').forEach(function(el) {
-        el.classList.toggle('active', el.dataset.page === page);
+        el.classList.toggle('active', el.dataset.page === page || (el.id==='agent-home' && page==='agent-report'));
     });
     closeSidebar();
     switch (page) {
+        case 'agent-report':
+            if (state.user?.role === 'data_agent') renderAgentReport(content);
+            else renderAccessDenied(content);
+            break;
         case 'dashboard': renderDashboard(content); break;
         case 'contacts': renderContacts(content); break;
         case 'groups':
@@ -4326,7 +4330,7 @@ function changeVoiceAccount(key, field, value) {
 
 function voiceSourceNotice(data) {
     if (state.user?.role === 'data_agent') return '<div class="alert alert-info">Solo agentes asignados · Infinity · ' +
-        escapeHtml(data.through_ve || '') + ' VE · 仅显示已授权且通话时归属明确的话单 · <a href="#/agent-report">Actividad autorizada</a></div>';
+        escapeHtml(data.through_ve || '') + ' VE · 仅显示已授权且通话时归属明确的话单 · <a href="#/agent-report">Resumen de agentes</a></div>';
     if (data.report_source === 'historical') return '<div class="alert alert-warning">归档开始前的 GetBill 数据，无历史绑定快照。</div>';
     if (data.report_source !== 'archive') return '';
     return '<div class="alert alert-' + (data.partial ? 'warning' : 'info') + '">Infinity 归档 · 已同步至 ' +
@@ -5151,8 +5155,17 @@ function menuRestriction(role, id) {
 function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=false) {
     document.querySelectorAll('.sidebar-nav [data-page]').forEach(el => {
         const id = el.dataset.page;
-        const granted = (id==='settlement' && role==='team_admin' && teamSettlement) ||
-            (role==='data_agent' && agentVoice && ['voice-cdr','voice-cdr-stats','extension-stats'].includes(id));
+        if (role==='data_agent') {
+            const visible = id==='voice-cdr' && agentVoice;
+            el.style.display = visible ? 'flex' : 'none';
+            if (visible) {
+                el.setAttribute('href','#/'+id);
+                el.removeAttribute('aria-disabled');
+                el.removeAttribute('title');
+            } else el.removeAttribute('href');
+            return;
+        }
+        const granted = id==='settlement' && role==='team_admin' && teamSettlement;
         const visible = Array.isArray(menu) ? menu.includes(id) : role === 'admin' ||
             granted || (role !== 'data_agent' && (perms.includes(id) || ['voice-cdr','voice-cdr-stats','voice-monitor'].includes(id)));
         el.style.display = visible ? 'flex' : 'none';
@@ -5218,7 +5231,7 @@ async function renderRolePermissions(container, selectedRole) {
             find('.role-center h2').textContent = r.role_label;
             find('.role-help').textContent = r.role === 'admin'
                 ? 'Ocultar páginas conserva el acceso de administrador. Para volver, usa #/role-permissions.'
-                : r.role === 'data_agent' ? 'SMS, correo y voz se consultan según las asignaciones de Datos. Los demás enlaces quedan bloqueados.'
+                : r.role === 'data_agent' ? 'Este perfil usa el resumen de agentes y, con permiso de voz, el registro de llamadas. Los permisos se administran en Usuarios → Datos.'
                 : 'Los enlaces restringidos se muestran bloqueados. Cada usuario conserva su ámbito de datos.';
             remove.hidden = r.role === 'data_agent' || r.is_builtin;
             const groups = find('.role-groups');

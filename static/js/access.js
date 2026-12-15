@@ -194,133 +194,183 @@ async function showPermModal(uid, onSaved) {
     } catch (err) { showToast(err.message,'error'); }
 }
 
-async function renderAgentReport(container, page) {
-    container.innerHTML = '<h1>Actividad autorizada</h1><p>Solo lectura · Hora de Venezuela · Datos según permisos</p><div class="card" style="padding:18px"></div>';
-    const card = container.querySelector('.card');
-    try {
-        const {options, today} = await api('/api/agent/report');
-        if (!card.isConnected) return;
-        const routes = {records:'read_sms', 'email-records':'read_mail'};
-        for (const [id, capability] of Object.entries(routes)) {
-            const link = document.querySelector('.sidebar-nav [data-page="'+id+'"]');
-            const granted = options.some(o => o.capability === capability);
-            const menu = state.user.sidebar;
-            link.style.display = (Array.isArray(menu) ? menu.includes(id) : granted) ? 'flex' : 'none';
-            link.classList.toggle('active', granted && page === id);
-            if (granted) {
-                link.href = '#/'+id;
-                link.removeAttribute('aria-disabled');
-                link.title = 'Solo miembros autorizados';
-            } else {
-                link.removeAttribute('href');
-                link.setAttribute('aria-disabled','true');
-                link.title = 'Sin miembros asignados';
-            }
+function agentRollup(rows) {
+    const totals = {};
+    for (const row of rows) {
+        for (const key of ['calls','answered','seconds','sms','mail']) {
+            if (row[key] != null) totals[key] = (totals[key] || 0) + row[key];
         }
-        if (!options.length) {
-            card.textContent = 'No tiene miembros asignados. Contacte al administrador de su equipo.';
-            return;
+    }
+    if (totals.calls != null) totals.rate = totals.calls ? 100 * totals.answered / totals.calls : 0;
+    return totals;
+}
+
+async function renderAgentReport(container) {
+    const viewer = state.user;
+    const active = () => container.isConnected && state.user === viewer;
+    const esc = v => escapeHtml(String(v ?? '—'));
+    const cols = {
+        name:'Cuenta',team:'Equipo',country:'País',extensions:'Extensiones',calls:'Llamadas',
+        answered:'Conectadas',missed:'Sin conexión',rate:'Conexión',seconds:'Duración',
+        sms:'SMS',sms_ok:'SMS enviados',sms_failed:'SMS fallidos',segments:'Segmentos',
+        mail:'Correos',mail_ok:'Correos enviados',mail_failed:'Correos fallidos',unique_calls:'Destinos únicos',
+        average:'Promedio',long_calls:'Más de 30 s',recordings:'Grabaciones',unique_sms:'Números SMS únicos',
+        first:'Primera llamada',last:'Última llamada'
+    };
+    const format = (k,v) => v == null || v === '' ? '—' : k==='rate' ? v.toFixed(2)+'%' :
+        ['seconds','average'].includes(k) ? voiceCdrClock(v) : esc(v);
+    container.innerHTML = `<div class="agent-overview">
+        <h1>Resumen de agentes</h1><p>Solo lectura · Hora de Venezuela · Solo cuentas asignadas</p>
+        <form class="card"><label>Desde<input type="date" name="start" required></label>
+        <label>Hasta<input type="date" name="end" required></label>
+        <label>País de cuenta<select name="country"><option value="">Todos</option></select></label>
+        <label>Buscar cuenta<input name="query" type="search" placeholder="Nombre de usuario"></label>
+        <details class="agent-picker"><summary>Miembros</summary><div></div></details>
+        <details class="agent-picker" data-columns><summary>Columnas</summary><div></div></details>
+        <button class="btn btn-primary">Consultar</button>
+        <button type="button" class="btn btn-secondary" data-reset>Restablecer</button>
+        <button type="button" class="btn btn-secondary" data-export disabled>Excel</button></form>
+        <section aria-live="polite"></section><dialog></dialog></div>`;
+    const form = container.querySelector('form'), {start,end,country,query} = form.elements;
+    const output = container.querySelector('section'), modal = container.querySelector('dialog');
+    const picker = form.querySelector('details'), excel = form.querySelector('[data-export]');
+    let data, visible=[], sequence=0, sort='name', sign=1;
+    const hidden = new Set(), hiddenColumns = new Set();
+    for (const [key,title] of Object.entries(cols)) {
+        if (key==='name') continue;
+        const label=document.createElement('label'), check=document.createElement('input');
+        check.type='checkbox'; check.checked=true;
+        check.onchange=()=>{ if (check.checked) hiddenColumns.delete(key); else hiddenColumns.add(key); draw(); };
+        label.append(check,title); form.querySelector('[data-columns] div').append(label);
+    }
+    start.value = end.value = todayLocalStr();
+    function draw() {
+        if (!data) return;
+        visible = data.rows.filter(r => !hidden.has(r.id) && (!country.value || country.value===r.country)
+            && r.name.toLowerCase().includes(query.value.trim().toLowerCase()));
+        visible.sort((a,b)=>sign*(typeof a[sort]==='number' && typeof b[sort]==='number' ?
+            a[sort]-b[sort] : String(a[sort]??'').localeCompare(String(b[sort]??''),'es',{numeric:true})));
+        excel.disabled = !visible.length || !visible.every(r=>r.export);
+        const total = agentRollup(visible);
+        const cards = {members:'Miembros',calls:'Llamadas',answered:'Conectadas',rate:'Conexión',
+            seconds:'Duración',sms:'SMS',mail:'Correos'};
+        total.members = visible.length;
+        const keys = Object.keys(cols).filter(key=>!hiddenColumns.has(key));
+        output.innerHTML = '<div class="agent-totals">'+Object.entries(cards).map(([k,label])=>
+            '<div class="card">'+label+'<strong>'+format(k,total[k])+'</strong></div>').join('')+'</div>'+
+            '<p>'+esc(data.start)+' → '+esc(data.end)+' · Cobertura de llamadas (VE) · '+
+            (data.coverage.map(esc).join(' / ') || 'Sin cobertura confirmada')+'</p>'+
+            (visible.length ? '<div class="card agent-grid"><table><thead><tr>'+keys.map(k=>
+                '<th><button data-sort="'+k+'">'+cols[k]+(sort===k?(sign>0?' ↑':' ↓'):'')+'</button></th>').join('')+
+            '</tr></thead><tbody>'+visible.map((r,i)=>'<tr>'+keys.map(k=>{
+                const value = format(k,r[k]);
+                const clickable = r[k]>0 && ['calls','answered','missed','sms','sms_ok','sms_failed','mail','mail_ok','mail_failed'].includes(k);
+                return '<td>'+(clickable ? '<button data-row="'+i+'" data-field="'+k+'">'+value+'</button>' : value)+'</td>';
+            }).join('')+'</tr>').join('')+'</tbody></table></div>' :
+            '<p>'+(data.rows.length?'Sin coincidencias':'No hay miembros asignados.')+'</p>');
+        output.querySelectorAll('[data-sort]').forEach(b=>b.onclick=()=>{
+            sign = sort===b.dataset.sort ? -sign : 1; sort=b.dataset.sort;
+            const left=output.querySelector('.agent-grid').scrollLeft;
+            draw(); output.querySelector('.agent-grid').scrollLeft=left;
+        });
+        output.querySelectorAll('[data-row]').forEach(b=>b.onclick=()=>detail(visible[b.dataset.row],b.dataset.field));
+    }
+    function detail(row,key) {
+        const kind = key.split('_')[0], voice = ['calls','answered','missed'].includes(kind);
+        const range = data;
+        modal.innerHTML = '<form method="dialog"><strong>'+esc(row.name)+' · '+cols[key]+'</strong>'+
+            '<button class="btn btn-secondary">Cerrar</button></form><p>'+esc(range.start)+' → '+esc(range.end)+' VE</p>'+
+            (voice?'<label>País de llamada <select></select></label>':'')+'<article></article>';
+        const select = modal.querySelector('select'), area = modal.querySelector('article');
+        if (voice) {
+            for (const cc of row.routes) select.add(new Option(cc.toUpperCase(),cc));
+            select.onchange=()=>loadPage(1);
         }
-        card.innerHTML = '<div style="display:flex;gap:12px;flex-wrap:wrap"><select class="form-control" aria-label="Actividad"></select>' +
-            '<select class="form-control" aria-label="Miembro"></select><input class="form-control" aria-label="Fecha" type="date" required>' +
-            '<button class="btn btn-primary">Consultar</button></div><section></section>';
-        const [kind, select] = card.querySelectorAll('select');
-        const date = card.querySelector('input');
-        const results = card.querySelector('section');
-        const activities = new Map(options.map(r => [r.capability, r.label]));
-        activities.forEach((label, key) => kind.add(new Option(label, key)));
-        if (activities.has(routes[page])) kind.value = routes[page];
-        function members() {
-            select.replaceChildren(new Option('Todos los autorizados', 'all'));
-            options.filter(r => r.capability === kind.value).forEach(r => select.add(new Option(r.username, r.id)));
+        modal.onclose=()=>{ if (!modal.open) modal.replaceChildren(); };
+        if (!voice && row.export) {
+            const download=document.createElement('button');
+            download.type='button'; download.className='btn btn-secondary'; download.textContent='CSV';
+            download.onclick=async()=>{
+                const params=new URLSearchParams({kind:'read_'+kind,day:range.start,end:range.end,member:row.id,
+                    status:key.endsWith('_failed')?'failed':key.endsWith('_ok')?'sent':'',export:1});
+                try { await downloadCsvExport('/api/agent/report?'+params,'registros.csv'); }
+                catch(err) { showToast(err.message,'error'); }
+            };
+            modal.querySelector('form').append(download);
         }
-        members();
-        date.value = today;
-        let sequence = 0;
-        async function load(page) {
-            const seq = ++sequence;
-            results.replaceChildren();
-            if (!date.reportValidity()) return;
-            const summary = select.value === 'all';
-            const item = options.find(r => r.capability === kind.value && String(r.id) === select.value);
-            const args = new URLSearchParams({day: date.value, member: select.value, kind: kind.value, page});
-            results.textContent = 'Consultando…';
+        modal.showModal();
+        let version=0;
+        async function loadPage(page) {
+            const token=++version, cc=select?.value;
+            area.textContent='Consultando…';
+            const args = voice ? new URLSearchParams({country:cc,date_from:range.windows[cc].start,date_to:range.windows[cc].end,
+                account_id:row.id,page,per_page:50,answered:key==='answered'?'si':key==='missed'?'no':''}) :
+                new URLSearchParams({kind:'read_'+kind,day:range.start,end:range.end,member:row.id,page,
+                    status:key.endsWith('_failed')?'failed':key.endsWith('_ok')?'sent':''});
             try {
-                const {rows, total} = await api('/api/agent/report?' + args);
-                if (seq !== sequence) return;
-                if (summary) {
-                    results.innerHTML = '<p>' + rows.length + ' miembros · ' + total + ' registros</p>' +
-                        '<div class="table-container"><table><thead><tr><th>Miembro</th><th>Registros</th><th>Acción</th></tr></thead><tbody>' +
-                        rows.map(r => '<tr><td>' + escapeHtml(r.username) + '</td><td>' + r.registros +
-                            '</td><td><button class="btn btn-secondary btn-sm">Ver detalle</button></td></tr>').join('') +
-                        '</tbody></table></div>';
-                    results.querySelectorAll('button').forEach((button, i) => button.onclick = () => {
-                        select.value = String(rows[i].id);
-                        if (select.value) load(1);
-                        else results.textContent = 'Los permisos cambiaron. Actualice la página.';
-                    });
-                    return;
+                const res = await api((voice?'/api/agent/voice/cdr?':'/api/agent/report?')+args);
+                if (!active() || !area.isConnected || version!==token) return;
+                const rows=voice?res.records:res.rows;
+                const labels = voice ? {inicio:'Inicio',extension:'Extensión',destinatario:'Destino',respuesta:'Respuesta',
+                    espera_seg:'Espera (s)',duracion_seg:'Duración (s)',grabacion:'Audio'} :
+                    {fecha:'Fecha',telefono:'Teléfono',destinatario:'Correo',asunto:'Asunto',mensaje:'Mensaje',
+                     status:'Estado',segmentos:'Segmentos',reintento:'Reintento'};
+                const keys=Object.keys(labels).filter(k=>rows.some(r=>k in r));
+                area.innerHTML = '<p>'+res.total+' registros</p><div class="agent-grid"><table><thead><tr>'+
+                    keys.map(k=>'<th>'+labels[k]+'</th>').join('')+'</tr></thead><tbody>'+
+                    rows.map((r,i)=>'<tr>'+keys.map(k=>'<td>'+(k==='grabacion' && r[k] ?
+                        '<button data-play="'+i+'">Reproducir</button>':esc(r[k] || (r[k]===0?0:'—')))+'</td>').join('')+'</tr>').join('')+
+                    '</tbody></table></div>';
+                area.querySelectorAll('[data-play]').forEach(b=>b.onclick=()=>voiceCdrPlayRecord(rows[b.dataset.play].grabacion,cc));
+                for (const offset of [-1,1]) {
+                    if (offset<0 ? page===1 : page*(res.per_page||50)>=res.total) continue;
+                    const b=document.createElement('button');
+                    b.className='btn btn-secondary'; b.textContent=offset<0?'Anterior':'Siguiente';
+                    b.onclick=()=>loadPage(page+offset); area.append(b);
                 }
-                const keys = ['fecha', ...Object.keys(rows[0] || {}).filter(k => k !== 'fecha')];
-                results.innerHTML = '<button class="btn btn-secondary btn-sm" data-summary>Volver al resumen</button>' +
-                    '<p>' + escapeHtml(item.username) + ' · ' + escapeHtml(date.value) + ' VE · ' + total +
-                    ' registros · Página ' + page + ' de ' + Math.max(1,Math.ceil(total/50)) + '</p>' +
-                    (rows.length ? '<div class="table-container"><table><thead><tr>' +
-                    keys.map(k => '<th>' + escapeHtml(k) + '</th>').join('') + '</tr></thead><tbody>' +
-                    rows.map(r => '<tr>' + keys.map(k => '<td style="white-space:pre-wrap;overflow-wrap:anywhere;max-width:480px">' + escapeHtml(String(r[k] ?? '')) + '</td>').join('') +
-                    '</tr>').join('') + '</tbody></table></div>' : '');
-                results.querySelector('[data-summary]').onclick = () => { select.value = 'all'; load(1); };
-                if (item.export && total) {
-                    const link = document.createElement('a');
-                    link.className = 'btn btn-secondary';
-                    link.href = '/api/agent/report?' + args + '&export=1';
-                    link.textContent = 'Exportar día';
-                    results.append(link);
-                }
-                rows.forEach((row,i)=>{
-                    if (!row.grabacion) return;
-                    const cell = results.querySelectorAll('tbody tr')[i].cells[keys.indexOf('grabacion')];
-                    const button = document.createElement('button');
-                    button.type = 'button';
-                    button.className = 'btn btn-secondary btn-sm';
-                    button.textContent = 'Reproducir';
-                    cell.replaceChildren(button);
-                    button.onclick = async ()=>{
-                        try {
-                            const data = await api('/api/agent/report?' + args + '&record=' + row.grabacion);
-                            const audio = document.createElement('audio');
-                            audio.src = data.url;
-                            audio.controls = true;
-                            cell.replaceChildren(audio);
-                        } catch (err) { showToast(err.message,'error'); }
-                    };
-                });
-                for (const [delta, label] of [[-1, 'Anterior'], [1, 'Siguiente']]) {
-                    if (delta === -1 ? page === 1 : page * 50 >= total) continue;
-                    const btn = document.createElement('button');
-                    btn.className = 'btn btn-secondary';
-                    btn.textContent = label;
-                    btn.onclick = () => load(page + delta);
-                    results.append(btn);
-                }
-            } catch (err) { if (seq === sequence) results.textContent = err.message; }
+            } catch (err) { if (version===token) area.textContent=err.message; }
         }
-        kind.onchange = () => {
-            const route = Object.keys(routes).find(k => routes[k] === kind.value) || 'agent-report';
-            history.replaceState(null, '', '#/'+route);
-            for (const link of document.querySelectorAll('.sidebar-nav [data-page]'))
-                link.classList.toggle('active', link.dataset.page === route);
-            members();
-            load(1);
-        };
-        select.onchange = date.onchange = card.querySelector('button').onclick = () => load(1);
-        const reset = document.createElement('button');
-        reset.className = 'btn btn-secondary';
-        reset.textContent = 'Hoy';
-        reset.onclick = () => { date.value = todayLocalStr(); load(1); };
-        date.after(reset);
-        await load(1);
-    } catch (err) { card.textContent = err.message; }
+        loadPage(1);
+    }
+    async function refresh() {
+        const token=++sequence;
+        data=null; excel.disabled=true; form.querySelectorAll('details').forEach(d=>d.open=false); output.textContent='Consultando…';
+        const args=new URLSearchParams({kind:'overview',day:start.value,end:end.value});
+        try {
+            const next=await api('/api/agent/report?'+args);
+            if (!active() || token!==sequence) return;
+            data=next;
+            const previous=country.value;
+            country.length=1;
+            for (const cc of new Set(data.rows.map(r=>r.country).filter(Boolean))) country.add(new Option(cc,cc));
+            country.value=previous; if (!country.value) country.value='';
+            const list=picker.querySelector('div');
+            list.innerHTML='<button type="button">Todos</button> <button type="button">Ninguno</button>';
+            for (const r of data.rows) {
+                const item=document.createElement('label'), check=document.createElement('input');
+                check.type='checkbox'; check.checked=!hidden.has(r.id);
+                check.onchange=()=>{ if(check.checked) hidden.delete(r.id); else hidden.add(r.id); draw(); };
+                item.append(check,r.name); list.append(item);
+            }
+            list.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>{
+                hidden.clear(); if(i) data.rows.forEach(r=>hidden.add(r.id));
+                list.querySelectorAll('input').forEach(c=>c.checked=!i); draw();
+            });
+            draw();
+        } catch(err) { if(token===sequence) output.textContent=err.message; }
+    }
+    form.onsubmit=e=>{e.preventDefault();refresh();};
+    country.onchange=query.oninput=draw;
+    form.querySelector('[data-reset]').onclick=()=>{
+        hidden.clear(); query.value=country.value=''; start.value=end.value=todayLocalStr();refresh();
+    };
+    excel.onclick=async()=>{
+        const args=new URLSearchParams({kind:'overview',export:1,day:data.start,end:data.end});
+        visible.forEach(r=>args.append('member',r.id));
+        try { await downloadCsvExport('/api/agent/report?'+args,'resumen.xlsx'); }
+        catch (err) { showToast(err.message,'error'); }
+    };
+    await refresh();
 }
 
 // Administrative reports and single-field team updates.

@@ -83,3 +83,13 @@ test('archive shows current coverage independently for each country', async () =
     assert.match(output.innerHTML,/CO · Sin sincronizar/);
     assert.doesNotMatch(output.innerHTML,/null min/);
 });
+
+test('agent overview uses weighted rates and distinguishes missing permissions from zero activity',()=>{
+    const src = fs.readFileSync(path.join(__dirname,'../static/js/access.js'),'utf8');
+    const ctx = vm.createContext({});
+    vm.runInContext(src.slice(src.indexOf('function agentRollup'),src.indexOf('async function renderAgentReport')),ctx);
+    const totals = ctx.agentRollup([{calls:9,answered:1,sms:0},{calls:1,answered:1}]);
+    assert.equal(totals.rate,20);
+    assert.equal(totals.sms,0);
+    assert.equal(totals.mail,undefined);
+});

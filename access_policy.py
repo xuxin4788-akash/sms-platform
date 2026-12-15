@@ -102,7 +102,141 @@ def voice_members(db, uid):
     return {str(r['id']):dict(r) for r in rows}
 
 
-def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record):
+def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export):
+    """Only service activity for currently assigned members, no settlement fields."""
+    import infinity_archive as archive
+    from collections import defaultdict
+
+    people = {}
+    rights = defaultdict(set)
+    for grant in db.execute("""SELECT m.id,m.username,m.country,t.username AS team,a.capability"""
+                            + AGENT_SCOPE, (uid,)).fetchall():
+        mid = grant['id']
+        cap = grant['capability']
+        rights[mid].add(cap)
+        if cap in REPORTS:
+            row = people.setdefault(mid, dict(id=mid, name=grant['username'], team=grant['team'],
+                                              country=(grant['country'] or '').upper()))
+            if cap == 'read_voice':
+                row.update(calls=0, answered=0, seconds=0, connected_seconds=0, long_calls=0,
+                           recordings=0, extensions=[], routes=[], first='', last='', unique_calls=0)
+            elif cap == 'read_sms':
+                row.update(sms=0, sms_ok=0, sms_failed=0, segments=0, unique_sms=0)
+            elif cap == 'read_mail':
+                row.update(mail=0, mail_ok=0, mail_failed=0)
+    selected = request.args.getlist('member')
+    if selected:
+        if not set(selected) <= {str(k) for k in people}:
+            return jsonify(error='Sin autorización'),403
+        people = {k:v for k,v in people.items() if str(k) in selected}
+    for mid,row in people.items():
+        row['export'] = can_export and 'read_export' in rights[mid]
+    export = 'export' in request.args
+    if export and (not people or not all(r['export'] for r in people.values())):
+        return jsonify(error='Exportación no autorizada'),403
+
+    for service in ('sms','mail'):
+        cap = 'read_'+service
+        if not any(cap in rights[mid] for mid in people):
+            continue
+        extra = ',SUM(r.billed_segments) AS segments,COUNT(DISTINCT NULLIF(r.phone,\'\')) AS unique_sms' if service=='sms' else ''
+        ok = "r.status IN ('sent','delivered')" if service=='sms' else "r.status='sent'"
+        sql = f"""SELECT r.created_by AS id,COUNT(*) AS {service},
+            SUM(CASE WHEN {ok} THEN 1 ELSE 0 END) AS {service}_ok,
+            SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END) AS {service}_failed {extra}
+            FROM {REPORTS[cap][0]} r WHERE r.created_at>=? AND r.created_at<?
+            AND r.created_by IN (SELECT m.id {AGENT_SCOPE} AND a.capability=?)
+            GROUP BY r.created_by"""
+        for result in db.execute(sql,(lo,hi,uid,cap)).fetchall():
+            row = people.get(result['id'])
+            if row and service in row:
+                row.update({k:int(result[k] or 0) for k in result.keys() if k!='id'})
+
+    coverage = []
+    windows = {}
+    def local(dt):
+        return (dt-timedelta(hours=4)).isoformat(' ',timespec='seconds')
+
+    if any('calls' in r for r in people.values()):
+        for cfg in routes():
+            cc, src = cfg['country'],archive.source(cfg)
+            point = db.execute('SELECT first_start,through_utc FROM infinity_progress WHERE source=? AND country=?',
+                               (src,cc)).fetchone()
+            begin = max(datetime.fromisoformat(lo),datetime.fromisoformat(str(point['first_start']))) if point else None
+            stop = min(datetime.fromisoformat(hi),datetime.fromisoformat(str(point['through_utc']))) if point else None
+            if not point or begin >= stop:
+                coverage.append(cc.upper()+' · Sin cobertura')
+                continue
+            windows[cc] = dict(start=local(begin),end=local(stop-timedelta(seconds=1)))
+            coverage.append(cc.upper()+' · '+local(begin)+' → '+local(stop))
+            dest = "raw_json::jsonb->>'destnumber'" if db.db_type == 'postgres' else "json_extract(raw_json,'$.destnumber')"
+            audio = "raw_json::jsonb->>'recordfilename'" if db.db_type == 'postgres' else "json_extract(raw_json,'$.recordfilename')"
+            ext_list = "string_agg(DISTINCT extension, ',')" if db.db_type == 'postgres' else 'group_concat(DISTINCT extension)'
+            sql = f"""SELECT account_id, {ext_list} AS extensions,
+                 MIN(started_at) AS first_call, MAX(started_at) AS last_call,
+                 COUNT(*) AS calls,SUM(answered) AS answered,SUM(seconds) AS seconds,
+                 SUM(CASE WHEN answered=1 THEN seconds ELSE 0 END) AS connected_seconds,
+                 SUM(CASE WHEN answered=1 AND seconds>30 THEN 1 ELSE 0 END) AS long_calls,
+                 SUM(CASE WHEN TRIM(COALESCE({audio},''))<>'' THEN 1 ELSE 0 END) AS recordings,
+                 COUNT(DISTINCT NULLIF({dest},'')) AS unique_calls
+                 FROM infinity_cdr
+                 WHERE source=? AND country=? AND started_at>=? AND started_at<? AND binding='matched'
+                 AND team_id=? AND TRIM(COALESCE(account_name,''))<>'' AND TRIM(COALESCE(team_name,''))<>''
+                 AND account_id IN (SELECT m.id {AGENT_SCOPE} AND a.capability='read_voice')
+                 GROUP BY account_id"""
+            records = db.execute(sql,(src,cc,archive.stamp(begin),archive.stamp(stop),team,uid))
+            for call in records.fetchall():
+                row = people.get(call['account_id'])
+                if not row or 'calls' not in row:
+                    continue
+                first = local(datetime.fromisoformat(str(call['first_call'])))
+                last = local(datetime.fromisoformat(str(call['last_call'])))
+                row['first'] = min(row['first'] or first,first)
+                row['last'] = max(row['last'],last)
+                for key in ('calls','answered','seconds','connected_seconds','long_calls','recordings','unique_calls'):
+                    row[key] += int(call[key])
+                row['routes'].append(cc)
+                row['extensions'].extend(call['extensions'].split(','))
+    for mid,row in people.items():
+        if 'calls' in row:
+            row['extensions'] = ', '.join(sorted(set(row['extensions'])))
+            row['missed'] = row['calls']-row['answered']
+            row['rate'] = round(100*row['answered']/row['calls'],2) if row['calls'] else 0
+            row['average'] = round(row['connected_seconds']/row['answered']) if row['answered'] else 0
+    rows = sorted(people.values(),key=lambda r:r['name'].lower())
+    if not export:
+        return jsonify(rows=rows,start=start,end=end,coverage=coverage,windows=windows)
+    from openpyxl import Workbook
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = 'Resumen'
+    columns = dict(name='Cuenta',team='Equipo',country='País de cuenta',extensions='Extensiones',
+                   calls='Llamadas',answered='Conectadas',missed='Sin conexión',rate='Conexión (%)',
+                   seconds='Duración (s)',average='Promedio (s)',long_calls='Más de 30 s',
+                   recordings='Grabaciones',unique_calls='Destinos únicos',first='Primera VE',last='Última VE',
+                   sms='SMS',sms_ok='SMS enviados',sms_failed='SMS fallidos',segments='Segmentos',
+                   unique_sms='Números SMS únicos',mail='Correos',mail_ok='Correos enviados',mail_failed='Correos fallidos')
+    sheet.append(list(columns.values()))
+    for row in rows:
+        sheet.append([row.get(k) for k in columns])
+        for cell in sheet[sheet.max_row]:
+            if isinstance(cell.value,str):
+                cell.data_type = 's'
+    sheet.freeze_panes = 'B2'
+    sheet.auto_filter.ref = sheet.dimensions
+    for col in sheet.columns:
+        sheet.column_dimensions[col[0].column_letter].width = 23
+    info = workbook.create_sheet('Cobertura')
+    info.append(['Venezuela',start,end])
+    for line in coverage:
+        info.append([line])
+    buf = io.BytesIO()
+    workbook.save(buf)
+    return Response(buf.getvalue(),mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    headers={'Content-Disposition':f'attachment; filename="resumen-{start}-{end}.xlsx"'})
+
+
+def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record, routes):
     import business_policy as policy
     @app.route('/api/access/<int:uid>', methods=['GET', 'PUT'])
     @manager_required
@@ -210,6 +344,16 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                            export=can_export and ['read_export',str(r['id'])] in rights)
                            for r in rows if r['capability'] in REPORTS])
         key = request.args.get('kind')
+        day = request.args.get('day', today)
+        end = request.args.get('end', day)
+        try:
+            lo,hi = bounds(day,end)
+            if not lo or not hi or lo >= hi:
+                raise ValueError()
+        except (ValueError,OverflowError):
+            return jsonify(error='Fecha no válida'),400
+        if key == 'overview':
+            return agent_overview(db,uid,g.user['team_creator_id'],lo,hi,day,end,routes,can_export)
         member = request.args.get('member', type=int)
         page = request.args.get('page', 1, type=int)
         summary = request.args.get('member') == 'all'
@@ -219,13 +363,6 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             return jsonify(error='Seleccione un miembro autorizado'), 403
         if not summary and (not member or not 1 <= member <= 2147483647):
             return jsonify(error='Filtro no válido'), 400
-        day = request.args.get('day', today)
-        try:
-            lo, hi = bounds(day, day)
-            if not lo or not hi:
-                raise ValueError()
-        except (ValueError, OverflowError):
-            return jsonify(error='Fecha no válida'), 400
         table, _, fields = REPORTS[key]
         if summary:
             # Use the same live scope as details, including members with zero activity.
@@ -269,11 +406,16 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 args += detail
         if audio and not export:
             fields += ", CASE WHEN COALESCE(r.record_file,'')<>'' THEN r.id END AS grabacion"
+        status_filter = ''
+        if key in DETAIL_FIELDS and request.args.get('status') == 'failed':
+            status_filter = " AND r.status='failed'"
+        elif key in DETAIL_FIELDS and request.args.get('status') == 'sent':
+            status_filter = " AND r.status IN ('sent','delivered')" if key=='read_sms' else " AND r.status='sent'"
         paging = '' if export else ' LIMIT 50 OFFSET ?'
         order = 'r.created_at DESC,r.id DESC' + (',r.retry_index DESC' if key == 'read_sms' else '')
         rows = db.execute(f"""SELECT r.created_at,{fields},COUNT(*) OVER() AS total FROM {table} r
             WHERE r.created_by IN ({match}) AND r.created_at>=? AND r.created_at<?
-            ORDER BY {order}{paging}""", args + (lo, hi) + (() if export else ((page-1)*50,))).fetchall()
+            {status_filter} ORDER BY {order}{paging}""", args + (lo, hi) + (() if export else ((page-1)*50,))).fetchall()
         result = []
         for row in rows:
             item = dict(row)

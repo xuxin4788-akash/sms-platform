@@ -1994,3 +1994,45 @@ button.var-chip:active {
 .sidebar-nav [aria-disabled="true"]::after {content:attr(title);margin-left:auto;font-size:10px;line-height:1.25}
 .role-grid label span {min-width:0;overflow-wrap:anywhere}
 .role-grid label small {font-size:11px;line-height:1.2}
+
+/* Data Agent activity */
+.agent-overview { min-width:0; color:var(--text-primary); }
+.agent-overview p { color:var(--text-secondary); margin:12px 0; font-size:13px; line-height:1.6; }
+.agent-overview form { display:flex; flex-wrap:wrap; gap:12px; align-items:end; padding:16px; overflow:visible; }
+.agent-overview label { display:grid; gap:6px; font-size:13px; }
+.agent-overview input:not([type=checkbox]),.agent-overview select,.agent-picker summary {
+    border:1px solid #cdd6e4; color:inherit; background:white; padding:8px; border-radius:7px; min-height:38px;
+}
+.agent-picker { position:relative; }
+.agent-picker summary { cursor:pointer; }
+.agent-picker div { position:absolute; z-index:6; top:100%; left:0; background:white; width:220px; max-height:260px; overflow:auto; padding:12px; box-shadow:0 6px 25px #17294626; }
+.agent-picker label { display:flex; padding:7px 0; cursor:pointer; }
+.agent-totals { display:grid; grid-template-columns:repeat(auto-fit,minmax(115px,1fr)); gap:10px; margin-top:18px; }
+.agent-totals .card { margin:0; padding:14px; font-size:13px; color:var(--text-secondary); }
+.agent-totals strong { display:block; margin-top:6px; font-size:21px; font-variant-numeric:tabular-nums; color:#2953c6; }
+.agent-grid { overflow:auto; max-height:58vh; padding:0; }
+.agent-grid table { width:100%; border-collapse:separate; border-spacing:0; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.agent-grid :is(th,td) { padding:12px; text-align:right; }
+.agent-grid th { position:sticky; top:0; z-index:2; background:#edf2fa; }
+.agent-grid tr>:first-child { position:sticky; left:0; text-align:left; background:#f6f9ff; font-weight:600; z-index:1; }
+.agent-grid tr>th:first-child { z-index:3; }
+.agent-grid button,.agent-picker button { cursor:pointer; border:0; background:transparent; color:#2754ce; font:inherit; padding:3px; }
+.agent-grid th button { color:#354665; }
+.agent-grid button:hover,.agent-picker button:hover { text-decoration:underline; }
+.agent-overview dialog { width:min(1100px,95vw); border:0; padding:20px; border-radius:14px; margin:auto; color:inherit; }
+.agent-overview dialog::backdrop { background:#12244170; }
+.agent-overview dialog form { justify-content:space-between; align-items:center; padding:0; }
+.agent-overview dialog td { white-space:pre-wrap; min-width:110px; max-width:410px; overflow-wrap:anywhere; text-align:left; }
+.agent-overview dialog .agent-grid { margin-bottom:10px; }
+.main-content:has(.agent-overview) { min-width:0; }
+.agent-overview .agent-grid { max-width:100%; }
+@media (max-width:768px) {
+    .agent-picker { position:static; }
+    .agent-overview form { position:relative; }
+    .agent-picker div { top:auto; left:12px; }
+    .agent-overview .agent-grid table { display:table; min-width:max-content; }
+    .agent-overview .agent-grid thead { display:table-header-group; }
+    .agent-overview .agent-grid tbody { display:table-row-group; }
+    .agent-overview .agent-grid tr { display:table-row; }
+    .agent-overview .agent-grid td { display:table-cell; }
+}

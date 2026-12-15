@@ -82,6 +82,37 @@ class FiveMemberScope(base.PolicyTest):
                 self.assertEqual(sum(r['total'] for r in result.json['rows']),200)
             for uid in (staff[-1],foreign):
                 self.assertEqual(c.get(path+f'&account_id={uid}&export=1').status_code,403)
+        overview = '/api/agent/report?kind=overview&day=2026-12-15'
+        response = c.get(overview)
+        self.assertEqual(response.status_code,200,response.data)
+        self.assertTrue(response.cache_control.no_store)
+        rows = response.json['rows']
+        self.assertEqual(response.json['windows']['mx'],dict(start='2026-12-15 00:00:00',end='2026-12-15 01:59:59'))
+        self.assertEqual([r['id'] for r in rows],allowed)
+        self.assertEqual([r['calls'] for r in rows],[99,34,64,3,0])
+        self.assertTrue(all(r['sms']==r['mail']==1 for r in rows))
+        for field in ('price','cost','usd','fee','excluded','destnumber'):
+            self.assertNotIn(field,response.get_data(as_text=True).lower())
+        from openpyxl import load_workbook
+        import io
+        result = c.get(overview+'&export=1&member='+str(allowed[0]))
+        sheet = load_workbook(io.BytesIO(result.data)).active
+        self.assertEqual(sheet.max_row,2)
+        self.assertEqual(sheet['E2'].value,99)
+        for denied in (staff[-1],foreign):
+            self.assertEqual(c.get(overview+f'&export=1&member={denied}').status_code,403)
+        self.assertEqual(c.get(overview+'&end=2026-12-14').status_code,400)
+        self.assertEqual(c.get(overview.replace('15','14')+'&end=2026-12-15').json['rows'],rows)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("DELETE FROM access_grants WHERE subject_id=? AND resource=? AND capability IN ('read_mail','read_export')",
+                       (agent,str(allowed[1])))
+            db.commit()
+        self.assertEqual(c.get(overview+'&export=1').status_code,403)
+        limited = c.get(overview).json['rows'][1]
+        self.assertNotIn('mail',limited)
+        self.assertFalse(limited['export'])
+        self.assertEqual(limited['sms'],1)
         # Recheck membership on the next request, even if stale grants remain.
         with a.app.app_context():
             db = a.get_db()
@@ -89,3 +120,5 @@ class FiveMemberScope(base.PolicyTest):
             db.commit()
         self.assertEqual(c.get(path+f'&account_id={allowed[0]}').status_code,403)
         self.assertEqual(sum(r['total'] for r in c.get(path).json['rows']),101)
+        self.assertEqual(c.get(overview+f'&member={allowed[0]}&export=1').status_code,403)
+        self.assertEqual(sum(r['calls'] for r in c.get(overview).json['rows']),101)

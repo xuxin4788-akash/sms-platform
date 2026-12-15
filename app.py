@@ -17599,7 +17599,8 @@ def audit_member_routes():
 
 business_policy.install(sys.modules[__name__])
 access_policy.install(app, get_db, manager_required, login_required, lock_user_row,
-                      ve_day_utc_bounds, _utc_to_ve, resolve_voice_config, lambda *args: infin8linx_get_record_url(*args))
+                      ve_day_utc_bounds, _utc_to_ve, resolve_voice_config, lambda *args: infin8linx_get_record_url(*args),
+                      lambda: _real_infin8linx_rows())
 
 # init_db() runs migrations that query schema via get_db()/table_columns(),
 # which require a Flask app context (they read flask.g). At import time there
