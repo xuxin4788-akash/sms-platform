@@ -6,5 +6,5 @@ Requires=docker.service
 [Service]
 Type=oneshot
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/bin/env docker builder prune -af --keep-storage 4GB
+ExecStart=/bin/bash /opt/sms-platform/deploy/builder-cache.sh run
 TimeoutStartSec=30min

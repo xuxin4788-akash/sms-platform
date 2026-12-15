@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'echo "运维安装失败，第 ${LINENO} 行，退出码 $?" >&2' ERR
 umask 022
 cd /opt/sms-platform
 test "$EUID" = 0
-systemctl is-active --quiet sms-verified-backup.timer
+systemctl is-active sms-verified-backup.timer
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-docker builder prune --help | grep -- '--keep-storage'
+bash deploy/builder-cache.sh check
 python3 -I -B deploy/maintenance.py disk
 python3 -I -B deploy/maintenance.py preview
 systemd-analyze verify deploy/sms-{builder-cache,disk}.{service,timer}

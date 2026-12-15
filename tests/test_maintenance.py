@@ -83,3 +83,40 @@ class MaintenanceTests(unittest.TestCase):
         self.previous.unlink()
         self.assertEqual(retention(self.root, self.now, True), 0)
         self.assertTrue(self.old.exists())
+
+
+class BuilderCacheTests(unittest.TestCase):
+    def invoke(self, mode, flags):
+        import subprocess
+        script = Path(__file__).resolve().parents[1] / 'deploy/builder-cache.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / 'docker'
+            docker.write_text("""#!/bin/bash
+if [[ "$*" == "builder prune --help" ]]; then
+    echo "$FLAGS"
+else
+    echo "EXEC $*"
+fi
+""")
+            docker.chmod(0o700)
+            return subprocess.run(['bash', str(script), mode], text=True,
+                                  capture_output=True,
+                                  env={'PATH': tmp + ':/usr/bin:/bin', 'FLAGS': flags})
+
+    def test_check_never_prunes(self):
+        for flag in ('--keep-storage', '--max-used-space'):
+            result = self.invoke('check', flag)
+            self.assertEqual(result.returncode, 0)
+            self.assertNotIn('EXEC', result.stdout)
+
+    def test_supported_options(self):
+        for flag in ('--keep-storage', '--max-used-space'):
+            result = self.invoke('run', flag)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn(f'EXEC builder prune -af {flag} 4GB', result.stdout)
+
+    def test_unsupported_fails_closed(self):
+        for mode in ('check', 'run'):
+            result = self.invoke(mode, '--reserved-space')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('EXEC', result.stdout)
