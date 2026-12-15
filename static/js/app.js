@@ -627,12 +627,7 @@ async function checkAuth() {
         state.user = data.user;
         showMainApp();
     } catch (e) {
-        // Paginas publicas de solo lectura (CDR / estadisticas) no requieren login.
-        if (isPublicVoicePage()) {
-            showPublicLayout();
-        } else {
-            showLogin();
-        }
+        showLogin();
     }
 }
 
@@ -642,27 +637,6 @@ function goLogin() {
     // Unset any residual "public page" page name so login lands on dashboard.
     state.currentPage = 'dashboard';
     showLogin();
-}
-
-function isPublicVoicePage() {
-    var hash = (window.location.hash || '').replace('#/', '') || '';
-    return hash === 'voice-cdr' || hash === 'voice-cdr-stats';
-}
-
-function showPublicLayout() {
-    // El layout principal se mantiene, sin sidebar, en modo solo lectura.
-    document.getElementById('login-screen').style.display = 'none';
-    document.getElementById('main-layout').style.display = 'flex';
-    document.getElementById('main-layout').classList.add('public-mode');
-    document.getElementById('public-banner') && (document.getElementById('public-banner').style.display = 'flex');
-    document.querySelectorAll('.nav-item').forEach(function (el) {
-        var p = el.dataset.page;
-        var show = p === 'voice-cdr' || p === 'voice-cdr-stats';
-        el.style.display = show ? 'flex' : 'none';
-    });
-    var hash = (window.location.hash || '').replace('#/', '') || 'voice-cdr';
-    if (hash !== 'voice-cdr' && hash !== 'voice-cdr-stats') hash = 'voice-cdr';
-    navigateTo(hash);
 }
 
 function showLogin() {
@@ -686,6 +660,11 @@ function showMainApp() {
     // Permission-based navigation visibility
     var perms = state.user.permissions || [];
     var role = state.user.role;
+    if (role === 'data_agent') {
+        document.querySelectorAll('.nav-item').forEach(el => el.style.display = 'none');
+        closeSidebar();
+        return navigateTo('agent-report');
+    }
     // Fallback defaults: when the backend reports no permissions AND the
     // session does not carry an explicit permsConfigured flag, show core
     // menu items so the sidebar is never blank on fresh databases. The
@@ -709,7 +688,7 @@ function showMainApp() {
             el.style.display = 'flex';
             return;
         }
-        // CDR 话单明细/分机统计 son paginas publicas de solo lectura: visibles para todos.
+        // CDR 话单明细/分机统计 requieren sesión: visibles para todos.
         if (page === 'voice-cdr' || page === 'voice-cdr-stats' || page === 'voice-monitor') {
             el.style.display = 'flex';
             return;
@@ -785,6 +764,9 @@ function renderAccessDenied(content) {
 }
 
 function navigateTo(page) {
+    if (state.user && state.user.role === 'data_agent') {
+        return renderAgentReport(document.getElementById('page-content'));
+    }
     state.currentPage = page;
     document.querySelectorAll('.nav-item').forEach(function(el) {
         el.classList.toggle('active', el.dataset.page === page);
@@ -2341,12 +2323,14 @@ async function renderUsers(container) {
         var rows = data.users.map(function(u) {
             var canEdit = false;
             if (myRole === 'admin') canEdit = u.id !== state.user.id;
-            else if (myRole === 'team_admin') canEdit = u.role === 'team_member' && u.team_creator_id === state.user.id;
+            else if (myRole === 'team_admin') canEdit = ['team_member','data_agent'].includes(u.role) && u.team_creator_id === state.user.id;
             // Bulk-deletable: same rule as delete button
             var bulkDeletable = canEdit;
             var checkbox = bulkDeletable ? '<input type="checkbox" class="user-row-check" data-id="' + u.id + '" data-username="' + escapeHtml(u.username) + '" onchange="onBulkUserSelect()" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;">' : '';
             var editBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="showEditUserModal(' + u.id + ')" title="Editar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg></button>' : '';
-            var roleBtn = (myRole === 'admin' && u.role !== 'admin') ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="showPermModal(' + u.id + ')" title="Asignar Permisos" style="color:var(--primary);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg></button>' : '';
+            var accessBtn = u.is_active && (u.role === 'data_agent' || (myRole === 'admin' && u.role === 'team_admin'))
+                ? '<button class="btn btn-secondary btn-sm" onclick="openAccountAccess(' + u.id + ')">Accesos</button>' : '';
+            var roleBtn = (myRole === 'admin' && u.role !== 'admin' && u.role !== 'data_agent') ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="showPermModal(' + u.id + ')" title="Asignar Permisos" style="color:var(--primary);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg></button>' : '';
             var deleteBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="deleteUser(' + u.id + ')" title="Archivar" style="color:var(--danger);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button>' : '';
             var teamCell = u.team_affiliation ? '<span class="text-sm">' + escapeHtml(u.team_affiliation) + '</span>' : '<span class="text-sm text-secondary">-</span>';
             var extCell = u.extnumber ? '<span class="badge badge-blue" title="Extension de voz Infinity">' + escapeHtml(u.extnumber) + '</span>' : '<span class="text-sm text-secondary">-</span>';
@@ -2360,7 +2344,7 @@ async function renderUsers(container) {
                     categoryCell = '<span class="text-sm text-secondary">Por defecto</span>';
                 }
             }
-            return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + editBtn + roleBtn + deleteBtn + '</td></tr>';
+            return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + accessBtn + editBtn + roleBtn + deleteBtn + '</td></tr>';
         }).join('');
 
         // Role filter options based on current user role
@@ -2376,6 +2360,10 @@ async function renderUsers(container) {
         var userCols = (myRole === 'admin' || myRole === 'team_admin') ? 11 : 10;
         container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkImportModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg> Importar Excel</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Archivar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th><th>Extension</th><th>Pais</th>' + (userCols === 11 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
         window._users = data.users;
+        if (myRole === 'team_admin') {
+            container.querySelector('h1').insertAdjacentHTML('afterend',
+                '<button class="btn btn-secondary btn-sm" onclick="openAccountAccess(' + state.user.id + ')">Mis países autorizados</button>');
+        }
         // Restore role filter selection
         if (roleFilterVal) { var sel = document.getElementById('user-role-filter'); if (sel) sel.value = roleFilterVal; }
     } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
@@ -2395,11 +2383,11 @@ async function showAddUserModal() {
         roleOptions = '<option value="team_admin">Administrador de Equipo</option><option value="team_member">Miembro de Equipo</option>';
         roleOptions += customRolesOptionHTML(customRoles);
     } else if (myRole === 'team_admin') {
-        roleOptions = '<option value="team_member">Miembro de Equipo</option>';
+        roleOptions = '<option value="team_member">Miembro de Equipo</option><option value="data_agent">Data Agent</option>';
     }
     var infoText = myRole === 'admin'
         ? 'Se creara un Administrador de Equipo, un Miembro de Equipo o un rol personalizado (todas las cuentas son gestionadas por el sistema).'
-        : 'Se creara un Miembro de Equipo bajo tu gestion.';
+        : 'Data Agent comienza sin acceso. Seleccione Accesos después de crear la cuenta.';
     // La configuracion de API ya no se asigna manualmente: todas las cuentas
     // siguen el pais del Administrador de Equipo automaticamente.
     var apiConfigHtml = '<div class="form-group"><label>Configuracion API</label><p class="text-secondary" style="margin:4px 0 0;"><strong>Automatica por pais.</strong> Las cuentas usan la configuracion SMS y voz del pais del Administrador de Equipo que las gestiona. Si ese pais no esta configurado, esa funcionalidad devolvera error 404.</p></div>';
@@ -2501,6 +2489,11 @@ function toggleApiConfig() {
     var roleSelect = document.getElementById('add-user-role');
     if (!roleSelect) return;
     var isTeamAdmin = (roleSelect.value === 'team_admin');
+    const ext = roleSelect.form.elements.assign_extension;
+    if (ext) {
+        ext.disabled = roleSelect.value === 'data_agent';
+        if (ext.disabled) ext.checked = false;
+    }
     // Pais: obligatorio para el Administrador de Equipo (todas las cuentas del
     // equipo siguen su pais para la API SMS/voz); opcional/heredado para miembros.
     var countrySelect = document.getElementById('add-user-country');
@@ -2562,6 +2555,7 @@ async function showEditUserModal(id) {
     } else {
         extHtml = '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" name="assign_extension" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar una extension/telefono automaticamente</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais. Si no hay disponibles, pida al administrador del sistema que agregue mas.</small></div>';
     }
+    if (u.role === 'data_agent') extHtml = '';
     var currentCountry = u.country || '';
     var countryOpts = function(selected) {
         return '<option value="mx"' + (selected==='mx'?' selected':'') + '>Mexico</option>' +
@@ -4716,7 +4710,7 @@ async function renderRolePermissions(container) {
     try {
         var data = await api('/api/role-permissions');
         var pages = data.available_pages || [];
-        var roles = data.roles || [];
+        var roles = (data.roles || []).filter(r => r.role !== 'data_agent');
 
         var html = '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Permisos por Rol</h1><button class="btn btn-primary btn-sm" onclick="showCreateRoleModal()">+ Crear Rol</button></div>';
         html += '<p class="text-secondary mb-4">Configura que menus puede ver cada rol. Los cambios se aplican inmediatamente al iniciar sesion.</p>';
@@ -5159,6 +5153,10 @@ async function embedLogin(ev) {
 }
 
 function renderQuickSendEmbed() {
+    if (state.user.role === 'data_agent') {
+        window.location.replace('/');
+        return;
+    }
     document.body.className = 'embed-body';
     document.body.innerHTML =
         '<div class="embed-shell">' +

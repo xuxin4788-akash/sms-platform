@@ -2,9 +2,9 @@ name: Voice integration tests
 on:
   push:
     branches: [main]
-    paths: ['app.py', 'static/js/app.js', 'tests/**', 'requirements.txt', '.github/workflows/voice-tests.yml']
+    paths: ['app.py', 'access_policy.py', 'static/js/access.js', 'static/js/app.js', 'tests/**', 'requirements.txt', '.github/workflows/voice-tests.yml']
   pull_request:
-    paths: ['app.py', 'static/js/app.js', 'tests/**', 'requirements.txt', '.github/workflows/voice-tests.yml']
+    paths: ['app.py', 'access_policy.py', 'static/js/access.js', 'static/js/app.js', 'tests/**', 'requirements.txt', '.github/workflows/voice-tests.yml']
 
 permissions:
   contents: read
@@ -37,6 +37,7 @@ jobs:
       - name: Check SMS client retries
         run: |
           node --check static/js/app.js
+          node --check static/js/access.js
           node --test tests/test_sms_client.js
       - name: Run timezone audits (source-level guards)
         run: |
@@ -46,6 +47,7 @@ jobs:
           python tests/test_business_quota.py
           python tests/test_round6_fix.py
           python tests/test_user_archive.py
+          python tests/test_access_policy.py
       - name: Run voice regressions on SQLite and PostgreSQL
         run: |
           for suite in call_matching callback_db duplicate_callback postgresql regression timezone cache export retirement methods; do

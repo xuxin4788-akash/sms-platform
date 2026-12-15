@@ -144,6 +144,8 @@ class CallMethods(unittest.TestCase):
             db = a.get_db()
             db.execute("""UPDATE voice_configs SET provider='infin8linx', api_domain='example.invalid',
                           voice_appid='test', voice_accesskey='test', is_active=1 WHERE country='mx'""")
+            admin = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+            db.execute("UPDATE users SET session_token='report' WHERE id=?", (admin,))
             db.commit()
 
         def reply(method, start):
@@ -155,6 +157,8 @@ class CallMethods(unittest.TestCase):
             return response
 
         client = a.app.test_client()
+        with client.session_transaction() as session:
+            session.update(user_id=admin, session_token='report')
         with patch.object(a, 'datetime', FixedTime), patch.object(a, '_voice_server_tz_hours', return_value=8), \
                 patch.object(a, 'infin8linx_get_token', return_value=('test', '')), \
                 patch.object(a.http_requests, 'post') as post:

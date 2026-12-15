@@ -6,7 +6,7 @@ Run against the running dev server (or `python app.py`) with an HTTP
 smoke layer: login as admin, open `#/voice-cdr`, `#/voice-cdr-stats`,
 `#/extension-stats` pages and the export endpoint, verifying the server
 responds with the expected status codes and the truncated-export headers
-are present on the CSV endpoint (public read-only, so no auth needed).
+are present on the CSV endpoint (authenticated read-only).
 
 This complements the sandbox tests by exercising the real WSGI stack.
 
@@ -78,15 +78,15 @@ def main():
         check('login JSON parse', False, repr(exc))
         return 1
 
-    # 2. CDR page (public read-only) — no auth needed.
-    code, hdrs, body = http_call('GET', base + '/api/voice/cdr?date_from=2026-12-14&date_to=2026-12-14&page=1&per_page=10')
+    # 2. CDR page (authenticated read-only).
+    code, hdrs, body = http_call('GET', base + '/api/voice/cdr?date_from=2026-12-14&date_to=2026-12-14&page=1&per_page=10', cookie_jar=cj)
     # With no Infinity config the endpoint returns 400 by design; with a real
     # config a 200 and rows. Both are "reachable+behaving" — the key assertion
     # is that it is NOT a 500.
     check('CDR page reachable (no 500)', code in (200, 400), 'code=%s' % code)
 
     # 3. Export endpoint with truncated semantics — headers, if reachable.
-    code, hdrs, body = http_call('GET', base + '/api/voice/cdr?export=1&date_from=2026-12-14&date_to=2026-12-14')
+    code, hdrs, body = http_call('GET', base + '/api/voice/cdr?export=1&date_from=2026-12-14&date_to=2026-12-14', cookie_jar=cj)
     check('CDR export reachable (no 500)', code in (200, 400), 'code=%s' % code)
     if code == 200:
         cd = hdrs.get('Content-Disposition', '')
@@ -96,10 +96,10 @@ def main():
         check('truncation headers present on export', any(
             'x-export-truncated' in k.lower() for k in x_keys), 'headers=%r' % x_keys)
 
-    # 4. Stats pages (public read-only).
-    code, hdrs, body = http_call('GET', base + '/api/voice/extension-stats?date_from=2026-12-14&date_to=2026-12-14')
+    # 4. Stats pages (authenticated read-only).
+    code, hdrs, body = http_call('GET', base + '/api/voice/extension-stats?date_from=2026-12-14&date_to=2026-12-14', cookie_jar=cj)
     check('extension-stats reachable (no 500)', code in (200, 400), 'code=%s' % code)
-    code, hdrs, body = http_call('GET', base + '/api/voice/extension-summary?date_from=2026-12-14&date_to=2026-12-14')
+    code, hdrs, body = http_call('GET', base + '/api/voice/extension-summary?date_from=2026-12-14&date_to=2026-12-14', cookie_jar=cj)
     check('extension-summary reachable (no 500)', code in (200, 400), 'code=%s' % code)
 
     # 5. SPA shell page (login-gated).

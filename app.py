@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from functools import wraps
+import access_policy
 from flask import Flask, request, jsonify, render_template, session, g, send_from_directory, send_file, redirect, Response
 from flask_cors import CORS
 from flask_compress import Compress
@@ -1534,6 +1535,7 @@ def init_db():
                 conn.rollback()
             except Exception:
                 pass
+        access_policy.init_policy(DBWrapper(conn, "postgres"))
         # Release the bootstrap session-level advisory lock so the next worker
         # waiting on it can proceed (the connection close would also release it).
         try:
@@ -2772,6 +2774,7 @@ def init_db():
             print(f"Normalise SMS country (SQLite) warning: {e}")
             db.rollback()
 
+        access_policy.init_policy(DBWrapper(db, "sqlite"))
         db.close()
 
 # ============================================================
@@ -3105,6 +3108,9 @@ def login_required(f):
         if not user.get('session_token') or session.get('session_token') != user.get('session_token'):
             session.clear()
             return jsonify({'error': 'Sesion invalidada. Se ha iniciado sesion en otro dispositivo.'}), 401
+        session['role'] = user['role']
+        if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report'):
+            return jsonify(error='Acceso de solo lectura restringido'), 403
         g.user = user
         return f(*args, **kwargs)
     return decorated
@@ -3161,6 +3167,8 @@ def _resolve_user_permissions(user):
     role = user.get('role')
     uid = user.get('id')
     permissions = []
+    if role == 'data_agent':
+        return ['agent-report']
     if role == 'admin':
         return [p['id'] for p in AVAILABLE_PAGES] + ['role-permissions']
     # user-level override
@@ -4291,6 +4299,10 @@ def logout():
 @app.route('/api/auth/me', methods=['GET'])
 @login_required
 def get_me():
+    if g.user['role'] == 'data_agent':
+        return jsonify(user=dict(id=g.user['id'], username=g.user['username'],
+                            full_name=g.user['full_name'], role='data_agent',
+                            role_label='Data Agent', permissions=['agent-report'], permsConfigured=True))
     db = get_db()
     # Permissions resolution: per-user overrides (assigned by an admin via the
     # user page) -> role_permissions -> role defaults.
@@ -4810,6 +4822,8 @@ def create_user():
     else:
         return jsonify({'error': 'Permisos insuficientes'}), 403
     db = get_db()
+    if role == 'data_agent' and (not team_creator_id or data.get('assign_extension')):
+        return jsonify(error='Data Agent requiere un equipo y no admite extensión'), 400
     existing = db.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
     if existing:
         return jsonify({'error': 'El nombre de usuario ya existe'}), 409
@@ -4909,6 +4923,7 @@ def update_user(user_id):
     if user['role'] == 'team_admin' and data.get('role', user['role']) != 'team_admin':
         if db.execute("SELECT id FROM users WHERE team_creator_id=? LIMIT 1", (user_id,)).fetchone():
             return jsonify({'error': 'El equipo tiene miembros actuales o archivados.'}), 400
+    new_team = user['team_creator_id']
     # System admin can (re)assign a team_member / custom-role account to a team
     # (team_creator_id), or detach it (equipo_id='' / null). team_admin rows are
     # never attached to another team.
@@ -4928,6 +4943,16 @@ def update_user(user_id):
             new_team = None
         updates.append("team_creator_id=?")
         params.append(new_team)
+    next_role = data.get('role', user['role'])
+    if 'data_agent' in (user['role'], next_role) and user['role'] != next_role:
+        return jsonify(error='Cree una cuenta independiente para Data Agent'), 400
+    if next_role == 'data_agent' and (not new_team or data.get('assign_extension')):
+        return jsonify(error='Data Agent requiere un equipo y no admite extensión'), 400
+    changed_scope = next_role != user['role'] or new_team != user['team_creator_id']
+    if changed_scope or not is_active:
+        access_policy.revoke(db, user_id, current['id'])
+        if not password:
+            updates.append('session_token=NULL')
     if is_active in (0, 1, True, False):
         updates.append("is_active=?")
         params.append(int(is_active))
@@ -5023,6 +5048,7 @@ def update_user(user_id):
     return jsonify({'message': 'Usuario actualizado'})
 
 def _archive_user(db, uid, actor_id):
+    access_policy.revoke(db, uid, actor_id)
     # Caller locks and authorizes the row. Keep the id, username and team for
     # historical joins. Release only extensions still owned by this account.
     db.execute("""UPDATE users SET deleted_at=CURRENT_TIMESTAMP, deleted_by=?,
@@ -5052,7 +5078,7 @@ def delete_user(user_id):
         # Team admin can only delete their own team members
         if user['team_creator_id'] != current['id']:
             return jsonify({'error': 'Solo puede eliminar miembros de su propio equipo'}), 403
-        if user['role'] != 'team_member':
+        if user['role'] not in ('team_member', 'data_agent'):
             return jsonify({'error': 'Solo puede eliminar Miembros de Equipo'}), 403
     else:
         return jsonify({'error': 'Permisos insuficientes'}), 403
@@ -5759,7 +5785,7 @@ def bulk_delete_users():
             if user['team_creator_id'] != current['id']:
                 errors.append({'id': uid, 'username': user['username'], 'error': 'No es miembro de su equipo'})
                 continue
-            if user['role'] != 'team_member':
+            if user['role'] not in ('team_member', 'data_agent'):
                 errors.append({'id': uid, 'username': user['username'], 'error': 'Solo puede eliminar Miembros de Equipo'})
                 continue
         else:
@@ -5903,7 +5929,9 @@ def get_role_permissions():
 @app.route('/api/role-permissions/<role>', methods=['PUT'])
 @admin_required
 def update_role_permissions(role):
-    """Update permissions for a specific role"""
+    """Update permissions for a specific role."""
+    if role == 'data_agent':
+        return jsonify(error='Rol reservado. Use Usuarios → Accesos.'), 403
     import json as _json
     db = get_db()
 
@@ -5975,8 +6003,8 @@ def create_role_permission():
 @app.route('/api/role-permissions/<role>', methods=['DELETE'])
 @admin_required
 def delete_role_permission(role):
-    """Delete a custom role. Reserved roles (admin/team_admin/team_member)
-    cannot be deleted. If any user currently holds the role, refuse."""
+    if role == 'data_agent':
+        return jsonify(error='Rol reservado. Use Usuarios → Accesos.'), 403
     db = get_db()
     if role in ('admin', 'team_admin', 'team_member'):
         return jsonify({'error': 'No puede eliminar un rol del sistema'}), 400
@@ -6039,7 +6067,7 @@ def update_permissions(user_id):
     target = db.execute("SELECT id, role FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
     if not target:
         return jsonify({'error': 'Usuario no encontrado'}), 404
-    if target['role'] == 'admin':
+    if target['role'] in ('admin', 'data_agent'):
         return jsonify({'error': 'No se pueden modificar los permisos del administrador'}), 403
 
     data = request.get_json()
@@ -6193,6 +6221,8 @@ def _team_scope_owner_id(uid: int, role) -> int | None:
     """
     if role == 'team_admin':
         return uid
+    if role == 'data_agent':
+        return None
     if not _is_custom_role(role):
         return None
     db = get_db()
@@ -12810,12 +12840,13 @@ def _append_voice_accounts_csv(headers, out, rows):
 
 
 @app.route('/api/voice/cdr', methods=['GET'])
+@login_required
 def voice_cdr_export(include_accounts=False):
     """话单明细（CDR，实时从 Infinity 拉取）：GET /api/voice/cdr
     Params: date_from/date_to (YYYY-MM-DD, default today in Venezuela), ext (分机过滤),
     country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
     page/per_page (JSON 分页), export=1 → 与 Infinity 后台话单同格式 CSV.
-    公开只读（无需登录）——仍要求已配置 Infinity 语音 API 才返回数据."""
+    登录后只读——仍要求已配置 Infinity 语音 API 才返回数据."""
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
@@ -12921,13 +12952,14 @@ def voice_cdr_export(include_accounts=False):
 
 
 @app.route('/api/voice/extension-stats', methods=['GET'])
+@login_required
 def voice_extension_stats(include_accounts=False):
     """分机话务统计（按 日期+分机 分组，实时从 Infinity 拉取）：
     GET /api/voice/extension-stats
     Params: date_from/date_to (YYYY-MM-DD, default today in Venezuela), ext 过滤,
     country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
     export=1 → 与 Infinity 后台分机统计同格式 CSV.
-    公开只读（无需登录）——仍要求已配置 Infinity 语音 API 才返回数据."""
+    登录后只读——仍要求已配置 Infinity 语音 API 才返回数据."""
     cfg, err_resp, err_code = _voice_cdr_require_infinity(request.args.get('country'))
     if err_resp is not None:
         return err_resp, err_code
@@ -13036,10 +13068,11 @@ def admin_voice_extension_summary():
 
 
 @app.route('/api/voice/extension-summary', methods=['GET'])
+@login_required
 def voice_extension_summary(include_accounts=False):
     """话单分机汇总（Extensiones · 复现 Infinity 分机管理表）：GET /api/voice/extension-summary
     Params: country (mx/co/pe), date_from/date_to (YYYY-MM-DD, default today in Venezuela),
-    ext filter. 公开只读（无需登录）——仍要求已配置 Infinity 语音 API.
+    ext filter. 登录后只读——仍要求已配置 Infinity 语音 API.
     从 CDR 实时聚合每个分机（号码维度）：total/contestadas/no_contestadas/tasa/
     duracion_total_seg, today_total/today_contestadas (今日=VE 日历日),
     last_active (VE 本地最近一次通话时间), recorded_count (有录音文件的话单数).
@@ -17048,6 +17081,9 @@ def email_statistics_api():
         'last_7_days': [{'date': r['d'], 'count': int(r['n'] or 0)} for r in chart],
     })
 
+
+access_policy.install(app, get_db, manager_required, login_required, lock_user_row,
+                      ve_day_utc_bounds, _utc_to_ve)
 
 # init_db() runs migrations that query schema via get_db()/table_columns(),
 # which require a Flask app context (they read flask.g). At import time there
