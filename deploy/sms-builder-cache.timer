@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Docker builder cache maintenance
+
+[Timer]
+OnCalendar=Sun *-*-* 08:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

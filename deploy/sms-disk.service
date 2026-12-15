@@ -1,0 +1,9 @@
+[Unit]
+Description=SMS disk usage warning at 75 percent and critical at 90 percent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /opt/sms-platform/deploy/maintenance.py disk
+StandardOutput=journal
+SyslogLevelPrefix=yes
+ProtectSystem=strict
