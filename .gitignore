@@ -61,3 +61,4 @@ static/keystore.properties.txt
 nginx/downloads/*
 !nginx/downloads/.gitkeep
 .env.rotate-*
+/docker-compose.override.yml

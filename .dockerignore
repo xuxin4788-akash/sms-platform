@@ -46,3 +46,4 @@ Thumbs.db
 .env.local
 *.apk
 .env.rotate-*
+docker-compose.override.yml

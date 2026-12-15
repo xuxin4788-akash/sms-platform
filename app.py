@@ -17203,7 +17203,28 @@ access_policy.install(app, get_db, manager_required, login_required, lock_user_r
 # application context" and the users table is left missing login-columns,
 # breaking login with a 500.
 with app.app_context():
-    init_db()
+    db_mode = os.environ.get('SMS_DB_MODE', 'legacy')
+    if db_mode == 'runtime':
+        if get_db_type() != 'postgres':
+            raise RuntimeError('Runtime mode requires PostgreSQL')
+        db = get_db()
+        role = db.execute("""
+            SELECT rolname FROM pg_roles WHERE rolname=current_user AND rolname='sms_runtime'
+            AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+            AND NOT has_schema_privilege('public','CREATE')
+            AND NOT has_database_privilege(current_database(),'CREATE')
+            AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
+        """).fetchone()
+        if not role:
+            raise RuntimeError('Invalid runtime database privileges')
+        db.execute('SELECT quota_country FROM sms_attempts LIMIT 0')
+        db.execute('SELECT uid FROM business_access LIMIT 0')
+    elif db_mode in ('legacy', 'migrate'):
+        init_db()
+        if db_mode == 'migrate':
+            sys.exit(0)  # One-off maintenance process. Never start background workers.
+    else:
+        raise RuntimeError('Unknown SMS_DB_MODE')
 
 # Start daily auto-clear worker after the database is ready. In production,
 # Gunicorn imports this module once per worker; the advisory/SQLite lock

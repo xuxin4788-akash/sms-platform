@@ -1,0 +1,49 @@
+-- Run as sms_user in the application DB only. No ownership transfer or default grants.
+BEGIN;
+DO $$
+BEGIN
+    IF current_database() <> 'sms_platform' OR current_user <> 'sms_user' THEN
+        RAISE EXCEPTION 'Unexpected database or operator';
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='sms_runtime') THEN
+        CREATE ROLE sms_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+        COMMENT ON ROLE sms_runtime IS 'sms-platform managed runtime v1';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles r WHERE rolname='sms_runtime'
+       AND shobj_description(r.oid,'pg_authid')='sms-platform managed runtime v1'
+       AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+       AND NOT has_schema_privilege(r.oid,'public','CREATE')
+       AND NOT has_database_privilege(r.oid,current_database(),'CREATE')
+       AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid OR roleid=r.oid)
+       AND NOT EXISTS (SELECT FROM pg_class WHERE relowner=r.oid)) THEN
+        RAISE EXCEPTION 'Unexpected runtime role, membership, ownership or CREATE privileges';
+    END IF;
+END $$;
+GRANT CONNECT ON DATABASE sms_platform TO sms_runtime;
+GRANT USAGE ON SCHEMA public TO sms_runtime;
+SET LOCAL search_path=public;
+GRANT SELECT ON sms_attempts TO sms_runtime;
+GRANT SELECT, INSERT ON access_history, send_logs, explicit_menu TO sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON users, email_config, email_fixed_template, email_records,
+    email_replies, email_jobs, system_settings, sms_config, short_links, team_config,
+    voice_config, voice_records TO sms_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON access_grants, business_access, user_categories,
+    contact_groups, contacts, templates, sms_billing_prices, email_app_senders,
+    email_suppressions, sms_records, stats_cache, sms_api_configs, role_permissions,
+    voice_configs, extensions TO sms_runtime;
+DO $$
+DECLARE seq regclass;
+BEGIN
+    IF to_regclass('public.webphone_records') IS NOT NULL THEN
+        GRANT SELECT ON public.webphone_records TO sms_runtime;
+    END IF;
+    FOR seq IN SELECT s.oid::regclass FROM pg_class s
+        JOIN pg_depend d ON d.objid=s.oid AND d.classid='pg_class'::regclass
+        JOIN pg_class t ON t.oid=d.refobjid AND d.refclassid='pg_class'::regclass
+        WHERE s.relkind='S' AND d.deptype IN ('a','i') AND t.relnamespace='public'::regnamespace
+          AND has_table_privilege('sms_runtime', t.oid, 'INSERT')
+    LOOP
+        EXECUTE format('GRANT USAGE ON SEQUENCE %s TO sms_runtime',seq);
+    END LOOP;
+END $$;
+COMMIT;
