@@ -8,6 +8,9 @@
     <link rel="preconnect" href="https://fonts.gstatic.cn" crossorigin>
     <link href="https://fonts.googleapis.cn/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/static/css/style.css?v=agentoverview1">
+    <link rel="stylesheet" href="/static/css/language.css?v=1">
+    <script defer src="/static/js/labels.js?v=1"></script>
+    <script defer src="/static/js/language.js?v=1"></script>
 </head>
 <body>
     {% if app_environment == 'test' %}
@@ -23,6 +26,10 @@
     <div id="app">
         <!-- Login Screen -->
         <div id="login-screen" class="login-screen">
+            <select class="language-picker" aria-label="Idioma / 语言" translate="no">
+                <option lang="es" value="es">Español</option>
+                <option lang="zh-CN" value="zh">中文</option>
+            </select>
             <div class="login-card">
                 <div class="login-logo">
                     <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#2563EB" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -208,6 +215,10 @@
                             Salir
                         </button>
                     </div>
+                    <select class="language-picker" aria-label="Idioma / 语言" translate="no">
+                <option lang="es" value="es">Español</option>
+                <option lang="zh-CN" value="zh">中文</option>
+            </select>
                 </header>
 
                 <!-- Page Content -->
@@ -277,7 +288,7 @@
     </div>
 
     <script src="/static/js/mobile.js?v=contact1"></script>
-    <script src="/static/js/access.js?v=agentoverview1"></script>
-    <script src="/static/js/app.js?v=agentoverview1"></script>
+    <script src="/static/js/access.js?v=language1"></script>
+    <script src="/static/js/app.js?v=language1"></script>
 </body>
 </html>

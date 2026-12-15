@@ -1,3 +1,8 @@
+// Native confirmation dialogs are outside the DOM translation pass.
+function panelConfirm(message) {
+    return window.confirm(window.panelText ? window.panelText(message) : message);
+}
+
 /* ============================================================
    SMS Marketing Platform - Frontend Application
    ============================================================ */
@@ -1138,12 +1143,12 @@ async function runDrSync(backfill) {
 }
 
 async function confirmDrBackfill() {
-    if (!window.confirm('Reconciliar TODO el historico?\n\nConsultara al operador el estado final de todos los envios pendientes (no solo las ultimas 72h) para corregir la conciliacion en el panel. Si hay una gran cantidad, se procesan lotes de 20.000 por clic; vuelve a pulsar el boton para continuar hasta vaciar la cola.')) return;
+    if (!panelConfirm('Reconciliar TODO el historico?\n\nConsultara al operador el estado final de todos los envios pendientes (no solo las ultimas 72h) para corregir la conciliacion en el panel. Si hay una gran cantidad, se procesan lotes de 20.000 por clic; vuelve a pulsar el boton para continuar hasta vaciar la cola.')) return;
     await runDrSync(true);
 }
 
 async function confirmRebillHistory() {
-    if (!window.confirm('Recalcular la facturacion de TODO el historico?\n\nSe volveran a contar los segmentos de cada SMS con la regla actual: el texto efectivamente enviado (ya normalizado) se clasifica a 160 caracteres si es ASCII/Latin, o 70 si conserva caracteres CJK. Los SMS que antes se habian facturado a 70 por acentos en el original (que se quitan al enviarse) se reduciran a 160. El proceso recorre la tabla en lotes y puede tardar; los paneles se actualizan al terminar.')) return;
+    if (!panelConfirm('Recalcular la facturacion de TODO el historico?\n\nSe volveran a contar los segmentos de cada SMS con la regla actual: el texto efectivamente enviado (ya normalizado) se clasifica a 160 caracteres si es ASCII/Latin, o 70 si conserva caracteres CJK. Los SMS que antes se habian facturado a 70 por acentos en el original (que se quitan al enviarse) se reduciran a 160. El proceso recorre la tabla en lotes y puede tardar; los paneles se actualizan al terminar.')) return;
     await runRebillHistory();
 }
 
@@ -1399,7 +1404,7 @@ async function handleEditContact(event, id) {
 }
 
 async function deleteContact(id, onDone) {
-    if (!confirm('Esta seguro de eliminar este contacto?')) return;
+    if (!panelConfirm('Esta seguro de eliminar este contacto?')) return;
     try { await api('/api/contacts/' + id, { method: 'DELETE' }); showToast('Contacto eliminado', 'success'); if (typeof onDone === 'function') { onDone(); return; } renderContacts(document.getElementById('page-content')); }
     catch (err) { showToast(err.message, 'error'); }
 }
@@ -1511,7 +1516,7 @@ async function importDeviceContacts() {
         if (!rows.length) { showToast('No se obtuvieron contactos con nombre y telefono validos', 'error'); return; }
         var groupEl = document.getElementById('import-form') && document.getElementById('import-form').group_id;
         var groupId = groupEl ? groupEl.value : '';
-        if (!confirm('Se importaran ' + rows.length + ' contacto(s) del telefono. Continuar?')) return;
+        if (!panelConfirm('Se importaran ' + rows.length + ' contacto(s) del telefono. Continuar?')) return;
         var result = await api('/api/contacts/import-device', {
             method: 'POST',
             body: { contacts: rows, group_id: groupId || null, remark: 'Contacto del telefono' }
@@ -1609,7 +1614,7 @@ async function handleEditGroup(event, id) {
 }
 
 async function deleteGroup(id) {
-    if (!confirm('Esta seguro de eliminar este grupo? Los contactos no se eliminaran.')) return;
+    if (!panelConfirm('Esta seguro de eliminar este grupo? Los contactos no se eliminaran.')) return;
     try { await api('/api/groups/' + id, { method: 'DELETE' }); showToast('Grupo eliminado', 'success'); renderGroups(document.getElementById('page-content')); }
     catch (err) { showToast(err.message, 'error'); }
 }
@@ -1667,7 +1672,7 @@ async function handleEditTemplate(event, id) {
 }
 
 async function deleteTemplate(id) {
-    if (!confirm('Esta seguro de eliminar esta plantilla?')) return;
+    if (!panelConfirm('Esta seguro de eliminar esta plantilla?')) return;
     try { await api('/api/templates/' + id, { method: 'DELETE' }); showToast('Plantilla eliminada', 'success'); renderTemplates(document.getElementById('page-content')); }
     catch (err) { showToast(err.message, 'error'); }
 }
@@ -2373,13 +2378,13 @@ async function renderUsers(container, resetFilters = false) {
             var teamCell = u.team_affiliation ? '<span class="text-sm">' + escapeHtml(u.team_affiliation) + '</span>' : '<span class="text-sm text-secondary">-</span>';
             var extCell = u.extnumber ? '<span class="badge badge-blue" title="Extension de voz Infinity">' + escapeHtml(u.extnumber) + '</span>' : '<span class="text-sm text-secondary">-</span>';
             var countryLabels = {mx: 'Mexico', co: 'Colombia', pe: 'Peru', ar: 'Argentina'};
-            var countryCell = u.country ? '<span class="text-sm">' + escapeHtml(countryLabels[u.country] || u.country) + '</span>' : '<span class="text-sm text-secondary">-</span>';
+            var countryCell = u.country ? '<span data-ui class="text-sm">' + escapeHtml(countryLabels[u.country] || u.country) + '</span>' : '<span class="text-sm text-secondary">-</span>';
             var categoryCell = '<span class="text-sm text-secondary">-</span>';
             if (myRole === 'admin' || myRole === 'team_admin') {
                 if (u.category_name) {
                     categoryCell = '<span class="badge badge-gray">' + escapeHtml(u.category_name) + ' · ' + retentionLabel(u.category_retention_days) + '</span>';
                 } else {
-                    categoryCell = '<span class="text-sm text-secondary">Por defecto</span>';
+                    categoryCell = '<span class="text-sm text-secondary" data-ui>Por defecto</span>';
                 }
             }
             return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + editBtn + roleBtn + deleteBtn + '</td></tr>';
@@ -2689,7 +2694,7 @@ async function handleEditUser(event, id) {
 async function releaseUserExtension(id) {
     const account = (window._users || []).find(u => u.id === id);
     if (!account?.extnumber) return;
-    if (!confirm('Seguro que deseas liberar la extension/telefono de este usuario? Volvera al pool y quedara disponible para otro agente.')) return;
+    if (!panelConfirm('Seguro que deseas liberar la extension/telefono de este usuario? Volvera al pool y quedara disponible para otro agente.')) return;
     try {
         await api('/api/users/' + id, { method: 'PUT', body: { release_extension: true, expected_extension: account.extnumber } });
         hideModal(); showToast('Extension liberada', 'success'); renderUsers(document.getElementById('page-content'));
@@ -2720,7 +2725,7 @@ var PERM_ITEMS = [
 ];
 
 async function deleteUser(id) {
-    if (!confirm('¿Archivar este usuario? Se bloqueará el acceso y se conservarán el historial y el equipo.')) return;
+    if (!panelConfirm('¿Archivar este usuario? Se bloqueará el acceso y se conservarán el historial y el equipo.')) return;
     try { await api('/api/users/' + id, { method: 'DELETE' }); showToast('Usuario archivado', 'success'); renderUsers(document.getElementById('page-content')); }
     catch (err) { showToast(err.message, 'error'); }
 }
@@ -2771,7 +2776,7 @@ function updateBulkSelectionUI() {
 async function bulkDeleteUsers() {
     var selected = getSelectedUsers();
     if (!selected.length) { showToast('Selecciona al menos un usuario', 'error'); return; }
-    if (!confirm('¿Archivar ' + selected.length + ' usuario(s)? Se bloqueará el acceso y se conservarán el historial y el equipo.')) return;
+    if (!panelConfirm('¿Archivar ' + selected.length + ' usuario(s)? Se bloqueará el acceso y se conservarán el historial y el equipo.')) return;
     var ids = selected.map(function(u) { return u.id; });
     try {
         var result = await api('/api/users/bulk-delete', { method: 'POST', body: { ids: ids } });
@@ -4545,9 +4550,9 @@ async function renderVoiceCdr(container) {
             '<input type="datetime-local" lang="es" step="1" class="form-control" style="max-width:200px;" value="' + ((state.voiceCdr.dateTo || '').replace(' ', 'T')) + '" onchange="state.voiceCdr.dateTo=normalizeCdrTime(this.value);state.voiceCdr.page=1">' +
             '<input type="text" class="form-control" style="max-width:120px;" placeholder="分机" value="' + escapeHtml(state.voiceCdr.ext || '') + '" onchange="state.voiceCdr.ext=this.value;state.voiceCdr.page=1">' +
             '<input type="text" class="form-control" style="max-width:140px;" placeholder="被叫号码" value="' + escapeHtml(state.voiceCdr.dest || '') + '" onchange="state.voiceCdr.dest=this.value;state.voiceCdr.page=1">' +
-            '<select class="form-control" style="max-width:110px;" onchange="state.voiceCdr.direccion=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
+            '<select class="form-control" style="max-width:110px;" data-ui onchange="state.voiceCdr.direccion=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
             '<option value="">方向:全部</option><option value="2"' + (state.voiceCdr.direccion === '2' ? ' selected' : '') + '>呼出</option><option value="1"' + (state.voiceCdr.direccion === '1' ? ' selected' : '') + '>呼入</option></select>' +
-            '<select class="form-control" style="max-width:120px;" onchange="state.voiceCdr.metodo=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
+            '<select class="form-control" style="max-width:120px;" data-ui onchange="state.voiceCdr.metodo=this.value;state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">' +
             '<option value="">类型:全部</option>' +
             ['1', '2', '3', '4', '5', '6'].map(function (m) {
                 var sel = state.voiceCdr.metodo === m ? ' selected' : '';
@@ -4599,8 +4604,8 @@ async function renderVoiceCdr(container) {
                     '<td>' + escapeHtml(r.destinatario || '-') + '</td>' +
                     '<td>' + escapeHtml(r.caller || '-') + '</td>' +
                     '<td>' + escapeHtml(r.extension || '-') + '</td>' + voiceAccountCells(r) +
-                    '<td>' + escapeHtml(dir) + '</td>' +
-                    '<td>' + escapeHtml(method) + '</td>' +
+                    '<td data-ui>' + escapeHtml(dir) + '</td>' +
+                    '<td data-ui>' + escapeHtml(method) + '</td>' +
                     '<td class="text-sm" style="white-space:nowrap;">' + escapeHtml(r.inicio || '-') + '</td>' +
                     '<td class="text-sm" style="white-space:nowrap;">' + escapeHtml(r.respuesta || '') + '</td>' +
                     '<td class="text-sm" style="white-space:nowrap;">' + escapeHtml(r.fin || '-') + '</td>' +
@@ -5314,7 +5319,7 @@ async function createRole(e) {
 }
 
 async function deleteRole(role) {
-    if (!confirm('Esta seguro de eliminar el rol "' + role + '"?')) return;
+    if (!panelConfirm('Esta seguro de eliminar el rol "' + role + '"?')) return;
     try {
         await api('/api/role-permissions/' + role, { method: 'DELETE' });
         CUSTOM_ROLES_CACHE = null;
@@ -5366,7 +5371,7 @@ async function renderConfig(container) {
             '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Configuraciones API SMS</h1><button class="btn btn-primary btn-sm" onclick="showAddApiConfig()">+ Nueva Configuracion</button></div>' +
             configs.map(function(c) {
                 var isCfg = c.domain && c.spid && c.api_pwd;
-                return '<div class="card mb-3"><div class="card-header" style="display:flex;align-items:center;gap:10px;"><h3 style="margin:0;">' + escapeHtml(c.name) + ' <span class="badge ' + (c.country === 'MX' ? 'badge-green' : 'badge-blue') + '">' + escapeHtml(c.country) + '</span></h3><span class="badge ' + (c.is_active ? 'badge-green' : 'badge-gray') + '" style="margin-left:auto;">' + (c.is_active ? 'Activa' : 'Inactiva') + '</span></div><div class="card-body"><form onsubmit="handleSaveApiConfig(event, ' + c.id + ')"><div class="form-grid"><div class="form-group"><label>Dominio del Servidor</label><input type="text" name="domain" value="' + escapeHtml(c.domain || '') + '" placeholder="api.infin8linx.com"></div><div class="form-group"><label>Cuenta de Interfaz (SPID)</label><input type="text" name="spid" value="' + escapeHtml(c.spid || '') + '" placeholder="Su cuenta de interfaz"></div><div class="form-group"><label>Contrasena API</label><input type="password" name="api_pwd" value="' + escapeHtml(c.api_pwd || '') + '" placeholder="Contrasena de la API"></div><div class="form-group"><label>Nombre del Remitente</label><input type="text" name="sender_name" value="' + escapeHtml(c.sender_name || '') + '" placeholder="MiEmpresa"></div><div class="form-group"><label>Costo por SMS (' + escapeHtml(c.country || 'pais') + ')</label><input type="number" name="unit_price" value="' + (c.unit_price != null ? c.unit_price : 0) + '" min="0" step="0.0001" placeholder="0.0000"></div></div><div class="flex gap-2 mt-3"><button type="submit" class="btn btn-primary">Guardar</button><button type="button" class="btn btn-secondary" onclick="testApiConfig(' + c.id + ')">Probar</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteApiConfig(' + c.id + ')">Eliminar</button></div></form>' + (isCfg ? '<div class="mt-3"><span class="badge badge-green">API Configurada</span></div>' : '<div class="mt-3"><span class="badge badge-yellow">API No Configurada - Modo Simulacion</span></div>') + '</div></div>';
+                return '<div class="card mb-3"><div class="card-header" style="display:flex;align-items:center;gap:10px;"><h3 translate="no" style="margin:0;">' + escapeHtml(c.name) + ' <span class="badge ' + (c.country === 'MX' ? 'badge-green' : 'badge-blue') + '">' + escapeHtml(c.country) + '</span></h3><span class="badge ' + (c.is_active ? 'badge-green' : 'badge-gray') + '" style="margin-left:auto;">' + (c.is_active ? 'Activa' : 'Inactiva') + '</span></div><div class="card-body"><form onsubmit="handleSaveApiConfig(event, ' + c.id + ')"><div class="form-grid"><div class="form-group"><label>Dominio del Servidor</label><input type="text" name="domain" value="' + escapeHtml(c.domain || '') + '" placeholder="api.infin8linx.com"></div><div class="form-group"><label>Cuenta de Interfaz (SPID)</label><input type="text" name="spid" value="' + escapeHtml(c.spid || '') + '" placeholder="Su cuenta de interfaz"></div><div class="form-group"><label>Contrasena API</label><input type="password" name="api_pwd" value="' + escapeHtml(c.api_pwd || '') + '" placeholder="Contrasena de la API"></div><div class="form-group"><label>Nombre del Remitente</label><input type="text" name="sender_name" value="' + escapeHtml(c.sender_name || '') + '" placeholder="MiEmpresa"></div><div class="form-group"><label>Costo por SMS (' + escapeHtml(c.country || 'pais') + ')</label><input type="number" name="unit_price" value="' + (c.unit_price != null ? c.unit_price : 0) + '" min="0" step="0.0001" placeholder="0.0000"></div></div><div class="flex gap-2 mt-3"><button type="submit" class="btn btn-primary">Guardar</button><button type="button" class="btn btn-secondary" onclick="testApiConfig(' + c.id + ')">Probar</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteApiConfig(' + c.id + ')">Eliminar</button></div></form>' + (isCfg ? '<div class="mt-3"><span class="badge badge-green">API Configurada</span></div>' : '<div class="mt-3"><span class="badge badge-yellow">API No Configurada - Modo Simulacion</span></div>') + '</div></div>';
             }).join('') +
             '<div class="card mb-4"><div class="card-body"><div style="padding:12px;background:#EFF6FF;border-radius:8px;font-size:13px;color:#1E293B;"><strong>Nota de facturacion:</strong> Se cobra cada intento por destinatario, incluso rechazos, tiempos de espera y reintentos. Se usa el texto enviado tras normalizar y acortar enlaces. <strong>CJK o acentos conservados, 70 caracteres por SMS</strong> (partes largas de 67) e <strong>texto latino sin acentos, 160 por SMS</strong> (partes largas de 153); un texto mezclado se tarifica como espanol/chino. El editor convierte automaticamente los acentos a caracteres ASCII para la transmision, pero la tarifa sigue la regla por idioma.</div></div></div>';
 
@@ -5425,7 +5430,7 @@ async function showAddApiConfig() {
 }
 
 async function deleteApiConfig(configId) {
-    if (!confirm('Eliminar esta configuracion?')) return;
+    if (!panelConfirm('Eliminar esta configuracion?')) return;
     try { await api('/api/config/sms/' + configId, { method: 'DELETE' }); showToast('Configuracion eliminada', 'success'); refreshConfigPage(); }
     catch (err) { showToast(err.message, 'error'); }
 }
@@ -6115,7 +6120,7 @@ function toEsDateInput(v) {
 // ============================================================
 function _smsConfigCardHtml(c) {
     var isCfg = c.domain && c.spid && c.api_pwd;
-    return '<div class="card mb-3"><div class="card-header" style="display:flex;align-items:center;gap:10px;"><h3 style="margin:0;">' + escapeHtml(c.name) + ' <span class="badge ' + (c.country === 'MX' ? 'badge-green' : 'badge-blue') + '">' + escapeHtml(c.country) + '</span></h3><span class="badge ' + (c.is_active ? 'badge-green' : 'badge-gray') + '" style="margin-left:auto;">' + (c.is_active ? 'Activa' : 'Inactiva') + '</span></div><div class="card-body"><form onsubmit="handleSaveApiConfig(event, ' + c.id + ')"><div class="form-grid"><div class="form-group"><label>Dominio del Servidor</label><input type="text" name="domain" value="' + escapeHtml(c.domain || '') + '" placeholder="api.infin8linx.com"></div><div class="form-group"><label>Cuenta de Interfaz (SPID)</label><input type="text" name="spid" value="' + escapeHtml(c.spid || '') + '" placeholder="Su cuenta de interfaz"></div><div class="form-group"><label>Contrasena API</label><input type="password" name="api_pwd" value="' + escapeHtml(c.api_pwd || '') + '" placeholder="Contrasena de la API"></div><div class="form-group"><label>Nombre del Remitente</label><input type="text" name="sender_name" value="' + escapeHtml(c.sender_name || '') + '" placeholder="MiEmpresa"></div><div class="form-group"><label>Costo por SMS (' + escapeHtml(c.country || 'pais') + ')</label><input type="number" name="unit_price" value="' + (c.unit_price != null ? c.unit_price : 0) + '" min="0" step="0.0001" placeholder="0.0000"></div></div><div class="flex gap-2 mt-3"><button type="submit" class="btn btn-primary">Guardar</button><button type="button" class="btn btn-secondary" onclick="testApiConfig(' + c.id + ')">Probar</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteApiConfig(' + c.id + ')">Eliminar</button></div></form>' + (isCfg ? '<div class="mt-3"><span class="badge badge-green">API Configurada</span></div>' : '<div class="mt-3"><span class="badge badge-yellow">API No Configurada - Modo Simulacion</span></div>') + '</div></div>';
+    return '<div class="card mb-3"><div class="card-header" style="display:flex;align-items:center;gap:10px;"><h3 translate="no" style="margin:0;">' + escapeHtml(c.name) + ' <span class="badge ' + (c.country === 'MX' ? 'badge-green' : 'badge-blue') + '">' + escapeHtml(c.country) + '</span></h3><span class="badge ' + (c.is_active ? 'badge-green' : 'badge-gray') + '" style="margin-left:auto;">' + (c.is_active ? 'Activa' : 'Inactiva') + '</span></div><div class="card-body"><form onsubmit="handleSaveApiConfig(event, ' + c.id + ')"><div class="form-grid"><div class="form-group"><label>Dominio del Servidor</label><input type="text" name="domain" value="' + escapeHtml(c.domain || '') + '" placeholder="api.infin8linx.com"></div><div class="form-group"><label>Cuenta de Interfaz (SPID)</label><input type="text" name="spid" value="' + escapeHtml(c.spid || '') + '" placeholder="Su cuenta de interfaz"></div><div class="form-group"><label>Contrasena API</label><input type="password" name="api_pwd" value="' + escapeHtml(c.api_pwd || '') + '" placeholder="Contrasena de la API"></div><div class="form-group"><label>Nombre del Remitente</label><input type="text" name="sender_name" value="' + escapeHtml(c.sender_name || '') + '" placeholder="MiEmpresa"></div><div class="form-group"><label>Costo por SMS (' + escapeHtml(c.country || 'pais') + ')</label><input type="number" name="unit_price" value="' + (c.unit_price != null ? c.unit_price : 0) + '" min="0" step="0.0001" placeholder="0.0000"></div></div><div class="flex gap-2 mt-3"><button type="submit" class="btn btn-primary">Guardar</button><button type="button" class="btn btn-secondary" onclick="testApiConfig(' + c.id + ')">Probar</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteApiConfig(' + c.id + ')">Eliminar</button></div></form>' + (isCfg ? '<div class="mt-3"><span class="badge badge-green">API Configurada</span></div>' : '<div class="mt-3"><span class="badge badge-yellow">API No Configurada - Modo Simulacion</span></div>') + '</div></div>';
 }
 
 // Two provider callback URLs per country (final CDR + realtime status), each
@@ -6144,7 +6149,7 @@ function _voiceConfigCardHtml(c) {
     return '' +
         '<div class="card mb-3" data-vc-id="' + c.id + '">' +
           '<div class="card-header" style="display:flex;align-items:center;gap:10px;">' +
-            '<h3 style="margin:0;">' + escapeHtml(c.name || label) + ' <span class="badge badge-blue">' + escapeHtml((c.country || '').toUpperCase()) + '</span></h3>' +
+            '<h3 translate="no" style="margin:0;">' + escapeHtml(c.name || label) + ' <span class="badge badge-blue">' + escapeHtml((c.country || '').toUpperCase()) + '</span></h3>' +
             '<span style="margin-left:auto;">' + statusBadge + '</span>' +
           '</div>' +
           '<div class="card-body">' +
@@ -6216,7 +6221,7 @@ function _countryFromNameOrCode(code, name) {
 }
 
 async function addVoiceConfigForCountry(country, countryLabel) {
-    if (!confirm('Crear la configuracion de Voz (Infinity) para ' + countryLabel + ' (' + country + ')?')) return;
+    if (!panelConfirm('Crear la configuracion de Voz (Infinity) para ' + countryLabel + ' (' + country + ')?')) return;
     try {
         await api('/api/config/voice', { method: 'POST', body: { name: countryLabel, country: country.toLowerCase() } });
         showToast('Configuracion de Voz creada', 'success');
@@ -6225,7 +6230,7 @@ async function addVoiceConfigForCountry(country, countryLabel) {
 }
 
 async function addSmsConfigForCountry(country, countryLabel) {
-    if (!confirm('Crear la configuracion SMS para ' + countryLabel + ' (' + country + ')?')) return;
+    if (!panelConfirm('Crear la configuracion SMS para ' + countryLabel + ' (' + country + ')?')) return;
     try {
         await api('/api/config/sms', { method: 'POST', body: { name: countryLabel, country: country.trim().toUpperCase(), domain: '', spid: '', api_pwd: '', sender_name: '', unit_price: 0 } });
         showToast('Configuracion SMS creada', 'success');
@@ -6348,7 +6353,7 @@ async function renderVoiceConfig(container) {
             return '' +
                 '<div class="card mb-3" data-vc-id="' + c.id + '">' +
                   '<div class="card-header" style="display:flex;align-items:center;gap:10px;">' +
-                    '<h3 style="margin:0;">' + escapeHtml(c.name || label) + ' <span class="badge badge-blue">' + escapeHtml((c.country || '').toUpperCase()) + '</span></h3>' +
+                    '<h3 translate="no" style="margin:0;">' + escapeHtml(c.name || label) + ' <span class="badge badge-blue">' + escapeHtml((c.country || '').toUpperCase()) + '</span></h3>' +
                     '<span style="margin-left:auto;">' + statusBadge + '</span>' +
                   '</div>' +
                   '<div class="card-body">' +
@@ -6485,7 +6490,7 @@ function renderExtensionStats(content) {
             '<h1 style="margin:0;">分机话务统计（Estadisticas de Extensiones）</h1>' +
             '<span class="badge header-badge" style="background:var(--ink);color:#fff;white-space:nowrap;">Zona horaria: Venezuela (UTC-4)</span>' +
         '</div>' +
-        '<p style="color:var(--text-secondary);margin-bottom:4px;">Actividad por extension segun el CDR real de Infinity（今日，hora Venezuela）. 口径：通话数 = GetBill 原始话单，接通 = answertime 非空，通话时长 = Σ billsec。</p>' +
+        '<p style="color:var(--text-secondary);margin-bottom:4px;">Actividad de hoy en Venezuela. Total: registros GetBill de Infinity. Conectadas: answertime con valor. Duración: suma de billsec.</p>' +
         '<p style="color:var(--text-secondary);margin-bottom:16px;font-size:12px;">注：Infinity 后台的注册状态/分机密码/注册节点为运营商私有字段（API 不可得），本视图以话单活跃度近似（今日有呼叫=活跃）。</p>' +
         '<div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">' +
             (state.user?.role === 'data_agent' ? '' : '<a class="btn btn-outline btn-sm" href="#/extensions">Volver a cuentas de extension (分机账号)</a>') +
@@ -6731,7 +6736,7 @@ function uploadExtensions() {
 }
 
 function deleteExtension(id) {
-    if (!confirm('Eliminar esta extension? Solo se pueden eliminar extensiones libres.')) return;
+    if (!panelConfirm('Eliminar esta extension? Solo se pueden eliminar extensiones libres.')) return;
     api('/api/extensions/' + id, { method: 'DELETE' }).then(function() {
         loadExtensions();
     }).catch(function(e) { alert(e.message || 'Error al eliminar'); });
@@ -6868,7 +6873,7 @@ function saveAutoClear() {
 }
 
 function runAutoClearNow() {
-    if (!confirm('Ejecutar ahora la limpieza de contactos vencidos segun las categorias?')) return;
+    if (!panelConfirm('Ejecutar ahora la limpieza de contactos vencidos segun las categorias?')) return;
     api('/api/config/auto-clear/run-now', { method: 'POST' }).then(function(d) {
         showToast('Limpieza completada: ' + d.deleted + ' contacto(s) eliminados', 'success');
         loadAutoClearForRetention();
@@ -6912,7 +6917,7 @@ async function saveCategory(event, id) {
 }
 
 function deleteCategory(id) {
-    if (!confirm('Eliminar esta categoria? Los empleados de esta categoria quedaran SIN categoria y sus contactos pasaran a retencion de 1 dia.')) return;
+    if (!panelConfirm('Eliminar esta categoria? Los empleados de esta categoria quedaran SIN categoria y sus contactos pasaran a retencion de 1 dia.')) return;
     api('/api/user-categories/' + id, { method: 'DELETE' }).then(function() {
         showToast('Categoria eliminada', 'success');
         loadCategoriesForRetention();
@@ -7296,7 +7301,7 @@ async function handleSendEmail() {
         return;
     }
     var n = payload.mode === 'group' ? 'del grupo' : (payload.contact_ids.length + ' contacto(s)');
-    if (!confirm('Enviar correo a ' + n + '?')) return;
+    if (!panelConfirm('Enviar correo a ' + n + '?')) return;
     btn.disabled = true; var originalHTML = btn.innerHTML; btn.innerHTML = 'Encolando...';
     try {
         var res = await api('/api/email/send', { method: 'POST', body: payload });
@@ -7806,7 +7811,7 @@ async function saveSmsCountryPricing(configId) {
 async function deleteSmsPricing(configId) {
     var msg = document.getElementById('sp-msg');
     if (msg) msg.innerHTML = '';
-    if (!confirm('Seguro que desea eliminar el precio por SMS de este pais?')) return;
+    if (!panelConfirm('Seguro que desea eliminar el precio por SMS de este pais?')) return;
     try {
         await api('/api/config/sms/pricing/' + configId, { method: 'DELETE' });
         if (msg) msg.innerHTML = '<div class="alert alert-success">Precio por SMS eliminado.</div>';
@@ -7943,7 +7948,7 @@ async function editEmailSender(id) {
 }
 
 async function deleteEmailSender(id) {
-    if (!confirm('Eliminar esta direccion de envio por APP? Los contactos de esa APP volveran a usar el remitente global.')) return;
+    if (!panelConfirm('Eliminar esta direccion de envio por APP? Los contactos de esa APP volveran a usar el remitente global.')) return;
     try {
         await api('/api/config/email/senders/' + id, { method: 'DELETE' });
         refreshEmailConfigPage();

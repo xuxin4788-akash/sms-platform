@@ -1,0 +1,26 @@
+.language-picker {
+    font: 500 14px/1.4 Inter, system-ui, sans-serif;
+    color: #1e40af;
+    background: #fff;
+    border: 1px solid #cbd5e1;
+    border-radius: 9px;
+    padding: 7px 9px;
+    min-height: 36px;
+    cursor: pointer;
+    margin-left: 12px;
+    flex: none;
+}
+.language-picker:is(:hover,:focus-visible) { border-color: #2563eb; }
+.login-screen > .language-picker { position: absolute; top: 18px; right: 20px; }
+#env-ribbon ~ #app .login-screen > .language-picker { top: 36px; }
+.topbar-right, .user-info { min-width: 0; }
+.user-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.topbar-right button { flex-shrink: 0; }
+@media (max-width: 640px) {
+    .topbar .user-info, .site-nav .brand small { display: none; }
+    .topbar .topbar-right { margin-left: auto; }
+    .language-picker { font-size: 13px; padding: 6px; margin-left: 5px; }
+}
+@media (max-height: 540px) {
+    .login-screen { padding-top: 76px; align-items: flex-start; overflow: auto; }
+}

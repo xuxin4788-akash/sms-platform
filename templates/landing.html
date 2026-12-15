@@ -9,6 +9,9 @@
     <link rel="preconnect" href="https://fonts.gstatic.cn" crossorigin>
     <link href="https://fonts.googleapis.cn/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/static/css/landing.css?v=20261205l1">
+    <link rel="stylesheet" href="/static/css/language.css?v=1">
+    <script defer src="/static/js/labels.js?v=1"></script>
+    <script defer src="/static/js/language.js?v=1"></script>
 </head>
 <body>
     {% if app_environment == 'test' %}
@@ -32,6 +35,10 @@
                 <a href="#cobertura">Cobertura</a>
                 <a href="/panel" class="btn btn-primary">Entrar al Panel</a>
             </nav>
+            <select class="language-picker" aria-label="Idioma / 语言" translate="no">
+                <option lang="es" value="es">Español</option>
+                <option lang="zh-CN" value="zh">中文</option>
+            </select>
         </div>
     </header>
 

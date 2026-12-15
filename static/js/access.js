@@ -52,7 +52,7 @@ async function showPermModal(uid, onSaved) {
                         changes[key] = Number(form.elements[key].value);
                     }
                     for (const k of ['sms_cap','mail_cap']) changes[k] = Number(form.elements[k].value);
-                    if (!confirm('Aplicar a ' + d.members + ' miembros activos. Las rutas no autorizadas quedarán bloqueadas.')) return false;
+                    if (!panelConfirm('Aplicar a ' + d.members + ' miembros activos. Las rutas no autorizadas quedarán bloqueadas.')) return false;
                     return putPolicy(changes);
                 });
             tab('Gestión','<p>La liquidación requiere Ver costos del equipo y no permite exportar. El administrador deberá actualizar la página al recibir el permiso.</p><div class="perm-grid">' +
@@ -106,7 +106,7 @@ async function showPermModal(uid, onSaved) {
                 const partial = existing.length > 0 && existing.length < bundle.length;
                 return '<label class="perm-line"><input type="checkbox" name="member" value="'+id+'" ' +
                     (partial ? 'data-partial ' : existing.length ? 'checked ' : '') + disabled('data') + '>' +
-                    '<span>'+escapeHtml(name)+'</span>' + (partial ? '<small>Acceso parcial anterior</small>' : '') + '</label>';
+                    '<span translate="no">'+escapeHtml(name)+'</span>' + (partial ? '<small>Acceso parcial anterior</small>' : '') + '</label>';
             });
             tab('Datos','<p>Seleccione agentes para consultar SMS y correos con destinatario y contenido, llamadas locales y grabaciones. ' +
                 (bundle.includes('read_export') ? 'Incluye exportación de informes sin destinatarios ni mensajes.' : 'Exportación bloqueada por el equipo.') +
@@ -187,7 +187,7 @@ async function showPermModal(uid, onSaved) {
         tabs.forEach((tab,i)=>{
             const b = document.createElement('button');
             b.className = 'btn btn-sm'; b.textContent = tab.title;
-            b.onclick = ()=>{ if (!area.querySelector('form').dataset.dirty || confirm('¿Descartar cambios sin guardar?')) draw(i); };
+            b.onclick = ()=>{ if (!area.querySelector('form').dataset.dirty || panelConfirm('¿Descartar cambios sin guardar?')) draw(i); };
             panel.querySelector('nav').append(b);
         });
         draw(0);
@@ -278,7 +278,7 @@ async function renderAgentReport(container) {
     function detail(row,key) {
         const kind = key.split('_')[0], voice = ['calls','answered','missed'].includes(kind);
         const range = data;
-        modal.innerHTML = '<form method="dialog"><strong>'+esc(row.name)+' · '+cols[key]+'</strong>'+
+        modal.innerHTML = '<form method="dialog"><strong><span translate="no">'+esc(row.name)+'</span> · <span>'+cols[key]+'</span></strong>'+
             '<button class="btn btn-secondary">Cerrar</button></form><p>'+esc(range.start)+' → '+esc(range.end)+' VE</p>'+
             (voice?'<label>País de llamada <select></select></label>':'')+'<article></article>';
         const select = modal.querySelector('select'), area = modal.querySelector('article');
@@ -518,7 +518,7 @@ function bulkStaffControls(output, rows, reload) {
         const value = action.hidden ? limit.valueAsNumber : action.value === 'on';
         const label = action.hidden ? String(value) : action.selectedOptions[0].text;
         const names = targets.slice(0,8).map(r => r.username).join(', ') + (targets.length > 8 ? '…' : '');
-        if (!confirm(targets[0].team + ' · ' + targets.length + ' miembros\n' + names + '\n' +
+        if (!panelConfirm(targets[0].team + ' · ' + targets.length + ' miembros\n' + names + '\n' +
             field.selectedOptions[0].text + ' · ' + label + '\nSe conservan las rutas y extensiones.')) return;
         apply.disabled = true;
         try {
