@@ -54,6 +54,7 @@ def _cleanup():
     db = A.get_db()
     db.execute("DELETE FROM sms_records")
     db.execute("DELETE FROM sms_api_configs WHERE spid LIKE 'r6-%'")
+    db.execute("DELETE FROM business_access WHERE uid IN (SELECT id FROM users WHERE username='r6_ta')")
     db.execute("DELETE FROM users WHERE username IN ('r6_ta','r6_tm')")
     db.execute("DELETE FROM team_config WHERE team_admin_id NOT IN (SELECT id FROM users)")
     db.execute("DELETE FROM system_settings WHERE key=?", (A.BILLING_RULE_VERSION_KEY,))
@@ -312,9 +313,10 @@ def test_retry_cap_and_transport():
     with A.app.app_context():
         db = A.get_db()
         _cleanup()
-        _, uid, password = _seed_member()
+        team, uid, password = _seed_member()
         db.execute("DELETE FROM sms_api_configs")
-        db.execute("UPDATE users SET daily_limit=2 WHERE id=?", (uid,))
+        db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                   (team,team,'{"sms_cap":2}'))
         db.execute("INSERT INTO sms_api_configs (name,country,domain,spid,api_pwd,sender_name,is_active) "
                    "VALUES ('r6-live','MX','provider.invalid','r6-live','x','X',TRUE)")
         db.commit()
@@ -331,7 +333,7 @@ def test_retry_cap_and_transport():
               quota['used'] == 2 and quota['remaining'] == 0 and
               A.sms_segments_for_scope('created_by=?', [uid], db) == 2, str(quota))
         db.rollback()
-        db.execute("UPDATE users SET daily_limit=20 WHERE id=?", (uid,))
+        db.execute("UPDATE business_access SET settings=? WHERE uid=?", ('{"sms_cap":20}',team))
         db.commit()
         for method, phones in [('get', payload['phones']), ('post', payload['phones'] + ['+521234567102'])]:
             for exc, code, parts in [(A.http_requests.exceptions.ConnectTimeout, -3, 0),

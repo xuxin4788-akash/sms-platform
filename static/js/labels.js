@@ -1,5 +1,9 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  "Tope SMS compartido por miembro": "每人每日短信总限额（所有国家）",
+  "Límite de correo guardado": "邮件限额已保存",
+  "Límite diario global de correo": "全局每日邮件限额",
+  "Los límites SMS se configuran en Usuarios → Permisos del administrador de equipo → Servicios.": "短信限额请在用户 → 团队管理员权限 → 服务中设置。",
   "SMTP pausado": "SMTP 已暂停",
   "Mi equipo": "我的团队",
   "SMS Marketing - Panel de Gestion": "SMS Marketing - 管理面板",

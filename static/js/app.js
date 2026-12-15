@@ -850,7 +850,7 @@ function navigateTo(page) {
         case 'role-permissions': renderRolePermissions(content); break;
         case 'config':
             _configPageMode = 'sms';
-            if (state.user.role === 'team_admin') renderTeamConfig(content);
+            if (state.user.role === 'team_admin') renderAccessDenied(content);
             else renderConfig(content);
             break;
         default: renderDashboard(content);
@@ -3344,7 +3344,7 @@ async function renderMyTeam(container) {
             var footItems = [
                 '<span>Facturacion por segmento: 70 con acentos o CJK, 160 sin acentos (exito o fallo)</span>',
                 '<span>Costo por SMS: se configura por pais en Configuracion API SMS</span>',
-                '<span>Limite diario: ' + (myTeam.daily_limit > 0 ? myTeam.daily_limit + ' SMS/usuario' : 'Sin limite') + '</span>'
+                '<span><span>Tope SMS compartido por miembro</span> · ' + (myTeam.daily_limit > 0 ? myTeam.daily_limit + ' SMS/usuario' : 'Sin limite') + '</span>'
             ].join('');
             var statFoot = '<div style="margin-top:14px;padding-top:12px;border-top:1px dashed #E2E8F0;display:flex;flex-wrap:wrap;gap:6px 24px;font-size:12px;color:#64748B;">' + footItems + '</div>';
 
@@ -4963,7 +4963,7 @@ async function renderTeamStats(container) {
 
         var tableHtml = '<div class="card"><div class="table-container"><table>' +
             '<thead><tr>' +
-            '<th>Equipo</th><th>Estado</th><th style="text-align:center;">Miembros</th><th style="text-align:center;">Limite diario</th>' +
+            '<th>Equipo</th><th>Estado</th><th style="text-align:center;">Miembros</th><th style="text-align:center;">Tope SMS compartido por miembro</th>' +
             '<th style="text-align:right;">Total SMS</th><th style="text-align:right;">Hoy</th><th style="text-align:right;">Fallidos</th><th style="text-align:right;">Exito</th>' +
             '</tr></thead><tbody>' + rows + '</tbody></table></div></div>';
 
@@ -5072,7 +5072,6 @@ async function renderTeamApiConfig(container) {
     try {
         var data = await api('/api/config/team-api-config');
         var teams = data.teams || [];
-        var globalLimit = data.global_daily_limit || 0;
         var globalEmailLimit = data.global_daily_email_limit || 0;
 
         var teamRows = teams.map(function(t) {
@@ -5086,7 +5085,6 @@ async function renderTeamApiConfig(container) {
                 '<td><strong>' + escapeHtml(t.team_admin_name) + '</strong><br><small class="text-secondary">' + escapeHtml(t.team_admin_full_name || '') + '</small></td>' +
                 '<td style="text-align:center;"><span class="badge badge-info">' + escapeHtml(t.admin_country || 'Global') + '</span></td>' +
                 '<td>' + apiCell + '</td>' +
-                '<td style="text-align:center;"><input type="number" min="0" max="100000" value="' + (t.daily_sms_limit || 0) + '" id="team-limit-' + t.team_admin_id + '" style="width:80px;padding:6px 8px;border:1px solid #E2E8F0;border-radius:8px;font-size:13px;text-align:center;"></td>' +
                 '<td style="text-align:center;"><input type="number" min="0" max="100000" value="' + (t.daily_email_limit || 0) + '" id="team-email-limit-' + t.team_admin_id + '" style="width:80px;padding:6px 8px;border:1px solid #E2E8F0;border-radius:8px;font-size:13px;text-align:center;"></td>' +
                 '<td style="text-align:center;"><button class="btn btn-primary btn-sm" onclick="saveTeamLimit(' + t.team_admin_id + ')">Guardar</button></td>' +
                 '</tr>';
@@ -5096,21 +5094,15 @@ async function renderTeamApiConfig(container) {
             '<div class="card mb-4"><div class="card-header"><h3 style="margin:0;">Nota</h3></div><div class="card-body">' +
             '<p class="text-secondary" style="margin-bottom:0;">La configuracion de API (SMS y voz) de cada cuenta se asigna <strong>automaticamente</strong> segun el pais del Administrador de Equipo. Crea cada equipo con su pais y este se asociara a la configuracion SMS/voz de ese pais. Si un pais no tiene configuracion, esa funcionalidad devolvera error 404.</p>' +
             '</div></div>' +
-            '<div class="card mb-4"><div class="card-header"><h3 style="margin:0;">Limite diario global (tope para todos los miembros)</h3></div><div class="card-body">' +
-            '<p class="text-secondary" style="margin-bottom:12px;">Se aplica a todos los miembros de equipo y roles personalizados. Si un equipo tiene su propio limite, se usa el valor mas estricto (el menor). 0 = sin limite global.</p>' +
-            '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">' +
-            '<input type="number" id="global-daily-limit" min="0" max="100000" value="' + globalLimit + '" style="width:140px;padding:8px 10px;border:1px solid #E2E8F0;border-radius:8px;font-size:14px;text-align:center;">' +
-            '<span class="text-secondary">SMS por miembro / dia (0 = sin limite)</span>' +
-            '<button class="btn btn-primary" onclick="saveGlobalLimit(\'sms\')">Guardar SMS global</button>' +
-            '</div>' +
+            '<div class="card mb-4"><div class="card-header"><h3 style="margin:0;">Límite diario global de correo</h3></div><div class="card-body">' +
             '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">' +
             '<input type="number" id="global-email-daily-limit" min="0" max="100000" value="' + globalEmailLimit + '" style="width:140px;padding:8px 10px;border:1px solid #E2E8F0;border-radius:8px;font-size:14px;text-align:center;">' +
             '<span class="text-secondary">Correos por miembro / dia (0 = sin limite)</span>' +
-            '<button class="btn btn-primary" onclick="saveGlobalLimit(\'email\')">Guardar correos global</button>' +
+            '<button class="btn btn-primary" onclick="saveGlobalEmailLimit()">Guardar correos global</button>' +
             '</div></div></div>' +
             '<div class="card"><div class="card-header"><h3 style="margin:0;">Configuracion por equipo</h3></div><div class="card-body">' +
-            '<p class="text-secondary mb-3">Los limites diarios (SMS y correos) de cada equipo se editan aqui. La API se asigna automaticamente segun el pais del administrador.</p>' +
-            (teams.length > 0 ? '<div class="table-container"><table><thead><tr><th>Equipo (Admin)</th><th style="text-align:center;">Pais</th><th>API asignada (automatica)</th><th style="text-align:center;">Limite SMS<br><small>por miembro / dia</small></th><th style="text-align:center;">Limite correos<br><small>por miembro / dia</small></th><th style="text-align:center;"></th></tr></thead><tbody>' + teamRows + '</tbody></table></div>' : '<div class="empty-state"><p>No hay equipos configurados</p></div>') +
+            '<p class="text-secondary mb-3">Los límites SMS se configuran en Usuarios → Permisos del administrador de equipo → Servicios.</p>' +
+            (teams.length > 0 ? '<div class="table-container"><table><thead><tr><th>Equipo (Admin)</th><th style="text-align:center;">Pais</th><th>API asignada (automatica)</th><th style="text-align:center;">Limite correos<br><small>por miembro / dia</small></th><th style="text-align:center;"></th></tr></thead><tbody>' + teamRows + '</tbody></table></div>' : '<div class="empty-state"><p>No hay equipos configurados</p></div>') +
             '</div></div>';
 
         container.innerHTML = html;
@@ -5118,29 +5110,26 @@ async function renderTeamApiConfig(container) {
 }
 
 async function saveTeamLimit(teamAdminId) {
-    var smsEl = document.getElementById('team-limit-' + teamAdminId);
     var emailEl = document.getElementById('team-email-limit-' + teamAdminId);
-    if (!smsEl || !emailEl) return;
-    var smsVal = parseInt(smsEl.value, 10);
+    if (!emailEl) return;
     var emailVal = parseInt(emailEl.value, 10);
-    if (isNaN(smsVal) || smsVal < 0 || isNaN(emailVal) || emailVal < 0) {
+    if (isNaN(emailVal) || emailVal < 0) {
         showToast('Introduce numeros validos (0 = sin limite)', 'error'); return;
     }
     try {
-        await api('/api/config/team-api-config', { method: 'PUT', body: { team_admin_id: teamAdminId, daily_sms_limit: smsVal, daily_email_limit: emailVal } });
-        showToast('Limites del equipo guardados (SMS y correos)', 'success');
+        await api('/api/config/team-api-config', { method: 'PUT', body: { team_admin_id: teamAdminId, daily_email_limit: emailVal } });
+        showToast('Límite de correo guardado', 'success');
     } catch (err) { showToast(err.message, 'error'); }
 }
 
-async function saveGlobalLimit(type) {
-    var isEmail = type === 'email';
-    var el = document.getElementById(isEmail ? 'global-email-daily-limit' : 'global-daily-limit');
+async function saveGlobalEmailLimit() {
+    var el = document.getElementById('global-email-daily-limit');
     if (!el) return;
     var val = parseInt(el.value, 10);
     if (isNaN(val) || val < 0) { showToast('Introduce un numero valido (0 = sin limite)', 'error'); return; }
     try {
-        await api('/api/config/daily-limit', { method: 'POST', body: { limit: val, type: isEmail ? 'email' : 'sms' } });
-        showToast(isEmail ? 'Limite global de correos guardado' : 'Limite global de SMS guardado', 'success');
+        await api('/api/config/daily-limit', { method: 'POST', body: { limit: val, type: 'email' } });
+        showToast('Limite global de correos guardado', 'success');
     } catch (err) { showToast(err.message, 'error'); }
 }
 
@@ -5348,7 +5337,7 @@ var _emailSendersBulkResult = null; // last bulk-import result, re-injected afte
 function refreshConfigPage() {
     var content = document.getElementById('page-content');
     if (_configPageMode === 'unified') { renderUnifiedConfig(content); return; }
-    if (state.user.role === 'team_admin') { renderTeamConfig(content); return; }
+    if (state.user.role === 'team_admin') { renderAccessDenied(content); return; }
     renderConfig(content);
 }
 function refreshEmailConfigPage() {
@@ -5449,57 +5438,6 @@ async function testApiConnection() {
     catch (err) { showToast(err.message, 'error'); }
 }
 
-async function renderTeamConfig(container) {
-    if (state.user.role !== 'team_admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
-    container.innerHTML = loadingHtml();
-    try {
-        var data = await api('/api/config/daily-limit');
-        container.innerHTML = `
-            <div class="page-header"><h2>Configuracion de Equipo</h2></div>
-            <div class="card">
-                <div class="card-header"><h3>Limite diario de envio por miembro</h3></div>
-                <div class="card-body">
-                    <p class="text-secondary" style="margin-bottom:16px">Numero maximo de SMS que cada miembro de tu equipo puede enviar por dia. Si el administrador define un limite global, se aplica el valor mas estricto (el menor). 0 = sin limite propio.</p>
-                    <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
-                        <div style="flex:1;min-width:200px">
-                            <label class="form-label">Limite diario (SMS por miembro)</label>
-                            <input type="number" id="daily-limit-input" class="form-input" value="${data.daily_limit}" min="0" max="10000" placeholder="0 = sin limite">
-                            <small class="text-secondary">0 = sin limite</small>
-                        </div>
-                        <div style="padding-top:24px">
-                            <button class="btn btn-primary" onclick="saveDailyLimit()">Guardar</button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            <div class="card" style="margin-top:16px">
-                <div class="card-header"><h3>Uso de hoy</h3></div>
-                <div class="card-body">
-                    <div id="team-today-usage" class="text-secondary">Cargando...</div>
-                </div>
-            </div>`;
-        // Load today's usage per member
-        try {
-            var today = appTodayStr();
-            var usage = await api('/api/admin/user-usage?date_from=' + today + '&date_to=' + today);
-            var rows = usage.users.map(function(u) {
-                var todayCount = u.sent || 0;
-                return `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border)">
-                    <span>${u.full_name} <small class="text-secondary">(${u.username})</small></span>
-                    <span><strong>${todayCount}</strong> / ${data.daily_limit || '∞'} SMS</span>
-                </div>`;
-            }).join('');
-            document.getElementById('team-today-usage').innerHTML = rows || '<span class="text-secondary">Sin miembros</span>';
-        } catch(e) {}
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error al cargar</h3></div>'; }
-}
-
-async function saveDailyLimit() {
-    var val = parseInt(document.getElementById('daily-limit-input').value);
-    if (isNaN(val) || val < 0) { showToast('Valor invalido', 'error'); return; }
-    try { await api('/api/config/daily-limit', { method: 'POST', body: { limit: val } }); showToast('Limite guardado', 'success'); renderTeamConfig(document.getElementById('page-content')); }
-    catch (err) { showToast(err.message, 'error'); }
-}
 
 // ============================================================
 // Floating Action Button - Quick SMS

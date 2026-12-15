@@ -4938,7 +4938,7 @@ def create_user():
     # manual api_config_id is stored).
     if role == 'team_admin':
         db.execute(
-            "INSERT INTO team_config (team_admin_id, daily_sms_limit) VALUES (?, 100)",
+            "INSERT INTO team_config (team_admin_id) VALUES (?)",
             (new_user_id,)
         )
     db.commit()
@@ -5316,7 +5316,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             new_user_id = new_user_row['id']
             if role == 'team_admin':
                 db.execute(
-                    "INSERT INTO team_config (team_admin_id, daily_sms_limit) VALUES (?, 100)",
+                    "INSERT INTO team_config (team_admin_id) VALUES (?)",
                     (new_user_id,)
                 )
             if extnumber and not _extensions_mark_assigned(extnumber, new_user_id, country,
@@ -7515,73 +7515,9 @@ def delete_template(template_id):
 # SMS API
 # ============================================================
 
-def _team_limit_value(db, team_admin_id):
-    """daily_sms_limit for a team_admin id (0 = sin limite). Returns 0 if none."""
-    if not team_admin_id:
-        return 0
-    row = db.execute(
-        "SELECT daily_sms_limit FROM team_config WHERE team_admin_id=?",
-        (team_admin_id,)
-    ).fetchone()
-    if row and row['daily_sms_limit']:
-        return int(row['daily_sms_limit'])
-    return 0
-
-
-def get_global_daily_sms_limit(db):
-    """Limite diario global (definido por el administrador del sistema).
-    Se guarda en team_config.global_daily_sms_limit (mismo valor en todas las
-    filas; se lee el maximo no nulo). 0 = sin limite."""
-    row = db.execute(
-        "SELECT MAX(global_daily_sms_limit) AS g FROM team_config"
-    ).fetchone()
-    if row and row['g']:
-        return int(row['g'])
-    return 0
-
-
-def set_global_daily_sms_limit(db, limit):
-    """Persiste el limite global. Si existe al menos una fila de team_config,
-    actualiza todas; si no existe ninguna, crea una fila marcadora asociada al
-    administrador (no viola la FK) que el listado de equipos ignora."""
-    existing = db.execute("SELECT COUNT(*) AS c FROM team_config").fetchone()
-    if existing and existing['c']:
-        db.execute("UPDATE team_config SET global_daily_sms_limit=?", (limit,))
-    else:
-        admin_id = g.user['id'] if g.get('user') else 1
-        db.execute(
-            "INSERT INTO team_config (team_admin_id, daily_sms_limit, global_daily_sms_limit) "
-            "VALUES (?, 0, ?)",
-            (admin_id, limit)
-        )
-    db.commit()
-
-
 def effective_daily_sms_limit(db, user):
-    """Limite diario efectivo para un miembro: el mas estricto (menor positivo)
-    entre el limite de su equipo, el limite global y su limite PERSONAL
-    (users.daily_limit, DATA_SPEC seccion 9). 0 = sin limite.
-    Solo aplica a team_member."""
-    limits = []
-    # Limite del equipo del miembro
-    team_limit = _team_limit_value(db, user.get('team_creator_id'))
-    if team_limit > 0:
-        limits.append(team_limit)
-    # Limite global (definido por el administrador del sistema)
-    g_limit = get_global_daily_sms_limit(db)
-    if g_limit > 0:
-        limits.append(g_limit)
-    # Limite personal del usuario (users.daily_limit)
-    try:
-        personal = int(user.get('daily_limit') or 0)
-    except (TypeError, ValueError):
-        personal = 0
-    if personal > 0:
-        limits.append(personal)
-    extra = business_policy.limit(db, user, 'sms')
-    if extra:
-        limits.append(extra)
-    return min(limits) if limits else 0
+    """Per-member shared ceiling from the team Services editor only."""
+    return business_policy.limit(db, user, 'sms')
 
 
 def count_today_sms(db, user_id):
@@ -7614,8 +7550,9 @@ def count_today_sms(db, user_id):
 def member_sms_quota(db, user):
     """Keep the shared ceiling and the active route's ceiling independent."""
     cc = business_policy.member(db, user)['sms_country']
-    cap = business_policy.load(db, user.get('team_creator_id')).get('sms_cap_' + cc, 0)
-    total_limit = effective_daily_sms_limit(db, user)
+    policy = business_policy.load(db, user.get('team_creator_id'))
+    cap = policy.get('sms_cap_' + cc, 0)
+    total_limit = policy.get('sms_cap', 0)
     if not cap:
         return dict(country=cc, used=count_today_sms(db, user['id']), limit=total_limit,
                     scope='total')
@@ -7708,8 +7645,8 @@ def set_global_daily_email_limit(db, limit):
     else:
         admin_id = g.user['id'] if g.get('user') else 1
         db.execute(
-            "INSERT INTO team_config (team_admin_id, daily_sms_limit, global_daily_email_limit) "
-            "VALUES (?, 0, ?)",
+            "INSERT INTO team_config (team_admin_id, global_daily_email_limit) "
+            "VALUES (?, ?)",
             (admin_id, limit)
         )
     db.commit()
@@ -8099,9 +8036,7 @@ def send_sms():
                 db.rollback()
                 return jsonify({'message': 'Este envio ya fue completado (solicitud repetida).', 'records': [], 'errors': [], 'idempotent': True}), 200
     send_delta = len(retry_targets) if retry_targets else len(phones)
-    # Limite diario: solo aplica a miembros de equipo. Se toma el valor mas
-    # estricto (el menor positivo) entre el limite del equipo y el global.
-    # (Las filas reactivadas de un reintento vuelven a ocupar cupo diario.)
+    # Check the team service caps under the account lock, including retries.
     quota_country = None
     if g.user['role'] == 'team_member':
         quota = member_sms_quota(db, g.user)
@@ -9524,9 +9459,7 @@ def get_unified_stats():
                     admin_row = db.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
                 if admin_row:
                     team_name = f"Equipo de {admin_row['username']}"
-                limit_row = db.execute("SELECT daily_sms_limit FROM team_config WHERE team_admin_id = ?", (user_id,)).fetchone()
-                if limit_row and limit_row['daily_sms_limit']:
-                    daily_limit = limit_row['daily_sms_limit']
+                daily_limit = business_policy.load(db, user_id).get('sms_cap', 0)
             elif role == 'admin':
                 team_name = 'Todos los Equipos'
 
@@ -10730,8 +10663,7 @@ def get_team_stats():
     # Get all team admins with their team info
     team_admins = db.execute("""
         SELECT u.id, u.username, u.full_name, u.is_active, u.created_at, u.deleted_at,
-               (SELECT COUNT(*) FROM users WHERE team_creator_id = u.id AND deleted_at IS NULL) as member_count,
-               (SELECT daily_sms_limit FROM team_config WHERE team_admin_id = u.id) as daily_limit
+               (SELECT COUNT(*) FROM users WHERE team_creator_id = u.id AND deleted_at IS NULL) as member_count
         FROM users u
         WHERE u.role = 'team_admin'
         ORDER BY u.username ASC
@@ -10804,7 +10736,7 @@ def get_team_stats():
             'username': ta['username'],
             'is_active': ta['is_active'],
             'member_count': ta['member_count'],
-            'daily_limit': ta['daily_limit'] if ta['daily_limit'] else 0,
+            'daily_limit': business_policy.load(db, ta_id).get('sms_cap', 0),
             'total_sms': total_sms,
             'sent_sms': sent_sms,
             'failed_sms': total_row['failed'] if total_row and total_row['failed'] else 0,
@@ -10837,20 +10769,16 @@ def get_team_stats():
 @app.route('/api/config/daily-limit', methods=['GET'])
 @manager_required
 def get_daily_limit():
-    """Obtener el limite diario (SMS y correo): global para admin, de equipo para team_admin.
-    ?type=email devuelve solo el limite de correo; por defecto SMS."""
+    # Solo lectura: el lock de fila (lock_user_row) NO va aqui sino en el envío.
+    if request.args.get('type') != 'email':
+        return jsonify(error='SMS: Usuarios → Permisos → Servicios'), 410
     db = get_db()
     user = g.user
-    # NOTA: el lock de fila (lock_user_row) NO va aqui — este endpoint solo LEE
-    # configuracion. El lock anti-TOCTOU vive en el envio real (send_sms /
-    # send_email), donde se adquiere ANTES de leer el contador diario y se
-    # mantiene hasta el COMMIT de la transaccion de encolado.
-    is_email = request.args.get('type', 'sms') == 'email'
-    g_limit = get_global_daily_email_limit(db) if is_email else get_global_daily_sms_limit(db)
+    g_limit = get_global_daily_email_limit(db)
     if user['role'] == 'admin':
         return jsonify({'daily_limit': g_limit, 'global_limit': g_limit})
     else:
-        col = 'daily_email_limit' if is_email else 'daily_sms_limit'
+        col = 'daily_email_limit'
         row = db.execute(
             "SELECT %s FROM team_config WHERE team_admin_id=?" % col,
             (user['id'],)
@@ -10861,26 +10789,22 @@ def get_daily_limit():
 @app.route('/api/config/daily-limit', methods=['POST'])
 @manager_required
 def set_daily_limit():
-    """Establecer el limite diario (SMS por defecto; type=email para correo).
-    Global para admin, de equipo para team_admin."""
     db = get_db()
     user = g.user
     data = request.get_json()
+    if data.get('type') != 'email':
+        return jsonify(error='SMS: Usuarios → Permisos → Servicios'), 410
     limit = data.get('limit')
-    is_email = data.get('type', 'sms') == 'email'
 
     if limit is None or not isinstance(limit, int) or limit < 0:
         return jsonify({'error': 'Proporcione un valor valido (entero no negativo)'}), 400
 
     if user['role'] == 'admin':
-        if is_email:
-            set_global_daily_email_limit(db, limit)
-        else:
-            set_global_daily_sms_limit(db, limit)
+        set_global_daily_email_limit(db, limit)
         return jsonify({'message': 'Limite global actualizado', 'daily_limit': limit})
 
     team_admin_id = user['id']
-    col = 'daily_email_limit' if is_email else 'daily_sms_limit'
+    col = 'daily_email_limit'
     existing = db.execute(
         "SELECT id FROM team_config WHERE team_admin_id=?",
         (team_admin_id,)
@@ -10901,7 +10825,7 @@ def set_daily_limit():
 @app.route('/api/config/team-api-config', methods=['GET'])
 @admin_required
 def get_team_api_configs():
-    """Get all teams with their daily SMS limit and the country-derived API.
+    """Get all teams with their daily email limit and the country-derived API.
 
     Since API config now follows each team admin's country automatically, this
     returns for each team its ADMIN COUNTRY and the SMS config row derived from
@@ -10912,7 +10836,7 @@ def get_team_api_configs():
         "SELECT id, username, full_name, role, team_creator_id, country FROM users"
     ).fetchall()}
     teams = db.execute('''
-        SELECT tc.id, tc.team_admin_id, tc.daily_sms_limit, tc.daily_email_limit,
+        SELECT tc.id, tc.team_admin_id, tc.daily_email_limit,
                u.username as team_admin_name, u.full_name as team_admin_full_name,
                u.country as admin_country
         FROM team_config tc
@@ -10934,42 +10858,28 @@ def get_team_api_configs():
             'api_config_name': (derived['name'] if derived else 'No configurado'),
             'api_config_country': (derived['country'] or '').upper() if derived else '',
             'configured': derived is not None,
-            'daily_sms_limit': t['daily_sms_limit'],
             'daily_email_limit': t['daily_email_limit']
         })
     configs = db.execute("SELECT id, name, country FROM sms_api_configs WHERE is_active=1 ORDER BY name").fetchall()
     config_list = [{'id': c['id'], 'name': c['name'], 'country': c['country']} for c in configs]
-    g_limit = get_global_daily_sms_limit(db)
     g_email_limit = get_global_daily_email_limit(db)
     return jsonify({
         'teams': team_list,
         'configs': config_list,
-        'global_daily_limit': g_limit,
         'global_daily_email_limit': g_email_limit
     })
 
 @app.route('/api/config/team-api-config', methods=['PUT'])
 @admin_required
 def update_team_api_config():
-    """Update team's daily SMS limit.
-
-    The API config is NO LONGER assigned per team: every account follows the
-    country of its team admin automatically. api_config_id is accepted but
-    ignored (kept for backwards compatibility); only the daily limit is stored.
-    """
     db = get_db()
     data = request.get_json()
+    if 'daily_sms_limit' in data:
+        return jsonify(error='SMS: Usuarios → Permisos → Servicios'), 410
     team_admin_id = data.get('team_admin_id')
-    daily_limit = data.get('daily_sms_limit', None)
-    daily_email_limit = data.get('daily_email_limit', None)
-    if not team_admin_id:
-        return jsonify({'error': 'team_admin_id es requerido'}), 400
-    if daily_limit is not None:
-        if not isinstance(daily_limit, int) or daily_limit < 0:
-            return jsonify({'error': 'daily_sms_limit debe ser un entero no negativo (0 = sin limite)'}), 400
-    if daily_email_limit is not None:
-        if not isinstance(daily_email_limit, int) or daily_email_limit < 0:
-            return jsonify({'error': 'daily_email_limit debe ser un entero no negativo (0 = sin limite)'}), 400
+    daily_email_limit = data.get('daily_email_limit')
+    if not team_admin_id or type(daily_email_limit) is not int or daily_email_limit < 0:
+        return jsonify(error='Equipo o límite de correo inválido'), 400
     if not db.execute("SELECT id FROM users WHERE id=? AND role='team_admin' AND deleted_at IS NULL",
                       (team_admin_id,)).fetchone():
         return jsonify({'error': 'Equipo no encontrado'}), 404
@@ -10978,23 +10888,11 @@ def update_team_api_config():
         (team_admin_id,)
     ).fetchone()
     if existing:
-        if daily_limit is not None:
-            db.execute(
-                "UPDATE team_config SET daily_sms_limit=? WHERE team_admin_id=?",
-                (daily_limit, team_admin_id)
-            )
-        if daily_email_limit is not None:
-            db.execute(
-                "UPDATE team_config SET daily_email_limit=? WHERE team_admin_id=?",
-                (daily_email_limit, team_admin_id)
-            )
+        db.execute("UPDATE team_config SET daily_email_limit=? WHERE team_admin_id=?",
+                   (daily_email_limit, team_admin_id))
     else:
-        db.execute(
-            "INSERT INTO team_config (team_admin_id, daily_sms_limit, daily_email_limit) VALUES (?, ?, ?)",
-            (team_admin_id,
-             daily_limit if daily_limit is not None else 100,
-             daily_email_limit if daily_email_limit is not None else 0)
-        )
+        db.execute("INSERT INTO team_config (team_admin_id, daily_email_limit) VALUES (?, ?)",
+                   (team_admin_id, daily_email_limit))
     db.commit()
     return jsonify({'message': 'Configuracion actualizada'})
 
@@ -17552,7 +17450,7 @@ def audit_member_routes():
         print('READ ONLY, mail paused, VE',today)
         latest = db.execute('SELECT bindings FROM infinity_bindings ORDER BY observed_at DESC LIMIT 1').fetchone()
         bindings = json.loads(latest['bindings']) if latest else {}
-        active = {r['id']:dict(r) for r in db.execute("""SELECT u.id,u.team_creator_id,u.daily_limit,
+        active = {r['id']:dict(r) for r in db.execute("""SELECT u.id,u.team_creator_id,
             t.is_active AS team_active,t.deleted_at AS team_deleted FROM users u
             LEFT JOIN users t ON t.id=u.team_creator_id AND t.role='team_admin'
             WHERE u.is_active=1 AND u.deleted_at IS NULL AND u.role='team_member'""").fetchall()}

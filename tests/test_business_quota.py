@@ -19,7 +19,7 @@ Covers the acceptance criteria the reviewer asked to back with real DB rows:
          no-op (restart / multi-worker).
   Also: quota counts sent+pending+delivered (delivered does not release the
   daily cap) and cross-day boundaries (20:00-23:59 VE must count the current
-  day), plus the personal-limit floor (strictest positive wins).
+  day), plus the team Services ceiling (legacy values ignored).
 
 Run:  python tests/test_business_quota.py
 Set TEST_POSTGRES_URL to also run the live-PostgreSQL section (CI provides a
@@ -54,7 +54,7 @@ def check(name, cond, detail=''):
         print('  FAIL  %s  %s' % (name, detail))
 
 
-def _seed_team_member(limit_personal=0, team_daily=0, global_daily=0, country='MX'):
+def _seed_team_member(cap=0, limit_personal=0, team_daily=0, global_daily=0, country='MX'):
     """Create a team_admin (with a country) + team_member account and the
     team_config row that carries the daily limits. Returns (ta_id, uid).
     Idempotent: existing probe users from an earlier test run are removed."""
@@ -63,6 +63,7 @@ def _seed_team_member(limit_personal=0, team_daily=0, global_daily=0, country='M
         old = db.execute("SELECT id FROM users WHERE username=?", (uname,)).fetchone()
         if old:
             db.execute("DELETE FROM team_config WHERE team_admin_id=?", (old['id'],))
+            db.execute("DELETE FROM business_access WHERE uid=?", (old['id'],))
             db.execute("DELETE FROM users WHERE id=?", (old['id'],))
     db.commit()
     db.execute(
@@ -76,6 +77,8 @@ def _seed_team_member(limit_personal=0, team_daily=0, global_daily=0, country='M
     db.execute(
         "INSERT INTO team_config (team_admin_id, daily_sms_limit, global_daily_sms_limit) VALUES (?,?,?)",
         (ta_id, team_daily, global_daily))
+    db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+               (ta_id,ta_id,json.dumps(dict(sms_cap=cap))))
     db.commit()
     return ta_id, uid
 
@@ -142,7 +145,7 @@ def test_short_link_joins_external_txn():
     db.execute("DELETE FROM sms_records")
     db.execute("DELETE FROM short_links")
     db.commit()
-    _, uid = _seed_team_member(limit_personal=5)
+    _, uid = _seed_team_member(cap=5)
     try:
         # Start an outer transaction with a pending business row.
         db.execute("BEGIN")
@@ -194,7 +197,7 @@ def test_sqlite_concurrent_quota_serialized():
     db = A.get_db()
     db.execute("DELETE FROM sms_records")
     db.commit()
-    _, uid = _seed_team_member(limit_personal=1)
+    _, uid = _seed_team_member(cap=1)
     barrier = threading.Barrier(2)
     results = {}
 
@@ -223,7 +226,7 @@ def test_sqlite_concurrent_quota_with_payment_link():
     db.execute("DELETE FROM sms_records")
     db.execute("DELETE FROM short_links")
     db.commit()
-    _, uid = _seed_team_member(limit_personal=1)
+    _, uid = _seed_team_member(cap=1)
     barrier = threading.Barrier(2)
     results = {}
 
@@ -342,7 +345,7 @@ def test_quota_counts_delivered_and_cross_day():
     db = A.get_db()
     db.execute("DELETE FROM sms_records")
     db.commit()
-    _, uid = _seed_team_member(limit_personal=10)
+    _, uid = _seed_team_member(cap=10)
     try:
         # baseline sent today
         db.execute(
@@ -382,23 +385,19 @@ def test_quota_counts_delivered_and_cross_day():
             pass
 
 
-def test_personal_limit_floor():
-    print('[P1-05] personal daily limit is the strictest positive floor')
+def test_services_limit():
     db = A.get_db()
     try:
-        # team 500, global 1000, personal 60 -> effective 60
-        _, uid = _seed_team_member(limit_personal=60, team_daily=500, global_daily=1000)
+        team, uid = _seed_team_member(cap=500,limit_personal=60,team_daily=200,global_daily=100)
+        db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                   (uid,team,json.dumps(dict(sms_limit=10))))
         user = dict(db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
-        eff = A.effective_daily_sms_limit(db, user)
-        check('min(500,1000,60)=60', eff == 60, 'eff=%r' % eff)
-        # personal 0 -> falls back to min(team,global)=500
-        db.execute("UPDATE users SET daily_limit=0 WHERE id=?", (uid,))
-        db.commit()
-        user2 = dict(db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
-        eff2 = A.effective_daily_sms_limit(db, user2)
-        check('min(500,1000)=500 when personal=0', eff2 == 500, 'eff2=%r' % eff2)
+        check('Services overrides all retired limits', A.effective_daily_sms_limit(db,user) == 500)
+        db.execute("UPDATE business_access SET settings='{}' WHERE uid=?", (team,))
+        check('no implicit global/team/personal cap', A.effective_daily_sms_limit(db,user) == 0)
     finally:
         try:
+            db.execute("DELETE FROM business_access WHERE uid IN (SELECT id FROM users WHERE username IN ('tm_probe','ta_probe'))")
             db.execute("DELETE FROM users WHERE username LIKE 'tm_probe' OR username LIKE 'ta_probe'")
             db.execute("DELETE FROM team_config WHERE team_admin_id NOT IN (SELECT id FROM users)")
             db.rollback()
@@ -444,10 +443,7 @@ def test_postgresql_live_when_configured():
             check('PG timezone survives rollback', tz2_val == 'UTC', 'tz2=%r' % tz2_val)
             # prepare a probe user for the concurrent spend below
             db.execute("DELETE FROM sms_records")
-            db.execute(
-                "INSERT INTO users (username, password_hash, full_name, role, daily_limit) VALUES ('pg_probe','x','PGP','team_member',1)")
-            uid = db.execute("SELECT id FROM users WHERE username='pg_probe'").fetchone()['id']
-            db.commit()
+            _, uid = _seed_team_member(cap=1)
         # repeated borrow/putconn must not break the pool (keep connections
         # balanced: borrow one at a time; the app_context loop above returned
         # its connection, so the pool has both slots free).
@@ -1450,7 +1446,7 @@ def main():
             test_sms_csv_export_content_ve()
             test_auto_clear_single_transaction_and_idempotency()
             test_quota_counts_delivered_and_cross_day()
-            test_personal_limit_floor()
+            test_services_limit()
             # Round-3 acceptance suite
             test_two_phase_send_short_link_visible_before_provider()
             test_send_client_ref_idempotent()

@@ -75,7 +75,7 @@ async function showPermModal(uid, onSaved) {
             tab('Servicios', '<p>Solo se guardan los cambios. Desactivar telefonía conserva la extensión. La tarifa de la cuenta no cambia al elegir otra ruta.</p>' +
                 route('voice','Telefonía',d.extensions) + route('sms','SMS',d.channels) +
                 check('mail','Correo',cfg.mail !== false,disabled('mail')) +
-                '<div class="perm-grid">' + number('sms_limit','Límite adicional de SMS','sms') + number('mail_limit','Límite adicional de correos','mail') +
+                '<div class="perm-grid">' + number('mail_limit','Límite adicional de correos','mail') +
                 '</div><p>0 = sin límite adicional. Límites diarios · SMS total ' + (d.limits.sms || 'sin límite') +
                 ' · SMS ' + escapeHtml((d.effective.sms_country || '').toUpperCase()) + ' ' + (d.country_cap || 'sin límite adicional') +
                 ' · Correos ' + (d.limits.mail || 'sin límite') + '</p>', !d.active || !team ? null : form => {
@@ -422,10 +422,10 @@ function renderOperations(container, view = 'staff') {
             if (view === 'staff') {
                 const search = q.value.trim().toLowerCase();
                 rows = rows.filter(r => (r.username+' '+r.team).toLowerCase().includes(search));
-                columns = ['','Equipo','Miembro','Telefonía','Extensión','SMS','Canal SMS','Tope país','Tope total','Correo','Adicional SMS / correo',''];
+                columns = ['','Equipo','Miembro','Telefonía','Extensión','SMS','Canal SMS','Tope país','Tope total','Correo','Límite adicional de correos',''];
                 note = 'Configuración actual · Límites diarios por miembro. Se aplican ambos topes de SMS.';
                 cells = r => [r.is_active ? '<input type="checkbox" aria-label="Seleccionar cuenta '+r.id+'" data-member="'+r.id+'">' : '',text(r.team),text(r.username)+(r.is_active ? '' : ' · Inactivo'),route(r,'voice'),text(r.extnumber || '—'),
-                    route(r,'sms'),text(r.channel || 'Sin canal'),cap(r.country_cap),cap(r.total_cap),r.mail ? 'Permitido' : 'Bloqueado',cap(r.sms_limit)+' / '+cap(r.mail_limit),
+                    route(r,'sms'),text(r.channel || 'Sin canal'),cap(r.country_cap),cap(r.total_cap),r.mail ? 'Permitido' : 'Bloqueado',cap(r.mail_limit),
                     '<button class="btn btn-secondary btn-sm" data-uid="'+r.id+'">Permisos</button>'];
             } else if (view === 'archive') {
                 columns = ['Inicio VE','País','Extensión','Equipo','Cuenta','Vínculo','Conectada','Segundos'];
@@ -498,7 +498,7 @@ function bulkStaffControls(output, rows, reload) {
     bar.innerHTML = '<button type="button" class="btn btn-secondary">Seleccionar visibles</button>' +
         '<select class="form-control" aria-label="Permiso por lote"><option value="sms">SMS</option>' +
         '<option value="voice">Telefonía</option><option value="mail">Correo</option>' +
-        '<option value="sms_limit">Límite SMS adicional</option><option value="mail_limit">Límite correo adicional</option></select>' +
+        '<option value="mail_limit">Límite correo adicional</option></select>' +
         '<select class="form-control" aria-label="Acción"><option value="off">Desactivar</option><option value="on">Activar</option></select>' +
         '<label hidden>Límite diario (0 quita el adicional)<input class="form-control" type="number" min="0" max="2147483647" required></label>' +
         '<button type="button" class="btn btn-primary" disabled>Aplicar a 0</button>';

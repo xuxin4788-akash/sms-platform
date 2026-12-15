@@ -115,6 +115,21 @@ class BusinessPermissions(base.PolicyTest):
             row = a.get_db().execute("SELECT script,country FROM voice_records WHERE created_by=?", (user,)).fetchone()
             self.assertEqual((row['script'], row['country']), ('+541100000000|', 'ar'))
         # The first CO send predates enabling caps and must still count.
+        for actor in (root,leader):
+            self.assertEqual(actor.post('/api/config/daily-limit',json={'limit':1}).status_code,410)
+            change(actor,user,400,sms_limit=1)
+        cfg='/api/config/team-api-config'
+        self.assertEqual(root.put(cfg,json=dict(team_admin_id=team,daily_sms_limit=1,daily_email_limit=1)).status_code,410)
+        self.assertEqual(root.put(cfg,json=dict(team_admin_id=team,daily_email_limit=25)).status_code,200)
+        self.assertEqual(leader.get('/api/config/daily-limit?type=email').json['daily_limit'],25)
+        self.assertEqual(member.get('/api/my/send-quota').json['sms']['limit'],2)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute('UPDATE team_config SET daily_sms_limit=1,global_daily_sms_limit=1 WHERE team_admin_id=?',(team,))
+            db.execute('UPDATE users SET daily_limit=1 WHERE id=?',(user,))
+            db.commit()
+        change(root,team,sms_cap=0,sms_cap_co=500)
+        self.assertEqual(member.get('/api/my/send-quota').json['sms']['limit'],500)
         change(root,team,400,sms_cap_mx=-1)
         change(root,team,400,sms_cap_cl=2)
         change(leader,user,400,sms_cap_mx=99)

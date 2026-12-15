@@ -53,6 +53,8 @@ def member(db, user):
 
 
 def limit(db, user, channel):
+    if channel == 'sms':
+        return load(db, user.get('team_creator_id')).get('sms_cap', 0)
     own = load(db, user.get('id')).get(channel + '_limit', 0)
     cap = load(db, user.get('team_creator_id')).get(channel + '_cap', 0)
     return min((n for n in (own, cap) if n > 0), default=0)
@@ -151,12 +153,10 @@ def assign_extension(db, user, code, ext_id):
 
 def staff_routes(api, db):
     """Current assignments only. Keep archived accounts in settlement and history."""
-    global_cap = api.get_global_daily_sms_limit(db)
-    rows = db.execute("""SELECT u.id,u.username,u.extnumber,u.is_active,u.daily_limit,
-        t.username AS team,t.id AS team_id,t.country,p.settings AS personal,b.settings AS parent,c.daily_sms_limit
+    rows = db.execute("""SELECT u.id,u.username,u.extnumber,u.is_active,
+        t.username AS team,t.id AS team_id,t.country,p.settings AS personal,b.settings AS parent
         FROM users u JOIN users t ON u.team_creator_id=t.id AND t.role='team_admin'
         LEFT JOIN business_access p ON p.uid=u.id LEFT JOIN business_access b ON b.uid=t.id
-        LEFT JOIN team_config c ON c.team_admin_id=t.id
         WHERE u.role='team_member' AND u.deleted_at IS NULL ORDER BY t.username,u.username""").fetchall()
     channels = {}
     result = []
@@ -174,10 +174,9 @@ def staff_routes(api, db):
             cfg = api.get_sms_config_for_country(*key)
             channels[key] = cfg['name'] if cfg else None
         item['channel'] = channels[key]
-        caps = [global_cap,r['daily_sms_limit'],r['daily_limit'],parent.get('sms_cap'),own.get('sms_limit')]
-        item['total_cap'] = min((v for v in caps if v and v > 0), default=0)
+        item['total_cap'] = parent.get('sms_cap',0)
         item['country_cap'] = parent.get('sms_cap_'+key[0],0)
-        item.update(mail=allowed(own,'mail'), sms_limit=own.get('sms_limit',0), mail_limit=own.get('mail_limit',0))
+        item.update(mail=allowed(own,'mail'), mail_limit=own.get('mail_limit',0))
         item['version'] = hashlib.sha256(json.dumps([dict(r),item],sort_keys=True).encode()).hexdigest()
         result.append(item)
     return result
@@ -221,7 +220,7 @@ def bulk_staff_policy(api, db, body):
     if field in ('mail','sms','voice'):
         valid = type(value) is bool
     else:
-        valid = field in ('mail_limit','sms_limit') and type(value) is int and 0 <= value <= 2147483647
+        valid = field == 'mail_limit' and type(value) is int and 0 <= value <= 2147483647
     if not valid:
         return jsonify(error='Cambio no permitido'), 400
     versions = {}
@@ -343,7 +342,7 @@ def install(api):
         if write:
             api.lock_user_row(db, uid)
         row = db.execute("""SELECT id,username,role,team_creator_id,country,extnumber,permissions,
-                            daily_limit,is_active FROM users WHERE id=? AND deleted_at IS NULL""", (uid,)).fetchone()
+                            is_active FROM users WHERE id=? AND deleted_at IS NULL""", (uid,)).fetchone()
         if not row or row['role'] == 'admin':
             return jsonify(error='Cuenta no disponible'), 404
         user = dict(row)
@@ -372,7 +371,7 @@ def install(api):
                     AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
                 return jsonify(error='Equipo inactivo'), 409
             flags = set(MANAGEMENT) | {'cross'} if leader else {'sms','mail','voice'}
-            nums = {'sms_cap','mail_cap', *('sms_cap_' + cc for cc in COUNTRIES)} if leader else {'sms_limit','mail_limit','extension','channel_id'}
+            nums = {'sms_cap','mail_cap', *('sms_cap_' + cc for cc in COUNTRIES)} if leader else {'mail_limit','extension','channel_id'}
             extra = {'sms_countries','voice_countries'} if leader else {'sms_country','voice_country'}
             if set(patch) - flags - nums - extra:
                 return jsonify(error='Campo no autorizado'), 400
@@ -399,7 +398,7 @@ def install(api):
                     replace(db, g.user['id'], uid, team, rights)
             else:
                 for ch, fields in [('voice',{'voice','voice_country','extension'}),
-                                   ('sms',{'sms','sms_country','channel_id','sms_limit'}),
+                                   ('sms',{'sms','sms_country','channel_id'}),
                                    ('mail',{'mail','mail_limit'})]:
                     if not fields.intersection(patch):
                         continue
@@ -413,9 +412,9 @@ def install(api):
                         updated.pop('extension', None)
                         updated.pop('voice_country', None)
                         continue
-                    if ch == 'mail' or not (fields - {'sms_limit'}).intersection(patch):
+                    if ch == 'mail':
                         continue
-                    if not allowed(updated,ch) and set(patch).intersection(fields - {ch,'sms_limit'}):
+                    if not allowed(updated,ch) and set(patch).intersection(fields - {ch}):
                         return jsonify(error='Active el canal antes de cambiar la ruta'), 400
                     if not allowed(updated,ch):
                         continue
@@ -469,7 +468,7 @@ def install(api):
              members=count, sms_name=(selected or {}).get('name'),
              root=root, active=bool(user['is_active']), name=user['username'], channels=channels,
              extensions=extensions, pages=pages, menu=api._resolve_user_permissions(user),
-             staged=grants(db,uid) if leader else [], personal=user['daily_limit'],
+             staged=grants(db,uid) if leader else [],
              effective=member(db,user) if user['role']=='team_member' else {},
              country_cap=parent.get('sms_cap_' + member(db,user)['sms_country'], 0) if user['role']=='team_member' else 0,
              limits={k:fn(db,user) for k,fn in [('sms',api.effective_daily_sms_limit),

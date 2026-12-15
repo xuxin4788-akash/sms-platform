@@ -165,19 +165,21 @@ class TimezoneAuditTest(unittest.TestCase):
         self.assertIn("_op_now = datetime.utcnow() + timedelta(hours=_voice_server_tz_hours())", _SRC)
         self.assertIn("w_end = (_op_now + timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')", _SRC)
 
-    # ---- P1-05: personal SMS quota participates ----
-    def test_effective_sms_limit_includes_personal(self):
-        """effective_daily_sms_limit must include users.daily_limit (personal),
-        min(positive) of team/global/personal."""
-        self.assertIn("personal = int(user.get('daily_limit') or 0)", _SRC)
-        self.assertIn("if personal > 0:\n        limits.append(personal)", _SRC)
+    def test_sms_limit_editor(self):
+        from pathlib import Path
+        js = Path(__file__).resolve().parents[1] / 'static/js'
+        code = (js/'app.js').read_text() + (js/'access.js').read_text()
+        for old in ['global-daily-limit','team-limit-', 'daily-limit-input','sms_limit']:
+            self.assertNotIn(old, code)
+        self.assertIn("number('sms_cap'", code)
+        self.assertIn('name="sms_cap_', code)
 
     # ---- DATA_SPEC sync ----
     def test_data_spec_quota_semantics_synced(self):
         """DATA_SPEC must document the new quota semantics (delivered included,
-        half-open UTC window, personal limit participates)."""
+        half-open UTC window, team service caps)."""
         for needle in ["含 delivered", "COALESCE(quota_reserved_at,created_at)", "_today_range_sql('created_at')",
-                       "`users.daily_limit`（已参与计算，2026 修复）"]:
+                       "`users.daily_limit`（停用）"]:
             self.assertIn(needle, _SPEC)
 
 
