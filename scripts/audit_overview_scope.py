@@ -1,4 +1,5 @@
 """Run from the app working directory via python -B - . No app startup or HTTP server."""
+import argparse
 import ast
 import json
 import os
@@ -44,7 +45,7 @@ def helpers(db_conn):
     return env
 
 
-def check(conn):
+def check(conn, *, simulate_teams=False):
     api = helpers(conn)
     db = api['get_db']()
     snap = db.execute("""SELECT CURRENT_TIMESTAMP AT TIME ZONE 'America/Caracas' AS ve,
@@ -93,7 +94,13 @@ def check(conn):
             and teams.get(17) == 'AK-MX', 'Check Data identity/team')
     require(EXPECTED <= own.get(17, set()), 'Check five active member accounts')
     leaders = [u for u in users if u['role'] == 'team_admin']
-    allowed_teams = 0
+    allowed_teams = simulated = 0
+    reference = {}
+
+    def metrics(row):
+        # Export capability depends on the viewer, not the employee's activity.
+        return {key: value for key, value in row.items() if key != 'export'}
+
     for u in roots + leaders + agents:
         uid, role, name = u['id'], u['role'], u['username']
         override = role == 'team_admin' and u['permissions'] not in (None, '')
@@ -106,13 +113,22 @@ def check(conn):
               'sidebar', visible, 'HTTP', resp.status_code)
         if not granted:
             require(role == 'team_admin' and resp.status_code == 403, name, 'unexpected denial/access')
-            continue
-        require(visible, name, 'menu hidden')
+            if not simulate_teams or role != 'team_admin' or resp.status_code != 403:
+                continue
+            # Isolated Flask request only. Keep the original row and permissions intact.
+            u = dict(u, permissions=[PAGE])
+            resp = report(u)
+            print('  SIMULATION ONLY', name, 'HTTP', resp.status_code)
+        else:
+            require(visible, name, 'menu hidden')
         require(resp.status_code == 200, name, 'report unavailable')
         if resp.status_code != 200:
             continue
         if role == 'team_admin':
-            allowed_teams += 1
+            if granted:
+                allowed_teams += 1
+            else:
+                simulated += 1
         rows = resp.get_json()['rows']
         ids = {r['id'] for r in rows}
         print('  expected', len(expected), 'returned', len(rows), 'teams', len({r['team'] for r in rows}),
@@ -126,7 +142,12 @@ def check(conn):
             print('  Data IDs', sorted(ids))
             require(all({'sms','mail','calls'} <= set(r) for r in rows), name, 'partial service scope')
         if role == 'admin':
+            reference = {r['id']: metrics(r) for r in rows}
             continue
+        if role == 'team_admin':
+            mismatches = sum(metrics(r) != reference.get(r['id']) for r in rows)
+            print('  activity differences vs admin', mismatches)
+            require(not mismatches, name, 'activity mismatch')
         forbidden = set(members) - expected
         probes = [forbidden] if role == 'team_admin' else [own.get(17,set())-EXPECTED,
                                                           set(members)-own.get(17,set())]
@@ -139,7 +160,10 @@ def check(conn):
             print('  outside scope query/export', codes)
             require(codes == [403,403], name, 'outside scope')
     print('Team admins with report', allowed_teams, '/', len(leaders))
-    if not allowed_teams:
+    print('Simulated only', simulated, 'of', len(leaders) - allowed_teams, 'without report')
+    if simulate_teams:
+        require(simulated + allowed_teams == len(leaders), 'incomplete team checks')
+    if not allowed_teams and not simulated:
         print('NOTICE No authorized team admin. Positive team scope untested.')
     if errors:
         raise SystemExit('Review failed checks')
@@ -147,6 +171,10 @@ def check(conn):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--simulate-teams', action='store_true',
+                        help='Also compare ungranted team scopes in memory, without changing permissions')
+    args = parser.parse_args()
     try:
         conn = psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5)
     except psycopg2.Error:
@@ -156,7 +184,7 @@ if __name__ == '__main__':
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = '30s'")
             cur.execute("SET LOCAL lock_timeout = '3s'")
-        check(conn)
+        check(conn, simulate_teams=args.simulate_teams)
     except psycopg2.Error as exc:
         raise SystemExit('Database check failed, SQLSTATE ' + str(exc.pgcode)) from None
     finally:
