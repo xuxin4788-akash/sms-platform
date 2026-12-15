@@ -1,4 +1,5 @@
 """Bilingual UI regression. Uses a disposable SQLite database and local Chromium."""
+import csv
 import shutil
 import threading
 import unittest
@@ -74,6 +75,12 @@ class LanguageRegression(unittest.TestCase):
                     route.continue_()
 
             page.route('**/api/**', intercept)
+            def download(button):
+                with page.expect_download(timeout=5000) as event:
+                    button.click()
+                with event.value.path().open(encoding='utf-8-sig', newline='') as stream:
+                    return list(csv.DictReader(stream))
+
             controls = page.locator('#page-content input, #page-content select, #page-content textarea')
 
             def state():
@@ -139,6 +146,7 @@ class LanguageRegression(unittest.TestCase):
                     params = parse_qs(urlsplit(export.get_attribute('href')).query)
                     self.assertEqual(params['team'], [team.input_value()])
                     self.assertEqual(params['account'], [account.input_value()])
+                    self.assertEqual([row['Cuenta'] for row in download(export)], ['worker'])
                     picker.select_option('zh')
                     expect(account).to_have_value(params['account'][0])
                     team.select_option(label='other')
@@ -149,6 +157,35 @@ class LanguageRegression(unittest.TestCase):
                     team.select_option(value='')
                     expect(choices).to_have_count(7)
                     expect(account).to_have_value('')
+
+            for route, handler in [('content-search', 'handleContent'), ('email-records-team', 'handleEmailRecord')]:
+                picker.select_option('es')
+                page.evaluate('r => location.hash = "#/" + r', route)
+                team = page.locator(f'#page-content select[onchange^="{handler}Team"]')
+                account = page.locator(f'#page-content select[onchange^="{handler}Sender"]')
+                choices = account.locator('option')
+                team.select_option(label='leader')
+                expect(choices).to_have_count(4)
+                expect(choices).to_contain_text(['Todas las cuentas','leader','observer','worker'])
+                account.select_option(label='worker')
+                export = page.locator('#page-content [data-csv]')
+                expect(export).to_be_visible()
+                params = parse_qs(urlsplit(export.get_attribute('data-csv')).query)
+                self.assertEqual(params['team'], [team.input_value()])
+                self.assertEqual(params['sender'], [account.input_value()])
+                self.assertNotIn('page', params)
+                self.assertNotIn('per_page', params)
+                expected = ['worker'] if route == 'email-records-team' else []
+                self.assertEqual([row['Usuario'] for row in download(export)], expected)
+                picker.select_option('zh')
+                team.select_option(label='other')
+                expect(choices).to_have_count(3)
+                expect(choices).to_contain_text(['全部账户', 'other', 'outside'])
+                expect(account).to_have_value('')
+                expect(export).to_be_visible()
+                self.assertNotIn('sender=', export.get_attribute('data-csv'))
+                team.select_option(value='')
+                expect(choices).to_have_count(7)
 
             # Names and message bodies may coincide with actual menu labels.
             page.evaluate("""() => document.querySelector('#page-content').insertAdjacentHTML(

@@ -106,11 +106,11 @@ def json_body():
     return request.get_json(silent=True) or {}
 
 
-def pagination_params(default_per_page=20):
+def pagination_params(default_per_page=20, max_per_page=500):
     """Return (page, per_page, offset) from query args, clamped to sane bounds."""
     page = max(1, request.args.get('page', 1, type=int) or 1)
     per_page = request.args.get('per_page', default_per_page, type=int) or default_per_page
-    per_page = max(1, min(per_page, 500))
+    per_page = max(1, min(per_page, max_per_page))
     return page, per_page, (page - 1) * per_page
 
 
@@ -6422,55 +6422,21 @@ def _scope_where(alias: str, uid: int, role, mode: str = 'auto') -> tuple[str, l
     return f"{alias}.created_by = ?", [uid]
 
 
-def _resolve_team_scope_filter(team_id: str, sender_id: str, uid: int, role) -> tuple[str, list]:
-    """Resolve optional team / sender filters to a SQL WHERE fragment, always
-    constrained to the current user's visible scope of users.
-
-    - team_id: a team_admin user id -> restrict to that team_admin + their members.
-    - sender_id: a single account user id -> restrict to that account.
-    Any requested filter not inside the visible scope is ignored (no filter
-    applied), so a team_admin cannot spy on other teams.
+def _record_scope_ids(uid, role):
+    """Intersect the authenticated scope with every requested team and account.
+    Only None is unrestricted. An empty intersection must produce no rows.
     """
-    if not team_id and not sender_id:
-        return "", []
-    db = get_db()
-    visible = _scope_user_ids(uid, role)   # [] means admin sees everything
-    # Build the set of user ids that can appear.
-    if team_id:
-        try:
-            team_admin = int(team_id)
-        except (TypeError, ValueError):
-            return "", []
-        # team unit = the admin + members under them
-        unit = [team_admin] + [r['id'] for r in db.execute(
-            "SELECT id FROM users WHERE team_creator_id=?", (team_admin,)).fetchall()]
-        # team_admin must be a real team_admin (or admin-as-own-unit omitted here)
-        owner_role = db.execute("SELECT role FROM users WHERE id=?",
-                                (team_admin,)).fetchone()
-        if not owner_role:
-            return "", []
-        if owner_role['role'] == 'team_admin':
-            visible_check = unit
-        elif owner_role['role'] == 'admin':
-            # admin "team" = just the admin account itself
-            visible_check = [team_admin]
-        else:
-            return "", []
-        if visible and not set(visible_check) <= set(visible):
-            return "", []
-        ids = visible_check
-        if len(ids) == 1:
-            return "r.created_by = ?", [ids[0]]
-        return ("r.created_by IN (" + ",".join("?" * len(ids)) + ")", ids)
-    if sender_id:
-        try:
-            sender = int(sender_id)
-        except (TypeError, ValueError):
-            return "", []
-        if visible and sender not in visible:
-            return "", []
-        return "r.created_by = ?", [sender]
-    return "", []
+    visible = None if role == 'admin' else set(_scope_user_ids(uid, role))
+    for key in ('team', 'sender', 'account'):
+        for raw in request.args.getlist(key):
+            value = raw.strip()
+            if not value:
+                continue
+            if not re.fullmatch(r'[1-9][0-9]{0,9}', value) or int(value) > 2147483647:
+                return []
+            ids = set(_team_user_ids(value)) if key == 'team' else {int(value)}
+            visible = ids if visible is None else visible & ids
+    return None if visible is None else sorted(visible)
 
 
 def _scope_where_unnamed(uid: int, role, mode: str = 'auto') -> tuple[str, list]:
@@ -8281,124 +8247,86 @@ def records_filters_api():
 @app.route('/api/sms/records', methods=['GET'])
 @login_required
 def list_sms_records():
-    db = get_db()
-    page, per_page, offset = pagination_params()
-    status = request.args.get('status', '').strip()
-    date_from, date_to = date_range_params()
+    return _record_list('sms')
+
+
+def _record_query(channel):
+    """Single filter and sort definition for count, paged rows and full CSV."""
+    sms = channel == 'sms'
+    table = 'sms_attempts' if sms else 'email_records'
+    uid, role = g.user['id'], g.user['role']
+    where, params = _scope_where('r', uid, role, request.args.get('scope', '').strip())
+    if any(k in request.args for k in ('team', 'sender', 'account')):
+        ids = _record_scope_ids(uid, role)
+        if ids is not None:
+            placeholders = ','.join('?' * len(ids))
+            where += f' AND r.created_by IN ({placeholders})' if ids else ' AND 1=0'
+            params.extend(ids)
+    lo, hi = ve_day_utc_bounds(*date_range_params())
+    for condition, value in [('r.status = ?', request.args.get('status', '').strip()),
+                             ('r.created_at >= ?', lo), ('r.created_at < ?', hi)]:
+        if value:
+            where += ' AND ' + condition
+            params.append(value)
     search = request.args.get('search', '').strip()
-    scope = request.args.get('scope', 'auto').strip()
-    offset = (page - 1) * per_page
-    query = ("SELECT r.*, u.username AS sender_username, u.full_name AS sender_full_name, "
-             "u.role AS sender_role FROM sms_attempts r "
-             "LEFT JOIN users u ON u.id = r.created_by WHERE 1=1")
-    count_query = "SELECT COUNT(*) as total FROM sms_attempts r WHERE 1=1"
-    params = []
-    # Role-based scope filtering: pass scope=own (my own records) or scope=team
-    # (records of the whole managed scope) from the client; auto follows the
-    # per-role rule.
-    mode = scope if scope in ('own', 'team') else 'auto'
-    scope_where, scope_params = _scope_where('r', g.user['id'], g.user['role'], mode)
-    if scope_where != '1=1':
-        query += " AND " + scope_where
-        count_query += " AND " + scope_where.replace('r.created_by', 'created_by')
-        params.extend(scope_params)
-    team_where, team_params = _resolve_team_scope_filter(
-        request.args.get('team', '').strip(), request.args.get('sender', '').strip(),
-        g.user['id'], g.user['role'])
-    if team_where:
-        query += " AND " + team_where
-        count_query += " AND " + team_where.replace('r.created_by', 'created_by')
-        params.extend(team_params)
-    if status:
-        query += " AND r.status = ?"
-        count_query += " AND status = ?"
-        params.append(status)
-    if date_from or date_to:
-        _lo, _hi = ve_day_utc_bounds(date_from, date_to)
-        if _lo:
-            query += " AND r.created_at >= ?"
-            count_query += " AND created_at >= ?"
-            params.append(_lo)
-        if _hi:
-            query += " AND r.created_at < ?"
-            count_query += " AND created_at < ?"
-            params.append(_hi)
     if search:
-        query += " AND (r.phone LIKE ? OR r.contact_name LIKE ? OR r.content LIKE ? OR u.username LIKE ?)"
-        count_query += " AND (phone LIKE ? OR contact_name LIKE ? OR content LIKE ?)"
-        count_params = params + [f'%{search}%'] * 3
-        params.extend([f'%{search}%'] * 4)
-    else:
-        count_params = list(params)
-    total = db.execute(count_query, count_params).fetchone()['total']
-    query += " ORDER BY r.created_at DESC, r.id DESC, r.retry_index DESC LIMIT ? OFFSET ?"
-    params.extend([per_page, offset])
-    records = db.execute(query, params).fetchall()
-    return jsonify({
-        'records': [_row_with_dates(r, ('created_at', 'sent_at', 'delivered_at', 'scheduled_at', 'dr_checked_at')) for r in records],
-        'total': total,
-        'page': page,
-        'per_page': per_page,
-        'total_pages': (total + per_page - 1) // per_page
-    })
+        fields = ['r.contact_name', 'u.username']
+        fields.extend(['r.phone', 'r.content'] if sms else ['r.recipient_email', 'r.subject'])
+        where += ' AND (' + ' OR '.join(field + ' LIKE ?' for field in fields) + ')'
+        params.extend([f'%{search}%'] * len(fields))
+    source = f' FROM {table} r LEFT JOIN users u ON u.id=r.created_by WHERE {where}'
+    total = get_db().execute('SELECT COUNT(*) AS total' + source, params).fetchone()['total']
+    order = ' ORDER BY r.created_at DESC, r.id DESC' + (', r.retry_index DESC' if sms else '')
+    return source + order, params, total
+
+
+def _record_list(channel):
+    page, per_page, offset = pagination_params(max_per_page=500 if channel == 'sms' else 200)
+    query, params, total = _record_query(channel)
+    columns = 'SELECT r.*, u.username AS sender_username, u.full_name AS sender_full_name'
+    dates = ('created_at', 'sent_at')
+    if channel == 'sms':
+        columns += ', u.role AS sender_role'
+        dates += ('delivered_at', 'scheduled_at', 'dr_checked_at')
+    rows = get_db().execute(columns + query + ' LIMIT ? OFFSET ?', params + [per_page, offset]).fetchall()
+    can_export = business_policy.user_actions(get_db(), g.user).get('export', True)
+    if channel == 'email':
+        can_export = (can_export and g.user['role'] in ('admin', 'team_admin')
+                      and has_page_permission(g.user, 'email-records-team'))
+    return jsonify(records=[_row_with_dates(row, dates) for row in rows], total=total, can_export=can_export,
+                   page=page, per_page=per_page, total_pages=(total + per_page - 1) // per_page)
+
 
 @app.route('/api/sms/records/export', methods=['GET'])
 @login_required
 def export_sms_records():
-    """Download the current SMS record filter as a UTF-8-BOM CSV.
+    return _export_records('sms')
 
-    Shares the exact role scope and filters (status/date/search) with the list
-    endpoint so the export matches what the user sees. Streamed in batches to
-    avoid loading the whole table into memory; capped at SMS_EXPORT_MAX_ROWS.
-    """
+
+@app.route('/api/email/records/export', methods=['GET'])
+@manager_required
+def export_email_records():
+    if not has_page_permission(g.user, 'email-records-team'):
+        return jsonify(error='Permisos insuficientes'), 403
+    return _export_records('email')
+
+
+def _export_records(channel):
     import io as _io
     import csv as _csv
     from flask import Response
 
-    status = request.args.get('status', '').strip()
-    date_from, date_to = date_range_params()
-    search = request.args.get('search', '').strip()
-
-    scope = request.args.get('scope', 'auto').strip()
-    mode = scope if scope in ('own', 'team') else 'auto'
-
-    where = " WHERE 1=1"
-    params = []
-    scope_where, scope_params = _scope_where('r', g.user['id'], g.user['role'], mode)
-    if scope_where != '1=1':
-        where += " AND " + scope_where
-        params.extend(scope_params)
-    if status:
-        where += " AND r.status = ?"
-        params.append(status)
-    if date_from or date_to:
-        _lo_ex, _hi_ex = ve_day_utc_bounds(date_from, date_to)
-        if _lo_ex:
-            where += " AND r.created_at >= ?"
-            params.append(_lo_ex)
-        if _hi_ex:
-            where += " AND r.created_at < ?"
-            params.append(_hi_ex)
-    if search:
-        where += (" AND (r.phone LIKE ? OR r.contact_name LIKE ? "
-                  "OR r.content LIKE ? OR u.username LIKE ?)")
-        params.extend([f'%{search}%'] * 4)
-
-    db = get_db()
-    total = db.execute(
-        "SELECT COUNT(*) AS total FROM sms_attempts r "
-        "LEFT JOIN users u ON u.id = r.created_by" + where, params
-    ).fetchone()['total']
-
+    sms = channel == 'sms'
+    query, params, total = _record_query(channel)
+    columns = ('r.*' if sms else 'r.created_at, r.app_name, r.from_email, r.recipient_email, '
+               'r.contact_name, r.subject, r.status')
+    sql = f'SELECT {columns}, u.username AS sender_username, u.full_name AS sender_full_name' + query + ' LIMIT ?'
     export_limit = SMS_EXPORT_MAX_ROWS
     truncated = total > export_limit
-    filename = _export_filename('registros_sms')
+    filename = _export_filename('registros_sms' if sms else 'registros_correo')
 
     def generate():
-        # The request-scoped connection is closed once the view returns, before
-        # WSGI consumes this generator. Open a dedicated read connection here
-        # (wrapped in DBWrapper so '?' placeholders and dict rows work) and
-        # close it when streaming finishes.
+        # Stream a single ordered result in bounded batches on a dedicated connection.
         if get_db_type() == 'postgres':
             import psycopg2 as _pg
             # P1-01: use the app config (the bare DATABASE_URL name did not
@@ -8414,38 +8342,34 @@ def export_sms_records():
             import sqlite3 as _sqlite
             conn = _sqlite.connect(app.config['DATABASE'])
             conn.row_factory = _sqlite.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-        sdb = DBWrapper(conn, get_db_type())
-
-        buf = _io.StringIO()
-        # UTF-8 BOM so Excel opens accented content correctly.
-        buf.write('\ufeff')
-        writer = _csv.writer(buf)
-        writer.writerow([
-            'Fecha', 'Usuario', 'Nombre completo', 'Telefono', 'Contacto',
-            'Contenido', 'Estado', 'Caracteres', 'Segmentos facturados', 'Simulado',
-            'ID Mensaje', 'Codigo API', 'Respuesta API'
-        ])
-        yield buf.getvalue()
-
-        BATCH = 2000
-        last_id = last_retry = 0
-        emitted = 0
         try:
-            while emitted < export_limit:
-                limit = min(BATCH, export_limit - emitted)
-                rows = sdb.execute(
-                    "SELECT r.*, u.username AS sender_username, "
-                    "u.full_name AS sender_full_name "
-                    "FROM sms_attempts r LEFT JOIN users u ON u.id = r.created_by"
-                    + where + " AND (r.id,r.retry_index) > (?,?) ORDER BY r.id,r.retry_index LIMIT ?",
-                    params + [last_id, last_retry, limit]
-                ).fetchall()
+            if get_db_type() == 'postgres':
+                from psycopg2.extras import RealDictCursor
+                cursor = conn.cursor(name='record_export', cursor_factory=RealDictCursor)
+                cursor.execute(sql.replace('?', '%s'), params + [export_limit])
+            else:
+                cursor = conn.execute(sql, params + [export_limit])
+            buf = _io.StringIO()
+            buf.write('\ufeff')
+            writer = _csv.writer(buf)
+            writer.writerow(['Fecha', 'Usuario', 'Nombre completo'] + (
+                ['Telefono', 'Contacto', 'Contenido', 'Estado', 'Caracteres', 'Segmentos facturados',
+                 'Simulado', 'ID Mensaje', 'Codigo API', 'Respuesta API'] if sms else
+                ['APP', 'Remitente', 'Correo', 'Nombre', 'Asunto', 'Estado']))
+            yield buf.getvalue()
+            while True:
+                rows = cursor.fetchmany(2000)
                 if not rows:
                     break
                 buf = _io.StringIO()
                 writer = _csv.writer(buf)
                 for r in rows:
+                    if not sms:
+                        values = [r[k] or '' for k in ('sender_username', 'sender_full_name', 'app_name',
+                                  'from_email', 'recipient_email', 'contact_name', 'subject', 'status')]
+                        writer.writerow([_utc_to_ve(r['created_at'])] + [
+                            "'" + v if v.lstrip().startswith(('=', '+', '-', '@')) else v for v in values])
+                        continue
                     api_msg = r['api_msg'] or ''
                     simulated = 'simulado' in api_msg.lower()
                     writer.writerow([
@@ -8463,11 +8387,9 @@ def export_sms_records():
                         '' if r['api_code'] is None else r['api_code'],
                         api_msg,
                     ])
-                    last_id, last_retry = r['id'], r['retry_index']
-                    emitted += 1
                 yield buf.getvalue()
         finally:
-            sdb.close()
+            conn.close()
 
     headers = {
         'Content-Disposition': f"attachment; filename={filename}",
@@ -8489,11 +8411,8 @@ def activity_feed():
     from datetime import datetime as _dt
     kind = request.args.get('kind', '').strip().lower()
     date_from, date_to = date_range_params()
-    team = request.args.get('team', '').strip()
-    account = request.args.get('account', '').strip()
     search = request.args.get('search', '').strip()
-    page = max(1, int(request.args.get('page', '1') or 1))
-    per_page = min(200, max(1, int(request.args.get('per_page', '25') or 25)))
+    page, per_page, _ = pagination_params(25, 200)
     export = request.args.get('export', '').strip() == '1'
     tz = request.args.get('report_tz', 'local').strip()
     tz = tz if tz in ('carrier', 'local') else 'local'
@@ -8501,25 +8420,13 @@ def activity_feed():
     db = get_db()
     uid, role = g.user['id'], g.user['role']
 
-    # visible account ids (admin=None => all)
-    vis = _scope_user_ids(uid, role)
-    scope_ids = None if (vis == []) else vis
-    if team:
-        tids = [int(x) for x in _team_user_ids(team)]
-        tids = tids if scope_ids is None else [x for x in tids if x in scope_ids]
-        scope_ids = tids
-    if account:
-        try:
-            aid = int(account)
-        except ValueError:
-            aid = 0
-        scope_ids = [aid] if (scope_ids is None or aid in scope_ids) else []
+    scope_ids = _record_scope_ids(uid, role)
 
     # PostgreSQL does not accept IN () for disjoint account/team filters.
     if scope_ids == []:
         if export:
             return _activity_csv([], 0, kind, date_from, date_to)
-        return jsonify(rows=[], total=0, page=page, per_page=per_page,
+        return jsonify(rows=[], total=0, total_pages=0, page=page, per_page=per_page,
                        date_from=date_from, date_to=date_to)
 
     kind_ok = lambda k: (not kind) or kind == k
@@ -8542,7 +8449,7 @@ def activity_feed():
         if search:
             sql += (" AND (v.phone LIKE ? OR v.contact_name LIKE ? OR v.status LIKE ?)")
             prm.extend(['%' + search + '%'] * 3)
-        sql += " ORDER BY COALESCE(v.initiated_at, v.created_at) DESC"
+        sql += " ORDER BY COALESCE(v.initiated_at, v.created_at) DESC, v.id DESC"
         for r in db.execute(sql, prm).fetchall():
             rows.append(_activity_phone(r))
     # ---- sms ----
@@ -8563,7 +8470,7 @@ def activity_feed():
         if search:
             sql += (" AND (r.phone LIKE ? OR r.contact_name LIKE ? OR r.content LIKE ? OR r.status LIKE ?)")
             prm.extend(['%' + search + '%'] * 4)
-        sql += " ORDER BY COALESCE(r.sent_at, r.created_at) DESC"
+        sql += " ORDER BY COALESCE(r.sent_at, r.created_at) DESC, r.id DESC, r.retry_index DESC"
         for r in db.execute(sql, prm).fetchall():
             rows.append(_activity_sms(r))
     # ---- email ----
@@ -8586,7 +8493,7 @@ def activity_feed():
         if search:
             sql += (" AND (e.recipient_email LIKE ? OR e.contact_name LIKE ? OR e.subject LIKE ? OR e.status LIKE ? OR e.app_name LIKE ?)")
             prm.extend(['%' + search + '%'] * 5)
-        sql += " ORDER BY COALESCE(e.sent_at, e.created_at) DESC"
+        sql += " ORDER BY COALESCE(e.sent_at, e.created_at) DESC, e.id DESC"
         for r in db.execute(sql, prm).fetchall():
             rows.append(_activity_email(r))
 
@@ -8617,7 +8524,7 @@ def activity_feed():
 
     start = (page - 1) * per_page
     page_rows = rows[start:start + per_page]
-    return jsonify({'rows': page_rows, 'total': total, 'page': page,
+    return jsonify({'rows': page_rows, 'total': total, 'page': page, 'total_pages': (total + per_page - 1) // per_page,
                     'per_page': per_page, 'date_from': date_from, 'date_to': date_to})
 
 
@@ -17345,49 +17252,7 @@ def email_reply_contact_panel(reply_id):
 @app.route('/api/email/records', methods=['GET'])
 @login_required
 def email_records_api():
-    db = get_db()
-    user = g.user
-    page = max(1, int(request.args.get('page', 1)))
-    per_page = min(200, max(1, int(request.args.get('per_page', 20))))
-    search = request.args.get('search', '').strip()
-    status = request.args.get('status', '').strip()
-    date_from, date_to = date_range_params()
-    scope = request.args.get('scope', 'auto').strip()
-    mode = scope if scope in ('own', 'team') else 'auto'
-    where, params = _email_scope_where(user, 'r', mode)
-    team_where, team_params = _resolve_team_scope_filter(
-        request.args.get('team', '').strip(), request.args.get('sender', '').strip(),
-        user['id'], user['role'])
-    if team_where:
-        where += " AND " + team_where
-        params += team_params
-    if search:
-        where += " AND (r.recipient_email LIKE ? OR r.contact_name LIKE ? OR r.subject LIKE ?)"
-        params += [f'%{search}%'] * 3
-    if status in ('sent', 'simulated', 'failed', 'pending', 'suppressed'):
-        where += " AND r.status = ?"
-        params.append(status)
-    if date_from or date_to:
-        _lo_em, _hi_em = ve_day_utc_bounds(date_from, date_to)
-        if _lo_em:
-            where += " AND r.created_at >= ?"
-            params.append(_lo_em)
-        if _hi_em:
-            where += " AND r.created_at < ?"
-            params.append(_hi_em)
-    total = db.execute(f"SELECT COUNT(*) AS total FROM email_records r WHERE {where}", params).fetchone()['total']
-    offset = (page - 1) * per_page
-    rows = db.execute(
-        f"SELECT r.*, u.username AS sender_username, u.full_name AS sender_full_name "
-        f"FROM email_records r LEFT JOIN users u ON u.id=r.created_by "
-        f"WHERE {where} ORDER BY r.created_at DESC LIMIT ? OFFSET ?",
-        params + [per_page, offset]
-    ).fetchall()
-    out_records = [_row_with_dates(r, ('created_at', 'sent_at')) for r in rows]
-    return jsonify({
-        'records': out_records, 'total': total, 'page': page,
-        'per_page': per_page, 'total_pages': (total + per_page - 1) // per_page,
-    })
+    return _record_list('email')
 
 
 @app.route('/api/email/statistics', methods=['GET'])

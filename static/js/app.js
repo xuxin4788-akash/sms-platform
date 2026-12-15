@@ -427,7 +427,13 @@ function renderPagination(data, type) {
     return `<div class="pagination"><span class="pagination-info">${info}</span><div class="pagination-buttons">${buttons}</div></div>`;
 }
 
+function recordsPagination(data, type) {
+    return renderPagination(data, type) ||
+        '<div class="pagination"><span class="pagination-info">Total: ' + data.total + '</span></div>';
+}
+
 function changePage(type, page) {
+    if (type === 'activity') { state.activity.page = page; return renderActivityFeed(document.getElementById('page-content')); }
     if (type === 'contacts') { state.contacts.page = page; renderContacts(document.getElementById('page-content')); }
     else if (type === 'records') { state.records.page = page; renderRecords(document.getElementById('page-content')); }
     else if (type === 'contentSearch') { state.contentSearch.page = page; renderContentSearch(document.getElementById('page-content')); }
@@ -2122,6 +2128,7 @@ async function handleSendSMS() {
 // ============================================================
 async function renderRecords(container) {
     container.innerHTML = loadingHtml();
+    const pending = container.firstElementChild;
     try {
         var params = new URLSearchParams({ page: state.records.page, per_page: state.records.perPage, scope: 'own' });
         if (state.records.status) params.set('status', state.records.status);
@@ -2129,6 +2136,7 @@ async function renderRecords(container) {
         if (state.records.dateTo) params.set('date_to', state.records.dateTo);
         if (state.records.search) params.set('search', state.records.search);
         var data = await api('/api/sms/records?' + params.toString());
+        if (!pending.isConnected) return;
         state.records.total = data.total;
         state.records.totalPages = data.total_pages;
 
@@ -2147,8 +2155,8 @@ async function renderRecords(container) {
 
         container.innerHTML =
             '<h1 class="mb-4" style="font-size:22px;font-weight:700;">Mis Registros SMS</h1>' +
-            '<div class="card"><div class="card-body" style="padding-bottom:0;"><div class="toolbar"><div style="display:flex;gap:8px;flex:1;"><input type="text" class="search-input" placeholder="Buscar por numero, nombre, usuario o contenido..." value="' + escapeHtml(state.records.search) + '" onkeyup="handleRecordSearch(event)" style="flex:1;"><button onclick="triggerRecordSearch()" style="padding:8px 16px;background:#2563EB;color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:14px;">Buscar</button></div><select onchange="handleRecordStatusFilter(this.value)"><option value="">Todos los estados</option><option value="delivered"' + (state.records.status==='delivered'?' selected':'') + '>Entregado</option><option value="sent"' + (state.records.status==='sent'?' selected':'') + '>Aceptado</option><option value="failed"' + (state.records.status==='failed'?' selected':'') + '>Fallido</option><option value="pending"' + (state.records.status==='pending'?' selected':'') + '>Pendiente</option><option value="verifying"' + (state.records.status==='verifying'?' selected':'') + '>En verificacion</option><option value="scheduled"' + (state.records.status==='scheduled'?' selected':'') + '>Programado</option></select><input type="date" lang="es" value="' + state.records.dateFrom + '" onchange="handleRecordDateFrom(this.value)" title="Fecha desde"><input type="date" lang="es" value="' + state.records.dateTo + '" onchange="handleRecordDateTo(this.value)" title="Fecha hasta"><button class="btn btn-primary btn-sm" onclick="setRecordsToday()">Hoy</button><button class="btn btn-secondary btn-sm" onclick="clearRecordsFilters()">Limpiar</button><button class="btn btn-secondary btn-sm" id="records-export-btn" onclick="exportSmsRecords()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Descargar</button></div></div><div class="table-container"><table><thead><tr><th>Fecha</th><th>Usuario</th><th>Telefono</th><th>Nombre</th><th>Contenido</th><th>Estado</th><th title="Segmentos de facturacion (regla por idioma: 70 con acentos o CJK, 160 sin acentos)">Segm.</th><th title="Caracteres del contenido enviado">Carac.</th><th>Detalles API</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + renderPagination(data, 'records') + '</div>';
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
+            '<div class="card"><div class="card-body" style="padding-bottom:0;"><div class="toolbar"><div style="display:flex;gap:8px;flex:1;"><input type="text" class="search-input" placeholder="Buscar por numero, nombre, usuario o contenido..." value="' + escapeHtml(state.records.search) + '" onkeyup="handleRecordSearch(event)" style="flex:1;"><button onclick="triggerRecordSearch()" style="padding:8px 16px;background:#2563EB;color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:14px;">Buscar</button></div><select onchange="handleRecordStatusFilter(this.value)"><option value="">Todos los estados</option><option value="delivered"' + (state.records.status==='delivered'?' selected':'') + '>Entregado</option><option value="sent"' + (state.records.status==='sent'?' selected':'') + '>Aceptado</option><option value="failed"' + (state.records.status==='failed'?' selected':'') + '>Fallido</option><option value="pending"' + (state.records.status==='pending'?' selected':'') + '>Pendiente</option><option value="verifying"' + (state.records.status==='verifying'?' selected':'') + '>En verificacion</option><option value="scheduled"' + (state.records.status==='scheduled'?' selected':'') + '>Programado</option></select><input type="date" lang="es" value="' + state.records.dateFrom + '" onchange="handleRecordDateFrom(this.value)" title="Fecha desde"><input type="date" lang="es" value="' + state.records.dateTo + '" onchange="handleRecordDateTo(this.value)" title="Fecha hasta"><button class="btn btn-primary btn-sm" onclick="setRecordsToday()">Hoy</button><button class="btn btn-secondary btn-sm" onclick="clearRecordsFilters()">Limpiar</button>' + (data.can_export ? recordsExportButton('sms', params) : '') + '</div></div><div class="table-container"><table><thead><tr><th>Fecha</th><th>Usuario</th><th>Telefono</th><th>Nombre</th><th>Contenido</th><th>Estado</th><th title="Segmentos de facturacion (regla por idioma: 70 con acentos o CJK, 160 sin acentos)">Segm.</th><th title="Caracteres del contenido enviado">Carac.</th><th>Detalles API</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + recordsPagination(data, 'records') + '</div>';
+    } catch (err) { if (!pending.isConnected) return; container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
 }
 
 function handleRecordSearch(event) {
@@ -2173,19 +2181,20 @@ function handleRecordDateTo(date) { state.records.dateTo = date; state.records.p
 function setRecordsToday() { state.records.dateFrom = todayLocalStr(); state.records.dateTo = todayLocalStr(); state.records.page = 1; renderRecords(document.getElementById('page-content')); }
 function clearRecordsFilters() { state.records.status = ''; state.records.dateFrom = ''; state.records.dateTo = ''; state.records.search = ''; state.records.page = 1; renderRecords(document.getElementById('page-content')); }
 
-async function exportSmsRecords() {
-    const btn = document.getElementById('records-export-btn');
+function recordsExportButton(channel, query) {
+    const filters = new URLSearchParams(query);
+    filters.delete('page');
+    filters.delete('per_page');
+    const url = '/api/' + channel + '/records/export?' + filters;
+    return '<button class="btn btn-primary btn-sm" data-csv="' + escapeHtml(url) +
+        '" onclick="downloadRecordsCsv(this,this.dataset.csv)">Exportar CSV</button>';
+}
+
+async function downloadRecordsCsv(btn, path) {
     const defaultHtml = btn ? btn.innerHTML : '';
     try {
         if (btn) { btn.disabled = true; btn.style.opacity = '0.6'; btn.style.cursor = 'wait'; }
-        const params = new URLSearchParams();
-        params.set('scope', 'own');
-        if (state.records.status) params.set('status', state.records.status);
-        if (state.records.dateFrom) params.set('date_from', state.records.dateFrom);
-        if (state.records.dateTo) params.set('date_to', state.records.dateTo);
-        if (state.records.search) params.set('search', state.records.search);
-        const qs = params.toString();
-        const response = await fetch('/api/sms/records/export' + (qs ? '?' + qs : ''), { credentials: 'include' });
+        const response = await fetch(path, { credentials: 'include' });
         if (!response.ok) {
             const data = await response.json().catch(() => ({}));
             throw new Error(data.error || 'Error al exportar');
@@ -2197,7 +2206,9 @@ async function exportSmsRecords() {
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'registros_sms_' + new Date().toISOString().slice(0, 10) + '.csv';
+        const prefix = path.startsWith('/api/activity') ? 'actividad' :
+            (path.startsWith('/api/email/') ? 'registros_correo' : 'registros_sms');
+        a.download = prefix + '_' + todayLocalStr() + '.csv';
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -2216,18 +2227,24 @@ async function exportSmsRecords() {
 // Content Search
 // ============================================================
 if (!state.contentSearch) state.contentSearch = withToday({ keyword: '', page: 1, perPage: 20, total: 0, totalPages: 0, team: '', sender: '' });
-var RECORDS_FILTERS_CACHE = null;
-async function loadRecordsFilters() {
-    if (RECORDS_FILTERS_CACHE) return RECORDS_FILTERS_CACHE;
-    try { RECORDS_FILTERS_CACHE = await api('/api/records/filters'); }
-    catch (e) { RECORDS_FILTERS_CACHE = { teams: [], accounts: [] }; }
-    return RECORDS_FILTERS_CACHE;
+function loadRecordsFilters(team) {
+    return api('/api/records/filters' + (team ? '?team=' + encodeURIComponent(team) : ''));
+}
+
+function validRecordsSelection(filters, team, sender) {
+    return (!team || filters.teams.some(t => String(t.id) === String(team))) &&
+           (!sender || filters.accounts.some(a => String(a.id) === String(sender)));
 }
 
 async function renderContentSearch(container) {
     container.innerHTML = loadingHtml();
+    const pending = container.firstElementChild;
     try {
-        var filters = await loadRecordsFilters();
+        var filters = await loadRecordsFilters(state.contentSearch.team);
+        if (!pending.isConnected) return;
+        if (!validRecordsSelection(filters, state.contentSearch.team, state.contentSearch.sender)) {
+            return renderAccessDenied(container);
+        }
         var teamOpts = filters.teams || [];
         var senderOpts = filters.accounts || [];
         var params = new URLSearchParams({ page: state.contentSearch.page, per_page: state.contentSearch.perPage, scope: 'team' });
@@ -2237,6 +2254,7 @@ async function renderContentSearch(container) {
         if (state.contentSearch.team) params.set('team', state.contentSearch.team);
         if (state.contentSearch.sender) params.set('sender', state.contentSearch.sender);
         var data = await api('/api/sms/records?' + params.toString());
+        if (!pending.isConnected) return;
         state.contentSearch.total = data.total;
         state.contentSearch.totalPages = data.total_pages;
 
@@ -2256,8 +2274,9 @@ async function renderContentSearch(container) {
             '<div class="card"><div class="card-body" style="padding-bottom:0;"><div class="toolbar">' +
             '<select onchange="handleContentTeam(this.value)"><option value="">Todos los equipos</option>' + teamOpts.map(function(t) { return '<option value="' + t.id + '"' + (String(state.contentSearch.team) === String(t.id) ? ' selected' : '') + '>' + escapeHtml(t.label) + '</option>'; }).join('') + '</select>' +
             '<select onchange="handleContentSender(this.value)"><option value="">Todas las cuentas</option>' + senderOpts.map(function(a) { return '<option value="' + a.id + '"' + (String(state.contentSearch.sender) === String(a.id) ? ' selected' : '') + '>' + escapeHtml(a.label) + '</option>'; }).join('') + '</select>' +
-            '<input type="text" class="search-input" placeholder="Ingrese palabra clave del mensaje o nombre de usuario..." value="' + escapeHtml(state.contentSearch.keyword) + '" onkeyup="handleContentSearch(event)" style="flex:2;"><input type="date" lang="es" value="' + state.contentSearch.dateFrom + '" onchange="handleContentDateFrom(this.value)" title="Fecha desde"><input type="date" lang="es" value="' + state.contentSearch.dateTo + '" onchange="handleContentDateTo(this.value)" title="Fecha hasta"><button class="btn btn-primary btn-sm" onclick="setContentToday()">Hoy</button><button class="btn btn-secondary btn-sm" onclick="clearContentSearch()">Limpiar</button></div></div><div class="table-container"><table><thead><tr><th>Fecha</th><th>Usuario</th><th>Telefono</th><th>Nombre</th><th>Contenido</th><th>Estado</th><th title="Segmentos de facturacion">Segm.</th><th title="Caracteres del contenido enviado">Carac.</th><th>Detalles</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + renderPagination(data, 'contentSearch') + '</div>';
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
+            '<input type="text" class="search-input" placeholder="Ingrese palabra clave del mensaje o nombre de usuario..." value="' + escapeHtml(state.contentSearch.keyword) + '" onkeyup="handleContentSearch(event)" style="flex:2;"><input type="date" lang="es" value="' + state.contentSearch.dateFrom + '" onchange="handleContentDateFrom(this.value)" title="Fecha desde"><input type="date" lang="es" value="' + state.contentSearch.dateTo + '" onchange="handleContentDateTo(this.value)" title="Fecha hasta"><button class="btn btn-primary btn-sm" onclick="setContentToday()">Hoy</button><button class="btn btn-secondary btn-sm" onclick="clearContentSearch()">Limpiar</button>' +
+            (data.can_export ? recordsExportButton('sms', params) : '') + '</div></div><div class="table-container"><table><thead><tr><th>Fecha</th><th>Usuario</th><th>Telefono</th><th>Nombre</th><th>Contenido</th><th>Estado</th><th title="Segmentos de facturacion">Segm.</th><th title="Caracteres del contenido enviado">Carac.</th><th>Detalles</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + recordsPagination(data, 'contentSearch') + '</div>';
+    } catch (err) { if (!pending.isConnected) return; container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
 }
 
 function handleContentSearch(event) { if (event.key === 'Enter') { state.contentSearch.keyword = event.target.value; state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); } }
@@ -3502,16 +3521,11 @@ function clearAllTeamsFilters() {
 async function renderActivityFeed(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando actividad...</p></div>';
     const st = state.activity;
+    const pending = container.firstElementChild;
     try {
-        const filters = await api('/api/records/filters' +
-            (st.team ? '?team=' + encodeURIComponent(st.team) : ''));
-        if (st.team && !filters.teams.some(t => String(t.id) === String(st.team))) {
-            return renderAccessDenied(container);
-        }
-        if (st.account && !filters.accounts.some(a => String(a.id) === String(st.account))) {
-            st.account = '';
-            st.page = 1;
-        }
+        const filters = await loadRecordsFilters(st.team);
+        if (!pending.isConnected) return;
+        if (!validRecordsSelection(filters, st.team, st.account)) return renderAccessDenied(container);
         const params = new URLSearchParams();
         if (st.kind) params.set('kind', st.kind);
         if (st.dateFrom) params.set('date_from', st.dateFrom);
@@ -3522,6 +3536,7 @@ async function renderActivityFeed(container) {
         params.set('page', String(st.page || 1));
         params.set('per_page', String(st.perPage || 25));
         const data = await api('/api/activity?' + params.toString());
+        if (!pending.isConnected) return;
         const rows = data.rows || [];
         const kindLabel = { phone: 'Telefono', sms: 'SMS', email: 'Email' };
 
@@ -3561,8 +3576,6 @@ async function renderActivityFeed(container) {
         }).join('');
 
         const empty = '<tr><td colspan="5" class="text-center muted">Sin registros para este filtro</td></tr>';
-        const totalPages = Math.max(1, Math.ceil((data.total || 0) / (st.perPage || 25)));
-
         params.delete('page');
         params.delete('per_page');
         const exportUrl = '/api/activity?export=1&' + params.toString();
@@ -3586,16 +3599,12 @@ async function renderActivityFeed(container) {
             '" onkeydown="if(event.key===\'Enter\'){state.activity.search=this.value;state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))}">' +
             '    <button class="btn btn-secondary btn-sm" onclick="state.activity.dateFrom=todayLocalStr();state.activity.dateTo=todayLocalStr();state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">Hoy</button>' +
             '    <button class="btn btn-ghost btn-sm" onclick="stResetActivity();renderActivityFeed(document.getElementById(\'page-content\'))">Limpiar</button>' +
-            '    <a class="btn btn-primary btn-sm" href="' + exportUrl + '">Exportar CSV</a>' +
+            '    <a class="btn btn-primary btn-sm" href="' + escapeHtml(exportUrl) + '" onclick="event.preventDefault();downloadRecordsCsv(null,this.getAttribute(&quot;href&quot;))">Exportar CSV</a>' +
             '  </div>' +
             '  <div class="table-wrap"><table class="table"><thead><tr>' +
             '    <th>Tipo</th><th>Cuenta / Equipo</th><th>Destino</th><th>Fecha y hora</th><th>Resultado</th>' +
             '  </tr></thead><tbody>' + (rows.length ? body : empty) + '</tbody></table></div>' +
-            '  <div class="pagination">' +
-            '    <button class="btn btn-ghost btn-sm" ' + (st.page <= 1 ? 'disabled' : '') + ' onclick="state.activity.page=' + (st.page - 1) + ';renderActivityFeed(document.getElementById(\'page-content\'))">Anterior</button>' +
-            '    <span class="muted">Pag ' + st.page + ' / ' + totalPages + ' (' + data.total + ' registros)</span>' +
-            '    <button class="btn btn-ghost btn-sm" ' + (st.page >= totalPages ? 'disabled' : '') + ' onclick="state.activity.page=' + (st.page + 1) + ';renderActivityFeed(document.getElementById(\'page-content\'))">Siguiente</button>' +
-            '  </div>' +
+            recordsPagination(data, 'activity') +
             '</div>';
 
         // Badge utility colors
@@ -3606,6 +3615,7 @@ async function renderActivityFeed(container) {
             document.head.appendChild(s);
         }
     } catch (e) {
+        if (!pending.isConnected) return;
         container.innerHTML = '<div class="alert alert-error">Error cargando actividad: ' + escapeHtml(e.message || e) + '</div>';
     }
 }
@@ -7342,10 +7352,25 @@ function pollEmailJob(jobId) {
 async function renderEmailRecords(container, opts) {
     state.emailRecordsScope = (opts && opts.scope) || 'own';
     state.emailRecordsTitle = (opts && opts.title) || 'Mis Registros de Correo';
-    var filters = await loadRecordsFilters();
+    if (state.emailRecordsShowFilters !== (state.emailRecordsScope === 'team')) state.emailRecords.page = 1;
+    state.emailRecordsShowFilters = state.emailRecordsScope === 'team';
+    container.innerHTML = loadingHtml();
+    const pending = container.firstElementChild;
+    let filters = {};
+    if (state.emailRecordsShowFilters) {
+        try {
+            filters = await loadRecordsFilters(state.emailRecords.team);
+        } catch (e) {
+            if (pending.isConnected) container.innerHTML = '<p>' + escapeHtml(e.message) + '</p>';
+            return;
+        }
+        if (!pending.isConnected) return;
+        if (!validRecordsSelection(filters, state.emailRecords.team, state.emailRecords.sender)) {
+            return renderAccessDenied(container);
+        }
+    }
     var teamOpts = filters.teams || [];
     var senderOpts = filters.accounts || [];
-    state.emailRecordsShowFilters = state.emailRecordsScope === 'team';
     var filterHtml = state.emailRecordsShowFilters
         ? '<select onchange="handleEmailRecordTeam(this.value)"><option value="">Todos los equipos</option>' + teamOpts.map(function(t) { return '<option value="' + t.id + '"' + (String(state.emailRecords.team) === String(t.id) ? ' selected' : '') + '>' + escapeHtml(t.label) + '</option>'; }).join('') + '</select>' +
           '<select onchange="handleEmailRecordSender(this.value)"><option value="">Todas las cuentas</option>' + senderOpts.map(function(a) { return '<option value="' + a.id + '"' + (String(state.emailRecords.sender) === String(a.id) ? ' selected' : '') + '>' + escapeHtml(a.label) + '</option>'; }).join('') + '</select>'
@@ -7365,7 +7390,7 @@ async function renderEmailRecords(container, opts) {
     loadEmailRecords();
 }
 
-function handleEmailRecordTeam(team) { state.emailRecords.team = team; state.emailRecords.sender = ''; state.emailRecords.page = 1; loadEmailRecords(); }
+function handleEmailRecordTeam(team) { state.emailRecords.team = team; state.emailRecords.sender = ''; state.emailRecords.page = 1; navigateRefreshSafe(); }
 function handleEmailRecordSender(sender) { state.emailRecords.sender = sender; state.emailRecords.page = 1; loadEmailRecords(); }
 
 function emailRecordQuery() {
@@ -7385,8 +7410,13 @@ function emailRecordQuery() {
 async function loadEmailRecords() {
     var body = document.getElementById('email-records-body');
     if (!body) return;
+    body.innerHTML = loadingHtml();
+    const pending = body.firstElementChild;
+    const query = emailRecordQuery();
+    const team = state.emailRecordsShowFilters;
     try {
-        var data = await api('/api/email/records?' + emailRecordQuery());
+        var data = await api('/api/email/records?' + query);
+        if (!pending.isConnected) return;
         var labels = { sent: ['Enviado', 'badge-green'], simulated: ['Simulado', 'badge-blue'], failed: ['Fallido', 'badge-red'], pending: ['Pendiente', 'badge-yellow'], suppressed: ['Suprimido', 'badge-gray'] };
         var rows = (data.records || []).map(function(r) {
             var lb = labels[r.status] || [r.status, 'badge-gray'];
@@ -7394,13 +7424,15 @@ async function loadEmailRecords() {
             var err = r.error_msg ? '<div class="text-secondary text-sm" style="color:#DC2626;">' + escapeHtml(r.error_msg) + '</div>' : '';
             var appCell = r.app_name ? escapeHtml(r.app_name) : '<span class="text-secondary">-</span>';
             var fromCell = r.from_email ? escapeHtml(r.from_email) : '<span class="text-secondary">-</span>';
-            return '<tr><td style="white-space:nowrap;">' + dt + '</td><td>' + appCell + '</td><td>' + fromCell + '</td><td>' + escapeHtml(r.recipient_email) + '</td><td>' + escapeHtml(r.contact_name || '-') + '</td><td>' + escapeHtml(r.subject || '') + '</td><td><span class="badge ' + lb[1] + '">' + lb[0] + '</span>' + err + '</td></tr>';
+            return '<tr><td style="white-space:nowrap;">' + dt + '</td>' + (team ? '<td>' + escapeHtml(r.sender_username || '-') + '</td>' : '') + '<td>' + appCell + '</td><td>' + fromCell + '</td><td>' + escapeHtml(r.recipient_email) + '</td><td>' + escapeHtml(r.contact_name || '-') + '</td><td>' + escapeHtml(r.subject || '') + '</td><td><span class="badge ' + lb[1] + '">' + lb[0] + '</span>' + err + '</td></tr>';
         }).join('');
-        if (!rows) rows = '<tr><td colspan="7" class="text-center text-secondary" style="padding:24px;">Sin registros.</td></tr>';
-        body.innerHTML = '<div class="table-container"><table><thead><tr><th>Fecha</th><th>APP</th><th>Remitente</th><th>Correo</th><th>Nombre</th><th>Asunto</th><th>Estado</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
-            renderPagination(data, 'emailRecords') +
-            '<div style="padding:0 16px 16px;" class="text-secondary text-sm">Total: ' + data.total + '</div>';
+        if (!rows) rows = '<tr><td colspan="' + (team ? 8 : 7) + '" class="text-center text-secondary" style="padding:24px;">Sin registros.</td></tr>';
+        const csv = team && data.can_export ? recordsExportButton('email', query) : '';
+        body.innerHTML = csv + '<div class="table-container"><table><thead><tr><th>Fecha</th>' +
+            (team ? '<th>Usuario</th>' : '') + '<th>APP</th><th>Remitente</th><th>Correo</th><th>Nombre</th><th>Asunto</th><th>Estado</th></tr></thead><tbody>' +
+            rows + '</tbody></table></div>' + recordsPagination(data, 'emailRecords');
     } catch (e) {
+        if (!pending.isConnected) return;
         body.innerHTML = '<div class="empty-state"><p>' + escapeHtml(e.message) + '</p></div>';
     }
 }

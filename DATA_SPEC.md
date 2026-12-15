@@ -358,6 +358,8 @@
 
 筛选支持：`kind`、`date_from/date_to`、`team`（按团队单元=负责人+成员）、`account`（单个账户）、`search`（目标/联系人/内容/状态）、分页；`?export=1` 输出 UTF-8-BOM CSV（Tipo, Fecha y hora, Cuenta, Equipo, Destino, Contacto, Resultado, Duracion(s), Con respuesta），导出上限 `ACTIVITY_EXPORT_MAX_ROWS`。
 
+内容搜索和团队邮件与综合活动共用团队及账户交集规则。空筛选保留登录账户原有范围，非法编号、越权或不相交的筛选返回零条。个人记录始终限本人。短信和邮件记录按委内瑞拉日历日筛选创建时间，搜索包含发送账户用户名；记录数及 CSV 使用相同条件，按创建时间、记录 ID、短信重试序号降序。CSV 忽略页码和每页条数，受 `SMS_EXPORT_MAX_ROWS` 限制。团队邮件导出仅供拥有该页面和导出权限的管理员使用，不含正文与费用。
+
 **作用域**：与 SMS/邮件一致（admin 全量 / team_admin 自己+成员 / member 仅自己）。前端页面当前仅 admin 可见菜单；接口本身按登录角色收敛，后续如需开放给团队管理员可放开菜单即可。
 
 | 列 | 来源 | 说明 |

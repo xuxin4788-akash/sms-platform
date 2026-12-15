@@ -130,8 +130,10 @@ class TimezoneAuditTest(unittest.TestCase):
     def test_date_bounds_exclusive_upper(self):
         """P1-02: filters must use `< next-day-04:00 UTC` (exclusive) so a row
         at 23:59:59.500 still belongs to the local day."""
-        self.assertIn("query += \" AND r.created_at < ?\"", _SRC)
-        self.assertIn("where += \" AND r.created_at < ?\"", _SRC)
+        # Both lists and downloads use the same date predicate.
+        shared = _SRC.split('def _record_query(channel):', 1)[1].split('def _record_list', 1)[0]
+        self.assertIn("('r.created_at < ?', hi)", shared)
+        self.assertEqual(_SRC.count('query, params, total = _record_query(channel)'), 2)
         # ve_day_utc_bounds upper bound: same-day + 4h + 1 day (exclusive).
         self.assertIn("+ timedelta(hours=4)\n              + timedelta(days=1)",
                       _SRC)

@@ -11,7 +11,7 @@ MANAGEMENT = {
     'export': 'Exportar datos', 'cost': 'Ver costos del equipo',
     'settlement': 'Consultar liquidación del equipo (solo lectura)',
 }
-EXPORTS = {'export_users', 'export_passwords', 'export_sms_records', 'export_teams_stats'}
+EXPORTS = {'export_users', 'export_passwords', 'export_sms_records', 'export_email_records', 'export_teams_stats'}
 EDITS = {'update_user', 'delete_user', 'bulk_delete_users', 'bulk_update_passwords'}
 CREATES = {'create_user', 'bulk_create_users', 'bulk_import_users'}
 
