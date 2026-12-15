@@ -26,3 +26,11 @@ sms_runtime 有业务读写权限，能读取应用所需的敏感配置。角�
 ## 发布后只读验收
 
 在服务器仓库根目录运行 `bash deploy/verify-release.sh <已发布的完整提交号>`。脚本要求当前版本包含指定提交，核对 Git、工作区、应用容器及 Nginx 实际提供的静态文件，检查数据库端口、运行身份和登录页。仅在 Nginx 容器内通过回环地址测试 HTTPS，未验证公网证书。命令不拉取代码、不重启服务、不切换角色。输出“待完成”表示需要另行安排运行账户切换。自动更新期间如遇版本变化，等本轮同步结束再执行。
+
+## 手动完成部署和定时备份
+
+四小时更新窗口结束后，在已快进至审核提交的标准生产目录运行 `bash deploy/finish-rollout.sh <完整提交号>`。脚本先生成备份并实际恢复到无网络的临时 PostgreSQL，再构建并用断网临时容器运行独立 SQLite 业务测试。已有 runtime 覆盖文件时重建应用并验证，否则调用上述切换流程。已有受限账户会重新应用授权白名单，包含可选的历史话机价格表只读授权。运行过程中应用会短暂重启。生产验收只读核对实际数据库中的授权归属和分机绑定，不创建测试账号，不调用供应商。
+
+仅标准路径 /opt/sms-platform 会安装 sms-verified-backup.timer。每天 UTC 06:30（委内瑞拉 02:30）备份，停机错过的任务会在下次启动时补跑。检查 `systemctl list-timers sms-verified-backup.timer` 和 `journalctl -u sms-verified-backup.service`。用 `systemctl disable --now sms-verified-backup.timer` 停用后续定时任务。不会启动 GitHub 自动更新。
+
+本机备份位于 /opt/sms-platform-backup/daily，含业务敏感信息，限制目录及文件权限。仅恢复演练成功的备份生成 .sha256 文件。任务不自动删除旧文件；按容量安排保留策略和异地加密副本。备份盘可用空间不足数据库大小四倍加 1 GiB 时提前退出。若 Docker 使用独立磁盘，还需单独留出恢复空间。备份只覆盖应用数据库，不含 PostgreSQL 角色、环境文件、证书或外部附件。

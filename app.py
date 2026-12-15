@@ -10046,7 +10046,21 @@ def admin_settlement():
         summary[key] = round(summary[key] + value, 2)
     summary['total_cost'] = round(summary['total_cost'] + unassigned['sms_cost'], 2)
     summary['unassigned_sms'] = unassigned
+    # Sum already-rounded account charges, irrespective of the current channel.
+    costs = ('sms_cost','voice_cost','mail_cost','legacy_cost','total_cost')
+    groups = {}
+    for account in acc.values():
+        code = (account['country'] or '').strip().upper() or 'Sin país'
+        bucket = groups.setdefault(code, {k:0 for k in costs})
+        for k in costs:
+            bucket[k] += round(account[k]*100)
+    by_country = [dict(country=code, **{k:v/100 for k,v in bucket.items()})
+                  for code,bucket in sorted(groups.items())]
+    if unassigned['sms_total']:
+        by_country.append(dict(country='Sin asignar', sms_cost=unassigned['sms_cost'],
+                               voice_cost=0, mail_cost=0, legacy_cost=0, total_cost=unassigned['sms_cost']))
     return jsonify({
+        'countries': by_country,
         'teams': teams,
         'accounts': sorted(acc.values(), key=lambda x: x['team_id']),
         'actions': actions,

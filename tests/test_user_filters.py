@@ -66,7 +66,16 @@ class UserFilters(unittest.TestCase):
                 if username == 'admin':
                     role.select_option('team_admin')
                     expect(names).to_have_count(2)
+                    page.get_by_text('Control operativo',exact=True).click()
+                    expect(page.locator('#page-content tbody')).to_contain_text('worker')
+                    page.locator('select[name=view]').select_option('channels')
+                    expect(page.locator('#page-content tbody')).to_contain_text('Infinity')
+                    page.locator('select[name=view]').select_option('audit')
+                    expect(page.locator('#page-content section')).to_contain_text('Página 1')
+                    page.locator('#ops-back').click()
+                    expect(names).to_have_count(initial)
                 else:
+                    expect(page.get_by_text('Control operativo',exact=True)).to_have_count(0)
                     expect(page.get_by_text('Creacion Masiva', exact=True)).not_to_be_visible()
                     expect(page.locator('button[onclick="exportUsers()"]')).not_to_be_visible()
                     expect(page.locator('.user-row-check')).to_have_count(0)

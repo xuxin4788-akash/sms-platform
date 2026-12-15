@@ -153,6 +153,27 @@ class BusinessPermissions(base.PolicyTest):
             self.assertEqual(a.sms_cost_for_scope('created_by=?', [user], db=db), 0.20)
             self.assertEqual(a.sms_cost_for_scope("created_by=? AND request_id='quota_retry'", [user], db=db), 0.08)
             self.assertEqual(db.execute("SELECT team_creator_id FROM users WHERE id=?", (user,)).fetchone()['team_creator_id'], team)
+        ops = '/api/admin/operations'
+        for view in ('audit','staff','channels'):
+            for client in (member,leader,observer):
+                self.assertEqual(client.get(ops,query_string={'view':view}).status_code,403)
+        staff = root.get(ops+'?view=staff')
+        self.assertIn('no-store',staff.headers['Cache-Control'])
+        self.assertNotIn(b'api_pwd',staff.data)
+        profile = next(r for r in staff.json['rows'] if r['id']==user)
+        self.assertEqual((profile['team'],profile['sms_country'],profile['voice_country'],
+                          profile['country_cap'],profile['channel']), ('leader','co','ar',2,'Alternative'))
+        audit = root.get(ops+'?view=audit&q=member').json
+        self.assertTrue(any(r['actor']=='leader' and r['subject']=='member' for r in audit['rows']))
+        self.assertEqual(root.get(ops+'?view=audit&q=absent').json['rows'],[])
+        self.assertEqual(root.get(ops+'?view=audit&date_from=2026-02-30').status_code,400)
+        monitor = root.get(ops+'?view=channels').json['rows']
+        self.assertTrue(any(r['channel']=='SMS' and r['country']=='co' and r['failed']==1 for r in monitor))
+        settlement = root.get('/api/admin/settlement').json
+        for field in ('sms_cost','voice_cost','mail_cost','legacy_cost','total_cost'):
+            self.assertAlmostEqual(sum(r[field] for r in settlement['countries']),settlement['summary'][field])
+        self.assertEqual(next(r for r in settlement['countries'] if r['country']=='MX')['sms_cost'],
+                         settlement['summary']['sms_cost'])
         change(root,team,sms_cap=3,sms_cap_co=5)
         self.assertEqual(quota_sms()['remaining'],0)
         self.assertEqual(member.post('/api/sms/send',json=payload).status_code,429)

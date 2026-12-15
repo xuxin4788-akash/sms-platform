@@ -145,7 +145,107 @@ def assign_extension(db, user, code, ext_id):
     return True
 
 
+def staff_routes(api, db):
+    """Current assignments only. Keep archived accounts in settlement and history."""
+    global_cap = api.get_global_daily_sms_limit(db)
+    rows = db.execute("""SELECT u.id,u.username,u.extnumber,u.is_active,u.daily_limit,
+        t.username AS team,t.country,p.settings AS personal,b.settings AS parent,c.daily_sms_limit
+        FROM users u JOIN users t ON u.team_creator_id=t.id AND t.role='team_admin'
+        LEFT JOIN business_access p ON p.uid=u.id LEFT JOIN business_access b ON b.uid=t.id
+        LEFT JOIN team_config c ON c.team_admin_id=t.id
+        WHERE u.role='team_member' AND u.deleted_at IS NULL ORDER BY t.username,u.username""").fetchall()
+    channels = {}
+    result = []
+    for r in rows:
+        own = json.loads(r['personal'] or '{}')
+        parent = json.loads(r['parent'] or '{}')
+        home = api.normalize_country(r['country'])
+        item = {k:r[k] for k in ('id','username','team','extnumber','is_active')}
+        for ch in ('sms','voice'):
+            code = own.get(ch+'_country', home)
+            item[ch+'_country'] = code
+            item[ch] = allowed(own,ch) and (ch+'_countries' not in parent or code in countries(parent,ch,home))
+        key = (item['sms_country'],own.get('channel_id'))
+        if key not in channels:
+            cfg = api.get_sms_config_for_country(*key)
+            channels[key] = cfg['name'] if cfg else None
+        item['channel'] = channels[key]
+        caps = [global_cap,r['daily_sms_limit'],r['daily_limit'],parent.get('sms_cap'),own.get('sms_limit')]
+        item['total_cap'] = min((v for v in caps if v and v > 0), default=0)
+        item['country_cap'] = parent.get('sms_cap_'+key[0],0)
+        result.append(item)
+    return result
+
+
+def channel_status(db, lo, hi):
+    stats = []
+    # Aggregate observed activity only, without contacting providers.
+    for name, table, route in [('SMS','sms_attempts','quota_country'),
+                               ('Infinity','voice_records','country'),('Correo','email_records',"''")]:
+        rows = db.execute(f"""SELECT COALESCE({route},'') AS route,status,COUNT(*) AS n
+            FROM {table} WHERE created_at>=? AND created_at<? GROUP BY 1,2""",(lo,hi)).fetchall()
+        groups = {}
+        for row in rows:
+            if row['status'] in ('simulated','suppressed'):
+                continue
+            bucket = groups.setdefault(row['route'], dict(total=0,failed=0,pending=0))
+            bucket['total'] += row['n']
+            if row['status'] == 'failed':
+                bucket['failed'] += row['n']
+            elif row['status'] in ('initiated','pending','verifying','ringing','answered'):
+                bucket['pending'] += row['n']
+        if not groups:
+            groups[''] = dict(total=0,failed=0,pending=0)
+        stats.extend(dict(channel=name,country=code,**values) for code,values in groups.items())
+    return stats
+
+
+def install_operations(api):
+    @api.app.get('/api/admin/operations')
+    @api.admin_required
+    def operations():
+        from datetime import datetime, timezone
+        db = api.get_db()
+        view = request.args.get('view','audit')
+        if view == 'staff':
+            return jsonify(rows=staff_routes(api,db))
+        today = datetime.now(timezone.utc).astimezone(api.VE_TZ).date().isoformat()
+        start, end = (v or today for v in api.date_range_params())
+        try:
+            lo, hi = api.ve_day_utc_bounds(start,end)
+            if lo >= hi:
+                raise ValueError()
+        except (ValueError, OverflowError):
+            return jsonify(error='Fechas no válidas'), 400
+        if view == 'channels':
+            return jsonify(rows=channel_status(db,lo,hi))
+        page = request.args.get('page',1,type=int)
+        if view != 'audit' or not 1 <= page <= 100000:
+            return jsonify(error='Filtro no válido'),400
+        search = request.args.get('q','').strip().lower()[:100]
+        params = [lo,hi]
+        where = 'h.created_at>=? AND h.created_at<?'
+        if search:
+            where += ' AND (LOWER(a.username) LIKE ? OR LOWER(u.username) LIKE ? OR LOWER(t.username) LIKE ?)'
+            params.extend(['%'+search+'%']*3)
+        rows = db.execute(f"""SELECT h.id,h.created_at,a.username AS actor,u.username AS subject,
+            t.username AS team,h.previous,h.current_grants FROM access_history h
+            LEFT JOIN users a ON a.id=h.actor_id LEFT JOIN users u ON u.id=h.subject_id
+            LEFT JOIN users t ON t.id=h.team_id AND t.role='team_admin'
+            WHERE {where} ORDER BY h.created_at DESC,h.id DESC LIMIT 51 OFFSET ?""",
+            params+[(page-1)*50]).fetchall()
+        return jsonify(rows=[dict(dict(r),created_at=api._utc_to_ve(r['created_at'])) for r in rows[:50]],
+                       more=len(rows)>50)
+
+    @api.app.after_request
+    def protect_operations(response):
+        if request.endpoint in ('operations','admin_settlement'):
+            response.headers['Cache-Control'] = 'private, no-store'
+        return response
+
+
 def install(api):
+    install_operations(api)
     @api.app.route('/api/users/<int:uid>/policy', methods=['GET','PUT'])
     @api.manager_required
     def account_policy(uid):

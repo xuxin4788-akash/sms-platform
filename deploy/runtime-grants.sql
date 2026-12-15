@@ -37,6 +37,9 @@ BEGIN
     IF to_regclass('public.webphone_records') IS NOT NULL THEN
         GRANT SELECT ON public.webphone_records TO sms_runtime;
     END IF;
+    IF to_regclass('public.webphone_billing_prices') IS NOT NULL THEN
+        GRANT SELECT ON public.webphone_billing_prices TO sms_runtime;
+    END IF;
     FOR seq IN SELECT s.oid::regclass FROM pg_class s
         JOIN pg_depend d ON d.objid=s.oid AND d.classid='pg_class'::regclass
         JOIN pg_class t ON t.oid=d.refobjid AND d.refclassid='pg_class'::regclass

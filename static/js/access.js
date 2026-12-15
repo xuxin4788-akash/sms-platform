@@ -1,5 +1,5 @@
 // One role-aware editor. Each tab has its own save to avoid incidental grants.
-async function showPermModal(uid) {
+async function showPermModal(uid, onSaved) {
     const url = '/api/users/' + uid + '/policy';
     try {
         const d = await api(url);
@@ -163,7 +163,8 @@ async function showPermModal(uid) {
                     if (await item.save(form) === false) return;
                     hideModal();
                     showToast('Permisos guardados','success');
-                    renderUsers(document.getElementById('page-content'));
+                    if (onSaved) onSaved();
+                    else renderUsers(document.getElementById('page-content'));
                 } catch (err) { showToast(err.message,'error'); }
                 finally { submit.disabled = false; }
             };
@@ -271,4 +272,85 @@ async function renderAgentReport(container) {
         select.onchange = date.onchange = card.querySelector('button').onclick = () => load(1);
         await load(1);
     } catch (err) { card.textContent = err.message; }
+}
+
+// Administrative read models. Editing continues through the same policy dialog.
+function renderOperations(container, view = 'staff') {
+    if (state.user?.role !== 'admin') return;
+    container.innerHTML = '<div class="flex-between mb-4"><h1>Control operativo</h1>' +
+        '<button class="btn btn-secondary" id="ops-back">Volver a Usuarios</button></div>' +
+        '<div class="card" style="padding:18px"><form class="filter-row filter-row-multi">' +
+        '<select aria-label="Vista" class="form-control" name="view"><option value="staff">Rutas y límites</option>' +
+        '<option value="audit">Auditoría de permisos</option><option value="channels">Estado de canales</option></select>' +
+        '<label>Desde (VE)<input class="form-control" name="start" type="date" required></label>' +
+        '<label>Hasta (VE)<input class="form-control" name="end" type="date" required></label>' +
+        '<input type="search" class="form-control" name="q" aria-label="Buscar cuenta o equipo" placeholder="Cuenta o equipo">' +
+        '<button class="btn btn-primary">Consultar</button></form><section></section></div>';
+    const form = container.querySelector('form');
+    const {start, end, q} = form.elements;
+    const output = container.querySelector('section');
+    const viewer = state.user;
+    start.value = end.value = todayLocalStr();
+    container.querySelector('#ops-back').onclick = () => renderUsers(container);
+    const text = v => escapeHtml(String(v ?? '—'));
+    const route = (r,k) => (r[k] ? '' : 'Bloqueado · ') + text(r[k+'_country']?.toUpperCase() || 'Sin país');
+    const cap = n => n || 'Sin tope';
+    let sequence = 0;
+    async function load(page = 1) {
+        const request = ++sequence;
+        const args = new URLSearchParams({view, page, date_from:start.value, date_to:end.value, q:q.value});
+        output.textContent = 'Consultando…';
+        try {
+            const data = await api('/api/admin/operations?' + args);
+            if (request !== sequence || viewer !== state.user || !output.isConnected) return;
+            let rows = data.rows, columns, note, cells;
+            if (view === 'staff') {
+                const search = q.value.trim().toLowerCase();
+                rows = rows.filter(r => (r.username+' '+r.team).toLowerCase().includes(search));
+                columns = ['Equipo','Miembro','Telefonía','Extensión','SMS','Canal SMS','Tope país','Tope total',''];
+                note = 'Configuración actual · Límites diarios por miembro. Se aplican ambos topes de SMS.';
+                cells = r => [text(r.team),text(r.username)+(r.is_active ? '' : ' · Inactivo'),route(r,'voice'),text(r.extnumber || '—'),
+                    route(r,'sms'),text(r.channel || 'Sin canal'),cap(r.country_cap),cap(r.total_cap),
+                    '<button class="btn btn-secondary btn-sm" data-uid="'+r.id+'">Permisos</button>'];
+            } else if (view === 'audit') {
+                columns = ['Fecha VE','Operador','Cuenta','Equipo','Cambios'];
+                note = 'Permisos de cuenta, menú, servicios y datos · Página ' + page;
+                cells = r => [text(r.created_at),text(r.actor),text(r.subject),text(r.team),
+                    '<details><summary>Comparar</summary><div style="max-width:420px;white-space:normal;overflow-wrap:anywhere">' +
+                    '<strong>Antes</strong> '+text(r.previous)+'<br><strong>Después</strong> '+text(r.current_grants)+'</div></details>'];
+            } else {
+                columns = ['Canal','País de ruta','Registros','Fallidos','En curso','Estado'];
+                note = 'Actividad registrada en el período · Revisar si hay fallos. Los pendientes no indican una avería. Sin consultas al proveedor.';
+                cells = r => [text(r.channel),text(r.country.toUpperCase() || '—'),r.total,r.failed,r.pending,
+                    r.failed ? '<strong style="color:var(--danger)">Revisar</strong>' : r.total ? 'Sin fallos registrados' : 'Sin actividad'];
+            }
+            output.innerHTML = '<p class="text-secondary" style="margin:16px 0">'+note+'</p><div class="table-container"><table><thead><tr>'+
+                columns.map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>'+
+                (rows.map(r=>'<tr>'+cells(r).map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('') ||
+                    '<tr><td colspan="'+columns.length+'">Sin registros</td></tr>')+'</tbody></table></div>';
+            output.querySelectorAll('[data-uid]').forEach(b=>b.onclick=()=>showPermModal(Number(b.dataset.uid),()=>load(page)));
+            if (view === 'audit') {
+                for (const [offset,label] of [[-1,'Anterior'],[1,'Siguiente']]) {
+                    if (offset < 0 ? page === 1 : !data.more) continue;
+                    const button = document.createElement('button');
+                    button.className = 'btn btn-secondary btn-sm';
+                    button.textContent = label;
+                    button.onclick = () => load(page+offset);
+                    output.append(button);
+                }
+            }
+        } catch (err) { if (request === sequence) output.textContent = err.message; }
+    }
+    form.onsubmit = e => { e.preventDefault(); load(); };
+    form.elements.view.onchange = () => {
+        view = form.elements.view.value;
+        for (const input of [start,end]) {
+            input.disabled = view === 'staff';
+            input.parentElement.style.display = input.disabled ? 'none' : '';
+        }
+        q.style.display = view === 'channels' ? 'none' : '';
+        load();
+    };
+    form.elements.view.value = view;
+    form.elements.view.onchange();
 }

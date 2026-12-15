@@ -1,0 +1,11 @@
+[Unit]
+Description=SMS platform PostgreSQL backup and isolated restore test
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/sms-platform
+ExecStart=/bin/bash /opt/sms-platform/deploy/backup-verified.sh
+UMask=0077
+TimeoutStartSec=3h

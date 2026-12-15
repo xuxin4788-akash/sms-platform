@@ -36,6 +36,24 @@ with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as conn:
         cur.execute('SELECT quota_country,billed_segments FROM sms_attempts LIMIT 0')
         cur.execute('SELECT subject_id,team_id,capability,resource FROM access_grants LIMIT 0')
         cur.execute('SELECT uid,settings FROM business_access LIMIT 0')
+        cur.execute('''SELECT count(*), count(*) FILTER (WHERE
+            d.role IS DISTINCT FROM 'data_agent' OR m.role IS DISTINCT FROM 'team_member'
+            OR t.role IS DISTINCT FROM 'team_admin' OR d.team_creator_id IS DISTINCT FROM a.team_id
+            OR m.team_creator_id IS DISTINCT FROM a.team_id OR NOT d.is_active OR NOT m.is_active
+            OR NOT t.is_active OR d.deleted_at IS NOT NULL OR m.deleted_at IS NOT NULL OR t.deleted_at IS NOT NULL)
+            FROM access_grants a LEFT JOIN users d ON d.id=a.subject_id
+            LEFT JOIN users m ON m.id::text=a.resource LEFT JOIN users t ON t.id=a.team_id
+            WHERE a.capability LIKE 'read_%' ''')
+        grants, invalid = cur.fetchone()
+        print('Data Agent 授权项', grants, '归属或状态待复核', invalid)
+        cur.execute('''SELECT count(*) FROM business_access b JOIN users u ON u.id=b.uid
+            LEFT JOIN extensions e ON e.assigned_to=u.id AND e.extnumber=u.extnumber AND e.country=b.voice_country
+            WHERE u.role='team_member' AND u.deleted_at IS NULL AND u.is_active
+            AND b.voice_country IS NOT NULL AND e.id IS NULL''')
+        missing = cur.fetchone()[0]
+        print('已指定国家但分机绑定待复核', missing)
+        if invalid or missing:
+            print('注意：请在 Control operativo 复核以上配置，未修改数据。')
         print('应用数据库账户',role,'超级用户',privileged)
         if os.environ.get('SMS_DB_MODE') == 'runtime':
             if privileged or role != 'sms_runtime':
