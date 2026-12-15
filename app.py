@@ -10077,32 +10077,75 @@ def _settlement_report(team_scope=None):
     })
 
 
+def _quality_voice_gaps(db, users, windows, lo, hi):
+    """Protect zero-activity decisions for current and historical phone routes."""
+    required = {u['id']: set() for u in users}
+    for u in users:
+        if u['extnumber'] or u['explicit_voice']:
+            required[u['id']].add((u['voice_country'] or '').strip().lower())
+    snapshots = db.execute("""SELECT bindings FROM infinity_bindings WHERE
+        (observed_at>=? AND observed_at<?) OR observed_at=(
+            SELECT MAX(observed_at) FROM infinity_bindings WHERE observed_at<?)""",
+        (lo, hi, lo)).fetchall()
+    for snapshot in snapshots:
+        for key, match in json.loads(snapshot['bindings']).items():
+            if isinstance(match, list) and match and match[0] in required:
+                required[match[0]].add(key.split(':', 1)[0])
+    start = _utc_to_ve(lo)
+    end = _utc_to_ve(datetime.fromisoformat(hi) - timedelta(seconds=1))
+    complete = {cc for cc, window in windows.items()
+                if window['start'] <= start and window['end'] >= end}
+    return {uid: sorted(countries - complete) for uid,countries in required.items()}
+
+
+def _quality_touches(db, routes, contacts, now):
+    """Match only the contact owner's activity. Never infer a CDR owner from a number."""
+    phones, emails = set(), set()
+    for c in contacts:
+        if c['_key']:
+            phones.add((c['created_by'], c['_key']))
+        if c['_email']:
+            emails.add((c['created_by'], c['_email']))
+    last_phone, last_mail = {}, {}
+    cutoff = (now - timedelta(days=180)).isoformat(' ', timespec='seconds')
+    until = now.isoformat(' ', timespec='microseconds')
+
+    def collect(cursor, keys, result, normalize):
+        while (row := cursor.fetchone()) is not None:
+            key = (row['uid'], normalize(row['destination']))
+            if key in keys:
+                result[key] = max(result.get(key, ''), _utc_to_ve(row['ts']))
+
+    if emails:
+        collect(db.execute("""SELECT created_by AS uid, recipient_email AS destination,
+                    MAX(created_at) AS ts FROM email_records
+                    WHERE created_at>=? AND created_at<? AND created_by IS NOT NULL
+                    GROUP BY created_by,recipient_email""", (cutoff, until)),
+                emails, last_mail, lambda value: (value or '').strip().lower())
+    if phones:
+        collect(db.execute("""SELECT created_by AS uid,phone AS destination,MAX(created_at) AS ts
+                    FROM sms_attempts WHERE created_at>=? AND created_at<? AND created_by IS NOT NULL
+                    GROUP BY created_by,phone""", (cutoff, until)), phones, last_phone, _phone_digits_tail)
+        dest = ("c.raw_json::jsonb->>'destnumber'" if db.db_type == 'postgres'
+                else "json_extract(c.raw_json,'$.destnumber')")
+        for cfg in routes:
+            collect(db.execute(f"""SELECT c.account_id AS uid,{dest} AS destination,MAX(c.started_at) AS ts
+                    FROM infinity_cdr c JOIN infinity_progress p ON p.source=c.source AND p.country=c.country
+                    JOIN users u ON u.id=c.account_id AND u.team_creator_id=c.team_id
+                    WHERE c.source=? AND c.country=? AND c.binding='matched'
+                    AND TRIM(COALESCE(c.account_name,''))<>'' AND TRIM(COALESCE(c.team_name,''))<>''
+                    AND c.started_at>=p.first_start AND c.started_at<p.through_utc
+                    AND c.started_at>=? AND c.started_at<? GROUP BY c.account_id,{dest}""",
+                    (infinity_archive.source(cfg), cfg['country'], cutoff, until)),
+                    phones, last_phone, _phone_digits_tail)
+    return last_phone, last_mail
+
+
 @app.route('/api/admin/work-quality', methods=['GET'])
 @admin_required
 def admin_work_quality():
-    """Control de calidad del trabajo: detecta cuentas inactivas / seguimiento
-    insuficiente y promesas de seguimiento vencidas. Solo administrador.
-
-    Por cada contacto propio de la cuenta se calcula el ultimo contacto real
-    (MAX entre sms_records / voice_records por la COLA de 10
-    digitos del telefono, y email_records por correo) y se compara con la
-    promesa contacts.next_follow_up_at:
-      - promised_done   : promesa <= ahora y ult. contacto >= promesa
-      - overdue         : promesa < ahora y ult. contacto < promesa (o sin tocar)
-      - upcoming        : promesa futura (aun en plazo)
-      - no_promise      : sin promesa registrada
-
-    Riesgo por cuenta:
-      rojo    : sin actividad en STALE_DAYS o tasa de vencidos alta
-      amarillo: alguna promesa vencida o contactos estancados
-      verde   : promesas al dia y actividad reciente
-
-    Los valores de actividad solo miden la VENTANA [date_from, date_to]
-    (defecto: hoy en Venezuela); la clasificacion de promesas usa el tiempo real.
-    """
+    """Active members only. Window counts share the employee overview queries."""
     db = get_db()
-    is_pg = getattr(db, 'db_type', 'sqlite') == 'postgres'
-
     date_from, date_to = date_range_params()
     today = (datetime.utcnow() - timedelta(hours=4)).date().isoformat()
     date_from = date_from or today
@@ -10112,24 +10155,32 @@ def admin_work_quality():
 
     stale_days = min(36500, max(1, request.args.get('stale_days', 7, type=int)))
     team_filter = request.args.get('team', '').strip()
-    now = datetime.utcnow() - timedelta(hours=4)  # ahora en America/Caracas (naive), igual semantica que next_follow_up_at
+    utc_now = datetime.utcnow()
+    now = utc_now - timedelta(hours=4)
     now_s = now.strftime('%Y-%m-%d %H:%M:%S')
     stale_cut = (now - timedelta(days=stale_days)).strftime('%Y-%m-%d %H:%M:%S')
-
-    users = db.execute(
-        "SELECT id, username, full_name, role, team_creator_id FROM users ORDER BY id"
-    ).fetchall()
-
-    def _team_of(u):
-        return u['team_creator_id'] if (u['team_creator_id'] and u['role'] == 'team_member') else u['id']
-
-    # ---- owned contacts (all history; promise classification is time-based) ----
+    lo, hi = ve_day_utc_bounds(date_from, date_to)
+    routes = _real_infin8linx_rows()
+    people, coverage, windows = access_policy.overview_data(
+        db, None, None, lo, hi, lambda: routes, False, manager=True)
+    users = db.execute("""SELECT u.id,u.username,u.full_name,u.role,u.team_creator_id,u.extnumber,b.voice_country AS explicit_voice,
+            COALESCE(NULLIF(b.voice_country,''),NULLIF(u.country,''),t.country) AS voice_country
+        FROM users u JOIN users t ON t.id=u.team_creator_id
+        LEFT JOIN business_access b ON b.uid=u.id AND b.team_id=t.id
+        WHERE u.role='team_member' AND u.is_active=1 AND u.deleted_at IS NULL
+        AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL ORDER BY u.id""").fetchall()
+    users = [u for u in users if u['id'] in people]
+    gaps = _quality_voice_gaps(db, users, windows, lo, hi)
+    leaders = db.execute("""SELECT id,username,full_name FROM users WHERE role='team_admin'
+                         AND is_active=1 AND deleted_at IS NULL ORDER BY id""").fetchall()
     contacts = db.execute("""
         SELECT id, name, phone, email, created_by, next_follow_up_at, follow_up_note
         FROM contacts ORDER BY id
     """).fetchall()
     crows = []
     for c in contacts:
+        if c['created_by'] not in people:
+            continue
         cd = dict(c)
         v = cd.get('next_follow_up_at')
         if isinstance(v, datetime):
@@ -10144,85 +10195,7 @@ def admin_work_quality():
     for cd in crows:
         owner_contacts.setdefault(cd['created_by'], []).append(cd)
 
-    def _win(table_alias):
-        _lo_w, _hi_w = ve_day_utc_bounds(date_from, date_to)
-        if not _lo_w:
-            _lo_w = date_from + ' 00:00:00'
-        if not _hi_w:
-            _hi_w = (datetime.strptime(date_to, '%Y-%m-%d')
-                     + timedelta(hours=4) + timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S')
-        return (f" AND {table_alias}.created_at >= ? AND {table_alias}.created_at < ?",
-                [_lo_w, _hi_w])
-
-    # ---- last real touch per phone-key (last 10 digits), bounded to 180 days ----
-    def _last_touch(table, alias):
-        if is_pg:
-            k = "RIGHT(REGEXP_REPLACE(COALESCE(%s.phone,''), '[^0-9]', '', 'g'), 10)" % alias
-        else:
-            k = ("substr(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
-                 "COALESCE(%s.phone,''),'+',''),' ',''),'-',''),'(',''),')',''),'.',''),'#',''),'*',''),'/',''),',',''), -10)") % alias
-        win = ("180 days" if is_pg else None)
-        if is_pg:
-            w = f"{alias}.created_at >= CURRENT_TIMESTAMP - INTERVAL '180 days'"
-        else:
-            w = f"{alias}.created_at >= datetime('now','-180 days')"
-        q = f"SELECT {k} AS k, MAX({alias}.created_at) AS t FROM {table} {alias} WHERE {w} GROUP BY k"
-        out = {}
-        for r in db.execute(q).fetchall():
-            tv = r['t']
-            # created_at is naive UTC; the promise (next_follow_up_at) is stored as
-            # naive Venezuela/local time, so shift touches to America/Caracas (UTC-4)
-            # before comparing/bucketing them.
-            s = tv.strftime('%Y-%m-%d %H:%M:%S') if hasattr(tv, 'strftime') else str(tv)[:19]
-            try:
-                s = (datetime.strptime(s, '%Y-%m-%d %H:%M:%S') - timedelta(hours=4)).strftime('%Y-%m-%d %H:%M:%S')
-            except ValueError:
-                pass
-            out[r['k']] = s
-        return out
-
-    last_sms = _last_touch('sms_records', 'sr')
-    last_voice = _last_touch('voice_records', 'vr')
-
-    # last email touch keyed by lowercased address (180-day window)
-    if is_pg:
-        ew = "er.created_at >= CURRENT_TIMESTAMP - INTERVAL '180 days'"
-    else:
-        ew = "er.created_at >= datetime('now','-180 days')"
-    last_email = {}
-    for r in db.execute(
-        f"SELECT LOWER(TRIM(COALESCE(er.recipient_email,''))) AS k, MAX(er.created_at) AS t "
-        f"FROM email_records er WHERE {ew} AND COALESCE(er.recipient_email,'')<>'' GROUP BY k"
-    ).fetchall():
-        tv = r['t']
-        s = tv.strftime('%Y-%m-%d %H:%M:%S') if hasattr(tv, 'strftime') else str(tv)[:19]
-        try:
-            s = (datetime.strptime(s, '%Y-%m-%d %H:%M:%S') - timedelta(hours=4)).strftime('%Y-%m-%d %H:%M:%S')
-        except ValueError:
-            pass
-        last_email[r['k']] = s
-
-    def _max_touch(cd):
-        cands = []
-        if cd['_key']:
-            cands += [last_sms.get(cd['_key']), last_voice.get(cd['_key'])]
-        if cd['_email']:
-            cands.append(last_email.get(cd['_email']))
-        cands = [x for x in cands if x]
-        return max(cands) if cands else ''
-
-    # ---- window activity counts per account ----
-    def _window_counts(table, alias, extra=''):
-        wc, wp = _win(alias)
-        q = (f"SELECT {alias}.created_by AS u, COUNT(*) AS n FROM {table} {alias} "
-             f"WHERE 1=1 {wc} {extra} GROUP BY {alias}.created_by")
-        return {r['u']: int(r['n'] or 0) for r in db.execute(q, wp).fetchall()}
-
-    sms_act = _window_counts('sms_records', 'sr', "AND COALESCE(sr.api_msg,'') NOT LIKE '%simulado%'")
-    voice_act = _window_counts('voice_records', 'vr')
-    mail_act = _window_counts('email_records', 'er')
-
-    # ---- per-account aggregation ----
+    phone_touch, mail_touch = _quality_touches(db, routes, crows, utc_now)
     accounts = []
     for u in users:
         uid = u['id']
@@ -10232,7 +10205,7 @@ def admin_work_quality():
         overdue_list = []
         last_touch_overall = ''
         for cd in mcs:
-            lt = _max_touch(cd)
+            lt = max(phone_touch.get((uid, cd['_key']), ''), mail_touch.get((uid, cd['_email']), ''))
             if lt and lt > last_touch_overall:
                 last_touch_overall = lt
             promise = cd.get('next_follow_up_at') or ''
@@ -10269,14 +10242,16 @@ def admin_work_quality():
         promised_total = promised_done + overdue + upcoming
         overdue_rate = round(overdue / promised_total, 4) if promised_total else 0.0
         stale_rate = round(stale / total_contacts, 4) if total_contacts else 0.0
-        n_sms = sms_act.get(uid, 0)
-        n_voice = voice_act.get(uid, 0)
-        n_mail = mail_act.get(uid, 0)
+        metrics = people[uid]
+        n_sms, n_voice, n_mail = metrics['sms'], metrics['calls'], metrics['mail']
         actions_total = n_sms + n_voice + n_mail
-        inactive = actions_total == 0
+        pending = actions_total == 0 and bool(gaps[uid])
+        inactive = actions_total == 0 and not pending
 
         # ---- risk grading ----
-        if inactive or overdue_rate >= 0.3 or (total_contacts > 0 and stale_rate >= 0.5):
+        if pending:
+            risk = 'pending'
+        elif inactive or overdue_rate >= 0.3 or (total_contacts > 0 and stale_rate >= 0.5):
             risk = 'red'
         elif overdue > 0 or stale > 0 or upcoming == 0 and total_contacts > 0:
             risk = 'yellow'
@@ -10285,7 +10260,8 @@ def admin_work_quality():
 
         accounts.append({
             'user_id': uid, 'username': u['username'], 'full_name': u['full_name'],
-            'role': u['role'], 'team_id': _team_of(u),
+            'role': u['role'], 'team_id': u['team_creator_id'],
+            'pending': pending, 'coverage_gaps': gaps[uid],
             'total_contacts': total_contacts,
             'promised': promised_total, 'promised_done': promised_done,
             'overdue': overdue, 'upcoming': upcoming, 'no_promise': no_promise,
@@ -10297,9 +10273,9 @@ def admin_work_quality():
             'risk': risk, 'overdue_list': overdue_list,
         })
 
-    id_to_user = {u['id']: u for u in users}
+    id_to_user = {u['id']: u for u in leaders}
     team_choices = []
-    for tid in sorted({a['team_id'] for a in accounts}):
+    for tid in sorted(id_to_user):
         owner = id_to_user.get(tid)
         team_choices.append(dict(team_id=tid, team_name=(owner['full_name'] or owner['username']) if owner else f'Equipo {tid}'))
     if team_filter:
@@ -10321,6 +10297,8 @@ def admin_work_quality():
         total_stale = sum(a['stale_contacts'] for a in members)
         if any(a['risk'] == 'red' for a in members):
             trisk = 'red'
+        elif any(a['pending'] for a in members):
+            trisk = 'pending'
         elif any(a['risk'] == 'yellow' for a in members):
             trisk = 'yellow'
         else:
@@ -10349,6 +10327,7 @@ def admin_work_quality():
         'red': sum(1 for a in accounts if a['risk'] == 'red'),
         'yellow': sum(1 for a in accounts if a['risk'] == 'yellow'),
         'green': sum(1 for a in accounts if a['risk'] == 'green'),
+        'pending': sum(a['pending'] for a in accounts),
         'inactive': sum(1 for a in accounts if a['inactive']),
         'total_contacts': tot_c,
         'promised': tot_prom, 'overdue': tot_overdue,
@@ -10361,6 +10340,7 @@ def admin_work_quality():
     accounts.sort(key=lambda a: (a['risk'] != 'red', -a['overdue'], -a['stale_contacts']))
 
     return jsonify({
+        'coverage': coverage, 'windows': windows,
         'team_choices': team_choices, 'teams': teams, 'accounts': accounts, 'summary': summary,
         'date_from': date_from, 'date_to': date_to, 'stale_days': stale_days,
     })

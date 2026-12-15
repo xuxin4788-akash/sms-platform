@@ -123,6 +123,9 @@ class LanguageRegression(unittest.TestCase):
                                     x => [x.title,x.placeholder,x.getAttribute('aria-label')]
                                         .some(v => v?.includes(label)));
                         }""", arg=label, timeout=4000)
+                        if route == 'work-quality':
+                            expect(page.locator('#page-content')).to_contain_text(
+                                '待同步确认' if lang == 'zh' else 'Pendiente de sincronización')
                         if route == 'agent-report':
                             expect(page.locator('.agent-grid tbody')).to_contain_text('worker')
                             expect(page.locator('.agent-grid tbody button')).to_have_count(0)

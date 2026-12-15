@@ -111,7 +111,7 @@ MANAGER_SCOPE = """ FROM users m JOIN users t ON t.id=m.team_creator_id
             AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
 
 
-def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, manager=False):
+def overview_data(db, uid, team, lo, hi, routes, can_export, *, manager=False, selected=(), export=False):
     """Only service activity for currently assigned members, no settlement fields."""
     import infinity_archive as archive
     from collections import defaultdict
@@ -139,16 +139,14 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
                 row.update(sms=0, sms_ok=0, sms_failed=0, segments=0, unique_sms=0)
             elif cap == 'read_mail':
                 row.update(mail=0, mail_ok=0, mail_failed=0)
-    selected = request.args.getlist('member')
     if selected:
         if not set(selected) <= {str(k) for k in people}:
-            return jsonify(error='Sin autorización'),403
+            raise PermissionError('Sin autorización')
         people = {k:v for k,v in people.items() if str(k) in selected}
     for mid,row in people.items():
         row['export'] = can_export and 'read_export' in rights[mid]
-    export = 'export' in request.args
     if export and (not people or not all(r['export'] for r in people.values())):
-        return jsonify(error='Exportación no autorizada'),403
+        raise PermissionError('Exportación no autorizada')
 
     for service in ('sms','mail'):
         cap = 'read_'+service
@@ -218,6 +216,17 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
             row['missed'] = row['calls']-row['answered']
             row['rate'] = round(100*row['answered']/row['calls'],2) if row['calls'] else 0
             row['average'] = round(row['connected_seconds']/row['answered']) if row['answered'] else 0
+    return people, coverage, windows
+
+
+def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, manager=False):
+    export = 'export' in request.args
+    try:
+        people, coverage, windows = overview_data(
+            db, uid, team, lo, hi, routes, can_export, manager=manager,
+            selected=request.args.getlist('member'), export=export)
+    except PermissionError as exc:
+        return jsonify(error=str(exc)), 403
     rows = sorted(people.values(),key=lambda r:r['name'].lower())
     if not export:
         return jsonify(rows=rows,start=start,end=end,coverage=coverage,windows=windows)

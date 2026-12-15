@@ -219,7 +219,7 @@
   - `follow_up_note`：承诺备注（≤500 字符）。
   - 两字段由联系人 create/update 读写，card/list 返回；前端编辑弹窗有"Promesa de proximo seguimiento"入口。
 - **实际最近触达 `last_touch`（按联系人）**：
-  - 取以下三类记录的最大时间：`sms_records` / `voice_records`（均按电话**尾 10 位**匹配）+ `email_records`（按**小写邮箱**匹配）。
+  - 限联系人所属员工本人。取 `sms_attempts` 与已匹配的 Infinity 话单（目标电话尾 10 位）及 `email_records`（小写邮箱）的最大时间。按委内瑞拉时间比较和展示。
   - 全部限制在 **180 天**窗口内（与第 6 节一致），无任何记录则视为未触达。
 - **承诺分桶**（只看承诺时间与 `last_touch`，与活动窗口无关）：
   | 分桶 | 条件 |
@@ -229,13 +229,14 @@
   | `upcoming` 待到期 | 承诺时间在未来 |
   | `no_promise` 无承诺 | `next_follow_up_at` 为空 |
   - `promised = promised_done + overdue + upcoming`；`overdue_rate = overdue / promised`。
-- **活动窗口（只影响动作计数与"是否 inactivo"）**：`date_from`/`date_to`，默认**委内瑞拉当天**。窗口内三类动作之和为 0 → `inactive=true`。
+- **活动窗口（只影响动作计数与"是否 inactivo"）**：`date_from`/`date_to`，默认**委内瑞拉当天**。与员工综合报表共用启用团队下启用且未归档的员工名单、短信尝试（含重试及模拟）、邮件记录和 Infinity 话单。电话仅计同步覆盖内、员工及团队快照匹配当前归属的记录，不叠加本地拨号。动作数不等同计费量。
+- 无动作且当前分机、显式话机国家或区间内绑定快照对应的国家未完整覆盖所选日期时标记 `pending`，不计入无活动。其余零动作员工计入 `inactive`。
 - **联系人停滞 `stale`**：在 `stale_days`（默认 7，可配）内无任何触达的联系人数；`stale_rate = stale / total_contacts`。
 - **风险定级（账户）**：
   - 红：窗口内 `inactive`，或 `overdue_rate ≥ 0.30`，或 `stale_rate ≥ 0.50`。
   - 黄：存在 overdue 或 stale，或有联系人但无任何 upcoming 承诺。
   - 绿：其余（承诺按期 + 近期有触达）。
-  - 团队风险：成员中任一为红即红，任一为黄即黄，否则绿。
+  - 待同步确认的零动作员工单列，承诺及停滞分桶仍显示。团队风险优先级为红、待同步确认、黄、绿。
 - **返回**：`{teams, accounts, summary, date_from, date_to, stale_days}`；accounts 含至多 50 条 `overdue_list`（contact_id/name/phone/promised_at/overdue_days/note）；支持 `team=<team_admin_id>` 过滤。
 - 口径注意：承诺及时性是**时点判断**（用查询当下时间），活动量是**区间统计**，两者时间口径不同，汇报时需区分。
 

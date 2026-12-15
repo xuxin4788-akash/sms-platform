@@ -39,7 +39,7 @@ class QualityAudit(base.PolicyTest):
                     env=dict(os.environ,DATABASE_URL=a.app.config['DATABASE_URL']))
             result = run()
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-            self.assertIn(b"quality_idle_only': 1",result.stdout)
+            self.assertIn(b"legacy idle corrected 1",result.stdout)
             db.execute("""INSERT INTO voice_records(phone,script,status,country,price,created_by,created_at)
                 VALUES('123','','completed','mx',0,?,'2021-01-01 04:00')""",(u['id'],))
             db.execute("""INSERT INTO sms_records(phone,content,created_by,status,created_at)

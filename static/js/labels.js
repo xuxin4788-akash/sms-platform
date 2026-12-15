@@ -1,5 +1,7 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  "Pendiente de sincronización": "待同步确认",
+  "Si faltan llamadas por sincronizar, las cuentas sin acciones quedan pendientes de revisión.": "话单覆盖不完整时，零活动账户暂列为待同步确认。",
   "Tope SMS compartido por miembro": "每人每日短信总限额（所有国家）",
   "Límite de correo guardado": "邮件限额已保存",
   "Límite diario global de correo": "全局每日邮件限额",

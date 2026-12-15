@@ -4140,6 +4140,7 @@ function pctFmt(v) {
 }
 
 function riskBadge(risk) {
+    if (risk === 'pending') return '<span class="badge badge-gray">Pendiente de sincronización</span>';
     if (risk === 'red') return '<span class="badge badge-red">Riesgo alto</span>';
     if (risk === 'yellow') return '<span class="badge badge-yellow">Atencion</span>';
     return '<span class="badge badge-green">OK</span>';
@@ -4188,10 +4189,15 @@ async function renderWorkQuality(container) {
             '</div></div>';
 
         var html = filterHtml;
+        html += '<div class="text-secondary text-sm mb-4"><strong>Infinity (VE)</strong> ' +
+            (data.coverage || []).map(function(line) {
+                return escapeHtml(line).replace('Sin cobertura','<span>Sin cobertura confirmada</span>');
+            }).join(' · ') + '<p>Si faltan llamadas por sincronizar, las cuentas sin acciones quedan pendientes de revisión.</p></div>';
         html += '<div class="stat-grid mb-4" style="display:flex;flex-wrap:wrap;gap:16px;">' +
             sCard(summary.red + ' en riesgo', summary.red, '#DC2626') +
             sCard(summary.yellow + ' en atencion', summary.yellow, '#D97706') +
             sCard(summary.green + ' al dia', summary.green, '#059669') +
+            sCard('Pendiente de sincronización', summary.pending, '#475569') +
             sCard(summary.inactive + ' inactivas', summary.inactive, '#64748B') +
             sCard('Promesas vencidas', summary.overdue, '#DC2626') +
             sCard('Tasa vencidos', pctFmt(summary.overdue_rate), '#B91C1C') +
@@ -4232,8 +4238,10 @@ async function renderWorkQuality(container) {
                 '<td style="text-align:right;color:#D97706;">' + a.stale_contacts + ' (' + pctFmt(a.stale_rate) + ')</td>' +
                 '<td style="text-align:right;">' + a.sms_actions + '</td><td style="text-align:right;">' + a.voice_actions + '</td>' +
                 '<td style="text-align:right;">' + a.mail_actions + '</td>' +
-                '<td class="text-secondary text-sm">' + (a.last_touch ? formatFullDate(a.last_touch) : '-') + '</td>' +
-                '<td>' + riskBadge(a.risk) + '</td>' +
+                '<td class="text-secondary text-sm">' + (a.last_touch ? escapeHtml(a.last_touch) : '-') + '</td>' +
+                '<td>' + riskBadge(a.risk) +
+                (a.pending ? ' ' + escapeHtml(a.coverage_gaps.join(', ').toUpperCase()) :
+                    a.inactive ? '<br><small>Sin actividad</small>' : '') + '</td>' +
                 '<td><button class="btn btn-ghost btn-sm" onclick="showOverdueDetail(' + a.user_id + ')">Detalle</button></td></tr>';
         }).join('');
         html += '<div class="card mb-4"><div class="card-header card-header-wrap"><h3 style="margin:0;">Detalle por Cuenta</h3><span class="badge header-badge" style="background:var(--secondary);color:#fff;">' + accounts.length + ' cuentas</span></div><div class="card-body"><div class="table-container"><table><thead><tr>' +
@@ -4260,7 +4268,7 @@ function showOverdueDetail(userId) {
     var title = 'Promesas vencidas - ' + (a.full_name || a.username);
     var rows = (a.overdue_list || []).map(function(o) {
         return '<tr><td><strong>' + escapeHtml(o.name) + '</strong><br><small class="text-secondary">' + escapeHtml(o.phone) + '</small></td>' +
-            '<td>' + formatFullDate(o.promised_at) + '</td>' +
+            '<td>' + escapeHtml(o.promised_at) + '</td>' +
             '<td data-ui style="color:#DC2626;font-weight:600;">+' + o.overdue_days + ' dias</td>' +
             '<td class="text-secondary text-sm">' + escapeHtml(o.note || '-') + '</td></tr>';
     }).join('');

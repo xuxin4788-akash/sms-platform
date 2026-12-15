@@ -3,7 +3,9 @@ import argparse
 import ast
 import os
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+import infinity_archive
 from pathlib import Path
 
 import psycopg2
@@ -28,7 +30,8 @@ def reports(conn, day):
     require(snap['ro']=='on' and snap['paused'],'read-only or SMTP')
     day = day or str(snap['ve'].date())
     lo, hi = api['ve_day_utc_bounds'](day,day)
-    names = {'admin_work_quality','date_range_params','_phone_digits_tail'}
+    names = {'admin_work_quality','date_range_params','_phone_digits_tail',
+             '_quality_voice_gaps','_quality_touches','_utc_to_ve'}
     nodes = []
     for node in ast.parse(Path('app.py').read_bytes()).body:
         if isinstance(node,ast.FunctionDef) and node.name in names:
@@ -37,7 +40,8 @@ def reports(conn, day):
             names.remove(node.name)
     require(not names,'application version')
     app = Flask('quality-audit')
-    api.update(app=app,request=request,jsonify=jsonify)
+    api.update(app=app,request=request,jsonify=jsonify,access_policy=access_policy,
+               infinity_archive=infinity_archive,timezone=timezone,VE_TZ=ZoneInfo("America/Caracas"))
     exec(compile(ast.Module(nodes,[]),'app.py','exec'),api)
     users = {r['id']:r for r in db.execute("""SELECT id,role,username,team_creator_id,
         is_active AND deleted_at IS NULL AS active FROM users""").fetchall()}
@@ -53,7 +57,7 @@ def reports(conn, day):
                     api['_real_infin8linx_rows'],False,manager=True).get_json()['rows']
     rows = {r['user_id']:r for r in quality['accounts']}
     ref = {r['id']:r for r in overview}
-    require(len(rows)==len(quality['accounts']) and rows.keys()==users.keys(),'quality accounts')
+    require(len(rows)==len(quality['accounts']) and rows.keys()==members.keys(),'quality accounts')
     require(len(ref)==len(overview) and ref.keys()==members.keys(),'overview roster')
     require(all(ref[i]['team']==teams[u['team_creator_id']] for i,u in members.items()),'overview teams')
     reconcile(api,day,members,own,teams,ref,require)
@@ -71,10 +75,13 @@ def reports(conn, day):
     for uid,r in rows.items():
         u = users[uid]
         team = u['team_creator_id'] if u['role']=='team_member' and u['team_creator_id'] else uid
-        total = sms[uid]+mail[uid]+local[uid]
+        activity = ref[uid]
+        total = activity['sms']+mail[uid]+activity['calls']
+        pending = total==0 and bool(r['coverage_gaps'])
+        require(r['pending']==pending==(r['risk']=='pending'),'pending status')
         require((r['team_id'],r['sms_actions'],r['voice_actions'],r['mail_actions'],
                  r['actions_total'],r['inactive'],r['total_contacts'])==
-                (team,sms[uid],local[uid],mail[uid],total,total==0,contacts[uid]),'quality user '+str(uid))
+                (team,activity['sms'],activity['calls'],mail[uid],total,total==0 and not pending,contacts[uid]),'quality user '+str(uid))
         require(r['promised']==r['promised_done']+r['overdue']+r['upcoming']
                 and r['promised']+r['no_promise']==contacts[uid]
                 and r['stale_contacts']+r['touched_recent']==contacts[uid],'contact buckets '+str(uid))
@@ -85,6 +92,8 @@ def reports(conn, day):
                 'quality aggregate')
 
     totals(quality['summary'],rows.values())
+    for key in ('inactive','pending'):
+        require(quality['summary'][key]==sum(r[key] for r in rows.values()),key+' summary')
     require(len(quality['teams'])==len(set(r['team_id'] for r in rows.values()))==
             len({t['team_id'] for t in quality['teams']}),'quality team count')
     for t in quality['teams']:
@@ -105,13 +114,16 @@ def reports(conn, day):
             changed['phone'] += int(q['voice_actions']!=o['calls'])
             changed['mail'] += int(q['mail_actions']!=o['mail'])
             idle = not (o['sms']+o['calls']+o['mail'])
-            if q['inactive'] != idle:
+            if (q['inactive'] or q['pending']) != idle:
                 changed['quality_idle_only' if q['inactive'] else 'overview_idle_only'] += 1
         print('Team',t,'members',len(ids),'quality/overview SMS',pair('sms_actions','sms'),
               'phone',pair('voice_actions','calls'),'mail',pair('mail_actions','mail'),
-              'different employees',dict(changed))
+              'different employees',dict(changed),
+              'legacy idle corrected',sum(not (sms[i]+local[i]+mail[i]) and rows[i]['actions_total']>0 for i in ids),
+              'pending',sum(rows[i]['pending'] for i in ids))
         diffs.update(changed)
-    print('REVIEW differences' if any(diffs.values()) else 'Activity totals aligned',dict(diffs))
+    require(not any(diffs.values()),str(diffs))
+    print('Activity totals aligned',dict(diffs))
 
 
 if __name__=='__main__':
