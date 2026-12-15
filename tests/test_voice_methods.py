@@ -32,7 +32,7 @@ class CallMethods(unittest.TestCase):
         self.assertEqual(data['summary']['total_sent'], 2)
         self.assertEqual([(u['username'], u['sent']) for u in data['users']], [('leader', 2)])
 
-    def test_summary_current_accounts_and_visibility(self):
+    def test_summary_before_first_snapshot_and_visibility(self):
         a = V.setup_db()
         self.addCleanup(V.teardown_db)
         with a.app.app_context():
@@ -68,8 +68,8 @@ class CallMethods(unittest.TestCase):
             self.assertEqual(result.json['date_from'], '2026-12-14')
             self.assertEqual([(r['extension'],r['account'],r['binding'],r['today_total'])
                               for r in result.json['rows']],
-                             [('9001','agent','matched',1),('9002',None,'conflict',1),
-                              ('9003',None,'unassigned',1)])
+                             [('9001',None,'unknown',1),('9002',None,'unknown',1),
+                              ('9003',None,'unknown',1)])
             public = client.get('/api/voice/extension-summary?country=mx&include_accounts=1')
             self.assertTrue(all('account' not in r and 'binding' not in r for r in public.json['rows']))
 
@@ -83,13 +83,16 @@ class CallMethods(unittest.TestCase):
             db.execute("UPDATE users SET session_token='test' WHERE role='admin'")
             admin = db.execute("SELECT id FROM users WHERE role='admin' LIMIT 1").fetchone()['id']
             db.execute("""INSERT INTO users(username,full_name,password_hash,role,country)
-                          VALUES ('leader','AK-MX','!','team_admin','mx')""")
-            team = db.execute("SELECT id FROM users WHERE username='leader'").fetchone()['id']
+                          VALUES ('AK-MX','AK-MX','!','team_admin','mx')""")
+            team = db.execute("SELECT id FROM users WHERE username='AK-MX'").fetchone()['id']
             for login, ext, leader in [('one','001',team),('two','002',team),('three','003',None)]:
                 db.execute("""INSERT INTO users(username,password_hash,role,country,extnumber,team_creator_id,session_token)
                               VALUES (?,'!','team_member','mx',?,?,'test')""", (login,ext,leader))
             uid = db.execute("SELECT id FROM users WHERE username='one'").fetchone()['id']
-            db.commit()
+            db.execute("""INSERT INTO extensions(extnumber,country,assigned_to)
+                          SELECT extnumber,country,id FROM users WHERE team_creator_id=?""",(team,))
+            with patch.object(a.infinity_archive,'utcnow',return_value=datetime(2026,12,14,5)):
+                db.commit()
         bills = [dict(extnumber=ext,starttime=f'2026-12-14 13:00:0{i}',billsec=10,
                       answertime='2026-12-14 13:00:10') for i,ext in enumerate(['001','002','001','003','004'])]
         with patch.object(a, 'datetime', FixedTime), patch.object(a, '_voice_server_tz_hours', return_value=8), \

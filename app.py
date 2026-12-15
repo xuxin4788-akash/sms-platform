@@ -13179,9 +13179,18 @@ def _voice_report_bills(cfg, lo, hi, ext, include_accounts):
     w_start,w_end = _voice_cdr_window(lo, hi)
     bills,err,meta = _infinity_walk_records(cfg,w_start,w_end,extnumber=ext,
         force_refresh=request.args.get('refresh') in ('1','true','yes'))
-    owner = ('unknown',None,None,None,None) if progress and include_accounts else ()
-    return ((b,_voice_ts_to_ve(b.get('starttime')),owner) for b in (bills or []) if b),err,dict(
-        meta or {},source='historical' if progress else 'live')
+    lookup = infinity_archive.binding_lookup(db,start,end) if include_accounts and not progress else None
+
+    def live_rows():
+        for bill in bills or []:
+            if not bill:
+                continue
+            owner = ('unknown',None,None,None,None) if include_accounts else ()
+            if lookup and normalize_country(str(bill.get('country') or '')) in ('',cfg['country']):
+                owner = lookup(cfg['country'], _normalize_extnumber(bill.get('extnumber')).lower(),
+                               _parse_cdr_datetime(bill.get('starttime')))
+            yield bill, _voice_ts_to_ve(bill.get('starttime')), owner
+    return live_rows(),err,dict(meta or {},source='historical' if progress else 'live')
 
 
 def _voice_owner_fields(owner):
@@ -13192,10 +13201,8 @@ def _voice_account_label(row):
     return row['account'] or {'unknown':'无历史快照','conflict':'绑定冲突'}.get(row['binding'],'未匹配')
 
 
-def _filter_voice_accounts(rows, country):
+def _filter_voice_accounts(rows):
     """Build choices before pagination. Narrow employees by team, then filter rows."""
-    if rows and "binding" not in rows[0]:
-        _extension_account_labels(rows, country)
     team = request.args.get('team_id', '').strip()
     account = request.args.get('account_id', '').strip()
     teams, accounts, selected = {}, {}, []
@@ -13294,7 +13301,7 @@ def voice_cdr_export(include_accounts=False):
     rows.sort(key=lambda r: r['inicio'], reverse=True)
     extra = {}
     if include_accounts:
-        rows, extra = _filter_voice_accounts(rows, country)
+        rows, extra = _filter_voice_accounts(rows)
     if request.args.get('export') in ('1', 'true', 'True'):
         def _hhmmss(s):
             s = int(s or 0)
@@ -13379,7 +13386,7 @@ def voice_extension_stats(include_accounts=False):
     } for k, v in sorted(agg.items())]
     extra = {}
     if include_accounts:
-        rows, extra = _filter_voice_accounts(rows, country)
+        rows, extra = _filter_voice_accounts(rows)
     if request.args.get('export') in ('1', 'true', 'True'):
         headers = ['日期', '分机号码', '总呼叫次数', '接通次数', '未接通次数',
                    '接通率', '总通话时长(秒)']
@@ -13398,45 +13405,6 @@ def voice_extension_stats(include_accounts=False):
                     'partial': cdr_meta.get('partial', False), 'provider_total': cdr_meta.get('total', 0),
                     'fetched': cdr_meta.get('fetched', len(rows)),
                     'truncated': cdr_meta.get('truncated', False)})
-
-
-def _extension_account_labels(rows, country):
-    """Resolve the current binding only. Never attribute earlier calls to a new user."""
-    from collections import defaultdict
-    db = get_db()
-    fallback = resolve_extension_pool_country(db=db)
-    users = defaultdict(dict)
-    pool = defaultdict(set)
-    for user in db.execute("""
-        SELECT u.id, u.username, u.extnumber, COALESCE(ba.voice_country,u.country) AS country, leader.country AS leader_country,
-               CASE WHEN u.role='team_admin' THEN u.id ELSE leader.id END AS team_id,
-               CASE WHEN u.role='team_admin' THEN COALESCE(NULLIF(u.full_name,''),u.username)
-                    ELSE COALESCE(NULLIF(leader.full_name,''),leader.username) END AS team_name
-        FROM users u LEFT JOIN users leader ON leader.id=u.team_creator_id
-        LEFT JOIN business_access ba ON ba.uid=u.id
-        WHERE u.is_active=1 AND u.deleted_at IS NULL AND TRIM(u.extnumber)<>''
-    """).fetchall():
-        cc = normalize_country(user['country']) or normalize_country(user['leader_country']) or fallback
-        if cc == country:
-            key = _normalize_extnumber(user['extnumber']).lower()
-            if key:
-                users[key][user['id']] = user
-    for binding in db.execute("""
-        SELECT extnumber, assigned_to FROM extensions
-        WHERE country=? AND assigned_to IS NOT NULL
-    """, (country,)).fetchall():
-        pool[_normalize_extnumber(binding['extnumber']).lower()].add(binding['assigned_to'])
-    for row in rows:
-        key = _normalize_extnumber(row['extension']).lower()
-        matches = users[key]
-        if len(matches) == 1 and (not pool[key] or pool[key] == set(matches)):
-            user = next(iter(matches.values()))
-            row.update(account=user['username'], account_id=user['id'],
-                       team=user['team_name'], team_id=user['team_id'])
-            row['binding'] = 'matched'
-        else:
-            row.update(account=None, account_id=None, team=None, team_id=None)
-            row['binding'] = 'conflict' if matches or pool[key] else 'unassigned'
 
 
 @app.route('/api/admin/voice/extension-summary', methods=['GET'])
@@ -13512,7 +13480,7 @@ def voice_extension_summary(include_accounts=False):
     rows.sort(key=lambda r: (-r['total'], r['extension']))
     extra = {}
     if include_accounts:
-        rows, extra = _filter_voice_accounts(rows, country)
+        rows, extra = _filter_voice_accounts(rows)
     return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
                     'country': cfg.get('country') or '',
                     'countries': voice_cdr_countries(),

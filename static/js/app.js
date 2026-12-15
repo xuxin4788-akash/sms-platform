@@ -4366,7 +4366,7 @@ function voiceAccountFilters(data, key) {
             }).join('') + '</select>';
     }
     return select('teamId', '所属团队', data.teams) + select('accountId', '员工账户', data.accounts) +
-        '<span class="text-secondary text-sm">' + (data.report_source === 'live' ? '按分机当前绑定显示' : '按通话时的绑定快照显示，换绑分行统计') + '</span>';
+        '<span class="text-secondary text-sm">按通话开始时的绑定快照显示，换绑分行统计，无快照不推断归属</span>';
 }
 
 function voiceAccountCells(row) {

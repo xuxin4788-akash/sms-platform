@@ -337,3 +337,32 @@ class ArchiveTest(base.PolicyTest):
             self.assertIn(('pe','unknown','review_only',1),results[-1])
             self.assertEqual(sum(r[-1] for r in results[-1]),185)
             self.assertNotIn('12345678',str(results))
+
+
+class ReusedExtensionTest(base.PolicyTest):
+    def check_policy(self, a):
+        start = datetime(2026,12,14,4)
+        with a.app.test_request_context('/'), patch.object(a,'_voice_server_tz_hours',return_value=8):
+            db = a.get_db()
+            for second, state in [(1,'{"mx:700":[10,"old",2,"A"]}'), (2,'{}'),
+                                  (3,'{"mx:700":[20,"new",3,"B"]}')]:
+                db.execute('INSERT INTO infinity_bindings(observed_at,bindings) VALUES(?,?)',
+                           (archive.stamp(start+timedelta(seconds=second)),state))
+            db.commit()
+            # Arrive in reverse order after reassignment. The old call spans both changes.
+            bills = [dict(uuid=str(i),starttime=f'2026-12-14 12:00:0{i}',extnumber='700',
+                          billsec=45) for i in (3,2,1,0)]
+            cfg = dict(country='mx',api_domain='demo.invalid',voice_appid='demo',
+                       provider='infin8linx',voice_accesskey='demo',is_active=True)
+            expected = [('matched',20,3),('unassigned',None,None),
+                        ('matched',10,2),('unknown',None,None)]
+            for mode in ('live','archive'):
+                if mode == 'archive':
+                    for _ in range(2):
+                        archive.store(a,db,cfg,bills,start,start+timedelta(minutes=1))
+                with patch.object(a,'_infinity_walk_records',return_value=(bills,None,{})):
+                    rows,err,meta = a._voice_report_bills(cfg,'2026-12-14 00:00:00',
+                                                         '2026-12-14 00:00:59','',True)
+                    self.assertFalse(err)
+                    self.assertEqual(meta['source'],mode)
+                    self.assertEqual([(o[0],o[1],o[3]) for _,_,o in rows],expected)

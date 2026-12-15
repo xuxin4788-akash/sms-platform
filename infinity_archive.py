@@ -71,14 +71,27 @@ def source(cfg):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-def store(api, db, cfg, bills, start, end):
-    """Validate the entire window before advancing the checkpoint. End is exclusive."""
-    cc, src = cfg['country'], source(cfg)
+def binding_lookup(db, start, end):
+    """Resolve [assignment, release) in UTC, including a snapshot before the window."""
     history = db.execute("""SELECT * FROM infinity_bindings WHERE observed_at>=? AND observed_at<?
         OR observed_at=(SELECT MAX(observed_at) FROM infinity_bindings WHERE observed_at<?)
         ORDER BY observed_at""",(stamp(start),stamp(end),stamp(start))).fetchall()
     times = [datetime.fromisoformat(str(r['observed_at'])) for r in history]
     maps = [json.loads(r['bindings']) for r in history]
+
+    def lookup(cc, ext, dt):
+        pos = bisect_right(times,dt)-1 if dt and start <= dt < end else -1
+        match = maps[pos].get(cc+':'+ext,'unassigned') if pos >= 0 else 'unknown'
+        if isinstance(match,list):
+            return ('matched', *match)
+        return (match,None,None,None,None)
+    return lookup
+
+
+def store(api, db, cfg, bills, start, end):
+    """Validate the entire window before advancing the checkpoint. End is exclusive."""
+    cc, src = cfg['country'], source(cfg)
+    lookup = binding_lookup(db,start,end)
     batch = {}
     for b in bills:
         dt = api._parse_cdr_datetime(b.get('starttime'))
@@ -92,10 +105,7 @@ def store(api, db, cfg, bills, start, end):
         key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         if key in batch:
             raise InvalidWindow('ambiguous or duplicated provider page')
-        pos = bisect_right(times,dt)-1
-        match = maps[pos].get(cc+':'+ext,'unassigned') if pos >= 0 else 'unknown'
-        owner = match if isinstance(match,list) else [None]*4
-        status = 'matched' if owner[0] else match
+        status, *owner = lookup(cc,ext,dt)
         seconds = int(b.get('billsec') or 0)
         if not 0 <= seconds <= 2147483647:
             raise InvalidWindow('invalid billsec')
