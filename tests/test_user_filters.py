@@ -31,6 +31,8 @@ class UserFilters(unittest.TestCase):
             db.execute('''INSERT INTO business_access(uid,team_id,settings)
                 SELECT id,id,? FROM users WHERE username='leader' ''',
                 ('{"manage":false,"create":false,"create_data":true,"export":false,"voice":false}',))
+            db.execute('''INSERT INTO email_records(created_by,recipient_email,subject,body,status)
+                SELECT id,'worker@example.com','Example','<b>body</b>','sent' FROM users WHERE username='worker' ''')
             db.commit()
         server = make_server('127.0.0.1', 0, a.app, threaded=True)
         self.addCleanup(server.server_close)
@@ -146,6 +148,10 @@ class UserFilters(unittest.TestCase):
                     expect(audio).not_to_be_checked()
                     expect(csv).not_to_be_checked()
                     panel.locator('input[name^="read_sms:"]').check()
+                    detail_mail = panel.locator('input[name^="read_mail_detail:"]')
+                    expect(detail_mail).to_be_disabled()
+                    panel.locator('input[name^="read_mail:"]').check()
+                    detail_mail.check()
                     panel.get_by_text('Guardar Datos').click()
                     expect(panel).not_to_be_visible()
                     page.click('[data-page="settlement"]')
@@ -168,6 +174,13 @@ class UserFilters(unittest.TestCase):
             page.get_by_text('Ver detalle').click()
             expect(page.locator('#page-content section')).to_contain_text('Página 1')
             expect(page.get_by_text('Exportar día')).to_have_count(0)
+            page.click('[data-page="records"]')
+            expect(page.locator('[aria-label="Actividad"]')).to_have_value('read_sms')
+            page.click('[data-page="email-records"]')
+            expect(page.locator('[aria-label="Actividad"]')).to_have_value('read_mail')
+            page.get_by_text('Ver detalle').click()
+            expect(page.locator('#page-content tbody')).to_contain_text('worker@example.com')
+            expect(page.locator('#page-content tbody')).to_contain_text('<b>body</b>')
             browser.close()
 
 

@@ -104,7 +104,7 @@ async function showPermModal(uid, onSaved) {
             const rows = Object.entries(data.options).map(([id,name]) => '<tr><td>' + escapeHtml(name) + '</td>' +
                 actions.map(([k]) => '<td>' + check(k+':'+id,'',data.rights.some(([a,b])=>a===k && b===id),
                     disabled('data') || (k==='read_export' && parent.export===false ? 'disabled' : '')) + '</td>').join('') + '</tr>');
-            tab('Datos','<p>Solo lectura. Seleccione informes por miembro. Grabaciones requiere Llamadas. Exportar permite descargar todos los informes seleccionados de ese miembro. Todos / ninguno afecta solo a las filas visibles.</p>' +
+            tab('Datos','<p>Solo lectura. Seleccione informes por miembro. Detalle SMS y Detalle correo permiten ver destinatario y contenido en pantalla. La exportación excluye estos datos. Grabaciones requiere Llamadas. Exportar permite descargar todos los informes seleccionados de ese miembro. Todos / ninguno afecta solo a las filas visibles.</p>' +
                 '<input type="search" placeholder="Buscar miembro"><div class="perm-scroll"><table><thead><tr><th>Miembro</th>' +
                 actions.map(([k,v]) => '<th>' + escapeHtml(v) + '<br><button type="button" data-column="'+k+'">Todos / ninguno</button></th>').join('') +
                 '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>',disabled('data') ? null : form => {
@@ -136,6 +136,12 @@ async function showPermModal(uid, onSaved) {
                 if (!data || item.title !== 'Datos') return;
                 for (const row of form.querySelectorAll('tbody tr')) {
                     const boxes = [...row.querySelectorAll('input')];
+                    for (const base of ['read_sms','read_mail']) {
+                        const report = boxes.find(x => x.name.startsWith(base+':'));
+                        const detail = boxes.find(x => x.name.startsWith(base+'_detail:'));
+                        detail.disabled = !!disabled('data') || !report.checked;
+                        if (!report.checked) detail.checked = false;
+                    }
                     const audio = boxes.find(x => x.name.startsWith('read_audio:'));
                     const csv = boxes.find(x => x.name.startsWith('read_export:'));
                     const voice = boxes.find(x => x.name.startsWith('read_voice:'));
@@ -186,11 +192,29 @@ async function showPermModal(uid, onSaved) {
     } catch (err) { showToast(err.message,'error'); }
 }
 
-async function renderAgentReport(container) {
+async function renderAgentReport(container, page) {
     container.innerHTML = '<h1>Actividad autorizada</h1><p>Solo lectura · Hora de Venezuela · Datos según permisos</p><div class="card" style="padding:18px"></div>';
     const card = container.querySelector('.card');
     try {
         const {options, today} = await api('/api/agent/report');
+        if (!card.isConnected) return;
+        const routes = {records:'read_sms', 'email-records':'read_mail'};
+        for (const [id, capability] of Object.entries(routes)) {
+            const link = document.querySelector('.sidebar-nav [data-page="'+id+'"]');
+            const granted = options.some(o => o.capability === capability);
+            const menu = state.user.sidebar;
+            link.style.display = (Array.isArray(menu) ? menu.includes(id) : granted) ? 'flex' : 'none';
+            link.classList.toggle('active', granted && page === id);
+            if (granted) {
+                link.href = '#/'+id;
+                link.removeAttribute('aria-disabled');
+                link.title = 'Solo miembros autorizados';
+            } else {
+                link.removeAttribute('href');
+                link.setAttribute('aria-disabled','true');
+                link.title = 'Sin miembros asignados';
+            }
+        }
         if (!options.length) {
             card.textContent = 'No tiene miembros asignados. Contacte al administrador de su equipo.';
             return;
@@ -203,6 +227,7 @@ async function renderAgentReport(container) {
         const results = card.querySelector('section');
         const activities = new Map(options.map(r => [r.capability, r.label]));
         activities.forEach((label, key) => kind.add(new Option(label, key)));
+        if (activities.has(routes[page])) kind.value = routes[page];
         function members() {
             select.replaceChildren(new Option('Todos los autorizados', 'all'));
             options.filter(r => r.capability === kind.value).forEach(r => select.add(new Option(r.username, r.id)));
@@ -240,7 +265,7 @@ async function renderAgentReport(container) {
                     ' registros · Página ' + page + ' de ' + Math.max(1,Math.ceil(total/50)) + '</p>' +
                     (rows.length ? '<div class="table-container"><table><thead><tr>' +
                     keys.map(k => '<th>' + escapeHtml(k) + '</th>').join('') + '</tr></thead><tbody>' +
-                    rows.map(r => '<tr>' + keys.map(k => '<td>' + escapeHtml(String(r[k] ?? '')) + '</td>').join('') +
+                    rows.map(r => '<tr>' + keys.map(k => '<td style="white-space:pre-wrap;overflow-wrap:anywhere;max-width:480px">' + escapeHtml(String(r[k] ?? '')) + '</td>').join('') +
                     '</tr>').join('') + '</tbody></table></div>' : '');
                 results.querySelector('[data-summary]').onclick = () => { select.value = 'all'; load(1); };
                 if (item.export && total) {
@@ -278,7 +303,14 @@ async function renderAgentReport(container) {
                 }
             } catch (err) { if (seq === sequence) results.textContent = err.message; }
         }
-        kind.onchange = () => { members(); load(1); };
+        kind.onchange = () => {
+            const route = Object.keys(routes).find(k => routes[k] === kind.value) || 'agent-report';
+            history.replaceState(null, '', '#/'+route);
+            for (const link of document.querySelectorAll('.sidebar-nav [data-page]'))
+                link.classList.toggle('active', link.dataset.page === route);
+            members();
+            load(1);
+        };
         select.onchange = date.onchange = card.querySelector('button').onclick = () => load(1);
         const reset = document.createElement('button');
         reset.className = 'btn btn-secondary';

@@ -70,6 +70,11 @@ def revoke(db, uid, actor):
 
 
 COUNTRIES = {'mx': 'México', 'co': 'Colombia', 'pe': 'Perú', 'ar': 'Argentina'}
+DETAIL_FIELDS = {
+    'read_sms': 'r.phone AS telefono, r.content AS mensaje',
+    'read_mail': 'r.recipient_email AS destinatario, r.subject AS asunto, r.body AS mensaje',
+}
+
 REPORTS = {
     'read_sms': ('sms_attempts', 'SMS', 'r.status, r.billed_segments AS segmentos, r.retry_index AS reintento'),
     'read_voice': ('voice_records', 'Llamadas locales', 'r.status, r.duration AS segundos'),
@@ -104,7 +109,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             actions = {'delegate_voice': 'Telefonía', 'delegate_sms': 'SMS'}
         else:
             actions = {k: v[1] for k, v in REPORTS.items()}
-            actions.update(read_audio='Grabaciones',read_export='Exportación')
+            actions.update(read_sms_detail='Detalle SMS', read_mail_detail='Detalle correo', read_audio='Grabaciones',read_export='Exportación')
             options = {str(r['id']): r['username'] for r in db.execute("""SELECT id,username FROM users
                 WHERE team_creator_id=? AND role='team_member' AND is_active=1
                 AND deleted_at IS NULL ORDER BY username""", (team,)).fetchall()}
@@ -130,6 +135,9 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                     return jsonify(error='Asignación no autorizada'), 403
                 if any(action=='read_audio' and ['read_voice',mid] not in values for action,mid in values):
                     return jsonify(error='Las grabaciones requieren permiso de llamadas'), 400
+                for base in DETAIL_FIELDS:
+                    if any(k == base+'_detail' and [base,mid] not in values for k,mid in values):
+                        return jsonify(error='El detalle requiere el informe del mismo miembro'), 400
                 readable = {mid for action, mid in values if action in REPORTS}
                 if any(k == 'read_export' and mid not in readable for k, mid in values):
                     return jsonify(error='Seleccione un informe antes de habilitar la exportación'), 400
@@ -233,6 +241,13 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             if error or not url:
                 return jsonify(error='Grabación no disponible'), 502
             return jsonify(url=url)
+        # Detail is opt-in per channel and employee. Keep the existing CSV projection.
+        if key in DETAIL_FIELDS and not export:
+            detail = (uid, key+'_detail', member)
+            if db.execute(match, detail).fetchone():
+                fields += ', ' + DETAIL_FIELDS[key]
+                match += ' AND EXISTS (' + match + ')'
+                args += detail
         if audio and not export:
             fields += ", CASE WHEN COALESCE(r.record_file,'')<>'' THEN r.id END AS grabacion"
         paging = '' if export else ' LIMIT 50 OFFSET ?'

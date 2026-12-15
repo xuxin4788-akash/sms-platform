@@ -512,3 +512,8 @@ scripts/audit_infinity_origin.sql 按归档原始 callmethod 汇总呼叫方式�
 系统管理员在 Usuarios → Permisos → Gestión 为每个团队管理员单独开启“Consultar liquidación del equipo”。缺省关闭，需同时允许“Ver costos del equipo”。关闭成本权限会撤销结算许可，之后须单独重新授权。菜单勾选只控制入口。团队端仅接受日期参数，每次请求按登录人的数据库身份检查权限，不支持综合结算导出。管理员全平台接口保持独立。
 
 本团队的短信、邮件、本地电话及旧话机与系统结算中的团队行使用相同口径，计入团队管理员本人和当前归属该团队的员工（含归档）。Infinity 试算仅取通话时团队 ID 一致且已匹配、员工与团队快照完整的归档。无匹配不推断、不回填。平台未分配费用、其他团队、全局对账及操作统计不返回给团队。撤销授权后后续请求拒绝访问。
+
+### Data Agent 短信和邮件记录
+
+Usuarios → Permisos → Datos 按在职同团队员工和渠道授权。SMS 统计 sms_attempts 的尝试行（含重试），Correos 统计 email_records 的记录行，均按 created_by 和各自 created_at 的委内瑞拉自然日筛选，默认当天。记录量包含各状态，不代表计费量。无主记录不展示。
+Detalle SMS 和 Detalle correo 需同时具有该员工对应报表权限，默认关闭。只读页面分别增加号码及短信正文、收件邮箱及主题和邮件正文，按纯文本展示。既有 CSV 授权不包含这些字段。角色菜单仅控制快捷入口，不能授予记录访问权限。撤销授权后下次查询生效。

@@ -680,7 +680,7 @@ function showMainApp() {
     applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement);
     if (role === 'data_agent') {
         closeSidebar();
-        return navigateTo('agent-report');
+        return navigateTo(window.location.hash.slice(2) || 'agent-report');
     }
     const requested = window.location.hash.slice(2);
     const known = Array.from(document.querySelectorAll('.sidebar-nav [data-page]')).some(el=>el.dataset.page===requested);
@@ -758,7 +758,8 @@ function navigateTo(page) {
     const content = previous.cloneNode(false);
     previous.replaceWith(content);
     if (state.user && state.user.role === 'data_agent') {
-        return renderAgentReport(document.getElementById('page-content'));
+        closeSidebar();
+        return renderAgentReport(content, page);
     }
     state.currentPage = page;
     document.querySelectorAll('.nav-item').forEach(function(el) {
@@ -5131,7 +5132,7 @@ async function updateTeamApiConfig(teamAdminId, apiConfigId) {
 
 function menuRestriction(role, id) {
     if (role === 'admin') return '';
-    if (role === 'data_agent') return 'Solo informe';
+    if (role === 'data_agent') return ['records','email-records'].includes(id) ? 'Según asignación' : 'Solo informe';
     if (role === 'team_admin' && id === 'settlement') return 'Requiere permiso';
     if (['settlement','work-quality','activity','role-permissions','api-config','extensions',
          'team-api-select','email-pricing','all-teams'].includes(id)) return 'Solo admin';
@@ -5209,7 +5210,7 @@ async function renderRolePermissions(container, selectedRole) {
             find('.role-center h2').textContent = r.role_label;
             find('.role-help').textContent = r.role === 'admin'
                 ? 'Ocultar páginas conserva el acceso de administrador. Para volver, usa #/role-permissions.'
-                : r.role === 'data_agent' ? 'El informe autorizado sigue disponible. Los demás enlaces seleccionados aparecen bloqueados.'
+                : r.role === 'data_agent' ? 'SMS y correo se consultan según las asignaciones de Datos. Los demás enlaces quedan bloqueados.'
                 : 'Los enlaces restringidos se muestran bloqueados. Cada usuario conserva su ámbito de datos.';
             remove.hidden = r.role === 'data_agent' || r.is_builtin;
             const groups = find('.role-groups');

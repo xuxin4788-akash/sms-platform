@@ -51,6 +51,9 @@ class PolicyTest(unittest.TestCase):
             admin = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
             db.execute("UPDATE users SET session_token='test' WHERE id=?", (admin,))
             for mid in (member, outside):
+                db.execute('''INSERT INTO email_records(created_by,recipient_email,subject,body,status,created_at)
+                    VALUES (?,'test@example.com','subject',?,'sent','2026-12-14 04:00:00')''',
+                    (mid,'body-'+str(mid)))
                 for stamp in ['2026-12-14 03:59:59','2026-12-14 04:00:00','2026-12-15 04:00:00']:
                     db.execute("""INSERT INTO sms_records(created_by,phone,content,status,created_at)
                                   VALUES (?,'secret','secret','sent',?)""", (mid, stamp))
@@ -116,7 +119,27 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(query().json['total'], 1)
         self.assertNotIn(b'secret', query().data)
         self.assertEqual(query().json['rows'][0]['fecha'], '2026-12-14 00:00:00')
-        self.assertEqual(grant([],sms).status_code, 200)
+        mail = [['read_mail',str(member)]]
+        full = sorted(sms + mail + [[k,str(member)] for k in ('read_sms_detail','read_mail_detail','read_export')])
+        self.assertEqual(grant([['read_mail_detail',str(member)]]+sms,sms).status_code,400)
+        self.assertEqual(grant(full,sms).status_code,200)
+        self.assertEqual(query().json['rows'][0]['mensaje'],'secret')
+        row = query('read_mail').json['rows'][0]
+        self.assertEqual((row['destinatario'],row['asunto'],row['mensaje']),
+                         ('test@example.com','subject','body-'+str(member)))
+        for key in ('read_mail','read_sms'):
+            for forbidden in (outside,peer):
+                self.assertEqual(query(key,forbidden).status_code,403)
+            csv = c.get(report,query_string=dict(kind=key,member=member,day='2026-12-14',export=1))
+            self.assertEqual(csv.status_code,200)
+            for private in (b'secret', b'example.com', b'body-', b'subject'):
+                self.assertNotIn(private,csv.data)
+        limited = sorted(sms+mail)
+        self.assertEqual(grant(limited,full).status_code,200)
+        self.assertNotIn('mensaje', query().json['rows'][0])
+        self.assertNotIn('destinatario',query('read_mail').json['rows'][0])
+        self.assertEqual(grant([],limited).status_code,200)
+        self.assertEqual(query('read_mail').status_code,403)
         self.assertEqual(query().status_code, 403)
         rights = [[k,str(member)] for k in sorted(a.access_policy.REPORTS)]
         self.assertEqual(grant(rights).status_code, 200)
