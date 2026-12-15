@@ -14,6 +14,10 @@ bash deploy/backup-verified.sh
 docker compose build app
 image=$(docker compose config --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["services"]["app"].get("image") or d["name"]+"-app")')
 docker run --rm --network none "$image" python -m unittest discover -s tests -p 'test_*policy.py'
+# Explicit opt-in only, after backup and image tests, before replacing the app.
+if [[ ${SMS_BUILD_REPORT_INDEXES:-0} == 1 ]]; then
+    docker compose exec -T db psql -X -U sms_user -d sms_platform -v ON_ERROR_STOP=1 < deploy/report-indexes.sql
+fi
 if [[ -f docker-compose.override.yml ]]; then
     python3 deploy/runtime-db.py check
     docker compose exec -T db psql -Xq -U sms_user -d sms_platform -v ON_ERROR_STOP=1 < deploy/runtime-grants.sql

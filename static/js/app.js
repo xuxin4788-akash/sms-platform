@@ -2151,6 +2151,27 @@ async function handleSendSMS() {
 // ============================================================
 // Records
 // ============================================================
+// Only carry adjacent-page hints for the same filters. CSV never uses them.
+async function smsRecordPage(params, view, pending) {
+    const filters = new URLSearchParams(params);
+    filters.delete('page');
+    const key = filters.toString();
+    const query = new URLSearchParams(params);
+    const prev = view.smsCursor;
+    const page = Number(params.get('page'));
+    if (prev && prev.key === key && Math.abs(page - prev.page) === 1) {
+        query.set('sms_cursor', page > prev.page ? 'after:' + prev.last : 'before:' + prev.first);
+    }
+    const data = await api('/api/sms/records?' + query.toString());
+    if (pending.isConnected) {
+        const anchor = row => row.id + ':' + row.retry_index;
+        view.smsCursor = data.records.length ? {
+            key, page, first: anchor(data.records[0]), last: anchor(data.records[data.records.length - 1])
+        } : null;
+    }
+    return data;
+}
+
 async function renderRecords(container) {
     container.innerHTML = loadingHtml();
     const pending = container.firstElementChild;
@@ -2160,7 +2181,7 @@ async function renderRecords(container) {
         if (state.records.dateFrom) params.set('date_from', state.records.dateFrom);
         if (state.records.dateTo) params.set('date_to', state.records.dateTo);
         if (state.records.search) params.set('search', state.records.search);
-        var data = await api('/api/sms/records?' + params.toString());
+        var data = await smsRecordPage(params, state.records, pending);
         if (!pending.isConnected) return;
         state.records.total = data.total;
         state.records.totalPages = data.total_pages;
@@ -2278,7 +2299,7 @@ async function renderContentSearch(container) {
         if (state.contentSearch.dateTo) params.set('date_to', state.contentSearch.dateTo);
         if (state.contentSearch.team) params.set('team', state.contentSearch.team);
         if (state.contentSearch.sender) params.set('sender', state.contentSearch.sender);
-        var data = await api('/api/sms/records?' + params.toString());
+        var data = await smsRecordPage(params, state.contentSearch, pending);
         if (!pending.isConnected) return;
         state.contentSearch.total = data.total;
         state.contentSearch.totalPages = data.total_pages;

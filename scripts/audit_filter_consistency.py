@@ -20,7 +20,7 @@ def load(conn):
     env = helpers(conn)
     wanted = set("""_record_scope_ids _scope_where _team_user_ids records_filters_api
         date_range_params pagination_params _row_with_dates has_page_permission
-        _record_query _record_list _export_records _export_filename _utc_to_ve
+        _attempt_history_sql _sms_report_source _pg_sms_page _record_query _record_list _export_records _export_filename _utc_to_ve
         activity_feed _activity_csv _activity_cap """.split())
     nodes = []
     for node in ast.parse(Path('app.py').read_bytes()).body:
@@ -45,6 +45,12 @@ class Snapshot:
         self.conn = conn
         self.cursors = []
 
+    def set_session(self, *, isolation_level, readonly):
+        # The entire audit already runs in a read-only repeatable read snapshot.
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT current_setting('transaction_isolation'),current_setting('transaction_read_only')")
+            expect(readonly and tuple(cur.fetchone()) == (isolation_level.lower(), 'on'), 'export snapshot')
+
     def cursor(self, **kw):
         c = self.conn.cursor(**kw)
         self.cursors.append(c)
@@ -68,7 +74,11 @@ def sample(conn, api, admin, query, kind, expected, activity, size=25, calls=Non
     if activity:
         query = dict(query, kind=kind)
     for page in range(1, max(1, pages) + 1):
-        with api['app'].test_request_context('/', query_string=dict(query, page=page, per_page=size)):
+        filters = dict(query, page=page, per_page=size)
+        if page > 1 and not activity and kind == 'sms':
+            last_id, _, last_retry = expected[(page-1)*size-1]
+            filters['sms_cursor'] = f'after:{last_id}:{last_retry}'
+        with api['app'].test_request_context('/', query_string=filters):
             g.user = admin
             data = (api['activity_feed']() if activity else api['_record_list'](kind)).get_json()
             expect((data['page'], data['total'], data['total_pages']) == (page, count, pages), tag+' totals')
@@ -217,7 +227,7 @@ def audit(conn, day=None):
                 if not activity:
                     with api['app'].test_request_context('/', query_string=q):
                         g.user = admin
-                        expect(api['_record_query'](kind)[2] == total, name+' team total '+str(team))
+                        expect(api['_record_list'](kind).get_json()['total'] == total, name+' team total '+str(team))
                 else:
                     with api['app'].test_request_context('/', query_string=dict(q, kind=kind)):
                         g.user = admin

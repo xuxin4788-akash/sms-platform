@@ -91,8 +91,13 @@ class TimezoneAuditTest(unittest.TestCase):
         self.assertIn("pcur.execute(\"SET TIME ZONE 'UTC'\")", _SRC)
         # init_db bootstrap connection (already autocommit=True before SET).
         self.assertIn('cur.execute("SET TIME ZONE \'UTC\'")', _SRC)
-        # Dedicated streaming-export connection: same autocommit-first dance.
-        self.assertIn('with conn.cursor() as pcur:\n                pcur.execute("SET TIME ZONE \'UTC\'")', _SRC)
+        # CSV headers and data share one read-only transaction. Pin UTC before either query.
+        export = _SRC.split('def _export_records(channel):', 1)[1].split('def activity_feed', 1)[0]
+        snapshot = export.index("conn.set_session(isolation_level='REPEATABLE READ', readonly=True)")
+        utc = export.index("SET LOCAL TIME ZONE 'UTC'")
+        self.assertLess(snapshot, utc)
+        self.assertLess(utc, export.index('pcur.execute(count_sql'))
+        self.assertLess(utc, export.index('cursor.execute(sql'))
 
     # ---- P0-01: daily quotas MUST use UTC half-open day windows ----
     def test_daily_quota_uses_utc_halfopen_window(self):
@@ -144,7 +149,7 @@ class TimezoneAuditTest(unittest.TestCase):
         # Both lists and downloads use the same date predicate.
         shared = _SRC.split('def _record_query(channel):', 1)[1].split('def _record_list', 1)[0]
         self.assertIn("('r.created_at < ?', hi)", shared)
-        self.assertEqual(_SRC.count('query, params, total = _record_query(channel)'), 2)
+        self.assertEqual(_SRC.count('source, params, order = _record_query(channel)'), 2)
         # ve_day_utc_bounds upper bound: same-day + 4h + 1 day (exclusive).
         self.assertIn("+ timedelta(hours=4)\n              + timedelta(days=1)",
                       _SRC)

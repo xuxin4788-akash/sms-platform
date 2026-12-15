@@ -124,3 +124,23 @@ test('Android embed and web quick send share one in-flight guard and keep recipi
     assert.deepEqual(calls, [[['+51912345678'], 'hello'], [['+525512345678'], 'hello']]);
     assert.equal(ctx.smsSending, false);
 });
+
+test('SMS cursors apply only on adjacent pages and never leak into CSV filters', async () => {
+    const sent = [];
+    const ctx = vm.createContext({
+        URLSearchParams,
+        async api(path) {
+            const q = new URL(path, 'http://local').searchParams;
+            sent.push(q.get('sms_cursor'));
+            return {records:[{id:9,retry_index:2},{id:8,retry_index:0}]};
+        },
+    });
+    vm.runInContext(src.slice(src.indexOf('async function smsRecordPage('), src.indexOf('async function renderRecords(')), ctx);
+    const view = {};
+    for (const [page,team] of [[1,2],[2,2],[1,2],[2,17],[5,17]]) {
+        const filters = new URLSearchParams({page,team});
+        await ctx.smsRecordPage(filters,view,{isConnected:true});
+        assert.equal(filters.has('sms_cursor'),false);
+    }
+    assert.deepEqual(sent, [null,'after:8:0','before:9:2',null,null]);
+});
