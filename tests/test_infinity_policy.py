@@ -101,6 +101,7 @@ class ArchiveTest(base.PolicyTest):
 
         if db.db_type == 'postgres':
             self.check_audit(a.app.config['DATABASE_URL'])
+            self.check_evidence(a.app.config["DATABASE_URL"])
 
     def check_audit(self, url):
         import psycopg2
@@ -127,3 +128,40 @@ class ArchiveTest(base.PolicyTest):
         with conn.cursor() as cur:
             cur.execute('SHOW transaction_read_only')
             return cur.fetchone()[0]
+
+    def check_evidence(self, url):
+        import psycopg2
+        from contextlib import closing
+        from json import dumps
+        sql = (Path(__file__).resolve().parents[1] / 'scripts/audit_infinity_evidence.sql').read_text()
+        with closing(psycopg2.connect(url)) as conn, conn.cursor() as cur:
+            conn.autocommit = True
+            # Only synthetic rows inside the disposable policy test schema.
+            cur.execute("SELECT id FROM users WHERE username='alice'")
+            uid = cur.fetchone()[0]
+            cur.execute("UPDATE users SET created_at='2020-01-01' WHERE id=%s", (uid,))
+            for n, reason in enumerate(['candidate','ambiguous','id_conflict','route_conflict',
+                                        'time_review','no_local_call','no_identifier','ambiguous']):
+                token = 'private-key-' + str(1 if n == 7 else n)
+                raw = dict(customuuid=token, uuid='p'+str(n)) if n != 6 else dict(uuid='0')
+                cur.execute("""INSERT INTO infinity_cdr VALUES
+                    ('fixture',%s,'pe','2026-12-14 05:00:00','900',0,0,%s,'unassigned',
+                     NULL,NULL,NULL,NULL)""", (reason+str(n), dumps(raw)))
+                if n < 5:
+                    cur.execute("""INSERT INTO voice_records
+                        (phone,script,provider,country,extnumber,initiated_at,created_by,customuuid,provider_uuid)
+                        VALUES ('private-number','','infin8linx',%s,'900',%s,%s,%s,%s)""",
+                        ('mx' if n == 3 else 'pe', '2026-12-14 05:03:00' if n == 4
+                         else '2026-12-14 05:00:30',uid,token,'wrong' if n == 2 else ''))
+            for statement in sql.split('\\set ON_ERROR_STOP on')[1].split(';'):
+                if statement.strip():
+                    cur.execute(statement)
+                    if cur.description:
+                        self.assertEqual(self.read_only(conn),'on')
+                        rows = cur.fetchall()
+            self.assertEqual({r[3]:r[6] for r in rows if r[0]=='pe'},
+                dict(candidate=1, ambiguous=2, id_conflict=1, route_conflict=1,
+                     time_review=1, no_local_call=1, no_identifier=1))
+            self.assertEqual([r[5] for r in rows if r[3]=='candidate'],[uid])
+            self.assertTrue(all(r[-1]==182 for r in rows))
+            self.assertNotIn('private-',str(rows))
