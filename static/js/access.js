@@ -99,11 +99,12 @@ async function showPermModal(uid) {
                     return Object.keys(changes).length ? putPolicy(changes) : true;
                 });
         } else if (data) {
+            if (data.team !== team || data.leader) throw new Error('El equipo cambió. Abra Permisos de nuevo.');
             const actions = Object.entries(data.actions);
             const rows = Object.entries(data.options).map(([id,name]) => '<tr><td>' + escapeHtml(name) + '</td>' +
                 actions.map(([k]) => '<td>' + check(k+':'+id,'',data.rights.some(([a,b])=>a===k && b===id),
                     disabled('data') || (k==='read_export' && parent.export===false ? 'disabled' : '')) + '</td>').join('') + '</tr>');
-            tab('Datos','<p>Solo lectura. Las grabaciones requieren acceso a llamadas. Exportar solo incluye informes autorizados.</p>' +
+            tab('Datos','<p>Solo lectura. Seleccione informes por miembro. Grabaciones requiere Llamadas. Exportar permite descargar todos los informes seleccionados de ese miembro. Todos / ninguno afecta solo a las filas visibles.</p>' +
                 '<input type="search" placeholder="Buscar miembro"><div class="perm-scroll"><table><thead><tr><th>Miembro</th>' +
                 actions.map(([k,v]) => '<th>' + escapeHtml(v) + '<br><button type="button" data-column="'+k+'">Todos / ninguno</button></th>').join('') +
                 '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>',disabled('data') ? null : form => {
@@ -124,7 +125,23 @@ async function showPermModal(uid) {
             area.innerHTML = '<form>'+item.html+'<div class="modal-footer"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cerrar</button>' +
                 (item.save ? '<button type="submit" class="btn btn-primary">Guardar '+item.title+'</button>' : '') + '</div></form>';
             const form = area.querySelector('form');
+            function syncExtras() {
+                if (!data || item.title !== 'Datos') return;
+                for (const row of form.querySelectorAll('tbody tr')) {
+                    const boxes = [...row.querySelectorAll('input')];
+                    const audio = boxes.find(x => x.name.startsWith('read_audio:'));
+                    const csv = boxes.find(x => x.name.startsWith('read_export:'));
+                    const voice = boxes.find(x => x.name.startsWith('read_voice:'));
+                    const hasReport = boxes.some(x => x !== audio && x !== csv && x.checked);
+                    audio.disabled = !!disabled('data') || !voice.checked;
+                    csv.disabled = !!disabled('data') || parent.export === false || !hasReport;
+                    if (!voice.checked) audio.checked = false;
+                    if (!hasReport) csv.checked = false;
+                }
+            }
+            syncExtras();
             form.oninput = e => {
+                if (e.target.type === 'checkbox') syncExtras();
                 if (e.target.type === 'search') {
                     for (const row of form.querySelectorAll('tbody tr')) row.hidden = !row.cells[0].textContent.toLowerCase().includes(e.target.value.toLowerCase());
                 } else form.dataset.dirty = 1;
@@ -134,6 +151,7 @@ async function showPermModal(uid) {
                 const boxes = [...form.querySelectorAll('input[type=checkbox]:enabled')].filter(x=>!col || (x.name.startsWith(col+':') && !x.closest('tr').hidden));
                 const set = col ? boxes.some(x=>!x.checked) : b.dataset.all==='1';
                 boxes.forEach(x=>x.checked=set);
+                syncExtras();
                 form.dataset.dirty = 1;
             });
             form.onsubmit = async e => {
@@ -169,22 +187,45 @@ async function renderAgentReport(container) {
             card.textContent = 'No tiene miembros asignados. Contacte al administrador de su equipo.';
             return;
         }
-        card.innerHTML = '<div style="display:flex;gap:12px;flex-wrap:wrap"><select aria-label="Miembro y actividad"></select>' +
-            '<input aria-label="Fecha" type="date"><button class="btn btn-primary">Consultar</button></div><section></section>';
-        const select = card.querySelector('select');
+        card.innerHTML = '<div style="display:flex;gap:12px;flex-wrap:wrap"><select class="form-control" aria-label="Actividad"></select>' +
+            '<select class="form-control" aria-label="Miembro"></select><input class="form-control" aria-label="Fecha" type="date" required>' +
+            '<button class="btn btn-primary">Consultar</button></div><section></section>';
+        const [kind, select] = card.querySelectorAll('select');
         const date = card.querySelector('input');
         const results = card.querySelector('section');
-        options.forEach((r, i) => select.add(new Option(r.username + ' · ' + r.label, i)));
+        const activities = new Map(options.map(r => [r.capability, r.label]));
+        activities.forEach((label, key) => kind.add(new Option(label, key)));
+        function members() {
+            select.replaceChildren(new Option('Todos los autorizados', 'all'));
+            options.filter(r => r.capability === kind.value).forEach(r => select.add(new Option(r.username, r.id)));
+        }
+        members();
         date.value = today;
         let sequence = 0;
         async function load(page) {
             const seq = ++sequence;
-            const item = options[select.selectedIndex];
-            const args = new URLSearchParams({day: date.value, member: item.id, kind: item.capability, page});
+            results.replaceChildren();
+            if (!date.reportValidity()) return;
+            const summary = select.value === 'all';
+            const item = options.find(r => r.capability === kind.value && String(r.id) === select.value);
+            const args = new URLSearchParams({day: date.value, member: select.value, kind: kind.value, page});
             results.textContent = 'Consultando…';
             try {
                 const {rows, total} = await api('/api/agent/report?' + args);
                 if (seq !== sequence) return;
+                if (summary) {
+                    results.innerHTML = '<p>' + rows.length + ' miembros · ' + total + ' registros</p>' +
+                        '<div class="table-container"><table><thead><tr><th>Miembro</th><th>Registros</th><th>Acción</th></tr></thead><tbody>' +
+                        rows.map(r => '<tr><td>' + escapeHtml(r.username) + '</td><td>' + r.registros +
+                            '</td><td><button class="btn btn-secondary btn-sm">Ver detalle</button></td></tr>').join('') +
+                        '</tbody></table></div>';
+                    results.querySelectorAll('button').forEach((button, i) => button.onclick = () => {
+                        select.value = String(rows[i].id);
+                        if (select.value) load(1);
+                        else results.textContent = 'Los permisos cambiaron. Actualice la página.';
+                    });
+                    return;
+                }
                 const keys = ['fecha', ...Object.keys(rows[0] || {}).filter(k => k !== 'fecha')];
                 results.innerHTML = '<p>' + total + ' registros · Página ' + page + '</p>' +
                     (rows.length ? '<div class="table-container"><table><thead><tr>' +
@@ -226,6 +267,7 @@ async function renderAgentReport(container) {
                 }
             } catch (err) { if (seq === sequence) results.textContent = err.message; }
         }
+        kind.onchange = () => { members(); load(1); };
         select.onchange = date.onchange = card.querySelector('button').onclick = () => load(1);
         await load(1);
     } catch (err) { card.textContent = err.message; }

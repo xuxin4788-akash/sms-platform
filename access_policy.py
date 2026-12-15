@@ -130,6 +130,9 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                     return jsonify(error='Asignación no autorizada'), 403
                 if any(action=='read_audio' and ['read_voice',mid] not in values for action,mid in values):
                     return jsonify(error='Las grabaciones requieren permiso de llamadas'), 400
+                readable = {mid for action, mid in values if action in REPORTS}
+                if any(k == 'read_export' and mid not in readable for k, mid in values):
+                    return jsonify(error='Seleccione un informe antes de habilitar la exportación'), 400
                 if not policy.allowed(team_policy,'export') and any(k=='read_export' for k,_ in values):
                     return jsonify(error='Exportación no autorizada'), 403
                 for mid in sorted({int(p[1]) for p in values}):
@@ -182,7 +185,12 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
         key = request.args.get('kind')
         member = request.args.get('member', type=int)
         page = request.args.get('page', 1, type=int)
-        if key not in REPORTS or not member or not 1 <= member <= 2147483647 or not 1 <= page <= 100000:
+        summary = request.args.get('member') == 'all'
+        if key not in REPORTS or not 1 <= page <= 100000:
+            return jsonify(error='Filtro no válido'), 400
+        if summary and ('export' in request.args or 'record' in request.args):
+            return jsonify(error='Seleccione un miembro autorizado'), 403
+        if not summary and (not member or not 1 <= member <= 2147483647):
             return jsonify(error='Filtro no válido'), 400
         day = request.args.get('day', today)
         try:
@@ -191,11 +199,21 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 raise ValueError()
         except (ValueError, OverflowError):
             return jsonify(error='Fecha no válida'), 400
+        table, _, fields = REPORTS[key]
+        if summary:
+            # Use the same live scope as details, including members with zero activity.
+            rows = db.execute(f"""SELECT permitted.id, permitted.username, COUNT(r.created_by) AS registros
+                FROM (SELECT m.id,m.username {scope} AND a.capability=?) permitted
+                LEFT JOIN {table} r ON r.created_by=permitted.id AND r.created_at>=? AND r.created_at<?
+                GROUP BY permitted.id, permitted.username ORDER BY registros DESC, permitted.username""",
+                (uid, key, lo, hi)).fetchall()
+            if not rows:
+                return jsonify(error='Sin autorización'), 403
+            return jsonify(rows=[dict(row) for row in rows], total=sum(row['registros'] for row in rows))
         match = 'SELECT m.id' + scope + ' AND a.capability=? AND m.id=?'
         args = (uid, key, member)
         if not db.execute(match, args).fetchone():
             return jsonify(error='Sin autorización'), 403
-        table, _, fields = REPORTS[key]
         audio = key=='read_voice' and ['read_audio',str(member)] in rights
         export = 'export' in request.args
         if export and not (can_export and ['read_export',str(member)] in rights):

@@ -10,13 +10,14 @@
 
 **账号归档**：单个和批量删除均保留 `users.id`、用户名、国家及 `team_creator_id`，记录 `deleted_at`（UTC）和 `deleted_by`，停用登录并释放分机。归档账号保留用户名，不可通过普通编辑重新启用。用户管理、权限管理、用户导出及当前成员数排除归档账号，普通停用账号仍保留。团队历史统计、用量和结算保留归档账号的业务记录，仍按原计费规则计算。归档不改动历史 `created_by` 或既有未分配数据。
 
-所有数据列表与统计接口都按当前登录用户 `role` 裁剪可见范围，三类角色：
+数据列表与统计接口按当前登录用户 `role` 裁剪可见范围。
 
 | 角色 | 可见范围 | SQL 形态 |
 |------|---------|---------|
 | `admin`（系统管理员） | 全系统所有行 | 无额外过滤 |
 | `team_admin`（团队管理员） | 自己 + 自己 `team_creator_id` 下的所有成员 | `created_by IN (SELECT id FROM users WHERE id=? OR team_creator_id=?)` |
 | `team_member`（团队成员） | 仅自己的行 | `created_by = ?` |
+| `data_agent`（只读） | 仅授权报告中的有效同团队员工，逐项授权 | `access_grants` 关联查看者、团队管理员和员工，按业务过滤 |
 | 自定义角色 | 等同 member，除非勾选了团队级菜单权限（由 `role_permissions` 驱动） | 同上 |
 
 > 角色解析唯一入口：`get_me` 读 `role_permissions`。`team` 过滤（按 team_admin）与 `sender` 过滤（按单账号）都会通过 `_resolve_team_scope_filter` 收敛到当前角色可见范围——超出即被钳制。
@@ -124,7 +125,7 @@
 **国家**：按 `country`（mx/co/pe/ar）选真实 `infin8linx` 配置；不传=自动挑第一个真实配置。
 **当前员工账户**：管理员专用 `/api/admin/voice/cdr`、`/api/admin/voice/extension-stats`、`/api/admin/voice/extension-summary` 在话单查询后按国家及分机号匹配本地有效用户，国家沿用成员、团队、默认配置的顺序。多个有效用户或分机池指向其他账户时标记冲突。仅展示当前绑定，不回写历史归属，不改变统计或计费。呼叫记录、通话统计和分机话务统计均支持按当前所属团队（team_id）和员工账户（account_id）组合筛选。分机话务统计的分机总数、今日活跃和有录音分机数均按筛选后的分机计算。呼叫记录先筛选再分页，两张可导出报表的 CSV 使用全部筛选结果。团队管理员归入本人团队，其他员工按 team_creator_id 匹配。公开接口不返回归属或筛选选项。
 
-**登录后只读**：CDR/统计/分机汇总均需登录。Data Agent 不可访问原始报表及录音。授权页按员工 ID 和业务类型只读查询本地数据，短信使用 sms_attempts（含重试），电话使用 voice_records，邮件使用 email_records，新增联系人使用 contacts。按 created_at 筛选委内瑞拉日，未归属记录不进入个人报表。电话不等同于 Infinity GetBill；**分机账号页 `#/extensions` 需 admin**（扩展池管理、注册时间列 `created_at_ve`）；**录音接口 `/api/voice/cdr-recording` 需登录**（录音敏感，未登录前端隐藏操作列）。
+**登录后只读**：CDR/统计/分机汇总均需登录。Data Agent 不可访问原始 CDR 报表及其录音接口。授权页的本地通话录音需同一员工同时授予通话和录音权限。授权页按员工 ID 和业务类型只读查询本地数据，短信使用 sms_attempts（含重试），电话使用 voice_records，邮件使用 email_records，新增联系人使用 contacts。按 created_at 筛选委内瑞拉日，未归属记录不进入个人报表。电话不等同于 Infinity GetBill；**分机账号页 `#/extensions` 需 admin**（扩展池管理、注册时间列 `created_at_ve`）；**录音接口 `/api/voice/cdr-recording` 需登录**（录音敏感，未登录前端隐藏操作列）。
 **私密字段近似**：Infinity 后台"注册状态/分机密码/注册节点"为运营商私密字段，API 不可得，分机话务统计视图以活跃度近似（今日有呼叫=活跃）并在 UI 注明口径——不得将其表述为真实注册状态。
 
 ---
@@ -440,6 +441,7 @@
 - 未建立 `business_access` 的账户沿用原通道和限额。旧版 Accesos 国家清单仅作参考，系统管理员保存团队服务后启用国家范围。话机、短信分别校验。团队的分配权限控制管理操作，服务范围控制员工实际使用。
 - `business_access` 的通道国家只用于业务路由，保留账户国家、团队、原短信结算口径及历史记录。按委内瑞拉自然日，短信和邮件分别取原有效限额、团队新增的每人上限和个人新增上限中最小正值。0 表示该项不设限。
 - 菜单单独保存，`explicit_menu` 标记新保存的菜单，未保存的账户沿用原自动授予逻辑。Data Agent 只读报告按当前有效的同团队员工和具体数据类型授权。权限变更写入 `access_history`。
+- Data Agent 的 `/api/agent/report?member=all&kind=…` 默认按委内瑞拉当天汇总，每名已授权员工显示对应明细行数（含零），总数为各行之和。短信按尝试行计数，包含重试，不能用作计费段数。汇总不提供录音或导出。单人导出需团队允许、该员工导出权限及对应报告权限。
 
 ### 短信分国家日限额
 

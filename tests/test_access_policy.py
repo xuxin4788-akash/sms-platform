@@ -46,6 +46,7 @@ class PolicyTest(unittest.TestCase):
             team = add('leader', 'team_admin')
             other = add('other', 'team_admin')
             member = add('member', 'team_member', team)
+            peer = add('peer', 'team_member', team)
             outside = add('outside', 'team_member', other)
             admin = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
             db.execute("UPDATE users SET session_token='test' WHERE id=?", (admin,))
@@ -93,11 +94,23 @@ class PolicyTest(unittest.TestCase):
         def grant(rights, previous=None):
             return manager.put(path, json=dict(team=team,rights=rights,previous=previous or []))
         sms = [['read_sms',str(member)]]
+        self.assertEqual(grant([['read_export', str(member)]]).status_code, 400)
+        self.assertEqual(grant(sms + [['read_export', str(peer)]]).status_code, 400)
         self.assertEqual(grant(sms+[['read_sms',str(outside)]]).status_code, 400)
         self.assertEqual(grant(sms).status_code, 200)
         self.assertEqual(len(manager.get(path).json['history']), 1)
         def query(kind='read_sms', mid=member):
             return c.get(report, query_string=dict(kind=kind,member=mid,day='2026-12-14'))
+        summary = query(mid='all')
+        self.assertEqual(summary.json, dict(total=1, rows=[dict(id=member, username='member', registros=1)]))
+        self.assertEqual(query('read_mail','all').status_code, 403)
+        for flag in ('export', 'record'):
+            self.assertEqual(c.get(report + '?kind=read_sms&member=all&' + flag + '=1').status_code, 403)
+        both = sms + [['read_sms',str(peer)]]
+        both.sort()
+        self.assertEqual(grant(both,sms).status_code, 200)
+        self.assertEqual(query(mid='all').json['rows'][1], dict(id=peer, username='peer', registros=0))
+        self.assertEqual(grant(sms,both).status_code, 200)
         self.assertEqual(query(mid=outside).status_code, 403)
         self.assertEqual(query('read_mail').status_code, 403)
         self.assertEqual(query().json['total'], 1)
@@ -108,12 +121,14 @@ class PolicyTest(unittest.TestCase):
         rights = [[k,str(member)] for k in sorted(a.access_policy.REPORTS)]
         self.assertEqual(grant(rights).status_code, 200)
         for kind, _ in rights:
+            self.assertEqual(query(kind,'all').status_code, 200)
             self.assertEqual(query(kind).status_code, 200)
         self.assertIn('no-store', query().headers['Cache-Control'])
         for flag in (0, 1):
             response = manager.put('/api/users/'+str(member), json={'is_active': flag})
             self.assertEqual(response.status_code, 200, response.json)
             self.assertEqual(query().status_code, 403)
+            self.assertEqual(query(mid='all').status_code, 403)
         self.assertEqual(grant(sms).status_code, 200)
         self.assertEqual(root.put('/api/users/'+str(member), json={'team_creator_id':other}).status_code, 200)
         self.assertEqual(query().status_code, 403)
