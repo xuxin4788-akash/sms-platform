@@ -363,10 +363,19 @@ function renderOperations(container, view = 'staff') {
                     '<button class="btn btn-secondary btn-sm" data-uid="'+r.id+'">Permisos</button>'];
             } else if (view === 'archive') {
                 columns = ['Inicio VE','País','Extensión','Equipo','Cuenta','Vínculo','Conectada','Segundos'];
+                const syncLabels = {recent:'Al día',delayed:'Con retraso',not_synced:'Sin sincronizar',invalid:'Revisar fechas'};
+                const sync = data.progress.map(r => {
+                    const color = r.status === 'recent' ? 'success' : 'danger';
+                    const until = r.until ? ' · hasta '+text(r.until)+' VE' : '';
+                    const lag = Number.isInteger(r.lag_minutes) ? ' · '+r.lag_minutes+' min' : '';
+                    return '<strong style="color:var(--'+color+')">'+text(r.country.toUpperCase())+' · '+
+                        text(syncLabels[r.status] || 'Sin verificar')+'</strong>'+until+lag;
+                }).join('<br>');
                 note = 'GetBill · Página '+page+' · '+data.total+' llamadas · '+data.matched+
-                    ' con cuenta · '+data.answered+' conectadas · '+data.seconds+' s · Hasta (VE) '+
-                    (data.progress.map(r=>text(r.country)+' '+text(r.until)).join(' / ') || '—')+
-                    '. Sin historial previo no se asigna la cuenta actual. No afecta a la liquidación.';
+                    ' con cuenta · '+data.answered+' conectadas · '+data.seconds+' s.'+
+                    '<br>Sincronización actual por país (independiente del filtro) · Alerta a partir de 25 min de retraso.<br>'+
+                    (sync || 'Sin rutas de Infinity activas y configuradas.')+
+                    '<br>Sin historial previo no se asigna la cuenta actual. No afecta a la liquidación.';
                 const labels = {unknown:'Sin historial',matched:'Verificado',conflict:'Revisar',unassigned:'Sin asignar'};
                 cells = r => [text(r.start),text(r.country),text(r.extension),text(r.team_name),text(r.account_name),
                     text(labels[r.binding]),r.answered ? 'Sí' : 'No',r.seconds];

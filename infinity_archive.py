@@ -186,6 +186,29 @@ def sync(api):
     return int(bool(failed))
 
 
+def route_progress(api, db):
+    """Current archive coverage, independent of the date filter and call volume."""
+    now = utcnow()
+    rows = []
+    for cfg in api._real_infin8linx_rows():
+        cc = cfg['country']
+        point = db.execute("""SELECT first_start,through_utc FROM infinity_progress
+                              WHERE source=? AND country=?""", (source(cfg),cc)).fetchone()
+        row = dict(country=cc,status='not_synced',until=None,lag_minutes=None)
+        if point:
+            first = datetime.fromisoformat(str(point['first_start']))
+            through = datetime.fromisoformat(str(point['through_utc']))
+            if through < first or through > now:
+                row['status'] = 'invalid'
+            elif through > first:
+                # Every 10 min, with a 2 min safety delay. Allow one missed cycle.
+                lag = int((now-through).total_seconds() // 60)
+                row.update(status='delayed' if lag >= 25 else 'recent',
+                           lag_minutes=lag,until=api._utc_to_ve(through))
+        rows.append(row)
+    return rows
+
+
 def report(api, db, lo, hi, page, search):
     where = "started_at>=? AND started_at<?"
     args = [lo,hi]
@@ -198,9 +221,8 @@ def report(api, db, lo, hi, page, search):
     rows = db.execute(f"""SELECT started_at,country,extension,account_name,team_name,binding,answered,seconds
         FROM infinity_cdr WHERE {where} ORDER BY started_at DESC,source,call_key LIMIT 51 OFFSET ?""",
         args+[(page-1)*50]).fetchall()
-    progress = db.execute('SELECT country,through_utc FROM infinity_progress ORDER BY country').fetchall()
     return dict(dict(totals),more=len(rows)>50,
-                progress=[dict(country=p['country'],until=api._utc_to_ve(p['through_utc'])) for p in progress],
+                progress=route_progress(api,db),
                 rows=[dict({k:r[k] for k in r.keys() if k != 'started_at'},
                            start=api._utc_to_ve(r['started_at'])) for r in rows[:50]])
 
@@ -386,6 +408,8 @@ def audit_day(api, day):
               'breakdown deltas',data['review']['deltas'])
         lo,hi = api.ve_day_utc_bounds(day,day)
         configs = api._real_infin8linx_rows()
+        for r in route_progress(api,db):
+            print('Sync now',r['country'],r['status'],'through VE',r['until'],'lag minutes',r['lag_minutes'])
         errors = 0
         weighted = Decimal(0)
         agents = {}

@@ -52,6 +52,8 @@ class ArchiveTest(base.PolicyTest):
                 run(rows[:1])
             first = db.execute('SELECT first_start,through_utc FROM infinity_progress').fetchone()
             self.assertEqual(first['first_start'],first['through_utc'])
+            with patch.object(archive,'utcnow',return_value=now):
+                self.assertEqual(archive.route_progress(a,db)[0]['status'],'not_synced')
             run(rows)
             run(rows)
             got = db.execute("SELECT * FROM infinity_cdr ORDER BY started_at").fetchall()
@@ -91,6 +93,16 @@ class ArchiveTest(base.PolicyTest):
                 self.assertEqual(result.status_code,403)
         self.assertEqual(result.status_code,200)
         self.assertEqual(result.json['total'],174)
+        # Other archived sources are not current integrations.
+        self.assertEqual([r['country'] for r in result.json['progress']],['mx'])
+        self.assertNotIn('test.invalid',result.get_data(as_text=True))
+        with a.app.app_context():
+            for delay,status in [(24,'recent'),(25,'delayed'),(-1,'invalid')]:
+                with patch.object(archive,'utcnow',return_value=start+timedelta(minutes=13+delay)):
+                    progress = archive.route_progress(a,a.get_db())
+                    self.assertEqual(progress[0]['status'],status)
+            with patch.object(a,'_real_infin8linx_rows',return_value=[dict(cfg,voice_appid='changed')]):
+                self.assertEqual(archive.route_progress(a,a.get_db())[0]['status'],'not_synced')
         self.assertEqual(result.json['matched'],2)
         self.assertNotIn('private-number',result.get_data(as_text=True))
         self.assertTrue(result.cache_control.no_store)

@@ -61,3 +61,25 @@ test('selected restricted menus are inert and recover when admin logs in', () =>
     assert.equal(links[0].href,'#/role-permissions');
     assert.equal(links[0]['aria-disabled'],undefined);
 });
+
+test('archive shows current coverage independently for each country', async () => {
+    const source = fs.readFileSync(path.join(__dirname,'../static/js/access.js'),'utf8');
+    const input = () => ({parentElement:{style:{}},style:{}});
+    const form = {elements:{view:{},start:input(),end:input(),q:input()}};
+    const output = {isConnected:true,querySelectorAll:()=>[]};
+    const container = {querySelector: selector=>({form,section:output}[selector] || {})};
+    const ctx = vm.createContext({state:{user:{role:'admin'}},URLSearchParams,
+        todayLocalStr:()=> '2026-12-15',escapeHtml:String,container,
+        api:async()=>({rows:[],total:0,matched:0,answered:0,seconds:0,progress:[
+            {country:'pe',status:'recent',until:'2026-12-15 13:59:05',lag_minutes:2},
+            {country:'ar',status:'delayed',until:'2026-12-15 13:36:05',lag_minutes:25},
+            {country:'co',status:'not_synced',until:null,lag_minutes:null}
+        ]})});
+    vm.runInContext(source.slice(source.indexOf('function renderOperations('),
+        source.indexOf('function bulkStaffControls('))+"\nrenderOperations(container,'archive')",ctx);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.match(output.innerHTML,/PE · Al día.*13:59:05 VE · 2 min/);
+    assert.match(output.innerHTML,/AR · Con retraso.*13:36:05 VE · 25 min/);
+    assert.match(output.innerHTML,/CO · Sin sincronizar/);
+    assert.doesNotMatch(output.innerHTML,/null min/);
+});
