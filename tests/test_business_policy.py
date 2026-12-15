@@ -1,0 +1,132 @@
+"""Integration with the real user, voice, SMS, quota and reporting endpoints."""
+import unittest
+from unittest.mock import patch
+
+import test_access_policy as base
+
+
+class BusinessPermissions(base.PolicyTest):
+    def check_policy(self, a):
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE users SET session_token='root' WHERE role='admin'")
+            root_id = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+
+            def add(name, role, team=None):
+                db.execute("""INSERT INTO users(username,password_hash,role,country,team_creator_id)
+                              VALUES (?,?,?,'mx',?)""", (name, a.hash_password('sample123'), role, team))
+                return db.execute("SELECT id FROM users WHERE username=?", (name,)).fetchone()['id']
+
+            team = add('leader', 'team_admin')
+            other = add('other', 'team_admin')
+            user = add('member', 'team_member', team)
+            peer = add('peer', 'team_member', team)
+            analyst = add('observer', 'data_agent', team)
+            db.execute("""UPDATE sms_api_configs SET country='',name='Mexico',domain='test.invalid',
+                       spid='test',api_pwd='test',is_active=1 WHERE lower(country)='mx'""")
+            db.execute("""INSERT INTO sms_api_configs(name,country,domain,spid,api_pwd,is_active)
+                       VALUES ('Alternative','co','test.invalid','test','test',TRUE)""")
+            channel = db.execute("SELECT id FROM sms_api_configs WHERE name='Alternative'").fetchone()['id']
+            db.execute("INSERT INTO voice_configs(name,country) VALUES ('Argentina','ar') ON CONFLICT(country) DO NOTHING")
+            db.execute("""UPDATE voice_configs SET api_domain='test.invalid',voice_appid='test',
+                       provider='infin8linx',voice_accesskey='test',is_active=1 WHERE country='ar'""")
+            db.execute("INSERT INTO extensions(country,extnumber) VALUES ('ar','990099')")
+            ext = db.execute("SELECT id FROM extensions WHERE extnumber='990099'").fetchone()['id']
+            db.execute("""INSERT INTO sms_records(created_by,phone,content,status,billed_segments,created_at)
+                          VALUES (?,'+521234567890','original','sent',2,'2026-09-20 04:00:00')""", (user,))
+            db.commit()
+            before = a.get_sms_unit_price_for(user,db)
+
+        def login(name):
+            c = a.app.test_client()
+            res = c.post('/api/auth/login',json=dict(username=name,password='sample123'))
+            self.assertEqual(res.status_code,200,res.json)
+            return c
+
+        root = a.app.test_client()
+        with root.session_transaction() as sess:
+            sess.update(user_id=root_id,session_token='root')
+        leader, member, observer = map(login, ('leader','member','observer'))
+
+        def path(uid):
+            return f'/api/users/{uid}/policy'
+
+        def change(actor, uid, expected=200, **changes):
+            prev = actor.get(path(uid)).json['previous']
+            r = actor.put(path(uid), json=dict(previous=prev, changes=changes))
+            self.assertEqual(r.status_code, expected, r.json)
+
+        self.assertEqual(login('other').get(path(user)).status_code,403)
+        self.assertEqual(member.get(path(user)).status_code,403)
+        self.assertEqual(leader.put(path(team),json={}).status_code,403)
+        change(leader,user,403,sms_country='co',channel_id=channel)
+        change(root,team,voice_countries=['ar','mx'],sms_countries=['mx','co'],sms_cap=2,mail_cap=5)
+        change(leader,user,409,voice_country='ar',extension=ext,sms_country='mx',channel_id=channel)
+        change(leader,user,voice_country='ar',extension=ext,sms_country='co',channel_id=channel,mail_limit=3)
+        change(leader,peer,409,voice_country='ar',extension=ext)
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertEqual(a.get_team_sms_config(user)['id'],channel)
+            self.assertEqual(a.get_team_sms_config(peer)['name'],'Mexico')
+            self.assertEqual(a.get_sms_unit_price_for(user,db),before)
+            self.assertEqual(db.execute('SELECT country FROM users WHERE id=?',(user,)).fetchone()['country'],'mx')
+            self.assertEqual(db.execute('SELECT billed_segments FROM sms_records WHERE created_by=?',(user,)).fetchone()['billed_segments'],2)
+        quota = member.get('/api/my/send-quota').json
+        self.assertEqual((quota['sms']['limit'],quota['email']['limit']),(2,3))
+        payload = dict(phones=['3111111111'],content='sample')
+        with patch.object(a,'sms_api_send_single',return_value=dict(code=0,data={'msgid':'fake'})) as submit:
+            sent = member.post('/api/sms/send',json=payload)
+            self.assertEqual(sent.status_code,200,sent.json)
+            self.assertEqual(submit.call_args.args[2]['id'],channel)
+            self.assertEqual(submit.call_args.args[0],'+573111111111')
+        with patch.object(a,'voice_place_call',return_value=dict(status='completed',duration=1,price=0,
+                          call_sid='fake',error_msg='',extnumber='990099')) as call:
+            placed = member.post('/api/voice/call',json={'phones':['1100000000']})
+            self.assertEqual(placed.status_code,200,placed.json)
+            self.assertEqual(call.call_args.args[0],'+541100000000')
+            self.assertEqual(call.call_args.kwargs['config']['country'],'ar')
+            self.assertEqual(call.call_args.kwargs['forced_ext'],'990099')
+        change(root,team,sms_countries=['mx'],voice_countries=['mx'])
+        self.assertEqual(member.post('/api/sms/send',json=payload).status_code,403)
+        self.assertEqual(member.post('/api/voice/call',json=payload).status_code,403)
+        change(leader,user,mail=False)
+        self.assertEqual(member.post('/api/email/send',json={}).status_code,403)
+        route = '/api/access/'+str(analyst)
+        rights = [['read_voice',str(user)],['read_export',str(user)],['read_audio',str(user)]]
+        self.assertEqual(leader.put(route,json=dict(team=team,previous=[],rights=rights)).status_code,200)
+        report = '/api/agent/report'
+        query = dict(kind='read_voice',member=user,export=1)
+        self.assertEqual(observer.get(report,query_string=query).mimetype,'text/csv')
+        self.assertEqual(observer.get(report,query_string=dict(query,member=peer)).status_code,403)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE voice_records SET record_file='sample' WHERE created_by=?", (user,))
+            rid = db.execute('SELECT id FROM voice_records WHERE created_by=?',(user,)).fetchone()['id']
+            db.commit()
+        audio = dict(member=user, kind='read_voice', record=rid)
+        with patch.object(a,'infin8linx_get_record_url',return_value=('https://test.invalid',None)):
+            self.assertEqual(observer.get(report,query_string=audio).status_code,200)
+            self.assertEqual(observer.get(report,query_string=dict(audio,member=peer)).status_code,403)
+        change(leader,user,voice=False,extension=0)
+        self.assertIsNone(leader.get(path(user)).json['previous']['config'].get('extension'))
+        with a.app.app_context():
+            self.assertIsNone(a.get_db().execute('SELECT assigned_to FROM extensions WHERE id=?',(ext,)).fetchone()['assigned_to'])
+        change(root,team,create=False,create_data=True)
+        self.assertEqual(leader.post('/api/users/bulk',json={'role':'data_agent'}).status_code,403)
+        change(root,team,create=False,create_data=False,manage=False,sms=False,voice=False,
+               mail=False,data=False,export=False,cost=False)
+        self.assertEqual(observer.get(report,query_string=query).status_code,403)
+        self.assertEqual(leader.put(route,json={}).status_code,403)
+        self.assertEqual(leader.get('/api/users/export').status_code,403)
+        self.assertEqual(leader.post('/api/users',json={'role':'data_agent'}).status_code,403)
+        self.assertEqual(leader.post('/api/users/bulk',json={}).status_code,403)
+        self.assertEqual(leader.put('/api/users/'+str(peer),json={'is_active':0}).status_code,403)
+        change(leader,user,403,mail=True)
+        change(leader,user,403,sms=True)
+        change(leader,user,403,voice=True)
+        self.assertEqual(root.put('/api/permissions/'+str(user),json={'permissions':['contacts']}).status_code,200)
+        self.assertEqual(member.get('/api/auth/me').json['user']['permissions'],['contacts'])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1949,3 +1949,19 @@ button.var-chip:active {
   border: 1px solid var(--border, #e4e8f0); border-radius: 10px;
   padding: 12px 14px; background: #fbfcfe;
 }
+
+/* Permisos: retain the existing modal shell on small screens. */
+.modal:has(#perm-panel) { max-width: 790px; }
+#perm-panel nav { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 16px; }
+#perm-panel p { color: var(--text-secondary); margin: 10px 0; overflow-wrap: anywhere; }
+#perm-panel .perm-grid { display: grid; gap: 0 18px; grid-template-columns: repeat(auto-fit,minmax(min(240px,100%),1fr)); }
+#perm-panel .perm-line { display:flex; align-items:center; gap:10px; padding:10px 0; margin:0; border-bottom:1px solid var(--border); }
+#perm-panel input[type=checkbox] { width:17px; height:17px; margin:0; accent-color:var(--primary); }
+#perm-panel fieldset { border:0; min-width:0; padding:0; }
+#perm-panel select, #perm-panel input:not([type=checkbox]) { width:100%; margin:6px 0 10px; }
+#perm-panel .perm-scroll { overflow:auto; max-height:48vh; }
+#perm-panel th { position:sticky; top:0; background:var(--surface); }
+#perm-panel td .perm-line { justify-content:center; border:0; }
+#perm-panel td, #perm-panel th { padding:6px; text-align:center; }
+#perm-panel [data-all], #perm-panel [data-column] { cursor:pointer; font-size:12px; color:var(--primary); background:none; border:0; padding:6px; }
+#perm-panel .modal-footer { position:sticky; bottom:0; background:var(--surface); margin-top:16px; padding:12px 0 0; }

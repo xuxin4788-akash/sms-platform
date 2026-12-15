@@ -1,48 +1,160 @@
-// Country delegation is staged. Employee grants apply immediately on the server.
-async function openAccountAccess(uid) {
+// One role-aware editor. Each tab has its own save to avoid incidental grants.
+async function showPermModal(uid) {
+    const url = '/api/users/' + uid + '/policy';
     try {
-        const url = '/api/access/' + uid;
         const d = await api(url);
-        const readonly = d.leader && state.user.role !== 'admin';
-        const entries = Object.entries(d.actions);
-        const grid = Object.entries(d.options).map(([id, name]) => {
-            const boxes = entries.map(([action, title]) => {
-                const checked = d.rights.some(([a, b]) => a === action && b === id);
-                return '<td><label><input type="checkbox" data-action="' + action + '" value="' + id +
-                    '" aria-label="' + title + '" style="width:18px;height:18px" ' +
-                    (checked ? 'checked ' : '') + (readonly ? 'disabled' : '') + '></label></td>';
+        const {config: cfg, role, parent, home, team, extension} = d.previous;
+        const leader = role === 'team_admin';
+        const analyst = role === 'data_agent';
+        const self = uid === state.user.id;
+        const data = analyst && d.active ? await api('/api/access/' + uid) : null;
+        const flags = d.management;
+        const disabled = mode => (!d.active || self || !team || (!d.root && parent[mode] === false)) ? 'disabled' : '';
+        const check = (name, title, on, lock = '') =>
+            '<label class="perm-line"><input type="checkbox" name="' + name + '" ' +
+            (on ? 'checked ' : '') + lock + '>' + escapeHtml(title) + '</label>';
+        const number = (key, title, mode) => '<label>' + title +
+            '<input type="number" min="0" max="2147483647" required name="' + key + '" value="' +
+            (cfg[key] || 0) + '" ' + disabled(mode) + '></label>';
+        const tabs = [];
+        function tab(title, html, save) { tabs.push({title, html, save}); }
+        const putPolicy = changes => api(url, {method:'PUT',body:{previous:d.previous, changes}});
+        const labels = Object.fromEntries(PERM_ITEMS.map(p => [p.key,p.label]));
+        labels.email = 'Correos';
+        const pages = d.pages.map(key => check(key, labels[key] || key, d.menu.includes(key), d.root ? '' : 'disabled'));
+        const menu = analyst ? '<p>Actividad autorizada · Solo lectura. La pestaña Datos controla los informes visibles.</p>'
+            : '<p>Visibilidad del menú. Los permisos de envío y llamada se administran por separado.</p>' +
+            (d.root ? '<button type="button" data-all="1">Seleccionar todo</button> <button type="button" data-all="0">Deseleccionar todo</button>' : '') +
+            '<div class="perm-grid">' + pages.join('') + '</div>';
+        if (leader) {
+            const grid = Object.entries(d.countries).map(([cc,name]) =>
+                '<tr><td>' + name + '</td>' + ['voice','sms'].map(ch => {
+                    const list = cfg[ch+'_countries'] || [home];
+                    return '<td>' + check(ch+'_'+cc, '', list.includes(cc), disabled(ch)) + '</td>';
+                }).join('') + '</tr>').join('');
+            const staged = !cfg.sms_countries && d.staged.length ?
+                '<p>Propuesta anterior sin activar: ' + d.staged.map(([k,v]) => (k === 'delegate_sms' ? 'SMS ' : 'Voz ') + escapeHtml(v)).join(', ') +
+                '. Marque los países que desea autorizar.</p>' : '';
+            tab('Servicios', '<p>' + (cfg.sms_countries ? 'Delegación activa' : 'Se mantiene el país heredado') +
+                ' · ' + d.members + ' miembros activos. Los cambios limitan las rutas del equipo. No asignan teléfonos automáticamente.</p>' +
+                staged + '<table><thead><tr><th>País</th><th>Telefonía</th><th>SMS</th></tr></thead><tbody>' + grid +
+                '</tbody></table>' + check('cross','Permitir otros países', cfg.cross !== false, disabled('cross')) +
+                '<div class="perm-grid">' + number('sms_cap','Tope diario SMS por miembro','sms') + number('mail_cap','Tope diario de correos por miembro','mail') +
+                '</div><p>0 = sin tope adicional. Siempre se aplica el límite positivo más bajo.</p>', self || !d.active ? null : form => {
+                    const changes = {cross:form.elements.cross.checked};
+                    for (const ch of ['sms','voice']) {
+                        changes[ch+'_countries'] = Object.keys(d.countries).filter(cc => form.elements[ch+'_'+cc].checked);
+                    }
+                    for (const k of ['sms_cap','mail_cap']) changes[k] = Number(form.elements[k].value);
+                    if (!confirm('Aplicar a ' + d.members + ' miembros activos. Las rutas no autorizadas quedarán bloqueadas.')) return false;
+                    return putPolicy(changes);
+                });
+            tab('Gestión','<p>Acciones del administrador de equipo</p><div class="perm-grid">' +
+                Object.entries(flags).map(([k,v]) => check(k,v,cfg[k] !== false,disabled(k))).join('') + '</div>',
+                self || !d.active ? null : form => putPolicy(Object.fromEntries(Object.keys(flags).map(k=>[k,form.elements[k].checked]))));
+        } else if (role === 'team_member') {
+            const route = (ch, title, list) => {
+                const current = cfg[ch+'_country'] || home;
+                const opts = list.map(r => '<option value="' + r.country + ':' + r.id + '" ' +
+                    (r.ready === false ? 'disabled' : '') + '>' + d.countries[r.country] + ' · ' +
+                    escapeHtml(r.name || r.number) + (r.ready === false ? ' (incompleto)' : '') + '</option>');
+                return '<fieldset ' + disabled(ch) + '>' + check(ch,title,cfg[ch] !== false) +
+                    '<select name="' + ch + '_route"><option value="">Conservar · ' +
+                    escapeHtml((current || 'Sin país').toUpperCase()) + ' · ' +
+                    escapeHtml(ch === 'voice' ? extension || 'Sin extensión' : d.sms_name || 'Sin canal') +
+                    '</option>' + (ch === 'voice' && extension ? '<option value="release">Liberar extensión y desactivar</option>' : '') + opts.join('') + '</select>' +
+                    (d.effective[ch] === false && cfg[ch] !== false ? '<small>País bloqueado por el equipo</small>' : '') +
+                    '</fieldset>';
+            };
+            tab('Servicios', '<p>Solo se guardan los cambios. Desactivar telefonía conserva la extensión. La tarifa de la cuenta no cambia al elegir otra ruta.</p>' +
+                route('voice','Telefonía',d.extensions) + route('sms','SMS',d.channels) +
+                check('mail','Correo',cfg.mail !== false,disabled('mail')) +
+                '<div class="perm-grid">' + number('sms_limit','Límite adicional de SMS','sms') + number('mail_limit','Límite adicional de correos','mail') +
+                '</div><p>0 = sin límite adicional. Límites efectivos actuales · SMS ' + (d.limits.sms || 'sin límite') +
+                ' · Correos ' + (d.limits.mail || 'sin límite') + '</p>', !d.active || !team ? null : form => {
+                    const changes = {};
+                    for (const ch of ['voice','sms','mail']) {
+                        if (disabled(ch)) continue;
+                        const on = form.elements[ch].checked;
+                        if (on !== (cfg[ch] !== false)) changes[ch] = on;
+                        const selected = form.elements[ch+'_route']?.value;
+                        if (ch === 'voice' && selected === 'release') {
+                            changes.voice = false;
+                            changes.extension = 0;
+                        } else if (on && selected) {
+                            const [cc, id] = selected.split(':');
+                            changes[ch+'_country'] = cc;
+                            changes[ch==='sms' ? 'channel_id' : 'extension'] = Number(id);
+                        }
+                        const k = ch+'_limit';
+                        if (form.elements[k] && Number(form.elements[k].value) !== (cfg[k] || 0)) changes[k] = Number(form.elements[k].value);
+                    }
+                    return Object.keys(changes).length ? putPolicy(changes) : true;
+                });
+        } else if (data) {
+            const actions = Object.entries(data.actions);
+            const rows = Object.entries(data.options).map(([id,name]) => '<tr><td>' + escapeHtml(name) + '</td>' +
+                actions.map(([k]) => '<td>' + check(k+':'+id,'',data.rights.some(([a,b])=>a===k && b===id),
+                    disabled('data') || (k==='read_export' && parent.export===false ? 'disabled' : '')) + '</td>').join('') + '</tr>');
+            tab('Datos','<p>Solo lectura. Las grabaciones requieren acceso a llamadas. Exportar solo incluye informes autorizados.</p>' +
+                '<input type="search" placeholder="Buscar miembro"><div class="perm-scroll"><table><thead><tr><th>Miembro</th>' +
+                actions.map(([k,v]) => '<th>' + escapeHtml(v) + '<br><button type="button" data-column="'+k+'">Todos / ninguno</button></th>').join('') +
+                '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>',disabled('data') ? null : form => {
+                    const rights = [...form.querySelectorAll('input:checked:not(:disabled)')].map(el=>el.name.split(':'));
+                    return api('/api/access/'+uid,{method:'PUT',body:{team,rights,previous:data.rights}});
+                });
+        }
+        tab('Menú',menu,d.root && !analyst ? form => api('/api/permissions/'+uid,{method:'PUT',body:{
+            permissions:d.pages.filter(k=>form.elements.namedItem(k).checked),previous:d.previous.permissions}}) : null);
+        if (d.history.length) tab('Historial',d.history.map(h => '<p>'+escapeHtml(h.created_at)+' VE · ID '+h.actor_id+
+            '<br>'+escapeHtml(h.previous)+' → '+escapeHtml(h.current_grants)+'</p>').join(''));
+        showModal('Permisos de ' + d.name, '<div id="perm-panel"><nav></nav><section></section></div>');
+        const panel = document.getElementById('perm-panel');
+        const area = panel.querySelector('section');
+        function draw(index) {
+            const item = tabs[index];
+            panel.querySelectorAll('nav button').forEach((b,i)=>b.classList.toggle('btn-primary',index===i));
+            area.innerHTML = '<form>'+item.html+'<div class="modal-footer"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cerrar</button>' +
+                (item.save ? '<button type="submit" class="btn btn-primary">Guardar '+item.title+'</button>' : '') + '</div></form>';
+            const form = area.querySelector('form');
+            form.oninput = e => {
+                if (e.target.type === 'search') {
+                    for (const row of form.querySelectorAll('tbody tr')) row.hidden = !row.cells[0].textContent.toLowerCase().includes(e.target.value.toLowerCase());
+                } else form.dataset.dirty = 1;
+            };
+            form.querySelectorAll('[data-all],[data-column]').forEach(b=>b.onclick=()=>{
+                const col = b.dataset.column;
+                const boxes = [...form.querySelectorAll('input[type=checkbox]:enabled')].filter(x=>!col || (x.name.startsWith(col+':') && !x.closest('tr').hidden));
+                const set = col ? boxes.some(x=>!x.checked) : b.dataset.all==='1';
+                boxes.forEach(x=>x.checked=set);
+                form.dataset.dirty = 1;
             });
-            return '<tr><td>' + escapeHtml(name) + '</td>' + boxes.join('') + '</tr>';
+            form.onsubmit = async e => {
+                e.preventDefault();
+                if (!item.save) return;
+                const submit = form.querySelector('[type=submit]');
+                submit.disabled = true;
+                try {
+                    if (await item.save(form) === false) return;
+                    hideModal();
+                    showToast('Permisos guardados','success');
+                    renderUsers(document.getElementById('page-content'));
+                } catch (err) { showToast(err.message,'error'); }
+                finally { submit.disabled = false; }
+            };
+        }
+        tabs.forEach((tab,i)=>{
+            const b = document.createElement('button');
+            b.className = 'btn btn-sm'; b.textContent = tab.title;
+            b.onclick = ()=>{ if (!area.querySelector('form').dataset.dirty || confirm('¿Descartar cambios sin guardar?')) draw(i); };
+            panel.querySelector('nav').append(b);
         });
-        const history = d.history.map(row => '<li>' + escapeHtml(row.created_at) + ' VE · ID ' +
-            row.actor_id + '<br>' + escapeHtml(row.previous) + ' → ' + escapeHtml(row.current_grants) + '</li>');
-        const target = (window._users || []).find(u => u.id === uid) || state.user;
-        showModal((d.leader ? 'Países autorizados · ' : 'Acceso de lectura · ') + target.username,
-            '<form id="access-form"><p class="text-secondary">' +
-            (d.leader ? 'Permisos para futuras asignaciones. No cambian los envíos ni las llamadas actuales.'
-                : 'Solo los miembros y datos seleccionados. Sin envíos, exportación ni grabaciones.') +
-            '</p><div class="table-container" style="max-height:48vh;overflow:auto"><table><thead><tr><th>' +
-            (d.leader ? 'País' : 'Miembro') + '</th>' + entries.map(([, title]) => '<th>' + title + '</th>').join('') +
-            '</tr></thead><tbody>' + grid.join('') + '</tbody></table></div>' +
-            '<details style="overflow-wrap:anywhere"><summary>Últimos cambios (' + history.length + ')</summary><ul>' +
-            history.join('') + '</ul></details><div class="modal-footer">' +
-            '<button type="button" class="btn btn-secondary" onclick="hideModal()">Cerrar</button>' +
-            (readonly ? '' : '<button type="submit" class="btn btn-primary">Guardar</button>') + '</div></form>');
-        document.getElementById('access-form').onsubmit = async event => {
-            event.preventDefault();
-            if (readonly) return;
-            const rights = Array.from(event.target.querySelectorAll('input:checked'), el => [el.dataset.action, el.value]);
-            try {
-                await api(url, {method: 'PUT', body: {rights, previous: d.rights, team: d.team}});
-                hideModal();
-                showToast('Accesos guardados', 'success');
-            } catch (err) { showToast(err.message, 'error'); }
-        };
-    } catch (err) { showToast(err.message, 'error'); }
+        draw(0);
+    } catch (err) { showToast(err.message,'error'); }
 }
 
 async function renderAgentReport(container) {
-    container.innerHTML = '<h1>Actividad autorizada</h1><p>Solo lectura · Hora de Venezuela · Sin datos de destinatarios ni grabaciones</p><div class="card" style="padding:18px"></div>';
+    container.innerHTML = '<h1>Actividad autorizada</h1><p>Solo lectura · Hora de Venezuela · Datos según permisos</p><div class="card" style="padding:18px"></div>';
     const card = container.querySelector('.card');
     try {
         const {options, today} = await api('/api/agent/report');
@@ -72,6 +184,31 @@ async function renderAgentReport(container) {
                     keys.map(k => '<th>' + escapeHtml(k) + '</th>').join('') + '</tr></thead><tbody>' +
                     rows.map(r => '<tr>' + keys.map(k => '<td>' + escapeHtml(String(r[k] ?? '')) + '</td>').join('') +
                     '</tr>').join('') + '</tbody></table></div>' : '');
+                if (item.export && total) {
+                    const link = document.createElement('a');
+                    link.className = 'btn btn-secondary';
+                    link.href = '/api/agent/report?' + args + '&export=1';
+                    link.textContent = 'Exportar día';
+                    results.append(link);
+                }
+                rows.forEach((row,i)=>{
+                    if (!row.grabacion) return;
+                    const cell = results.querySelectorAll('tbody tr')[i].cells[keys.indexOf('grabacion')];
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'btn btn-secondary btn-sm';
+                    button.textContent = 'Reproducir';
+                    cell.replaceChildren(button);
+                    button.onclick = async ()=>{
+                        try {
+                            const data = await api('/api/agent/report?' + args + '&record=' + row.grabacion);
+                            const audio = document.createElement('audio');
+                            audio.src = data.url;
+                            audio.controls = true;
+                            cell.replaceChildren(audio);
+                        } catch (err) { showToast(err.message,'error'); }
+                    };
+                });
                 for (const [delta, label] of [[-1, 'Anterior'], [1, 'Siguiente']]) {
                     if (delta === -1 ? page === 1 : page * 50 >= total) continue;
                     const btn = document.createElement('button');

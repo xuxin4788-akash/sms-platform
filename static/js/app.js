@@ -600,7 +600,7 @@ document.getElementById('login-form').addEventListener('submit', async function(
     errorEl.style.display = 'none';
     try {
         var data = await api('/api/auth/login', { method: 'POST', body: { username: username, password: password } });
-        state.user = data.user;
+        state.user = (await api('/api/auth/me')).user;
         showMainApp();
     } catch (err) {
         errorEl.textContent = err.message;
@@ -2350,9 +2350,8 @@ async function renderUsers(container, resetFilters = false) {
             var bulkDeletable = canEdit;
             var checkbox = bulkDeletable ? '<input type="checkbox" class="user-row-check" data-id="' + u.id + '" data-username="' + escapeHtml(u.username) + '" onchange="onBulkUserSelect()" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;">' : '';
             var editBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="showEditUserModal(' + u.id + ')" title="Editar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg></button>' : '';
-            var accessBtn = u.is_active && (u.role === 'data_agent' || (myRole === 'admin' && u.role === 'team_admin'))
-                ? '<button class="btn btn-secondary btn-sm" onclick="openAccountAccess(' + u.id + ')">Accesos</button>' : '';
-            var roleBtn = (myRole === 'admin' && u.role !== 'admin' && u.role !== 'data_agent') ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="showPermModal(' + u.id + ')" title="Asignar Permisos" style="color:var(--primary);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg></button>' : '';
+            var roleBtn = u.role !== 'admin' && (myRole === 'admin' || canEdit)
+                ? '<button class="btn btn-secondary btn-sm" onclick="showPermModal(' + u.id + ')">Permisos</button>' : '';
             var deleteBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="deleteUser(' + u.id + ')" title="Archivar" style="color:var(--danger);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button>' : '';
             var teamCell = u.team_affiliation ? '<span class="text-sm">' + escapeHtml(u.team_affiliation) + '</span>' : '<span class="text-sm text-secondary">-</span>';
             var extCell = u.extnumber ? '<span class="badge badge-blue" title="Extension de voz Infinity">' + escapeHtml(u.extnumber) + '</span>' : '<span class="text-sm text-secondary">-</span>';
@@ -2366,7 +2365,7 @@ async function renderUsers(container, resetFilters = false) {
                     categoryCell = '<span class="text-sm text-secondary">Por defecto</span>';
                 }
             }
-            return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + accessBtn + editBtn + roleBtn + deleteBtn + '</td></tr>';
+            return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + editBtn + roleBtn + deleteBtn + '</td></tr>';
         }).join('');
 
         if (tbody) {
@@ -2390,7 +2389,7 @@ async function renderUsers(container, resetFilters = false) {
         window._users = data.users;
         if (myRole === 'team_admin') {
             container.querySelector('h1').insertAdjacentHTML('afterend',
-                '<button class="btn btn-secondary btn-sm" onclick="openAccountAccess(' + state.user.id + ')">Mis países autorizados</button>');
+                '<button class="btn btn-secondary btn-sm" onclick="showPermModal(' + state.user.id + ')">Mis países autorizados</button>');
         }
     } catch (err) {
         if (!isCurrent()) return;
@@ -2683,35 +2682,6 @@ var PERM_ITEMS = [
     { key: 'retention', label: 'Retencion de Contactos', icon: 'shield' },
     { key: 'team-api-select', label: 'Seleccionar API de Equipo', icon: 'server', adminOnly: true }
 ];
-
-function showPermModal(id) {
-    var u = (window._users || []).find(function(usr) { return usr.id === id; });
-    if (!u) return;
-    var currentPerms = u.permissions || [];
-    // Admin-only modules are reserved for the system administrator and cannot be
-    // granted to a non-admin account, so they are hidden in this editor.
-    var assignable = PERM_ITEMS.filter(function(item) {
-        return u.role === 'admin' || !item.adminOnly;
-    });
-    var checkboxes = assignable.map(function(item) {
-        var checked = currentPerms.indexOf(item.key) !== -1 ? ' checked' : '';
-        return '<label style="display:flex;align-items:center;gap:8px;padding:8px 0;cursor:pointer;border-bottom:1px solid var(--border);"><input type="checkbox" value="' + item.key + '"' + checked + ' style="width:16px;height:16px;accent-color:var(--primary);"><span style="font-size:14px;">' + item.label + '</span></label>';
-    }).join('');
-    showModal('Permisos de ' + escapeHtml(u.username), '<div style="padding:8px 0;"><p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">Selecciona los modulos a los que este usuario puede acceder:</p><div id="perm-checkboxes">' + checkboxes + '</div><div style="margin-top:12px;display:flex;gap:8px;"><button class="btn btn-secondary btn-sm" onclick="toggleAllPerms(true)">Seleccionar todo</button><button class="btn btn-secondary btn-sm" onclick="toggleAllPerms(false)">Deseleccionar todo</button></div></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button class="btn btn-primary" onclick="savePerms(' + id + ')">Guardar</button></div>');
-}
-
-function toggleAllPerms(check) {
-    document.querySelectorAll('#perm-checkboxes input[type="checkbox"]').forEach(function(cb) { cb.checked = check; });
-}
-
-async function savePerms(id) {
-    var checked = [];
-    document.querySelectorAll('#perm-checkboxes input[type="checkbox"]:checked').forEach(function(cb) { checked.push(cb.value); });
-    try {
-        await api('/api/permissions/' + id, { method: 'PUT', body: { permissions: checked } });
-        hideModal(); showToast('Permisos actualizados', 'success'); renderUsers(document.getElementById('page-content'));
-    } catch (err) { showToast(err.message, 'error'); }
-}
 
 async function deleteUser(id) {
     if (!confirm('¿Archivar este usuario? Se bloqueará el acceso y se conservarán el historial y el equipo.')) return;
@@ -5456,9 +5426,9 @@ function addQsTypedPhone() {
     const val = input.value.trim();
     if (!val) return;
     val.split(/[;,]/).map(s => s.trim()).filter(Boolean).forEach(raw => {
-        // Basic normalization: if 10 digits, prefix +52 (Mexico default)
+        // Basic normalization: if 10 digits, use the active SMS country
         let p = raw;
-        if (/^\d{10}$/.test(p.replace(/\s|-/g, ''))) p = '+52' + p.replace(/\s|-/g, '');
+        if (/^\d{10}$/.test(p.replace(/\s|-/g, ''))) p = (state.user.team_country_code || '+52') + p.replace(/\s|-/g, '');
         if (!qsRecipients.includes(p)) qsRecipients.push(p);
     });
     renderQsRecipients();

@@ -1,11 +1,17 @@
 """Delegation settings and isolated, read-only Data Agent reports."""
+import csv
+import io
 import json
 from datetime import datetime, timedelta, timezone
 
-from flask import g, jsonify, request
+from flask import Response, g, jsonify, request
 
 
 def init_policy(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS business_access (
+        uid INTEGER PRIMARY KEY REFERENCES users(id), team_id INTEGER NOT NULL REFERENCES users(id),
+        settings TEXT NOT NULL, voice_country TEXT)""")
+    db.execute("CREATE TABLE IF NOT EXISTS explicit_menu (uid INTEGER PRIMARY KEY REFERENCES users(id))")
     key = 'SERIAL PRIMARY KEY' if db.db_type == 'postgres' else 'INTEGER PRIMARY KEY'
     db.execute("""CREATE TABLE IF NOT EXISTS access_grants (
         subject_id INTEGER NOT NULL REFERENCES users(id),
@@ -72,7 +78,8 @@ REPORTS = {
 }
 
 
-def install(app, get_db, manager_required, login_required, lock, bounds, local_time):
+def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record):
+    import business_policy as policy
     @app.route('/api/access/<int:uid>', methods=['GET', 'PUT'])
     @manager_required
     def access_settings(uid):
@@ -97,6 +104,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             actions = {'delegate_voice': 'Telefonía', 'delegate_sms': 'SMS'}
         else:
             actions = {k: v[1] for k, v in REPORTS.items()}
+            actions.update(read_audio='Grabaciones',read_export='Exportación')
             options = {str(r['id']): r['username'] for r in db.execute("""SELECT id,username FROM users
                 WHERE team_creator_id=? AND role='team_member' AND is_active=1
                 AND deleted_at IS NULL ORDER BY username""", (team,)).fetchall()}
@@ -110,8 +118,20 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             # Reject stale forms and serialize changes with member transfers.
             if body.get('previous') != grants(db, uid) or body.get('team') != team:
                 return jsonify(error='Los permisos cambiaron. Actualice la página.'), 409
-            if not leader:
+            if leader:
+                old = policy.load(db, uid)
+                new = {**old, **{ch+'_countries': sorted({r for k,r in values if k == 'delegate_'+ch})
+                                 for ch in ('voice','sms')}}
+                policy.save(db,uid,team,new,old)
+            else:
                 lock(db, team)
+                team_policy = policy.load(db,team)
+                if not admin and not policy.allowed(team_policy,'data'):
+                    return jsonify(error='Asignación no autorizada'), 403
+                if any(action=='read_audio' and ['read_voice',mid] not in values for action,mid in values):
+                    return jsonify(error='Las grabaciones requieren permiso de llamadas'), 400
+                if not policy.allowed(team_policy,'export') and any(k=='read_export' for k,_ in values):
+                    return jsonify(error='Exportación no autorizada'), 403
                 for mid in sorted({int(p[1]) for p in values}):
                     lock(db, mid)
                     if not db.execute("""SELECT id FROM users WHERE id=? AND team_creator_id=?
@@ -131,7 +151,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
 
     @app.after_request
     def private_access_response(response):
-        if request.endpoint in ('agent_report', 'access_settings'):
+        if request.endpoint in ('agent_report', 'access_settings','account_policy'):
             response.headers['Cache-Control'] = 'private, no-store'
         return response
 
@@ -151,10 +171,13 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
         uid = g.user['id']
         today = (datetime.now(timezone.utc) - timedelta(hours=4)).date().isoformat()
+        rights = grants(db,uid)
+        can_export = policy.allowed(policy.load(db,g.user['team_creator_id']),'export')
         if not request.args:
             rows = db.execute('SELECT m.id,m.username,a.capability' + scope +
                               ' ORDER BY m.username,a.capability', (uid,)).fetchall()
-            return jsonify(today=today, options=[dict(dict(r), label=REPORTS[r['capability']][1])
+            return jsonify(today=today, options=[dict(dict(r), label=REPORTS[r['capability']][1],
+                           export=can_export and ['read_export',str(r['id'])] in rights)
                            for r in rows if r['capability'] in REPORTS])
         key = request.args.get('kind')
         member = request.args.get('member', type=int)
@@ -173,14 +196,46 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
         if not db.execute(match, args).fetchone():
             return jsonify(error='Sin autorización'), 403
         table, _, fields = REPORTS[key]
+        audio = key=='read_voice' and ['read_audio',str(member)] in rights
+        export = 'export' in request.args
+        if export and not (can_export and ['read_export',str(member)] in rights):
+            return jsonify(error='Exportación no autorizada'), 403
+        if 'record' in request.args:
+            if not audio:
+                return jsonify(error='Grabación no autorizada'), 403
+            rid = request.args.get('record', type=int)
+            row = db.execute(f'''SELECT record_file,country FROM voice_records WHERE id=? AND created_by IN ({match})
+                 AND created_at>=? AND created_at<?''',(rid,*args,lo,hi)).fetchone()
+            if not row or not row['record_file'] or not row['country']:
+                return jsonify(error='Grabación no disponible'), 404
+            cfg = voice_config(row['country'])
+            if not cfg or cfg.get('country') != row['country'] or not cfg['is_active']:
+                return jsonify(error='Proveedor no disponible'), 409
+            url, error = get_record(cfg,row['record_file'])
+            if error or not url:
+                return jsonify(error='Grabación no disponible'), 502
+            return jsonify(url=url)
+        if audio and not export:
+            fields += ", CASE WHEN COALESCE(r.record_file,'')<>'' THEN r.id END AS grabacion"
+        paging = '' if export else ' LIMIT 50 OFFSET ?'
         order = 'r.created_at DESC,r.id DESC' + (',r.retry_index DESC' if key == 'read_sms' else '')
         rows = db.execute(f"""SELECT r.created_at,{fields},COUNT(*) OVER() AS total FROM {table} r
             WHERE r.created_by IN ({match}) AND r.created_at>=? AND r.created_at<?
-            ORDER BY {order} LIMIT 50 OFFSET ?""", args + (lo, hi, (page-1)*50)).fetchall()
+            ORDER BY {order}{paging}""", args + (lo, hi) + (() if export else ((page-1)*50,))).fetchall()
         result = []
         for row in rows:
             item = dict(row)
             item.pop('total')
             item['fecha'] = local_time(item.pop('created_at'))
             result.append(item)
+        if export:
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            if result:
+                writer.writerow(result[0].keys())
+            for item in result:
+                writer.writerow(["'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v
+                                 for v in item.values()])
+            return Response(buf.getvalue().encode('utf-8-sig'), mimetype='text/csv',
+                            headers={'Content-Disposition':f'attachment; filename="{key}-{member}.csv"'})
         return jsonify(rows=result, total=rows[0]['total'] if rows else 0)

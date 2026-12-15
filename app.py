@@ -18,6 +18,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from functools import wraps
 import access_policy
+import business_policy
+import sys
 from flask import Flask, request, jsonify, render_template, session, g, send_from_directory, send_file, redirect, Response
 from flask_cors import CORS
 from flask_compress import Compress
@@ -3112,6 +3114,9 @@ def login_required(f):
         if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report'):
             return jsonify(error='Acceso de solo lectura restringido'), 403
         g.user = user
+        denial = business_policy.guard(get_db(), user)
+        if denial:
+            return denial
         return f(*args, **kwargs)
     return decorated
 
@@ -3131,6 +3136,9 @@ def admin_required(f):
         if user['role'] != 'admin':
             return jsonify({'error': 'Permisos insuficientes'}), 403
         g.user = user
+        denial = business_policy.guard(get_db(), user)
+        if denial:
+            return denial
         return f(*args, **kwargs)
     return decorated
 
@@ -3151,6 +3159,9 @@ def manager_required(f):
         if user['role'] not in ('admin', 'team_admin'):
             return jsonify({'error': 'Permisos insuficientes'}), 403
         g.user = user
+        denial = business_policy.guard(get_db(), user)
+        if denial:
+            return denial
         return f(*args, **kwargs)
     return decorated
 
@@ -3210,6 +3221,8 @@ def _resolve_user_permissions(user):
             permissions = list(DEFAULT_ROLE_PERMISSIONS.get(role, []))
     # Mirror get_me: strip admin-only, auto-grant roll-out pages.
     permissions = [p for p in permissions if p not in RETIRED_PAGE_IDS and p not in ADMIN_ONLY_PAGES]
+    if uid and business_policy.explicit_menu(get_db(),uid):
+        return permissions
     for p in AUTO_GRANT_PAGES:
         if p not in permissions:
             permissions.append(p)
@@ -3360,7 +3373,7 @@ def _sms_row_matches_country(config, cc):
     return bool(name and any(a == name for a in aliases))
 
 
-def get_sms_config_for_country(country):
+def get_sms_config_for_country(country, channel_id=None):
     """Return the sms_api_configs row (as dict) matching `country`, or None.
 
     Only ACTIVE channels are returned: a channel that was toggled off in the
@@ -3375,7 +3388,8 @@ def get_sms_config_for_country(country):
     rows = db.execute(
         "SELECT * FROM sms_api_configs WHERE is_active=1 ORDER BY id"
     ).fetchall()
-    config = next((c for c in rows if _sms_row_matches_country(c, cc)), None)
+    config = next((c for c in rows if (channel_id is None or (c['id'] == channel_id and (normalize_country(c['country']) or cc) == cc))
+                   and _sms_row_matches_country(c, cc)), None)
     if not config:
         return None
     try:
@@ -3397,7 +3411,7 @@ def get_sms_config_for_country(country):
 def get_team_sms_config(user_id):
     """Get SMS API config for a user.
 
-    The config ALWAYS follows the country of the team admin that manages the
+    Unless explicitly delegated, the config follows the team managing the
     account (the system admin uses the global config). Returns None when the
     account's country has no SMS config row -> the caller must return 404.
     """
@@ -3405,8 +3419,15 @@ def get_team_sms_config(user_id):
     user = db.execute(
         "SELECT id, role, team_creator_id, country FROM users WHERE id = ?", (user_id,)
     ).fetchone()
-    if not user or user['role'] == 'admin':
+    if not user:
+        return None
+    if user['role'] == 'admin':
         return get_sms_api_config()
+    if user['role'] == 'team_member':
+        route = business_policy.member(db, dict(user))
+        if not route['sms']:
+            return None
+        return get_sms_config_for_country(route['sms_country'], route.get('channel_id'))
     country = get_user_api_country(user)
     # Cuentas no-admin sin pais de equipo (p.ej. un Administrador de Equipo
     # historico sin pais): NO caen a la config global -> el emisor devuelve 404
@@ -3448,6 +3469,16 @@ def normalize_phone(phone, default_country='+52'):
     if digits.startswith('0') or digits.startswith('1'):
         digits = digits.lstrip('01') or digits
     return default_country + digits
+
+
+def _route_phone(phone, country):
+    """Preserve international input and legacy routes. Keep domestic 1 outside MX."""
+    if country not in ('co', 'ar', 'pe'):
+        return normalize_phone(phone)
+    raw = re.sub(r'[\s\-()]+', '', str(phone or ''))
+    if not raw.isdigit() or raw.startswith('00') or len(raw) >= 11 and not raw.startswith('0'):
+        return normalize_phone(raw)
+    return '+' + _COUNTRY_CALLING_CODES[country] + raw.lstrip('0')
 
 
 def phone_to_das(phone):
@@ -4385,7 +4416,7 @@ def get_me():
 
     # Auto-grant newly rolled-out pages (e.g. email) to all non-admin roles,
     # even when an explicit/older permission set is stored. Admin pages excluded.
-    if g.user.get('role') != 'admin':
+    if g.user.get('role') != 'admin' and not business_policy.explicit_menu(db,g.user['id']):
         for p in AUTO_GRANT_PAGES:
             if p not in permissions:
                 permissions.append(p)
@@ -4406,6 +4437,10 @@ def get_me():
 
     country_codes = {'MX': '+52', 'CO': '+57', 'US': '+1', 'BR': '+55'}
     team_country_code = country_codes.get(team_country, '+52')
+    if g.user['role'] == 'team_member':
+        explicit = business_policy.load(db, g.user['id']).get('sms_country')
+        if explicit in _COUNTRY_CALLING_CODES:
+            team_country_code = '+' + _COUNTRY_CALLING_CODES[explicit]
 
     # Categoria del empleado (define retencion de contactos). Un usuario SIN
     # categoria retiene sus contactos UNCATEGORIZED_RETENTION_DAYS dias (1).
@@ -4949,6 +4984,8 @@ def update_user(user_id):
     if next_role == 'data_agent' and (not new_team or data.get('assign_extension')):
         return jsonify(error='Data Agent requiere un equipo y no admite extensión'), 400
     changed_scope = next_role != user['role'] or new_team != user['team_creator_id']
+    if changed_scope:
+        db.execute('DELETE FROM business_access WHERE uid=?', (user_id,))
     if changed_scope or not is_active:
         access_policy.revoke(db, user_id, current['id'])
         if not password:
@@ -5008,6 +5045,8 @@ def update_user(user_id):
     released_ext = None
     new_ext = None
     new_ext_country = None
+    if (wants_assign or wants_release) and business_policy.load(db,user_id).get('extension'):
+        return jsonify(error='Gestione la extensión desde Permisos'), 409
     if wants_release:
         released_ext = _normalize_extnumber(user['extnumber'] if 'extnumber' in user.keys() else None)
         updates.append("extnumber=?")
@@ -6064,7 +6103,8 @@ def update_permissions(user_id):
     db = get_db()
 
     # Cannot modify admin permissions
-    target = db.execute("SELECT id, role FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
+    lock_user_row(db, user_id)
+    target = db.execute("SELECT id, role, team_creator_id, permissions FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
     if not target:
         return jsonify({'error': 'Usuario no encontrado'}), 404
     if target['role'] in ('admin', 'data_agent'):
@@ -6073,12 +6113,16 @@ def update_permissions(user_id):
     data = request.get_json()
     permissions = data.get('permissions', [])
 
-    # Validate permissions
+    if 'previous' in data and target['permissions'] != data['previous']:
+        return jsonify(error='Permisos modificados. Actualice la página.'), 409
     valid_ids = [p['id'] for p in AVAILABLE_PAGES]
     permissions = [p for p in permissions if p in valid_ids]
     # Non-admin accounts can never be granted system-admin-only pages.
     permissions = [p for p in permissions if p not in ADMIN_ONLY_PAGES]
 
+    access_policy.audit(db,g.user['id'],user_id,target['team_creator_id'] or user_id,
+                        {'menu':target['permissions']},{'menu':permissions})
+    db.execute('INSERT INTO explicit_menu(uid) VALUES (?) ON CONFLICT(uid) DO NOTHING',(user_id,))
     db.execute("UPDATE users SET permissions=?, updated_at=datetime('now') WHERE id=? AND deleted_at IS NULL",
                (_json.dumps(permissions), user_id))
     db.commit()
@@ -7415,6 +7459,9 @@ def effective_daily_sms_limit(db, user):
         personal = 0
     if personal > 0:
         limits.append(personal)
+    extra = business_policy.limit(db, user, 'sms')
+    if extra:
+        limits.append(extra)
     return min(limits) if limits else 0
 
 
@@ -7520,6 +7567,9 @@ def effective_daily_email_limit(db, user):
     g_limit = get_global_daily_email_limit(db)
     if g_limit > 0:
         limits.append(g_limit)
+    extra = business_policy.limit(db, user, 'mail')
+    if extra:
+        limits.append(extra)
     return min(limits) if limits else 0
 
 
@@ -7544,7 +7594,7 @@ def count_today_emails(db, user_id):
 SMS_UNKNOWN_CODES = (-2, -3, -4)
 
 
-def _retry_payload_check(db, rows, phones, content, contact_names, contact_cache):
+def _retry_payload_check(db, rows, phones, content, contact_names, contact_cache, dial_country=None):
     """Idempotency payload guard (shared by all gate exits).
 
     A retried request_id must reproduce the EXACT same recipients and wire
@@ -7559,7 +7609,7 @@ def _retry_payload_check(db, rows, phones, content, contact_names, contact_cache
         raw_match = None
         for rf in remaining:
             rfn = (rf or '').strip()
-            if rfn and (rfn == r['phone'] or normalize_phone(rfn) == r['phone']):
+            if rfn and (rfn == r['phone'] or _route_phone(rfn, dial_country) == r['phone']):
                 raw_match = rfn
                 remaining.remove(rf)
                 break
@@ -7843,7 +7893,8 @@ def send_sms():
         return jsonify({'error': 'Lista de destinatarios invalida.'}), 400
     if len(phones) > SMS_BATCH_CAP:
         return jsonify({'error': 'Maximo %s numeros por envio' % SMS_BATCH_CAP}), 400
-    if len({normalize_phone(p) for p in phones}) != len(phones):
+    dial_country = business_policy.load(get_db(), g.user['id']).get('sms_country')
+    if len({_route_phone(p, dial_country) for p in phones}) != len(phones):
         return jsonify({'error': 'Hay numeros repetidos en el envio.'}), 400
     db = get_db()
     # Tomar lock de fila sobre la cuenta ANTES de leer el contador: asi dos
@@ -7868,7 +7919,7 @@ def send_sms():
             (g.user['id'], client_ref)
         ).fetchall()
         if past:
-            ok, error = _retry_payload_check(db, past, phones, content, contact_names, contact_cache)
+            ok, error = _retry_payload_check(db, past, phones, content, contact_names, contact_cache, dial_country)
             if not ok:
                 db.rollback()
                 return jsonify({'error': error}), 400
@@ -7905,7 +7956,8 @@ def send_sms():
     # no tiene pais asignado, o ese pais no tiene configuracion SMS, no se cae en
     # simulacion ni en la config global: se rechaza con 404.
     if g.user['role'] != 'admin':
-        country = get_user_api_country(g.user)
+        country = (business_policy.member(db,g.user)['sms_country'] if g.user['role']=='team_member'
+                   else get_user_api_country(g.user))
         if not country:
             return jsonify({
                 'error': 'Este equipo no tiene un pais asignado. El Administrador del Sistema debe definir el pais del Administrador de Equipo (Mexico/Colombia/Peru/Argentina).'
@@ -7964,7 +8016,7 @@ def send_sms():
     elif api_configured and len(phones) == 1:
         # Single SMS - use /sms/send endpoint
         raw_phone = (phones[0] or '').strip()
-        phone = normalize_phone(raw_phone)
+        phone = _route_phone(raw_phone, dial_country)
         name = contact_names.get(raw_phone, '') or contact_names.get(phone, '')
         msg = build_sms_message(content, raw_phone, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
         # Rate the final wire text after short-link substitution.
@@ -7987,7 +8039,7 @@ def send_sms():
             raw = (raw or '').strip()
             if not raw:
                 continue
-            phone = normalize_phone(raw)
+            phone = _route_phone(raw, dial_country)
             name = contact_names.get(raw, '') or contact_names.get(phone, '')
             msg = build_sms_message(content, raw, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
             phone_content_pairs.append((phone, msg))
@@ -13029,11 +13081,12 @@ def _extension_account_labels(rows, country):
     users = defaultdict(dict)
     pool = defaultdict(set)
     for user in db.execute("""
-        SELECT u.id, u.username, u.extnumber, u.country, leader.country AS leader_country,
+        SELECT u.id, u.username, u.extnumber, COALESCE(ba.voice_country,u.country) AS country, leader.country AS leader_country,
                CASE WHEN u.role='team_admin' THEN u.id ELSE leader.id END AS team_id,
                CASE WHEN u.role='team_admin' THEN COALESCE(NULLIF(u.full_name,''),u.username)
                     ELSE COALESCE(NULLIF(leader.full_name,''),leader.username) END AS team_name
         FROM users u LEFT JOIN users leader ON leader.id=u.team_creator_id
+        LEFT JOIN business_access ba ON ba.uid=u.id
         WHERE u.is_active=1 AND u.deleted_at IS NULL AND TRIM(u.extnumber)<>''
     """).fetchall():
         cc = normalize_country(user['country']) or normalize_country(user['leader_country']) or fallback
@@ -13454,6 +13507,13 @@ def voice_place_call_route():
     # call ALWAYS follows the team admin (administrador de equipo) that manages
     # the account; the system admin has no team and uses the global config.
     caller_country = get_user_api_country(g.user) if hasattr(g, 'user') else ''
+    if g.user['role'] == 'team_member':
+        route = business_policy.member(get_db(), g.user)
+        caller_country = route['voice_country']
+        if route.get('extension') and not get_db().execute(
+                'SELECT id FROM extensions WHERE id=? AND assigned_to=? AND country=? AND extnumber=?',
+                (route['extension'],g.user['id'],caller_country,g.user['extnumber'])).fetchone():
+            return jsonify(error='Extensión no disponible. Revise Permisos.'), 409
     # Las cuentas no-admin deben seguir el pais de su Administrador de Equipo.
     # Si el equipo no tiene pais, o ese pais no tiene fila de voz configurada,
     # no se cae en fallback ni en la config global: se rechaza con 404.
@@ -13489,7 +13549,7 @@ def voice_place_call_route():
     results = []
     errors = []
     for raw in phones:
-        phone = normalize_phone(raw)
+        phone = _route_phone(raw, caller_country if g.user['role'] == 'team_member' and route.get('extension') else None)
         name = contact_names.get(raw, '') or contact_names.get(phone, '')
         text = apply_template_vars(script, raw, contact_names, contact_cache)
         res = voice_place_call(phone, config=cfg, forced_ext=caller_ext)
@@ -13633,12 +13693,14 @@ def voice_statistics():
         last7.append({'date': day, 'count': c})
     answer_rate = (completed / total * 100) if total else 0
     caller_country = normalize_country(g.user.get('country')) if hasattr(g, 'user') else ''
+    route = business_policy.member(db, g.user) if g.user['role']=='team_member' else {}
+    caller_country = route.get('voice_country', caller_country)
     vcfg = resolve_voice_config(caller_country)
     provider = (vcfg or {}).get('provider', 'simulation')
     caller_ext = (g.user.get('extnumber') or '').strip() if hasattr(g, 'user') else ''
     configured = is_voice_configured(caller_country)
     # Con infin8linx, el agente debe tener extension fija propia para llamar.
-    can_call = True if not configured or provider != 'infin8linx' else bool(caller_ext)
+    can_call = route.get('voice', True) and configured and bool(caller_ext)
     return jsonify({
         'today_calls': today_calls, 'total': total, 'completed': completed,
         'failed': failed, 'pending': pending,
@@ -16213,7 +16275,7 @@ def _process_email_queue_once():
             _release_lock()
             return 0
         pending = db.execute(
-            "SELECT r.id, r.recipient_email, r.subject, r.body, r.from_email, r.attempts, "
+            "SELECT r.id, r.created_by, r.recipient_email, r.subject, r.body, r.from_email, r.attempts, "
             "CASE WHEN s.email IS NOT NULL THEN 1 ELSE 0 END AS blocked "
             "FROM email_records r "
             "LEFT JOIN email_suppressions s ON LOWER(s.email) = LOWER(r.recipient_email) "
@@ -16232,7 +16294,17 @@ def _process_email_queue_once():
                     "UPDATE email_records SET status='suppressed', "
                     "error_msg='Direccion en lista negra (queja/rebote)', sent_at=? WHERE id=?",
                     (now_b, r['id']))
-        to_send = [r for r in pending if not r['blocked']]
+        revoked = {r['uid'] for r in db.execute('SELECT uid,settings FROM business_access').fetchall()
+                   if json.loads(r['settings']).get('mail') is False}
+        to_send = []
+        for r in pending:
+            if r['blocked']:
+                continue
+            if r['created_by'] in revoked:
+                db.execute("UPDATE email_records SET status='failed', error_msg='Permiso de correo retirado' "
+                           "WHERE id=? AND status='pending'", (r['id'],))
+            else:
+                to_send.append(r)
         # Snapshot of blocked addresses for a final in-worker guard.
         blocked_set = {r['recipient_email'].strip().lower() for r in blocked_rows}
         sendable = to_send
@@ -17082,8 +17154,9 @@ def email_statistics_api():
     })
 
 
+business_policy.install(sys.modules[__name__])
 access_policy.install(app, get_db, manager_required, login_required, lock_user_row,
-                      ve_day_utc_bounds, _utc_to_ve)
+                      ve_day_utc_bounds, _utc_to_ve, resolve_voice_config, lambda *args: infin8linx_get_record_url(*args))
 
 # init_db() runs migrations that query schema via get_db()/table_columns(),
 # which require a Flask app context (they read flask.g). At import time there

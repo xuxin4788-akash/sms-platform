@@ -1,0 +1,274 @@
+"""Explicit channel assignments. Missing policy means legacy routing and limits."""
+import json
+from flask import g, jsonify, request
+from access_policy import COUNTRIES, audit, grants, replace
+
+MANAGEMENT = {
+    'create': 'Crear miembros', 'create_data': 'Crear Data Agents',
+    'manage': 'Gestionar cuentas', 'voice': 'Asignar telefonía y extensiones',
+    'sms': 'Asignar SMS', 'mail': 'Asignar correo', 'data': 'Asignar acceso a datos',
+    'export': 'Exportar datos', 'cost': 'Ver costos del equipo',
+}
+EXPORTS = {'export_users', 'export_passwords', 'export_sms_records', 'export_teams_stats'}
+EDITS = {'update_user', 'delete_user', 'bulk_delete_users', 'bulk_update_passwords'}
+CREATES = {'create_user', 'bulk_create_users', 'bulk_import_users'}
+
+
+def load(db, uid):
+    if not uid:
+        return {}
+    row = db.execute('SELECT settings FROM business_access WHERE uid=?', (uid,)).fetchone()
+    return json.loads(row['settings']) if row else {}
+
+
+def allowed(settings, key):
+    return settings.get(key, True)
+
+
+def countries(settings, channel, home):
+    values = settings.get(channel + '_countries', [home] if home else [])
+    return values if settings.get('cross', True) else [c for c in values if c == home]
+
+
+def member(db, user):
+    """Resolve route independently of the country used by settlement."""
+    team = user.get('team_creator_id')
+    leader = db.execute('SELECT country FROM users WHERE id=?', (team,)).fetchone() if team else None
+    home = ((leader['country'] if leader else user.get('country') if not team else '') or '').strip().lower()
+    if home not in COUNTRIES:
+        home = ''
+    policy = load(db, team)
+    personal = load(db, user['id'])
+    result = dict(personal)
+    for channel in ('sms', 'voice'):
+        cc = personal.get(channel + '_country', home)
+        result[channel + '_country'] = cc
+        result[channel] = (allowed(personal, channel) and
+                           (channel + '_countries' not in policy or cc in countries(policy, channel, home)))
+    return result
+
+
+def limit(db, user, channel):
+    own = load(db, user.get('id')).get(channel + '_limit', 0)
+    cap = load(db, user.get('team_creator_id')).get(channel + '_cap', 0)
+    return min((n for n in (own, cap) if n > 0), default=0)
+
+
+def guard(db, user):
+    endpoint = request.endpoint
+    if user['role'] == 'team_member' and endpoint in ('send_sms','voice_place_call_route','send_email'):
+        channel = {'send_sms':'sms','voice_place_call_route':'voice','send_email':'mail'}[endpoint]
+        if not allowed(member(db, user), channel):
+            return jsonify(error='Canal no autorizado para esta cuenta'), 403
+    if user['role'] != 'team_admin':
+        return
+    settings = load(db, user['id'])
+    if not settings:
+        return
+    body = request.get_json(silent=True) or request.form
+    if not hasattr(body,'get'):
+        return jsonify(error='Solicitud no válida'),400
+    if endpoint=='create_user' and body.get('role')=='data_agent' and body.get('assign_extension'):
+        return jsonify(error='Data Agent no admite extensión'),400
+    checks = []
+    if endpoint in EDITS:
+        checks.append('manage')
+    if endpoint in CREATES:
+        checks.append('create_data' if endpoint == 'create_user' and body.get('role') == 'data_agent' else 'create')
+    if endpoint in CREATES | {'update_user'}:
+        assign = bool(body.get('assign_extension'))
+        if endpoint == 'bulk_create_users':
+            assign = bool(body.get('assign_extensions'))
+        elif endpoint == 'bulk_import_users':
+            assign = str(body.get('assign_extensions', '')).lower() in ('true','1','yes','on')
+        if assign or body.get('release_extension'):
+            checks.append('voice')
+        if assign and 'voice_countries' in settings:
+            home = (user.get('country') or '').lower()
+            if home not in countries(settings, 'voice', home):
+                return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403
+    if endpoint == 'access_settings' and request.method == 'PUT':
+        checks.append('data')
+    if endpoint == 'set_daily_limit':
+        checks.append('mail' if body.get('type') == 'email' else 'sms')
+    if endpoint in EXPORTS or request.args.get('export','').strip().lower() in ('1','true','yes'):
+        checks.append('export')
+    if any(not allowed(settings, key) for key in checks):
+        return jsonify(error='Operación no autorizada por el administrador'), 403
+
+
+def save(db, uid, team, settings, previous):
+    db.execute("""INSERT INTO business_access(uid,team_id,settings,voice_country)
+        VALUES (?,?,?,?) ON CONFLICT(uid) DO UPDATE SET settings=excluded.settings,
+        team_id=excluded.team_id,voice_country=excluded.voice_country""",
+        (uid, team, json.dumps(settings), settings.get('voice_country')))
+    audit(db, g.user['id'], uid, team, previous, settings)
+
+
+def assign_extension(db, user, code, ext_id):
+    uid = user['id']
+    lock = ' FOR UPDATE' if db.db_type == 'postgres' else ''
+    row = db.execute("SELECT * FROM extensions WHERE id=? AND country=?" + lock, (ext_id, code)).fetchone()
+    if not row or row['assigned_to'] not in (None, uid):
+        return False
+    number = row['extnumber']
+    if db.execute("""SELECT id FROM users WHERE id<>? AND deleted_at IS NULL
+            AND LOWER(TRIM(extnumber))=LOWER(TRIM(?))""", (uid, number)).fetchone():
+        return False
+    db.execute('UPDATE extensions SET assigned_to=NULL WHERE assigned_to=? AND id<>?', (uid, ext_id))
+    db.execute('UPDATE extensions SET assigned_to=? WHERE id=?', (uid, ext_id))
+    db.execute('UPDATE users SET extnumber=?, updated_at=CURRENT_TIMESTAMP WHERE id=?', (number, uid))
+    return True
+
+
+def install(api):
+    @api.app.route('/api/users/<int:uid>/policy', methods=['GET','PUT'])
+    @api.manager_required
+    def account_policy(uid):
+        db = api.get_db()
+        write = request.method == 'PUT'
+        if write:
+            api.lock_user_row(db, uid)
+        row = db.execute("""SELECT id,username,role,team_creator_id,country,extnumber,permissions,
+                            daily_limit,is_active FROM users WHERE id=? AND deleted_at IS NULL""", (uid,)).fetchone()
+        if not row or row['role'] == 'admin':
+            return jsonify(error='Cuenta no disponible'), 404
+        user = dict(row)
+        leader = user['role'] == 'team_admin'
+        team = uid if leader else user['team_creator_id']
+        root = g.user['role'] == 'admin'
+        if not root and (team != g.user['id'] or (leader and write)):
+            return jsonify(error='Acceso denegado'), 403
+        if write and team and not leader:
+            api.lock_user_row(db, team)
+        config = load(db, uid)
+        parent = load(db, team)
+        home = api.get_user_api_country(user)
+        previous = dict(config=config, team=team, role=user['role'], home=home,
+                        extension=user['extnumber'], parent=parent, permissions=user['permissions'])
+        if write:
+            body = request.get_json(silent=True) or {}
+            if not isinstance(body, dict) or body.get('previous') != previous:
+                return jsonify(error='Configuración modificada. Abra Permisos de nuevo.'), 409
+            patch = body.get('changes')
+            if not isinstance(patch, dict) or not patch:
+                return jsonify(error='Sin cambios'), 400
+            if user['role'] not in ('team_admin','team_member') or not team or not user['is_active']:
+                return jsonify(error='Se requiere una cuenta activa con equipo'), 400
+            if not db.execute("""SELECT id FROM users WHERE id=? AND role='team_admin'
+                    AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
+                return jsonify(error='Equipo inactivo'), 409
+            flags = set(MANAGEMENT) | {'cross'} if leader else {'sms','mail','voice'}
+            nums = {'sms_cap','mail_cap'} if leader else {'sms_limit','mail_limit','extension','channel_id'}
+            extra = {'sms_countries','voice_countries'} if leader else {'sms_country','voice_country'}
+            if set(patch) - flags - nums - extra:
+                return jsonify(error='Campo no autorizado'), 400
+            for key, value in patch.items():
+                if key in flags and type(value) is not bool:
+                    return jsonify(error='Indicador inválido'), 400
+                if key in nums and (type(value) is not int or not 0 <= value <= 2147483647):
+                    return jsonify(error='Cantidad inválida'), 400
+                if key in extra:
+                    items = value if leader else [value]
+                    if not isinstance(items,list) or any(not isinstance(c,str) or c not in COUNTRIES for c in items):
+                        return jsonify(error='País no válido'), 400
+            updated = {**config, **patch}
+            if leader:
+                if set(patch) & {'voice_countries','sms_countries','cross'}:
+                    for ch in ('sms','voice'):
+                        updated.setdefault(ch+'_countries', [home] if home else [])
+                    rights = sorted(['delegate_'+ch, c] for ch in ('sms','voice')
+                                    for c in set(updated[ch+'_countries']))
+                    replace(db, g.user['id'], uid, team, rights)
+            else:
+                for ch, fields in [('voice',{'voice','voice_country','extension'}),
+                                   ('sms',{'sms','sms_country','channel_id','sms_limit'}),
+                                   ('mail',{'mail','mail_limit'})]:
+                    if not fields.intersection(patch):
+                        continue
+                    if not root and not allowed(parent, ch):
+                        return jsonify(error='Asignación no autorizada'), 403
+                    if ch == 'voice' and patch.get('extension') == 0:
+                        if patch.get('voice') is not False or 'voice_country' in patch:
+                            return jsonify(error='Desactive telefonía para liberar la extensión'), 400
+                        db.execute('UPDATE extensions SET assigned_to=NULL WHERE assigned_to=?', (uid,))
+                        db.execute("UPDATE users SET extnumber='', updated_at=CURRENT_TIMESTAMP WHERE id=?", (uid,))
+                        updated.pop('extension', None)
+                        updated.pop('voice_country', None)
+                        continue
+                    if ch == 'mail' or not (fields - {'sms_limit'}).intersection(patch):
+                        continue
+                    if not allowed(updated,ch) and set(patch).intersection(fields - {ch,'sms_limit'}):
+                        return jsonify(error='Active el canal antes de cambiar la ruta'), 400
+                    if not allowed(updated,ch):
+                        continue
+                    code = updated.get(ch+'_country',home)
+                    if code not in countries(parent,ch,home):
+                        return jsonify(error='País fuera de la delegación del equipo'), 403
+                    if ch == 'sms':
+                        cfg = api.get_sms_config_for_country(code, updated.get('channel_id'))
+                        if not cfg or not all(cfg[k].strip() for k in ('domain','spid','api_pwd')):
+                            return jsonify(error='Canal SMS incompleto o inactivo'), 409
+                        updated.update(sms_country=code, channel_id=cfg['id'])
+                    else:
+                        cfg = api.get_voice_config(code)
+                        if not api._infinity_ready(cfg) or cfg.get('country') != code:
+                            return jsonify(error='Infinity no disponible para este país'), 409
+                        ext = updated.get('extension')
+                        if not ext:
+                            old = db.execute("""SELECT id FROM extensions WHERE country=? AND assigned_to=?
+                                          AND extnumber=?""", (code,uid,user['extnumber'])).fetchone()
+                            ext = old['id'] if old else None
+                        if not ext or not assign_extension(db,user,code,ext):
+                            return jsonify(error='Seleccione una extensión disponible del país'), 409
+                        updated.update(voice_country=code, extension=ext)
+            save(db,uid,team,updated,config)
+            db.commit()
+            api.invalidate_stats_cache()
+            return jsonify(ok=True)
+
+        # No credentials or provider secrets leave the server.
+        channels = []
+        extensions = []
+        if user['role'] == 'team_member':
+            for code in countries(parent,'sms',home):
+                for r in db.execute('SELECT * FROM sms_api_configs WHERE is_active=1 ORDER BY id').fetchall():
+                    if (api.normalize_country(r['country']) or code) == code and api._sms_row_matches_country(r,code):
+                        channels.append(dict(id=r['id'],name=r['name'],country=code,
+                            ready=all((r[k] or '').strip() for k in ('domain','spid','api_pwd'))))
+            for r in db.execute("""SELECT id,country,extnumber,assigned_to FROM extensions
+                    WHERE assigned_to IS NULL OR assigned_to=? ORDER BY country,extnumber""",(uid,)).fetchall():
+                if r['country'] in countries(parent,'voice',home):
+                    extensions.append(dict(id=r['id'],country=r['country'],number=r['extnumber'],mine=r['assigned_to']==uid))
+        pages = [p['id'] for p in api.AVAILABLE_PAGES if p['id'] not in api.ADMIN_ONLY_PAGES]
+        history = db.execute('''SELECT actor_id,created_at,previous,current_grants FROM access_history
+            WHERE subject_id=? AND team_id=? ORDER BY id DESC LIMIT 10''',(uid,team)).fetchall()
+        count = db.execute('''SELECT COUNT(*) n FROM users WHERE team_creator_id=? AND role='team_member'
+            AND is_active=1 AND deleted_at IS NULL''',(team,)).fetchone()['n'] if leader else 0
+        selected = api.get_team_sms_config(uid) if user['role']=='team_member' else None
+        return jsonify(previous=previous, countries=COUNTRIES, management=MANAGEMENT,
+             history=[dict(dict(h), created_at=api._utc_to_ve(h['created_at'])) for h in history],
+             members=count, sms_name=(selected or {}).get('name'),
+             root=root, active=bool(user['is_active']), name=user['username'], channels=channels,
+             extensions=extensions, pages=pages, menu=api._resolve_user_permissions(user),
+             staged=grants(db,uid) if leader else [], personal=user['daily_limit'],
+             effective=member(db,user) if user['role']=='team_member' else {},
+             limits={k:fn(db,user) for k,fn in [('sms',api.effective_daily_sms_limit),
+                           ('mail',api.effective_daily_email_limit)]} if user['role']=='team_member' else {})
+
+    @api.app.after_request
+    def hide_team_costs(response):
+        user = getattr(g,'user',None)
+        if user and user['role']=='team_admin' and request.endpoint != 'account_policy' and response.is_json and not allowed(load(api.get_db(),user['id']),'cost'):
+            def hide(obj):
+                if isinstance(obj,list):
+                    return [hide(x) for x in obj]
+                if isinstance(obj,dict):
+                    return {k:hide(v) for k,v in obj.items() if 'cost' not in k and 'price' not in k}
+                return obj
+            response.set_data(api.app.json.dumps(hide(response.get_json())))
+        return response
+
+
+def explicit_menu(db, uid):
+    return bool(db.execute('SELECT uid FROM explicit_menu WHERE uid=?',(uid,)).fetchone())
