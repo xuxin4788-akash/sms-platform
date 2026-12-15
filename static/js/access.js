@@ -18,7 +18,14 @@ async function showPermModal(uid, onSaved) {
             (cfg[key] || 0) + '" ' + disabled(mode) + '></label>';
         const tabs = [];
         function tab(title, html, save) { tabs.push({title, html, save}); }
-        const putPolicy = changes => api(url, {method:'PUT',body:{previous:d.previous, changes}});
+        const putPolicy = (changes, confirm_unlimited) =>
+            api(url, {method:'PUT',body:{previous:d.previous, changes, confirm_unlimited}});
+        function dailyCap(settings, cc) {
+            if (!(settings.sms_countries || [home]).includes(cc) ||
+                (settings.cross === false && cc !== home)) return null;
+            const caps = [settings.sms_cap, settings['sms_cap_'+cc]].filter(v => v > 0);
+            return caps.length ? Math.min(...caps) : 0;
+        }
         const labels = Object.fromEntries(PERM_ITEMS.map(p => [p.key,p.label]));
         labels.email = 'Correos';
         const pages = d.pages.map(key => check(key, labels[key] || key, d.menu.includes(key), d.root ? '' : 'disabled'));
@@ -28,18 +35,18 @@ async function showPermModal(uid, onSaved) {
             '<div class="perm-grid">' + pages.join('') + '</div>';
         if (leader) {
             const grid = Object.entries(d.countries).map(([cc,name]) =>
-                '<tr><td>' + name + '</td>' + ['voice','sms'].map(ch => {
+                '<tr><td data-ui>' + name + '</td>' + ['voice','sms'].map(ch => {
                     const list = cfg[ch+'_countries'] || [home];
                     return '<td>' + check(ch+'_'+cc, '', list.includes(cc), disabled(ch)) + '</td>';
                 }).join('') + '<td><input class="form-control" type="number" min="0" max="2147483647" required ' +
                     'aria-label="SMS diarios por miembro · ' + name + '" name="sms_cap_' + cc + '" value="' +
-                    (cfg['sms_cap_'+cc] || 0) + '" ' + disabled('sms') + '></td></tr>').join('');
+                    (cfg['sms_cap_'+cc] || 0) + '" ' + disabled('sms') + '></td><td><span data-ui data-cap="' + cc + '"></span></td></tr>').join('');
             const staged = !cfg.sms_countries && d.staged.length ?
                 '<p>Propuesta anterior sin activar: ' + d.staged.map(([k,v]) => (k === 'delegate_sms' ? 'SMS ' : 'Voz ') + escapeHtml(v)).join(', ') +
                 '. Marque los países que desea autorizar.</p>' : '';
             tab('Servicios', '<p>' + (cfg.sms_countries ? 'Delegación activa' : 'Se mantiene el país heredado') +
                 ' · ' + d.members + ' miembros activos. Los cambios limitan las rutas del equipo. No asignan teléfonos automáticamente.</p>' +
-                staged + '<div class="perm-scroll"><table><thead><tr><th>País</th><th>Telefonía</th><th>SMS</th><th>SMS diarios por miembro</th></tr></thead><tbody>' + grid +
+                staged + '<div class="perm-scroll"><table><thead><tr><th>País</th><th>Telefonía</th><th>SMS</th><th>SMS diarios por miembro</th><th>Máximo diario efectivo</th></tr></thead><tbody>' + grid +
                 '</tbody></table></div>' + check('cross','Permitir otros países', cfg.cross !== false, disabled('cross')) +
                 '<div class="perm-grid">' + number('sms_cap','SMS diarios por miembro · todos los países','sms') + number('mail_cap','Tope diario de correos por miembro','mail') +
                 '</div><p>0 = sin límite adicional. Cada país tiene su propio cupo según la ruta SMS. El tope total se comparte entre países. Día de Venezuela.</p>', self || !d.active ? null : form => {
@@ -53,7 +60,12 @@ async function showPermModal(uid, onSaved) {
                     }
                     for (const k of ['sms_cap','mail_cap']) changes[k] = Number(form.elements[k].value);
                     if (!panelConfirm('Aplicar a ' + d.members + ' miembros activos. Las rutas no autorizadas quedarán bloqueadas.')) return false;
-                    return putPolicy(changes);
+                    const newlyFree = Object.keys(d.countries).filter(cc =>
+                        dailyCap(changes, cc) === 0 && dailyCap(cfg, cc) !== 0).sort();
+                    if (newlyFree.length && !window.confirm(window.panelText(
+                        '¿Permitir SMS sin límite diario por miembro en estos países?') +
+                        '\n' + newlyFree.map(cc => window.panelText(d.countries[cc])).join(', '))) return false;
+                    return putPolicy(changes, newlyFree);
                 });
             tab('Gestión','<p>La liquidación aparece al activar Ver costos del equipo y Consultar liquidación del equipo. El CSV requiere además Exportar datos.</p><div class="perm-grid">' +
                 Object.entries(flags).map(([k,v]) => check(k,v,k==='settlement' ? cfg[k]===true : cfg[k] !== false,disabled(k))).join('') + '</div>',
@@ -135,6 +147,21 @@ async function showPermModal(uid, onSaved) {
                 (item.save ? '<button type="submit" class="btn btn-primary">Guardar '+item.title+'</button>' : '') + '</div></form>';
             const form = area.querySelector('form');
             function syncExtras() {
+                if (leader && item.title === 'Servicios') {
+                    const fields = form.elements;
+                    for (const cell of form.querySelectorAll('[data-cap]')) {
+                        const cc = cell.dataset.cap;
+                        const limit = dailyCap({
+                            cross: fields.cross.checked,
+                            sms_countries: fields['sms_'+cc].checked ? [cc] : [],
+                            sms_cap: Number(fields.sms_cap.value),
+                            ['sms_cap_'+cc]: Number(fields['sms_cap_'+cc].value)
+                        }, cc);
+                        cell.textContent = limit === null ? '—' : limit || 'Sin límite diario';
+                        cell.style.color = limit === 0 ? '#b42318' : '';
+                        cell.style.fontWeight = limit === 0 ? '700' : '';
+                    }
+                }
                 if (leader && item.title === 'Gestión') {
                     const box = form.elements.settlement;
                     if (box) {
@@ -151,7 +178,7 @@ async function showPermModal(uid, onSaved) {
             }
             refresh();
             form.oninput = e => {
-                if (e.target.type === 'checkbox') refresh();
+                if (['checkbox','number'].includes(e.target.type)) refresh();
                 if (e.target.type === 'search') {
                     const term = e.target.value.trim().toLowerCase();
                     for (const box of form.querySelectorAll('[name=member]')) {

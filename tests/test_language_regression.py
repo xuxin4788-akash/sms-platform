@@ -45,6 +45,9 @@ class LanguageRegression(unittest.TestCase):
                 SELECT ?,'test','mx',?,'700',0,0,'{"extnumber":"700"}','matched',
                        id,username,team_creator_id,'leader' FROM users WHERE username='worker' ''',
                 (src,a.infinity_archive.stamp(a.infinity_archive.utcnow())))
+            leader_id = db.execute("SELECT id FROM users WHERE username='leader'").fetchone()['id']
+            db.execute('INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)',
+                       (leader_id,leader_id,'{"sms_cap_mx":100}'))
             db.commit()
         server = make_server('127.0.0.1', 0, a.app, threaded=True)
         self.addCleanup(server.server_close)
@@ -77,6 +80,24 @@ class LanguageRegression(unittest.TestCase):
                     route.continue_()
 
             page.route('**/api/**', intercept)
+            page.evaluate('id => showPermModal(id)',leader_id)
+            cap = page.locator('[data-cap=mx]')
+            expect(cap).to_have_text('100')
+            page.fill('[name=sms_cap]', '50')
+            expect(cap).to_have_text('50')
+            page.fill('[name=sms_cap_mx]', '0')
+            expect(cap).to_have_text('50')
+            page.fill('[name=sms_cap]', '0')
+            expect(cap).to_have_text('Sin límite diario')
+            picker.select_option('zh')
+            expect(cap).to_have_text('不限量')
+            page.evaluate('window.oldConfirm=window.confirm; window.prompts=[]; window.confirm=m=>window.prompts.push(m)===1; void 0')
+            page.click('#perm-panel [type=submit]')
+            self.assertIn('取消',page.evaluate('window.prompts[1]'))
+            expect(cap).to_be_visible()
+            page.evaluate('window.confirm=window.oldConfirm; hideModal()')
+            picker.select_option('es')
+
             def download(button):
                 with page.expect_download(timeout=5000) as event:
                     button.click()

@@ -72,6 +72,13 @@ def limit(db, user, channel):
     return min((n for n in (own, cap) if n > 0), default=0)
 
 
+def unlimited_routes(settings, home):
+    if settings.get('sms_cap', 0):
+        return set()
+    return {cc for cc in countries(settings, 'sms', home)
+            if not settings.get('sms_cap_' + cc, 0)}
+
+
 def home_allowed(settings, channel, home):
     return channel + '_countries' not in settings or home in countries(settings, channel, home)
 
@@ -401,6 +408,10 @@ def install(api):
                         return jsonify(error='País no válido'), 400
             updated = {**config, **patch}
             if leader:
+                newly_free = sorted(unlimited_routes(updated, home) - unlimited_routes(config, home))
+                if newly_free and body.get('confirm_unlimited') != newly_free:
+                    return jsonify(error='Confirme los países sin límite de SMS.',
+                                   unlimited=newly_free), 409
                 if patch.get('settlement') and not allowed(updated,'cost'):
                     return jsonify(error='Active Ver costos del equipo para consultar la liquidación.'), 400
                 if patch.get('cost') is False:

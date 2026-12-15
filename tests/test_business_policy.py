@@ -128,7 +128,17 @@ class BusinessPermissions(base.PolicyTest):
             db.execute('UPDATE team_config SET daily_sms_limit=1,global_daily_sms_limit=1 WHERE team_admin_id=?',(team,))
             db.execute('UPDATE users SET daily_limit=1 WHERE id=?',(user,))
             db.commit()
-        change(root,team,sms_cap=0,sms_cap_co=500)
+        prev = root.get(path(team)).json['previous']
+        quota_patch = dict(previous=prev,changes=dict(sms_cap=0,sms_cap_co=500))
+        for wrong in (None, True, ['co'], ['co','mx']):
+            result = root.put(path(team),json=dict(quota_patch,confirm_unlimited=wrong))
+            self.assertEqual(result.status_code,409)
+            self.assertEqual(result.json['unlimited'],['mx'])
+            self.assertEqual(root.get(path(team)).json['previous'],prev)
+        self.assertEqual(root.put(path(team),json=dict(quota_patch,confirm_unlimited=['mx'])).status_code,200)
+        self.assertEqual(root.put(path(team),json=dict(quota_patch,confirm_unlimited=['mx'])).status_code,409)
+        change(root,team,409,sms_countries=['co','mx','pe'])
+        change(root,team,sms_countries=['co','mx'])
         self.assertEqual(member.get('/api/my/send-quota').json['sms']['limit'],500)
         change(root,team,400,sms_cap_mx=-1)
         change(root,team,400,sms_cap_cl=2)
