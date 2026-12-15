@@ -753,6 +753,20 @@ def _sms_attempt_view(execute, postgres):
     """)
 
 
+def _init_mail_billing(db):
+    # Runtime deployments apply the same additive migration in runtime-grants.sql.
+    if db.db_type == 'postgres':
+        db.execute("ALTER TABLE email_records ADD COLUMN IF NOT EXISTS billed_micros BIGINT")
+    elif 'billed_micros' not in [r[1] for r in db.execute("PRAGMA table_info(email_records)").fetchall()]:
+        db.execute("ALTER TABLE email_records ADD COLUMN billed_micros BIGINT")
+    db.execute("""CREATE TABLE IF NOT EXISTS mail_billing_baseline (
+        id INTEGER PRIMARY KEY CHECK (id=1), micros BIGINT NOT NULL CHECK (micros>=0))""")
+    db.execute("""INSERT INTO mail_billing_baseline(id,micros)
+        VALUES (1,CAST(ROUND(COALESCE((SELECT unit_price FROM email_config ORDER BY id LIMIT 1),0)*1000000) AS BIGINT))
+        ON CONFLICT(id) DO NOTHING""")
+    db.commit()
+
+
 def init_db():
     """Initialize database schema. Supports both SQLite and PostgreSQL."""
     db_type = get_db_type()
@@ -1540,6 +1554,7 @@ def init_db():
             except Exception:
                 pass
         access_policy.init_policy(DBWrapper(conn, "postgres"))
+        _init_mail_billing(DBWrapper(conn, "postgres"))
         # Release the bootstrap session-level advisory lock so the next worker
         # waiting on it can proceed (the connection close would also release it).
         try:
@@ -2779,6 +2794,7 @@ def init_db():
             db.rollback()
 
         access_policy.init_policy(DBWrapper(db, "sqlite"))
+        _init_mail_billing(DBWrapper(db, "sqlite"))
         db.close()
 
 # ============================================================
@@ -9407,7 +9423,7 @@ def get_unified_stats():
             agg_ids = [filter_uid]
         else:
             agg_ids = team_ids
-        agg_ph = ','.join('?' * len(agg_ids))
+        agg_ph = ','.join('?' * len(agg_ids)) or 'NULL'
 
         team_stats = db.execute(f"""
             SELECT
@@ -9597,14 +9613,14 @@ def get_unified_stats():
             today_by_uid[r['uid']] = int(r['c'] or 0)
         # (3) Really-sent emails per account in the window (facturacion global).
         _email_filter, _email_params = _date_range_sql('created_at', date_from, date_to)
+        baseline = _mail_baseline(db)
         email_by_uid = {}
         for r in db.execute(f"""
-                SELECT created_by AS uid, COUNT(*) AS c FROM email_records
+                SELECT created_by AS uid, COUNT(*) AS c, {_mail_amounts('er')} FROM email_records er
                 WHERE status='sent' AND created_by IS NOT NULL {_email_filter}
                 GROUP BY created_by
             """, list(_email_params)).fetchall():
-            email_by_uid[r['uid']] = int(r['c'] or 0)
-        _email_unit_price = get_email_unit_price()
+            email_by_uid[r['uid']] = (int(r['c']), _mail_micros(r, baseline))
 
         def _build_unit_row(name, label, user_ids, unit_role='team_admin'):
             """Build one summary/detail row for a set of user ids, aggregating
@@ -9612,7 +9628,7 @@ def get_unified_stats():
             _zero = {'total': 0, 'sent': 0, 'failed': 0, 'seg_total': 0, 'seg_sent': 0, 'seg_failed': 0}
             t_total = t_sent = t_failed = 0
             _seg_total = _seg_sent = _seg_failed = 0
-            t_today = t_email_sent = 0
+            t_today = t_email_sent = t_email_micros = 0
             t_cost = s_cost = f_cost = 0.0
             for uid in (user_ids or []):
                 a = sms_by_uid.get(uid, _zero)
@@ -9624,7 +9640,9 @@ def get_unified_stats():
                 _seg_sent += a['seg_sent']
                 _seg_failed += a['seg_failed']
                 t_today += today_by_uid.get(uid, 0)
-                t_email_sent += email_by_uid.get(uid, 0)
+                n, micros = email_by_uid.get(uid, (0, 0))
+                t_email_sent += n
+                t_email_micros += micros
                 t_cost += round(a['seg_total'] * p, 2)
                 s_cost += a['seg_sent'] * p
                 f_cost += a['seg_failed'] * p
@@ -9634,7 +9652,7 @@ def get_unified_stats():
             # tiene sentido cuando hay segmentos facturados; la columna COSTO es
             # igual a 'precio x SMS Fact.' cuando todas las cuentas comparten pais.
             t_unit_price = round(t_cost / _seg_total, 4) if _seg_total else 0
-            t_email_cost = round(_email_unit_price * t_email_sent, 6)
+            t_email_cost = t_email_micros / 1000000
 
             return {
                 'unit_role': unit_role,
@@ -9661,7 +9679,7 @@ def get_unified_stats():
                 'cost_failed': f_cost,
                 'email_sent': t_email_sent,
                 'email_cost': t_email_cost,
-                'email_unit_price': _email_unit_price,
+                'email_unit_price': round(t_email_cost / t_email_sent, 6) if t_email_sent else 0,
             }
 
         # (a) One row per team_admin (admin + their members).
@@ -9960,11 +9978,12 @@ def admin_settlement():
     mail_rows = db.execute(f"""
         SELECT created_by,
                COUNT(*) AS total,
-               COALESCE(SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END),0) AS sent
+               COALESCE(SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END),0) AS sent, {_mail_amounts('er')}
         FROM email_records er
         WHERE 1=1 {ec}
         GROUP BY created_by
     """, ep).fetchall()
+    baseline = _mail_baseline(db)
     mail_unit = get_email_unit_price()
     for r in mail_rows:
         a = acc.get(r['created_by'])
@@ -9972,7 +9991,11 @@ def admin_settlement():
             continue
         a['mail_total'] = int(r['total'] or 0)
         a['mail_sent'] = int(r['sent'] or 0)
-        a['mail_cost'] = round(a['mail_sent'] * mail_unit, 2)
+        # Preserve the original floating-point rounding for legacy-only periods.
+        if r['legacy_n'] == r['sent']:
+            a['mail_cost'] = round(a['mail_sent'] * (baseline / 1000000), 2)
+        else:
+            a['mail_cost'] = round(_mail_micros(r, baseline) / 1000000, 2)
 
     # ---- total per account ----
     for a in acc.values():
@@ -10059,6 +10082,8 @@ def admin_settlement():
     deltas = dict(countries=differences(by_country), teams=differences(teams+[outside,pool]),
                   accounts=differences(list(acc.values())+[pool]))
     review = dict(deltas=deltas, balanced=not any(any(d.values()) for d in deltas.values()),
+                  legacy_mail_sent=sum(int(r['legacy_n']) for r in mail_rows if r['created_by'] in acc),
+                  legacy_mail_unit=baseline / 1000000,
                   mail_unit=mail_unit, mail_paused=email_paused(get_email_config()),
                   unowned_mail_sent=sum(r['sent'] for r in mail_rows if r['created_by'] not in acc),
                   unowned_calls=sum(r['completed'] for r in voice_rows if r['created_by'] not in acc),
@@ -10417,7 +10442,7 @@ def export_teams_stats():
         "Equipo", "Administrador", "Miembros", "Total SMS",
         "SMS facturados (segmentos)", "Enviados", "Fallidos", "Costo", "Hoy", "Exito %",
         "Costo enviados", "Costo fallidos", "Precio promedio",
-        "Correos enviados", "Costo correos", "Precio unitario correo"
+        "Correos enviados", "Costo correos", "Precio medio correo"
     ]
     ws.append(headers)
     header_fill = PatternFill(start_color="2563EB", end_color="2563EB", fill_type="solid")
@@ -10428,6 +10453,7 @@ def export_teams_stats():
         c.font = header_font
         c.alignment = Alignment(horizontal="center")
 
+    mail_baseline = _mail_baseline(db)
     for tr in team_rows:
         team_total = tr['total'] or 0
         team_sent = tr['sent'] or 0
@@ -10449,14 +10475,14 @@ def export_teams_stats():
         # Correos enviados (solo status='sent') y su costo (precio global).
         email_where_date = date_filter_r.replace('r.created_at', 'er.created_at')
         email_row = db.execute(
-            f"SELECT COUNT(*) AS n FROM email_records er "
+            f"SELECT COUNT(*) AS n, {_mail_amounts('er')} FROM email_records er "
             f"WHERE er.created_by IN ({ph}) AND er.status='sent' "
             f"{email_where_date}",
             unit_ids + date_params
         ).fetchone()
         team_email_sent = int(email_row['n'] or 0) if email_row else 0
-        email_unit_price = get_email_unit_price()
-        team_email_cost = round(email_unit_price * team_email_sent, 6)
+        team_email_cost = _mail_micros(email_row, mail_baseline) / 1000000
+        email_unit_price = round(team_email_cost / team_email_sent, 6) if team_email_sent else 0
         today_row = db.execute(f"""
             SELECT COUNT(*) as cnt FROM sms_attempts
             WHERE created_by IN (
@@ -15080,6 +15106,25 @@ def resolve_app_sender(app_name, cfg=None, team_creator_id=None):
     return ('', '')
 
 
+def _mail_baseline(db):
+    row = db.execute("SELECT micros FROM mail_billing_baseline WHERE id=1").fetchone()
+    if not row:
+        raise RuntimeError('Missing historical email rate')
+    return int(row['micros'])
+
+
+# Keep the number of legacy rows separate. A captured zero is an actual rate.
+def _mail_amounts(alias):
+    return f"""SUM(CASE WHEN {alias}.status='sent' AND {alias}.billed_micros IS NULL
+                         THEN 1 ELSE 0 END) AS legacy_n,
+               SUM(CASE WHEN {alias}.status='sent' THEN COALESCE({alias}.billed_micros,0)
+                         ELSE 0 END) AS captured_micros"""
+
+
+def _mail_micros(row, baseline):
+    return int(row['legacy_n'] or 0)*baseline + int(row['captured_micros'] or 0)
+
+
 def get_email_unit_price():
     """Precio unitario global por correo (email_config.unit_price). 0 si no hay."""
     row = get_email_config_row()
@@ -15677,7 +15722,7 @@ def _email_scope_where(user, alias='r', mode='auto'):
 @app.route('/api/config/email/pricing', methods=['GET'])
 @admin_required
 def get_email_pricing():
-    return jsonify({'unit_price': get_email_unit_price()})
+    return jsonify(unit_price=get_email_unit_price(), legacy_unit_price=_mail_baseline(get_db()) / 1000000)
 
 
 @app.route('/api/config/email/pricing', methods=['POST'])
@@ -16415,6 +16460,8 @@ def _process_email_queue_once():
             # the advisory lock forever and no other worker can ever drain.
             _release_lock()
             return 0
+        # _still_active checks the same config revision before SMTP submission.
+        billed_micros = round(float(cfg['unit_price'] or 0) * 1000000)
         pending = db.execute(
             "SELECT r.id, r.created_by, r.recipient_email, r.subject, r.body, r.from_email, r.attempts, "
             "CASE WHEN s.email IS NOT NULL THEN 1 ELSE 0 END AS blocked "
@@ -16517,8 +16564,9 @@ def _process_email_queue_once():
         sent = failed = 0
         for rid, status, err, att in results:
             if status == 'sent':
-                db.execute("UPDATE email_records SET status='sent', error_msg='', attempts=?, sent_at=? WHERE id=?",
-                           (att, now, rid))
+                db.execute("UPDATE email_records SET status='sent', error_msg='', attempts=?, sent_at=?, "
+                           "billed_micros=? WHERE id=? AND status='pending'",
+                           (att, now, billed_micros, rid))
                 sent += 1
             elif status == 'failed':
                 db.execute("UPDATE email_records SET status='failed', error_msg=?, attempts=? WHERE id=?",
@@ -17275,17 +17323,12 @@ def email_statistics_api():
         f"SELECT {_day_expr} AS d, COUNT(*) AS n FROM email_records r "
         f"WHERE {chart_where} GROUP BY {_day_expr}", chart_params
     ).fetchall()
-    # Billing: a record is billed once (1 email = 1 billing unit) when actually
-    # sent (status='sent', NOT simulated). Cost = global unit_price * sent count
-    # (facturacion global, no por pais). Simulated/pending/failed/suppressed are
-    # excluded so pre-configuration test sends don't inflate the total.
     unit_price = get_email_unit_price()
-    sent_count = db.execute(
-        f"SELECT COUNT(*) AS n FROM email_records r WHERE {where} AND r.status='sent'",
+    billed = db.execute(
+        f"SELECT {_mail_amounts('r')} FROM email_records r WHERE {where} AND r.status='sent'",
         params
     ).fetchone()
-    sent_n = int(sent_count['n'] or 0)
-    total_cost = round(unit_price * sent_n, 6)
+    total_cost = _mail_micros(billed, _mail_baseline(db)) / 1000000
     cfg = get_email_config()
     return jsonify({
         'total': total, 'sent': sent, 'failed': failed,
@@ -17325,6 +17368,8 @@ with app.app_context():
             raise RuntimeError('Invalid runtime database privileges')
         db.execute('SELECT quota_country FROM sms_attempts LIMIT 0')
         db.execute('SELECT uid FROM business_access LIMIT 0')
+        db.execute('SELECT billed_micros FROM email_records LIMIT 0')
+        _mail_baseline(db)
     elif db_mode in ('legacy', 'migrate'):
         init_db()
         if db_mode == 'migrate':

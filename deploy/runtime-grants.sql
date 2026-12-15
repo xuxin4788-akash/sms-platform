@@ -22,6 +22,15 @@ END $$;
 GRANT CONNECT ON DATABASE sms_platform TO sms_runtime;
 GRANT USAGE ON SCHEMA public TO sms_runtime;
 SET LOCAL search_path=public;
+-- Freeze the rate once for old sends. No rewrite or UPDATE of email history.
+SET LOCAL lock_timeout='5s';
+ALTER TABLE email_records ADD COLUMN IF NOT EXISTS billed_micros BIGINT;
+CREATE TABLE IF NOT EXISTS mail_billing_baseline (
+    id INTEGER PRIMARY KEY CHECK (id=1), micros BIGINT NOT NULL CHECK (micros>=0));
+INSERT INTO mail_billing_baseline(id,micros)
+    VALUES (1,CAST(ROUND(COALESCE((SELECT unit_price FROM email_config ORDER BY id LIMIT 1),0)*1000000) AS BIGINT))
+    ON CONFLICT(id) DO NOTHING;
+GRANT SELECT ON mail_billing_baseline TO sms_runtime;
 GRANT SELECT ON sms_attempts TO sms_runtime;
 GRANT SELECT, INSERT ON access_history, send_logs, explicit_menu TO sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON users, email_config, email_fixed_template, email_records,

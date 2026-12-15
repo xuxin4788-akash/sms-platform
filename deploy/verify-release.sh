@@ -36,6 +36,9 @@ with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as conn:
         cur.execute('SELECT quota_country,billed_segments FROM sms_attempts LIMIT 0')
         cur.execute('SELECT subject_id,team_id,capability,resource FROM access_grants LIMIT 0')
         cur.execute('SELECT uid,settings FROM business_access LIMIT 0')
+        cur.execute('SELECT billed_micros FROM email_records LIMIT 0')
+        cur.execute('SELECT micros FROM mail_billing_baseline WHERE id=1')
+        print('历史邮件固定参考单价 USD', cur.fetchone()[0] / 1000000)
         cur.execute('''SELECT count(*), count(*) FILTER (WHERE
             d.role IS DISTINCT FROM 'data_agent' OR m.role IS DISTINCT FROM 'team_member'
             OR t.role IS DISTINCT FROM 'team_admin' OR d.team_creator_id IS DISTINCT FROM a.team_id
