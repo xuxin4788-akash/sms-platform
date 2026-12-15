@@ -3473,13 +3473,27 @@ def normalize_phone(phone, default_country='+52'):
 
 
 def _route_phone(phone, country):
-    """Preserve international input and legacy routes. Keep domestic 1 outside MX."""
+    """Respect explicit international prefixes and route domestic numbers locally."""
     if country not in ('co', 'ar', 'pe'):
         return normalize_phone(phone)
     raw = re.sub(r'[\s\-()]+', '', str(phone or ''))
     if not raw.isdigit() or raw.startswith('00') or len(raw) >= 11 and not raw.startswith('0'):
         return normalize_phone(raw)
     return '+' + _COUNTRY_CALLING_CODES[country] + raw.lstrip('0')
+
+
+def _sms_dial_country(user):
+    if user['role'] == 'team_member':
+        return business_policy.member(get_db(), user)['sms_country']
+    return get_user_api_country(user)
+
+
+def _routed_recipients(phones, names, country):
+    # Use the same address for template substitution, retry checks and delivery.
+    routed = [_route_phone(raw, country) for raw in phones]
+    names = names if isinstance(names, dict) else {}
+    return routed, {number: names.get(raw.strip()) or names.get(number, '')
+                    for raw, number in zip(phones, routed)}
 
 
 def phone_to_das(phone):
@@ -3514,14 +3528,12 @@ def build_contact_template_cache(db, phones):
         return cache
     stripped = [p.lstrip('+') for p in norm_phones]
     placeholders = ','.join('?' for _ in stripped)
-    try:
-        rows = db.execute(
-            "SELECT phone, name, app_name, amount, discount_amount, payment_link "
-            "FROM contacts WHERE REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', '') IN (" + placeholders + ")",
-            stripped
-        ).fetchall()
-    except Exception:
-        rows = []
+    scope, params = _contact_scope_for_group('c', g.user['id'], g.user['role'], None)
+    rows = db.execute(
+        "SELECT phone, name, app_name, amount, discount_amount, payment_link FROM contacts c "
+        "WHERE (" + scope + ") AND REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', '') IN ("
+        + placeholders + ") ORDER BY c.id", params + stripped
+    ).fetchall()
     for row in rows:
         r = dict(row)
         key = normalize_phone(r.get('phone') or '')
@@ -4438,12 +4450,11 @@ def get_me():
     except Exception as e:
         app.logger.error(f"Error loading team country: {e}")
 
-    country_codes = {'MX': '+52', 'CO': '+57', 'US': '+1', 'BR': '+55'}
-    team_country_code = country_codes.get(team_country, '+52')
-    if g.user['role'] == 'team_member':
-        explicit = business_policy.load(db, g.user['id']).get('sms_country')
-        if explicit in _COUNTRY_CALLING_CODES:
-            team_country_code = '+' + _COUNTRY_CALLING_CODES[explicit]
+    country_codes = {**_COUNTRY_CALLING_CODES, 'us': '1', 'br': '55'}
+    team_country_code = '+' + country_codes.get(team_country.strip().lower(), '52')
+    routes = business_policy.member(db, g.user) if g.user['role'] == 'team_member' else {}
+    if routes.get('sms_country') in _COUNTRY_CALLING_CODES:
+        team_country_code = '+' + _COUNTRY_CALLING_CODES[routes['sms_country']]
 
     # Categoria del empleado (define retencion de contactos). Un usuario SIN
     # categoria retiene sus contactos UNCATEGORIZED_RETENTION_DAYS dias (1).
@@ -4478,6 +4489,8 @@ def get_me():
             'category_name': category_name,
             'category_retention_days': category_retention_days,
             'team_country_code': team_country_code,
+            'sms_country': routes.get('sms_country'),
+            'voice_country': routes.get('voice_country'),
             'environment': app.config['APP_ENVIRONMENT'],
             'app_label': app.config['APP_LABEL'],
         }
@@ -6826,7 +6839,7 @@ def list_contacts():
 def create_contact():
     data = request.get_json() or {}
     name = (data.get('name') or '').strip()
-    phone = normalize_phone((data.get('phone') or '').strip())
+    phone = _route_phone((data.get('phone') or '').strip(), _sms_dial_country(g.user))
     notes = (data.get('notes') or '').strip()
     remark = (data.get('remark') or '').strip()
     app_name = (data.get('app_name') or '').strip()[:255]
@@ -6886,12 +6899,13 @@ def import_device_contacts():
     created = 0
     skipped = 0
     seen = set()
+    dial_country = _sms_dial_country(g.user)
     for item in contacts:
         if not isinstance(item, dict):
             skipped += 1
             continue
         name = (str(item.get('name') or '').strip())[:100]
-        phone = normalize_phone((str(item.get('phone') or '').strip())[:30])
+        phone = _route_phone((str(item.get('phone') or '').strip())[:30], dial_country)
         notes = (str(item.get('notes') or '').strip())[:255]
         if not name:
             name = phone or 'Sin nombre'
@@ -6930,7 +6944,7 @@ def update_contact(contact_id):
         return jsonify({'error': 'No autorizado: solo puedes editar tus contactos o los de tu equipo'}), 403
     name = data.get('name', contact['name'])
     raw_phone = data.get('phone', contact['phone'])
-    phone = normalize_phone(raw_phone) if raw_phone else contact['phone']
+    phone = _route_phone(raw_phone, _sms_dial_country(g.user)) if raw_phone else contact['phone']
     if not phone:
         return jsonify({'error': 'Teléfono inválido'}), 400
     notes = data.get('notes', contact['notes'])
@@ -7188,9 +7202,10 @@ def import_contacts():
         _grp_rows = db.execute("SELECT id, name FROM contact_groups").fetchall()
         group_by_name = {(r['name'] or '').strip().lower(): r['id'] for r in _grp_rows if r['name']}
         batch_group_id = group_id
+        dial_country = _sms_dial_country(g.user)
         for i, row in enumerate(reader, start=2):
             name = (row.get('name') or row.get('nombre') or '').strip()
-            phone = normalize_phone((row.get('phone') or row.get('telefono') or row.get('tel') or '').strip())
+            phone = _route_phone((row.get('phone') or row.get('telefono') or row.get('tel') or '').strip(), dial_country)
             notes = (row.get('notes') or row.get('notas') or row.get('observaciones') or '').strip()
             remark = (row.get('remark') or row.get('nota') or '').strip()
             app_name = (row.get('app_name') or row.get('app') or '').strip()[:255]
@@ -7939,14 +7954,17 @@ def send_sms():
         return jsonify({'error': 'Lista de destinatarios invalida.'}), 400
     if len(phones) > SMS_BATCH_CAP:
         return jsonify({'error': 'Maximo %s numeros por envio' % SMS_BATCH_CAP}), 400
-    dial_country = business_policy.load(get_db(), g.user['id']).get('sms_country')
-    if len({_route_phone(p, dial_country) for p in phones}) != len(phones):
-        return jsonify({'error': 'Hay numeros repetidos en el envio.'}), 400
     db = get_db()
     # Tomar lock de fila sobre la cuenta ANTES de leer el contador: asi dos
     # envios concurrentes de la misma cuenta se serializan y no pueden ambos
     # pasar el chequeo del tope diario (evita el rebase del limite por TOCTOU).
     lock_user_row(db, g.user['id'])
+    dial_country = _sms_dial_country(g.user)
+    if g.user['role'] == 'team_member' and data.get('expected_country', dial_country) != dial_country:
+        return jsonify(error='Cambió el país de SMS. Actualice la página y revise los números.'), 409
+    phones, contact_names = _routed_recipients(phones, contact_names, dial_country)
+    if len(set(phones)) != len(phones):
+        return jsonify({'error': 'Hay numeros repetidos en el envio.'}), 400
     # ---- Idempotency gate (client_ref -> sms_records.request_id) ----
     # Network timeouts / UI retries must NEVER double-send. The gate looks at
     # EVERY row of the request (never LIMIT 1):
@@ -13555,6 +13573,8 @@ def voice_place_call_route():
     if g.user['role'] == 'team_member':
         route = business_policy.member(get_db(), g.user)
         caller_country = route['voice_country']
+        if data.get('expected_country', caller_country) != caller_country:
+            return jsonify(error='Cambió el país de telefonía. Actualice la página antes de llamar.'), 409
         if route.get('extension') and not get_db().execute(
                 'SELECT id FROM extensions WHERE id=? AND assigned_to=? AND country=? AND extnumber=?',
                 (route['extension'],g.user['id'],caller_country,g.user['extnumber'])).fetchone():
@@ -13590,13 +13610,13 @@ def voice_place_call_route():
     if not caller_ext:
         return jsonify({'error': 'No tienes una extension/telefono fijo asignado. Contacta a un administrador para asignar tu extension antes de realizar llamadas.'}), 403
     db = get_db()
+    phones, contact_names = _routed_recipients(phones, contact_names, caller_country)
     contact_cache = build_contact_template_cache(db, phones)
     results = []
     errors = []
-    for raw in phones:
-        phone = _route_phone(raw, caller_country if g.user['role'] == 'team_member' and route.get('extension') else None)
-        name = contact_names.get(raw, '') or contact_names.get(phone, '')
-        text = apply_template_vars(script, raw, contact_names, contact_cache)
+    for phone in phones:
+        name = contact_names.get(phone, '')
+        text = apply_template_vars(script, phone, contact_names, contact_cache)
         res = voice_place_call(phone, config=cfg, forced_ext=caller_ext)
         status = res['status']
         db.execute(

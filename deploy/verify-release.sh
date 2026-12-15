@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Read-only checks for the standard production Compose project.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+fail() { echo "验收失败 $*" >&2; exit 1; }
+head=$(git rev-parse HEAD)
+git merge-base --is-ancestor "${1:-$head}" "$head" || fail "尚未部署目标提交"
+echo "检查服务器提交 $head"
+[[ -f .env && ! -L .env && $(stat -c '%a' .env) == 600 ]] || fail ".env 权限"
+[[ ! -e ../"$(basename "$PWD")"-backup/pending-db-rotation ]] || fail "轮换未结束"
+db=$(docker compose ps -q db)
+[[ $(docker inspect -f '{{.State.Health.Status}}' "$db") == healthy ]] || fail "数据库未就绪"
+[[ -z $(docker port "$db") ]] || fail "数据库存在对外端口"
+for file in app.py business_policy.py access_policy.py templates/index.html static/js/{app,access,mobile}.js static/css/style.css; do
+    ref=$(git show "$head:$file" | sha256sum | cut -d' ' -f1)
+    [[ $(sha256sum "$file" | cut -d' ' -f1) == "$ref" ]] || fail "工作区 $file"
+    service=app
+    if [[ $file == static/* ]]; then service=nginx; fi
+    actual=$(docker compose exec -T "$service" sha256sum "/app/$file" | cut -d' ' -f1)
+    [[ $actual == "$ref" ]] || fail "$service $file"
+    if [[ $service == nginx ]]; then
+        # Loopback only. Check the served bytes even when the worker cannot read a bind mount.
+        served=$(docker compose exec -T nginx curl --noproxy '*' -kfSs --max-time 10             "https://127.0.0.1/$file" | sha256sum | cut -d' ' -f1) || fail "Nginx 无法提供 $file"
+        [[ $served == "$ref" ]] || fail "Nginx 响应内容 $file"
+    fi
+done
+docker compose exec -T nginx nginx -t
+docker compose exec -T nginx curl --noproxy '*' -kfSs --max-time 10 https://127.0.0.1/panel | grep 'js/app.js' >/dev/null || fail "Nginx 登录页"
+docker compose exec -T app python -B - <<'PY'
+import os, urllib.request, psycopg2
+with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as conn:
+    conn.set_session(readonly=True)
+    with conn.cursor() as cur:
+        cur.execute('SELECT current_user, rolsuper FROM pg_roles WHERE rolname=current_user')
+        role, privileged = cur.fetchone()
+        cur.execute('SELECT quota_country,billed_segments FROM sms_attempts LIMIT 0')
+        cur.execute('SELECT subject_id,team_id,capability,resource FROM access_grants LIMIT 0')
+        cur.execute('SELECT uid,settings FROM business_access LIMIT 0')
+        print('应用数据库账户',role,'超级用户',privileged)
+        if os.environ.get('SMS_DB_MODE') == 'runtime':
+            if privileged or role != 'sms_runtime':
+                raise SystemExit('运行账户不符合要求')
+        elif role == 'sms_user':
+            print('待完成：尚未切换受限账户')
+        else:
+            raise SystemExit('数据库账户不符合预期')
+with urllib.request.urlopen('http://127.0.0.1:5000/panel',timeout=8) as response:
+    html = response.read()
+    if response.status != 200 or any(path not in html for path in
+            (b'/static/js/app.js', b'/static/js/access.js', b'/static/css/style.css')):
+        raise SystemExit('登录页检查失败')
+PY
+if [[ -f docker-compose.override.yml ]]; then python3 deploy/runtime-db.py check; fi
+[[ $(git rev-parse HEAD) == "$head" ]] || fail "版本发生变化，请重新验收"
+echo "版本、静态文件、数据库连接及登录页检查通过"

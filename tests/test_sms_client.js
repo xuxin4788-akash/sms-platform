@@ -75,3 +75,16 @@ test('date filters use Caracas midnight and preserve manual ranges', () => {
     assert.equal(manual.dateTo, '2026-12-14');
     assert.equal(cdr.dateTo, '2026-12-15 23:59:59');
 });
+
+test('national prefixes follow the route without changing international numbers', () => {
+    const context = vm.createContext({});
+    vm.runInContext(src.slice(src.indexOf('function normalizePhone('), src.indexOf('function showBatchImportModal(')), context);
+    for (const [raw, code, expected] of [
+        ['11 0000 0000', '+54', '+541100000000'],
+        ['3111111111', '+57', '+573111111111'],
+        ['912345678', '+51', '+51912345678'],
+        ['5512345678', '+52', '+525512345678'],
+        ['+573111111111', '+54', '+573111111111'],
+        ['00573111111111', '+52', '+573111111111'],
+    ]) assert.equal(context.normalizePhone(raw, code), expected);
+});

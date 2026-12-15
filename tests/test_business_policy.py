@@ -19,6 +19,9 @@ class BusinessPermissions(base.PolicyTest):
 
             team = add('leader', 'team_admin')
             other = add('other', 'team_admin')
+            db.execute("UPDATE users SET country='ar' WHERE id=?", (other,))
+            db.execute("INSERT INTO sms_billing_prices(country,unit_price) VALUES ('MX',0.04),('CO',0.08) "
+                       "ON CONFLICT(country) DO UPDATE SET unit_price=excluded.unit_price")
             user = add('member', 'team_member', team)
             peer = add('peer', 'team_member', team)
             unassigned = add('independent', 'team_member')
@@ -66,6 +69,7 @@ class BusinessPermissions(base.PolicyTest):
         change(leader,user,403,sms_country='co',channel_id=channel)
         change(root,team,voice_countries=['ar','mx'],sms_countries=['mx','co'],sms_cap=2,mail_cap=5)
         change(leader,user,409,voice_country='ar',extension=ext,sms_country='mx',channel_id=channel)
+        previous_routes = member.get('/api/auth/me').json['user']
         change(leader,user,voice_country='ar',extension=ext,sms_country='co',channel_id=channel,mail_limit=3)
         change(leader,peer,409,voice_country='ar',extension=ext)
         with a.app.app_context():
@@ -77,19 +81,39 @@ class BusinessPermissions(base.PolicyTest):
             self.assertEqual(db.execute('SELECT billed_segments FROM sms_records WHERE created_by=?',(user,)).fetchone()['billed_segments'],2)
         quota = member.get('/api/my/send-quota').json
         self.assertEqual((quota['sms']['limit'],quota['email']['limit']),(2,3))
-        payload = dict(phones=['3111111111'],content='sample')
+        external = login('outside')
+        self.assertEqual(external.get('/api/auth/me').json['user']['team_country_code'], '+54')
+        self.assertEqual(member.get('/api/auth/me').json['user']['team_country_code'], '+57')
+        self.assertEqual(external.post('/api/contacts',json=dict(name='Arg',phone='1100000000')).json['phone'],
+                         '+541100000000')
+        self.assertEqual(member.post('/api/contacts',json=dict(name='Own',phone='3111111111')).json['phone'],
+                         '+573111111111')
+        with a.app.app_context():
+            db = a.get_db()
+            for number in ('+573111111111','+523111111111','+541100000000'):
+                db.execute("INSERT INTO contacts(name,phone,created_by) VALUES ('Foreign',?,?)",(number,outsider))
+            db.commit()
+        payload = dict(phones=['3111111111'],content='{nombre} {telefono}')
+        for kind, path_name in [('sms','sms/send'), ('voice','voice/call')]:
+            stale = dict(payload,expected_country=previous_routes[kind+'_country'])
+            self.assertEqual(member.post('/api/'+path_name,json=stale).status_code,409)
+        self.assertEqual(member.get('/api/my/send-quota').json['sms']['used'],0)
         with patch.object(a,'sms_api_send_single',return_value=dict(code=0,data={'msgid':'fake'})) as submit:
             sent = member.post('/api/sms/send',json=payload)
             self.assertEqual(sent.status_code,200,sent.json)
             self.assertEqual(submit.call_args.args[2]['id'],channel)
             self.assertEqual(submit.call_args.args[0],'+573111111111')
+            self.assertEqual(submit.call_args.args[1],'Own +573111111111')
         with patch.object(a,'voice_place_call',return_value=dict(status='completed',duration=1,price=0,
                           call_sid='fake',error_msg='',extnumber='990099')) as call:
-            placed = member.post('/api/voice/call',json={'phones':['1100000000']})
+            placed = member.post('/api/voice/call',json={'phones':['1100000000'],'script':'{telefono}|{nombre}'})
             self.assertEqual(placed.status_code,200,placed.json)
             self.assertEqual(call.call_args.args[0],'+541100000000')
             self.assertEqual(call.call_args.kwargs['config']['country'],'ar')
             self.assertEqual(call.call_args.kwargs['forced_ext'],'990099')
+        with a.app.app_context():
+            row = a.get_db().execute("SELECT script,country FROM voice_records WHERE created_by=?", (user,)).fetchone()
+            self.assertEqual((row['script'], row['country']), ('+541100000000|', 'ar'))
         # The first CO send predates enabling caps and must still count.
         change(root,team,400,sms_cap_mx=-1)
         change(root,team,400,sms_cap_cl=2)
@@ -122,6 +146,13 @@ class BusinessPermissions(base.PolicyTest):
         change(leader,user,sms_country='co',channel_id=channel)
         self.assertEqual(quota_sms()['country_used'],2)
         self.assertEqual(quota_sms()['total_used'],3)
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertEqual(before, 0.04)
+            self.assertEqual(a.sms_segments_for_scope('created_by=?', [user], db=db), 5)
+            self.assertEqual(a.sms_cost_for_scope('created_by=?', [user], db=db), 0.20)
+            self.assertEqual(a.sms_cost_for_scope("created_by=? AND request_id='quota_retry'", [user], db=db), 0.08)
+            self.assertEqual(db.execute("SELECT team_creator_id FROM users WHERE id=?", (user,)).fetchone()['team_creator_id'], team)
         change(root,team,sms_cap=3,sms_cap_co=5)
         self.assertEqual(quota_sms()['remaining'],0)
         self.assertEqual(member.post('/api/sms/send',json=payload).status_code,429)

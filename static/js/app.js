@@ -148,7 +148,8 @@ async function submitSms(phones, content, contact_names = {}) {
     const key = smsPayloadKey(phones, content);
     const client_ref = getSmsClientRef(phones, content);
     const data = await api('/api/sms/send', {
-        method: 'POST', body: { phones, content, contact_names, client_ref },
+        method: 'POST', body: { phones, content, contact_names, client_ref,
+            expected_country: state.user.role === 'team_member' ? state.user.sms_country : undefined },
     });
     const c = countSmsResults(data);
     if ((c.sent || c.idempotent) && !c.failed && !c.verifying && !c.verifyingBatch &&
@@ -1557,7 +1558,8 @@ async function dialZoiper(phone, name) {
         if (name) { contactNames[num] = name; }
         var res = await api('/api/voice/call', {
             method: 'POST',
-            body: JSON.stringify({ phones: [num], contact_names: contactNames })
+            body: JSON.stringify({ phones: [num], contact_names: contactNames,
+                expected_country: state.user.role === 'team_member' ? state.user.voice_country : undefined })
         });
         var r = (res && res.results && res.results[0]) || {};
         if (r.status !== 'initiated' || r.error) {
@@ -1956,6 +1958,11 @@ function normalizePhone(phone, defaultCode) {
     if (phone.startsWith('00')) {
         return '+' + phone.substring(2);
     }
+    // Domestic area codes such as 11 (Argentina) can resemble international prefixes.
+    const domesticLength = {'+54':10, '+57':10, '+51':9, '+52':10}[defaultCode];
+    if (domesticLength && /^\d+$/.test(phone) && phone.replace(/^0+/, '').length === domesticLength) {
+        return defaultCode + phone.replace(/^0+/, '');
+    }
     // Check if starts with a known country code (without +)
     for (var i = 0; i < knownCodes.length; i++) {
         var code = knownCodes[i].substring(1); // remove +
@@ -1978,9 +1985,9 @@ function showBatchImportModal() {
                 '<option value="+57"' + (defaultCode === '+57' ? ' selected' : '') + '>Colombia (+57)</option>' +
                 '<option value="+1">Estados Unidos (+1)</option>' +
                 '<option value="+55">Brasil (+55)</option>' +
-                '<option value="+54">Argentina (+54)</option>' +
+                '<option value="+54"' + (defaultCode === '+54' ? ' selected' : '') + '>Argentina (+54)</option>' +
                 '<option value="+56">Chile (+56)</option>' +
-                '<option value="+51">Peru (+51)</option>' +
+                '<option value="+51"' + (defaultCode === '+51' ? ' selected' : '') + '>Peru (+51)</option>' +
                 '<option value="+34">Espana (+34)</option>' +
             '</select>' +
             '<small class="text-secondary">Se aplicara automaticamente a numeros sin codigo de pais</small>' +
@@ -5449,9 +5456,7 @@ function addQsTypedPhone() {
     const val = input.value.trim();
     if (!val) return;
     val.split(/[;,]/).map(s => s.trim()).filter(Boolean).forEach(raw => {
-        // Basic normalization: if 10 digits, use the active SMS country
-        let p = raw;
-        if (/^\d{10}$/.test(p.replace(/\s|-/g, ''))) p = (state.user.team_country_code || '+52') + p.replace(/\s|-/g, '');
+        const p = normalizePhone(raw, state.user.team_country_code || '+52');
         if (!qsRecipients.includes(p)) qsRecipients.push(p);
     });
     renderQsRecipients();
