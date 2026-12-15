@@ -25,6 +25,17 @@ test('compares paged CDRs with both reports and rejects owner, duration or cutof
     await assert.rejects(ctx.compareVoiceReports({...route,increment_seconds:1},'a','b'),/Diferencia/);
     await assert.rejects(ctx.compareVoiceReports({...route,estimate_usd:'25.050001'},'a','b'),/importe USD/);
     await assert.rejects(ctx.compareVoiceReports({...route,groups:[{...route.groups[0],estimate_usd:'25.049999'}]},'a','b'),/importe USD/);
+    const employee = {account_id:4,names:['Alice'],extensions:['12'],calls:501,connected:501,seconds:1002,
+        connected_seconds:1002,rated_seconds:30060,estimate_usd:'25.050000'};
+    route.groups[0].staff = [employee];
+    assert.match(await run(),/501/);
+    assert.match(ctx.infinityBasisHtml([route]),/Alice/);
+    employee.account_id=5;
+    await assert.rejects(run(),/empleado/);
+    employee.account_id=4;
+    employee.estimate_usd='25.000000';
+    await assert.rejects(run(),/importe USD/);
+    employee.estimate_usd='25.050000';
     change={account_id:9};
     await assert.rejects(run(),/Diferencia/);
     change={duracion_total_seg:999};

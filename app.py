@@ -10151,9 +10151,11 @@ def admin_settlement():
                   zero_price_segments=sum(a['sms_segments'] for a in acc.values()
                                           if a['sms_segments'] and not price_for(a['user_id'])))
     basis = infinity_archive.settlement_basis(sys.modules[__name__], db, lo, hi)
+    preview = infinity_archive.preview_totals(basis)
+    preview['combined'] = infinity_archive.combined_preview(preview, summary, teams, outside, pool)
     return jsonify({
         'infinity_basis': basis,
-        'infinity_preview': infinity_archive.preview_totals(basis),
+        'infinity_preview': preview,
         'review': review, 'outside_teams': outside, 'pool': pool,
         'countries': by_country,
         'teams': teams,

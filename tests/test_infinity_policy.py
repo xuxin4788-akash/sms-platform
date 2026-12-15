@@ -114,6 +114,14 @@ class ArchiveTest(base.PolicyTest):
         groups = basis[0]['groups']
         self.assertEqual({g['owner_name'] for g in groups if g['state']=='matched'},{'alpha','beta'})
         self.assertEqual(sum(g['calls'] for g in groups),4)
+        staff = [(g['owner_name'],e['account_id'],e['extensions'],e['calls'],e['rated_seconds'],e['estimate_usd'])
+                 for g in groups for e in g['staff']]
+        self.assertCountEqual(staff, [('alpha',worker,['700'],1,60,'0.050000'),
+                                      ('beta',bob,['700'],1,0,'0.000000')])
+        self.assertEqual(settlement['infinity_preview']['pending']['calls'],2)
+        combined = settlement['infinity_preview']['combined']
+        self.assertEqual(combined['total']['infinity'],'0.050000')
+        self.assertEqual(combined['rounding_delta'],'0.000000')
         self.assertEqual(client.get(base_url.replace('12-14','12-15')).json['infinity_basis'][0]['status'],'outside')
         self.assertNotIn('private-number',str(basis))
         # Same extension passes from Alice to Bob, then becomes disputed.

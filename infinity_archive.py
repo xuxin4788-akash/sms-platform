@@ -240,7 +240,7 @@ def settlement_basis(api, db, lo, hi):
                          else "TRIM(json_extract(raw_json, '$.direction'))")
         rows = db.execute(f"""
             WITH scoped AS (
-                SELECT answered,seconds,account_id,team_id,team_name,{direction} AS dir,
+                SELECT answered,seconds,account_id,account_name,extension,team_id,team_name,{direction} AS dir,
                     CASE WHEN binding='matched' AND
                         (account_id IS NULL OR team_id IS NULL OR COALESCE(team_name,'')=''
                          OR COALESCE(account_name,'')='') THEN 'conflict'
@@ -249,7 +249,9 @@ def settlement_basis(api, db, lo, hi):
             )
             SELECT state,CASE WHEN state='matched' THEN team_id END AS owner_id,
                    CASE WHEN state='matched' THEN team_name END AS owner_name,
-                   COUNT(DISTINCT CASE WHEN state='matched' THEN account_id END) AS employees,
+                   CASE WHEN state='matched' THEN account_id END AS employee_id,
+                   CASE WHEN state='matched' THEN account_name END AS employee_name,
+                   CASE WHEN state='matched' THEN extension END AS ext,
                    COUNT(*) AS calls,SUM(answered) AS connected,SUM(seconds) AS seconds,
                    SUM(CASE WHEN answered=1 THEN seconds ELSE 0 END) AS connected_seconds,
                    SUM(CASE WHEN answered=1 AND seconds=0 THEN 1 ELSE 0 END) AS zero_seconds,
@@ -258,13 +260,36 @@ def settlement_basis(api, db, lo, hi):
                    SUM(CASE WHEN answered=1 AND seconds>0 AND dir='1' THEN 1 ELSE 0 END) AS inbound_excluded,
                    SUM(CASE WHEN answered=1 AND seconds>0 AND COALESCE(dir,'') NOT IN ('1','2')
                        THEN 1 ELSE 0 END) AS direction_review
-            FROM scoped GROUP BY 1,2,3 ORDER BY 1,2,3
+            FROM scoped GROUP BY 1,2,3,4,5,6 ORDER BY 1,2,3,4,5,6
         """,(src,cc,start,end)).fetchall()
         groups = route['groups']
+        # One query for both levels. No join to current users or extension owners.
+        metrics = ('calls','connected','seconds','connected_seconds','zero_seconds',
+                   'rated_seconds','inbound_excluded','direction_review')
+        grouped = {}
         for row in rows:
-            group = dict(row)
-            seconds = int(group['rated_seconds']) if rate else None
-            group.update(rated_seconds=seconds, estimate_usd=_preview_usd(rate, seconds))
+            key = (row['state'], row['owner_id'], row['owner_name'])
+            group = grouped.setdefault(key, dict(state=key[0], owner_id=key[1], owner_name=key[2],
+                                                  staff={}, **dict.fromkeys(metrics, 0)))
+            targets = [group]
+            if row['state'] == 'matched':
+                uid = row['employee_id']
+                employee = group['staff'].setdefault(uid, dict(account_id=uid, names=[], extensions=[],
+                                                               **dict.fromkeys(metrics, 0)))
+                for field, value in [('names',row['employee_name']), ('extensions',row['ext'])]:
+                    if value and value not in employee[field]:
+                        employee[field].append(value)
+                targets.append(employee)
+            for target in targets:
+                for metric in metrics:
+                    target[metric] += int(row[metric])
+        for group in grouped.values():
+            group['staff'] = list(group['staff'].values())
+            group['employees'] = len(group['staff'])
+            for item in [group, *group['staff']]:
+                if not rate:
+                    item['rated_seconds'] = None
+                item['estimate_usd'] = _preview_usd(rate, item['rated_seconds'])
             groups.append(group)
         # Round once per displayed total. Never sum previously rounded amounts.
         total = sum(g['rated_seconds'] for g in groups) if rate else None
@@ -297,3 +322,29 @@ def preview_totals(routes):
         row['estimate_usd'] = _usd_from_weighted_seconds(row.pop('numerator'))
     return dict(incomplete=incomplete, total=totals.pop('total', None),
                 pending=totals.pop(None, None), teams=list(totals.values()))
+
+
+def combined_preview(preview, summary, teams, outside, pool):
+    """Alternative cost using archived Infinity instead of local voice_records."""
+    if not preview['total']:
+        return None
+
+    def line(label, posted, voice):
+        amounts = {k: Decimal(str(posted.get(k, 0))) for k in ('sms_cost','mail_cost','legacy_cost')}
+        infinity = Decimal(voice['estimate_usd']) if voice else Decimal(0)
+        return dict(label=label, **{k: format(v, '.2f') for k,v in amounts.items()},
+                    infinity=format(infinity, '.6f'), combined=format(sum(amounts.values()) + infinity, '.6f'))
+
+    by_id = {v['owner_id']:v for v in preview['teams']}
+    rows = []
+    for team in teams:
+        uid = team['team_id']
+        rows.append(line(f"{team['team_username']} (#{uid})", team, by_id.pop(uid, None)))
+    for uid, voice in by_id.items():
+        rows.append(line(f"{' / '.join(voice['names'])} (#{uid})", {}, voice))
+    rows.append(line('Sin equipo de liquidación', outside, None))
+    rows.append(line('Sin asignar', pool, preview['pending']))
+    total = line('Plataforma', summary, preview['total'])
+    delta = Decimal(total['combined']) - sum(Decimal(r['combined']) for r in rows)
+    return dict(rows=rows, total=total, rounding_delta=format(delta, '.6f'),
+                excluded_local_voice=format(Decimal(str(summary['voice_cost'])), '.2f'))

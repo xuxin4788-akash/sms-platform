@@ -76,3 +76,17 @@ class VoiceRateTest(base.PolicyTest):
         self.assertEqual(preview['incomplete'],['co','pe'])
         self.assertEqual([r['estimate_usd'] for r in preview['teams']],['0.050167','0.000167'])
         self.assertIsNone(archive.preview_totals(routes[-1:])['total'])
+
+    def test_combined_excludes_local_voice(self):
+        preview = dict(total={'estimate_usd':'1.250000'},
+                       teams=[{'owner_id':4,'estimate_usd':'1.000000'}],
+                       pending={'estimate_usd':'0.250000'})
+        result = archive.combined_preview(preview,
+            dict(sms_cost=3,mail_cost=2,legacy_cost=1,voice_cost=100),
+            [dict(team_id=4,team_username='a',sms_cost=2,mail_cost=1,legacy_cost=1)],
+            dict(mail_cost=1),dict(sms_cost=1))
+        self.assertEqual(result['total']['combined'],'7.250000')
+        self.assertEqual(result['excluded_local_voice'],'100.00')
+        self.assertEqual([r['combined'] for r in result['rows']],['5.000000','1.000000','1.250000'])
+        self.assertEqual(result['rounding_delta'],'0.000000')
+        self.assertIsNone(archive.combined_preview(dict(total=None),{},[],{},{}))

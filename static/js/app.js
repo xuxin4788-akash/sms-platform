@@ -3603,9 +3603,13 @@ async function compareVoiceReports(route, from, to) {
     const key = r => JSON.stringify([r.extension,r.binding,r.team_id,r.team,r.account_id,r.account]);
     const teamKey = (binding,id,name) => JSON.stringify([binding,id,name]);
     const expected = counts(), teams = counts(), records = counts();
+    const staff = counts(), expectedStaff = counts();
+    const staffKey = (id,name,uid) => JSON.stringify([id,name,uid]);
     let total = 0;
     for (const g of route.groups) {
         add(expected,teamKey(g.state,g.owner_id,g.owner_name),g.calls,g.connected,g.seconds,g.rated_seconds ?? 0);
+        for (const e of g.staff || [])
+            add(expectedStaff,staffKey(g.owner_id,g.owner_name,e.account_id),e.calls,e.connected,e.seconds,e.rated_seconds ?? 0);
         total += g.calls;
     }
     if (!total) throw new Error('Sin llamadas para comparar.');
@@ -3626,9 +3630,13 @@ async function compareVoiceReports(route, from, to) {
                 (!route.outbound_only || String(r.direccion).trim() === '2');
             const step = route.increment_seconds;
             const rated = eligible ? Math.ceil(r.duracion_seg / step) * step : 0;
+            if (r.binding === 'matched')
+                add(staff,staffKey(r.team_id,r.team,r.account_id),1,Number(!!r.respuesta),r.duracion_seg,rated);
             add(teams,teamKey(r.binding,r.team_id,r.team),1,Number(!!r.respuesta),r.duracion_seg,rated);
         }
     }
+    if (route.groups.every(g => Array.isArray(g.staff)) && !same(expectedStaff,staff))
+        throw new Error('Diferencia por empleado en los registros de voz.');
     if (!same(expected,teams)) throw new Error('Diferencia entre los equipos y los registros.');
     if (route.usd_per_minute) {
         // Verify the displayed USD separately, using integer microdollars.
@@ -3640,8 +3648,11 @@ async function compareVoiceReports(route, from, to) {
             if (row.rated_seconds !== seconds || row.estimate_usd !== expectedUSD)
                 throw new Error('Diferencia en segundos facturables o importe USD.');
         }
-        for (const g of route.groups)
+        for (const g of route.groups) {
             checkAmount(g,teams.get(teamKey(g.state,g.owner_id,g.owner_name))[3]);
+            for (const e of g.staff || [])
+                checkAmount(e,staff.get(staffKey(g.owner_id,g.owner_name,e.account_id))[3]);
+        }
         checkAmount(route,[...teams.values()].reduce((sum,row) => sum+row[3],0));
     }
     params.delete('page');
@@ -3653,14 +3664,41 @@ async function compareVoiceReports(route, from, to) {
     return 'Los tres informes coinciden · '+total+' llamadas';
 }
 
+function combinedPreviewHtml(combined) {
+    if (!combined) return '';
+    const line = r => '<tr><td>'+escapeHtml(r.label)+'</td><td>'+r.sms_cost+'</td><td>'+r.mail_cost+
+        '</td><td>'+r.legacy_cost+'</td><td>'+r.infinity+'</td><td><strong>'+r.combined+'</strong></td></tr>';
+    return '<h4>Simulación consolidada · USD</h4>'+
+        '<p class="text-secondary">Infinity sustituye la voz local (USD '+combined.excluded_local_voice+
+        '). Se conserva la telefonía anterior. La voz sin equipo solo se suma a la plataforma. Los importes oficiales no cambian.</p>'+
+        '<div class="table-container mb-4"><table><thead><tr><th>Equipo</th><th>SMS</th><th>Correo</th>'+
+        '<th>Telefonía anterior</th><th>Infinity</th><th>Total estimado</th></tr></thead><tbody>'+
+        combined.rows.map(line).join('')+'</tbody><tfoot>'+line(combined.total)+'</tfoot></table></div>'+
+        (Number(combined.rounding_delta) ? '<p>Ajuste por redondeo de la plataforma · USD '+combined.rounding_delta+'</p>' : '');
+}
+
+function employeeVoiceHtml(group) {
+    if (!group.staff?.length) return '';
+    const rows = group.staff.map(e => '<tr><td>'+escapeHtml(e.names.join(' / '))+' (#'+e.account_id+')</td>'+
+        '<td>'+escapeHtml(e.extensions.join(', ') || '—')+'</td><td>'+e.calls+'</td><td>'+e.connected+
+        '</td><td>'+e.seconds+'</td><td>'+e.connected_seconds+'</td><td>'+(e.rated_seconds ?? '—')+
+        '</td><td>'+(e.estimate_usd ?? '—')+'</td></tr>').join('');
+    return '<details class="mb-4"><summary style="cursor:pointer;color:var(--primary)">Detalle por empleado · '+
+        escapeHtml(group.owner_name)+' (#'+group.owner_id+') · '+group.employees+'</summary>'+
+        '<div class="table-container"><table><thead><tr><th>Cuenta al llamar</th><th>Extensiones</th>'+
+        '<th>Llamadas</th><th>Conectadas</th><th>Segundos</th><th>Seg. conectados</th>'+
+        '<th>Seg. facturables</th><th>USD estimados</th></tr></thead><tbody>'+rows+'</tbody></table></div></details>';
+}
+
 function voicePreviewHtml(preview) {
     if (!preview?.total) return '';
     const row = (label,r) => '<tr><td>'+escapeHtml(label)+'</td><td>'+r.calls+'</td><td>'+r.connected+
         '</td><td>'+r.seconds+'</td><td>'+r.rated_seconds+'</td><td>'+r.estimate_usd+'</td></tr>';
-    return '<h4>Resumen por equipo · Países con tarifa</h4>' +
+    return '<h4>Consumo de voz · Países con tarifa</h4>' +
         (preview.incomplete.length ? '<p class="alert alert-warning">Cobertura parcial o sin datos · '+
             escapeHtml(preview.incomplete.join(', ').toUpperCase())+'</p>' : '') +
         (preview.total.excluded ? '<p>Conectadas sin tarifa por dirección · '+preview.total.excluded+'</p>' : '') +
+        combinedPreviewHtml(preview.combined) + '<h4>Resumen de voz por equipo</h4>' +
         '<div class="table-container mb-4"><table><thead><tr><th>Equipo</th><th>Llamadas</th><th>Conectadas</th>'+
         '<th>Segundos</th><th>Seg. facturables</th><th>USD estimados</th></tr></thead><tbody>'+
         preview.teams.map(t => row(t.names.join(' / ')+' (#'+t.owner_id+')',t)).join('')+
@@ -3702,7 +3740,7 @@ function infinityBasisHtml(routes, from, to, preview) {
                     '<button class="btn btn-secondary btn-sm mb-2" data-voice-check="'+index+'">Comparar 3 informes</button> <span role="status"></span>' : '') +
                 '<div class="table-container mb-4"><table><thead><tr>'+
                 headers.map(h => '<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows+
-                '<tr><td colspan="2"><strong>Total '+cc+'</strong></td>'+cells(totals)+charge(route)+'</tr></tbody></table></div>';
+                '<tr><td colspan="2"><strong>Total '+cc+'</strong></td>'+cells(totals)+charge(route)+'</tr></tbody></table></div>' + route.groups.map(employeeVoiceHtml).join('');
         }).join('')+'</div></div>';
 }
 
