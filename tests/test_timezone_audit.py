@@ -52,12 +52,23 @@ class TimezoneAuditTest(unittest.TestCase):
                        "now = datetime.utcnow()\n    updater"]:
             self.assertIn(marker, _SRC, f"missing UTC write marker: {marker!r}")
 
-    def test_ve_today_expr_and_bounds(self):
-        """Helpers must stay UTC-4 based, never server-local."""
-        self.assertIn("date('now', '-4 hours')", _SRC)
-        self.assertIn("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' + INTERVAL '-4 hours')::date", _SRC)
-        # ve_day_utc_bounds converts VE local day => naive UTC window.
-        self.assertIn("timedelta(hours=4)", _SRC)
+    def test_ve_today_and_bounds(self):
+        """Exercise the actual quota predicate at midnight without starting workers."""
+        import ast
+        from datetime import datetime, timedelta
+        from unittest.mock import Mock
+
+        funcs = [n for n in ast.parse(_SRC).body if isinstance(n, ast.FunctionDef)
+                 and n.name in ('ve_day_utc_bounds', '_today_range_sql')]
+        clock = Mock(wraps=datetime)
+        scope = dict(datetime=clock, timedelta=timedelta)
+        exec(compile(ast.Module(body=funcs, type_ignores=[]), APP_PATH, 'exec'), scope)
+        for hour, day, following in [(3, '2026-12-31', '2027-01-01'), (4, '2027-01-01', '2027-01-02')]:
+            clock.utcnow.return_value = datetime(2027, 1, 1, hour)
+            lo, hi = day + ' 04:00:00', following + ' 04:00:00'
+            self.assertEqual(scope['ve_day_utc_bounds'](day, day), (lo, hi))
+            self.assertEqual(scope['_today_range_sql']('ts', None),
+                             f"ts >= '{lo}' AND ts < '{hi}'")
 
     def test_voice_monitor_stale_display_ve(self):
         """voice monitor stale rows must render initiated_at via _utc_to_ve."""

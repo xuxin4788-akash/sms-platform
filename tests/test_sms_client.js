@@ -88,3 +88,39 @@ test('national prefixes follow the route without changing international numbers'
         ['00573111111111', '+52', '+573111111111'],
     ]) assert.equal(context.normalizePhone(raw, code), expected);
 });
+
+test('paste and CSV import deduplicate normalized numbers without sending', () => {
+    const inputs = {
+        'batch-country-code': { value: '+52' },
+        'batch-phones': { value: '55 1234 5678;123; +51912345678' },
+        'batch-file': { files: ['name,phone\nfirst,5512345678\nsecond,5512345679'] },
+    };
+    const state = { sendPhones: ['+51912345678'] };
+    const ctx = vm.createContext({
+        document: { getElementById: id => inputs[id] }, state,
+        FileReader: class { readAsText(result) { this.onload({ target: { result } }); } },
+        renderPhoneTags() {}, hideModal() {}, showToast() {},
+    });
+    vm.runInContext(src.slice(src.indexOf('function normalizePhone('), src.indexOf('// Global guard so a SMS batch')), ctx);
+    ctx.handleBatchImport();
+    assert.deepEqual(state.sendPhones, ['+51912345678', '+525512345678', '+525512345679']);
+});
+
+test('Android embed and web quick send share one in-flight guard and keep recipients separate', async () => {
+    const calls = [];
+    const ctx = vm.createContext({
+        document: { getElementById: () => ({ style: {}, value: ' hello ' }) },
+        quickSendPhones: ['+51912345678'], qsRecipients: ['+525512345678'],
+        smsSending: false, SMS_MAX_LEN: 160, applySmsInputRules() {},
+        showSmsSendToast() {}, closeQuickSms() {},
+        async submitSms(numbers, content) { calls.push([numbers, content]); return {}; },
+    });
+    for (const name of ['submitQuickSend', 'submitQuickSms']) {
+        const start = src.indexOf('async function ' + name + '(');
+        vm.runInContext(src.slice(start, src.indexOf('\n}', start) + 2), ctx);
+    }
+    await Promise.all([ctx.submitQuickSend(), ctx.submitQuickSms()]);
+    await Promise.all([ctx.submitQuickSms(), ctx.submitQuickSend()]);
+    assert.deepEqual(calls, [[['+51912345678'], 'hello'], [['+525512345678'], 'hello']]);
+    assert.equal(ctx.smsSending, false);
+});

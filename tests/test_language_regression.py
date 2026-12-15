@@ -66,7 +66,9 @@ class LanguageRegression(unittest.TestCase):
             page.click('[data-page="users"]')
             picker = page.locator('.topbar .language-picker')
 
+            reads = []
             def intercept(route):
+                reads.append(urlsplit(route.request.url).path)
                 if route.request.method != 'GET':
                     writes.append(route.request.url)
                     route.abort()
@@ -133,6 +135,7 @@ class LanguageRegression(unittest.TestCase):
                 ('ai-assist', 'Pega codigo', '粘贴代码'),
             ]
             for route, es, zh in cases:
+                reads.clear()
                 with self.subTest(route=route):
                     page.evaluate('r => location.hash = "#/" + r', route)
                     for i, (lang, label) in enumerate([('es', es), ('zh', zh), ('es', es)]):
@@ -153,6 +156,9 @@ class LanguageRegression(unittest.TestCase):
                             expect(page.locator('select[name=team] option')).to_have_count(2)
                         if route == 'api-config':
                             expect(page.locator('#em-active')).not_to_be_checked()
+                            for endpoint in ('email', 'email/providers', 'email/senders', 'voice', 'sms'):
+                                self.assertEqual(reads.count('/api/config/' + endpoint), 1, endpoint)
+                            expect(page.locator('[data-vc-id] form').first).to_be_visible()
                         if not i:
                             before = state()
                         else:
@@ -199,6 +205,17 @@ class LanguageRegression(unittest.TestCase):
                     team.select_option(value='')
                     expect(choices).to_have_count(7)
                     expect(account).to_have_value('')
+
+            # Legacy admin pages keep their controls and warnings.
+            picker.select_option('es')
+            page.evaluate("() => { location.hash = '#/voice-config' }")
+            expect(page.locator('#page-content')).to_contain_text('Proveedor unico')
+            expect(page.locator('[data-vc-id] .alert-danger').first).to_be_visible()
+            page.evaluate("() => { location.hash = '#/config' }")
+            expect(page.locator('#page-content')).to_contain_text('Registros de Actividad')
+            expect(page.locator('#page-content')).to_contain_text('Facturacion por SMS')
+            page.evaluate("() => { location.hash = '#/email-config' }")
+            expect(page.locator('#em-active')).not_to_be_checked()
 
             for route, handler in [('content-search', 'handleContent'), ('email-records-team', 'handleEmailRecord')]:
                 picker.select_option('es')

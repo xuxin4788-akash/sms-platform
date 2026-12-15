@@ -280,12 +280,6 @@ function formatDate(dateStr) {
     } catch { return dateStr; }
 }
 
-function formatDay(dayStr) {
-    if (!dayStr) return '-';
-    var s = String(dayStr).slice(0, 10); // YYYY-MM-DD
-    return s;
-}
-
 // Normalize a datetime-local value ('2026-12-14T00:00' — seconds omitted on
 // whole hours) into 'YYYY-MM-DD HH:MM:SS' before sending to the CDR APIs.
 function normalizeCdrTime(value) {
@@ -306,11 +300,6 @@ function formatCost(value) {
 function formatPrice(value) {
     const n = Number(value);
     return isFinite(n) ? n.toFixed(4) : '0.0000';
-}
-
-function formatMoney(value, unitPrice) {
-    const p = Number(unitPrice);
-    return formatCost((Number(value) || 0) * (isFinite(p) ? p : 0));
 }
 
 async function exportAllTeamsStats() {
@@ -590,14 +579,6 @@ function closeModal(event) {
     if (!event || event.target === document.getElementById('modal-overlay')) hideModal();
 }
 
-// Show an inline form error inside the element with the given id.
-function setAlert(elId, msg) {
-    var el = document.getElementById(elId);
-    if (!el) { showToast(msg, 'error'); return; }
-    el.textContent = msg;
-    el.style.display = 'block';
-}
-
 // ============================================================
 // Auth
 // ============================================================
@@ -748,7 +729,6 @@ function toggleSidebar(forceClose) {
 }
 
 function closeSidebar() { setSidebarOpen(false); }
-function openSidebar() { setSidebarOpen(true); }
 
 document.addEventListener('click', function(e) {
     var target = e.target;
@@ -1828,11 +1808,6 @@ function commitPhoneInput() {
     renderPhoneTags();
     refreshSmsQuotaUI();
 }
-function addPhoneFromInput() {
-    commitPhoneInput();
-    var input = document.getElementById('phone-input');
-    if (input) input.focus();
-}
 function renderPhoneTags() {
     var container = document.getElementById('phone-tags');
     if (!container) return;
@@ -2077,14 +2052,11 @@ function handleBatchImport() {
     var countryCode = document.getElementById('batch-country-code').value;
     var phones = [];
     
-    // Parse text input
-    if (phonesText) {
-        var lines = phonesText.split(/[\n,;]+/);
-        lines.forEach(function(line) {
-            var phone = normalizePhone(line.trim(), countryCode);
-            if (phone && phone.length >= 10 && phones.indexOf(phone) === -1) phones.push(phone);
-        });
+    function collectPhone(raw) {
+        var phone = normalizePhone(raw.trim(), countryCode);
+        if (phone && phone.length >= 10 && phones.indexOf(phone) === -1) phones.push(phone);
     }
+    if (phonesText) phonesText.split(/[\n,;]+/).forEach(collectPhone);
     
     // Parse file if provided
     if (fileInput.files.length > 0) {
@@ -2106,8 +2078,7 @@ function handleBatchImport() {
                         break;
                     }
                 }
-                phone = normalizePhone(phone, countryCode);
-                if (phone && phone.length >= 10 && phones.indexOf(phone) === -1) phones.push(phone);
+                collectPhone(phone);
             });
             
             // Add to send phones
@@ -2128,11 +2099,6 @@ function addBatchPhones(phones) {
     renderPhoneTags();
     hideModal();
     showToast(phones.length + ' numeros importados', 'success');
-}
-
-function clearAllPhones() {
-    state.sendPhones = [];
-    renderPhoneTags();
 }
 
 // Global guard so a SMS batch can only be in flight at once. Double-clicks,
@@ -5281,13 +5247,6 @@ async function saveGlobalEmailLimit() {
     } catch (err) { showToast(err.message, 'error'); }
 }
 
-async function updateTeamApiConfig(teamAdminId, apiConfigId) {
-    try {
-        await api('/api/config/team-api-config', { method: 'PUT', body: { team_admin_id: teamAdminId, api_config_id: apiConfigId ? parseInt(apiConfigId) : null } });
-        showToast('Configuracion API actualizada', 'success');
-    } catch (err) { showToast(err.message, 'error'); }
-}
-
 function menuRestriction(role, id) {
     if (role === 'admin') return '';
     if (id === 'agent-report') return role === 'data_agent' ? 'Según asignación' : role === 'team_admin' ? '' : 'Solo gestión';
@@ -5519,10 +5478,7 @@ async function renderConfig(container) {
 
         var initialHtml =
             '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Configuraciones API SMS</h1><button class="btn btn-primary btn-sm" onclick="showAddApiConfig()">+ Nueva Configuracion</button></div>' +
-            configs.map(function(c) {
-                var isCfg = c.domain && c.spid && c.api_pwd;
-                return '<div class="card mb-3"><div class="card-header" style="display:flex;align-items:center;gap:10px;"><h3 translate="no" style="margin:0;">' + escapeHtml(c.name) + ' <span class="badge ' + (c.country === 'MX' ? 'badge-green' : 'badge-blue') + '">' + escapeHtml(c.country) + '</span></h3><span class="badge ' + (c.is_active ? 'badge-green' : 'badge-gray') + '" style="margin-left:auto;">' + (c.is_active ? 'Activa' : 'Inactiva') + '</span></div><div class="card-body"><form onsubmit="handleSaveApiConfig(event, ' + c.id + ')"><div class="form-grid"><div class="form-group"><label>Dominio del Servidor</label><input type="text" name="domain" value="' + escapeHtml(c.domain || '') + '" placeholder="api.infin8linx.com"></div><div class="form-group"><label>Cuenta de Interfaz (SPID)</label><input type="text" name="spid" value="' + escapeHtml(c.spid || '') + '" placeholder="Su cuenta de interfaz"></div><div class="form-group"><label>Contrasena API</label><input type="password" name="api_pwd" value="' + escapeHtml(c.api_pwd || '') + '" placeholder="Contrasena de la API"></div><div class="form-group"><label>Nombre del Remitente</label><input type="text" name="sender_name" value="' + escapeHtml(c.sender_name || '') + '" placeholder="MiEmpresa"></div><div class="form-group"><label>Costo por SMS (' + escapeHtml(c.country || 'pais') + ')</label><input type="number" name="unit_price" value="' + (c.unit_price != null ? c.unit_price : 0) + '" min="0" step="0.0001" placeholder="0.0000"></div></div><div class="flex gap-2 mt-3"><button type="submit" class="btn btn-primary">Guardar</button><button type="button" class="btn btn-secondary" onclick="testApiConfig(' + c.id + ')">Probar</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteApiConfig(' + c.id + ')">Eliminar</button></div></form>' + (isCfg ? '<div class="mt-3"><span class="badge badge-green">API Configurada</span></div>' : '<div class="mt-3"><span class="badge badge-yellow">API No Configurada - Modo Simulacion</span></div>') + '</div></div>';
-            }).join('') +
+            configs.map(_smsConfigCardHtml).join('') +
             '<div class="card mb-4"><div class="card-body"><div style="padding:12px;background:#EFF6FF;border-radius:8px;font-size:13px;color:#1E293B;"><strong>Nota de facturacion:</strong> Se cobra cada intento por destinatario, incluso rechazos, tiempos de espera y reintentos. Se usa el texto enviado tras normalizar y acortar enlaces. <strong>CJK o acentos conservados, 70 caracteres por SMS</strong> (partes largas de 67) e <strong>texto latino sin acentos, 160 por SMS</strong> (partes largas de 153); un texto mezclado se tarifica como espanol/chino. El editor convierte automaticamente los acentos a caracteres ASCII para la transmision, pero la tarifa sigue la regla por idioma.</div></div></div>';
 
         var html = initialHtml;
@@ -5585,49 +5541,10 @@ async function deleteApiConfig(configId) {
     catch (err) { showToast(err.message, 'error'); }
 }
 
-async function testApiConnection() {
-    try { var data = await api('/api/config/sms/test', { method: 'POST' }); showToast(data.message, 'success'); }
-    catch (err) { showToast(err.message, 'error'); }
-}
-
-
 // ============================================================
-// Floating Action Button - Quick SMS
+// Quick SMS for the embedded Android panel
 // ============================================================
 let quickSendPhones = [];
-
-function isFabVisible() {
-    if (!currentUser) return false;
-    if (!currentUser.permissions) return true;
-    return currentUser.permissions.includes('send');
-}
-
-function updateFabVisibility() {
-    const fab = document.getElementById('fab-quick-send');
-    if (!fab) return;
-    // Hide when a modal is already open, or on login page
-    const anyModalOpen = document.querySelector('.modal.show');
-    fab.classList.toggle('hidden', !isFabVisible() || !!anyModalOpen);
-}
-
-function openQuickSend(prefillPhone) {
-    if (!isFabVisible()) return;
-    const modal = document.getElementById('quick-send-modal');
-    if (!modal) return;
-    quickSendPhones = [];
-    if (prefillPhone) quickSendPhones.push(prefillPhone);
-    renderQuickSend();
-    modal.classList.add('show');
-    setTimeout(() => {
-        const input = document.getElementById('quick-phone-input');
-        if (input) input.focus();
-    }, 200);
-}
-
-function closeQuickSend() {
-    const modal = document.getElementById('quick-send-modal');
-    if (modal) modal.classList.remove('show');
-}
 
 function renderQuickSend() {
     const chips = document.getElementById('quick-phone-chips');
@@ -5734,7 +5651,6 @@ async function submitQuickSend() {
         if (result.warnings && result.warnings.length) {
             console.warn('SMS warnings:', result.warnings);
         }
-        closeQuickSend();
         if (typeof loadSmsData === 'function' && (location.hash || '').includes('records')) loadSmsData();
     } catch (e) {
         showToast(e.message || 'Error al enviar', 'error');
@@ -5743,20 +5659,6 @@ async function submitQuickSend() {
         if (sendBtn) { sendBtn.disabled = false; sendBtn.style.opacity = ''; sendBtn.style.cursor = ''; }
     }
 }
-
-// Hide FAB when any modal opens; show again when all modals close
-const modalRoot = document.getElementById('modal-container');
-if (modalRoot) {
-    const mo = new MutationObserver(updateFabVisibility);
-    mo.observe(modalRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
-}
-document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-        const qs = document.getElementById('quick-send-modal');
-        if (qs && qs.classList.contains('show')) closeQuickSend();
-    }
-});
-updateFabVisibility();
 
 // ============================================================
 // Embedded bubble panel (#/quick-send-embed) and system bubble toggle
@@ -6030,11 +5932,6 @@ function pickQsContactIndex(i) {
     if (input) setTimeout(() => input.focus(), 0);
 }
 
-function pickQuickSmsContact() {
-    const input = document.getElementById('quick-sms-phone');
-    if (input) input.focus();
-}
-
 function onQsPhoneKey(ev) {
     const input = document.getElementById('quick-sms-phone');
     if (!input) return;
@@ -6244,7 +6141,7 @@ function _voiceCallbackUrlsHtml(c) {
         '</div></div>';
 }
 
-function _voiceConfigCardHtml(c) {
+function _voiceConfigCardHtml(c, standalone = false) {
     var label = VOICE_COUNTRY_LABELS[c.country] || c.name || c.country;
     var statusBadge = c.configured
         ? '<span class="badge badge-green">Configurada</span>'
@@ -6265,6 +6162,11 @@ function _voiceConfigCardHtml(c) {
                 '<div class="form-group"><label>Numero remitente / DID (disnumber)</label><input type="text" name="from_number" value="' + escapeHtml(c.from_number || '') + '" placeholder="Ej. 528332613611 (dejar vacio = aleatorio)"></div>' +
                 '<div class="form-group"><label>Prefijo de marcado (dest_prefix)</label><input type="text" name="dest_prefix" value="' + escapeHtml(c.dest_prefix || '') + '" placeholder="Ej. Mexico movil: 521 / vacio = 52 nacional"></div>' +
               '</div>' +
+            (standalone ? (
+                      '<div class="alert alert-danger" style="font-size:13px;margin-top:4px;"><strong>Importante:</strong> el numero remitente (disnumber) debe ser un <strong>DID real asignado por Infinity</strong> en formato internacional (<code>52</code> + 10 digitos para Mexico, ej. <code>528332613611</code>). <strong>Nunca</strong> ponga aqui un numero de extension interno (402079xxx): Infinity aceptara el comando MakeCall pero no conectara la llamada ni devolvera CDR (la llamada se queda en &quot;Iniciada&quot;). Dejelo vacio para que Infinity asigne uno aleatorio.</div>' +
+                      '<div class="alert alert-warning" style="font-size:13px;margin-top:4px;"><strong>Prefijo de marcado:</strong> se antepone al numero (sin el codigo del pais) en cada llamada. Mexico movil usa <code>521</code>, fijo/linea usa <code>52</code> (deje vacio si su troncal ya enruta con 52). Si Infinity devuelve "destnumber no coincide", ajuste este valor.</div>' +
+                      '<div class="alert alert-warning" style="font-size:13px;margin-top:4px;"><strong>Infinity</strong> (infin8linx) <strong>MakeCall</strong> conecta primero la extension del agente con el numero destino (click-to-call); no es un broadcast TTS. El guion lo lee el agente. Las extensiones se gestionan por separado en la pagina <a href="#/extensions">Extensiones</a>.</div>'
+            ) : '') +
               '<div class="flex gap-2 mt-3">' +
                 '<button type="submit" class="btn btn-primary">Guardar</button>' +
                 '<button type="button" class="btn btn-secondary" onclick="testVoiceConfig(' + c.id + ', \'' + escapeHtml(c.country || '') + '\')">Probar conexion</button>' +
@@ -6341,32 +6243,6 @@ async function addSmsConfigForCountry(country, countryLabel) {
     } catch (err) { showToast(err.message, 'error'); }
 }
 
-// Tab navigation for the unified config page. Switching only toggles the
-// visible body (opacity/display), keeping already-rendered DOM alive.
-function switchUnifiedTab(key) {
-    ['apis', 'email', 'senders'].forEach(function(k) {
-        var btn = document.getElementById('utab-' + k);
-        if (btn) btn.classList.toggle('active', k === key);
-        var body = document.getElementById('utab-body-' + k);
-        if (body) body.style.display = (k === key) ? '' : 'none';
-    });
-    window._unifiedTab = key;
-}
-
-// Render the "Envios por APP" block inside a unified-config tab (no page
-// chrome / standalone heading since it lives inside the tab area).
-async function renderEmailSendersTab(container) {
-    container.innerHTML = loadingHtml();
-    try {
-        var data = await api('/api/config/email/senders');
-        data = data || {};
-        container.innerHTML =
-            renderEmailSendersCard(data);
-    } catch (e) {
-        container.innerHTML = '<div class="empty-state"><p>' + escapeHtml(e.message) + '</p></div>';
-    }
-}
-
 async function renderUnifiedConfig(container) {
     _configPageMode = 'unified';
     if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
@@ -6374,10 +6250,7 @@ async function renderUnifiedConfig(container) {
     try {
         var res = await Promise.all([
             api('/api/config/sms'),
-            api('/api/config/voice'),
-            api('/api/config/email/providers'),
-            api('/api/config/email').catch(function() { return { configured: false }; }),
-            api('/api/config/email/senders').catch(function() { return { senders: [], default_from_email: '' }; })
+            api('/api/config/voice')
         ]);
         var smsConfigs = (res[0].configs || []).slice();
         var voiceConfigs = (res[1].configs || []).slice();
@@ -6447,40 +6320,8 @@ async function renderVoiceConfig(container) {
     try {
         var res = await api('/api/config/voice');
         var configs = res.configs || [];
-        var anyConfigured = configs.some(function(c) { return c.configured; });
-        var cards = configs.map(function(c) {
-            var label = VOICE_COUNTRY_LABELS[c.country] || c.name || c.country;
-            var statusBadge = c.configured
-                ? '<span class="badge badge-green">Configurada</span>'
-                : '<span class="badge badge-yellow">No configurada</span>';
-            return '' +
-                '<div class="card mb-3" data-vc-id="' + c.id + '">' +
-                  '<div class="card-header" style="display:flex;align-items:center;gap:10px;">' +
-                    '<h3 translate="no" style="margin:0;">' + escapeHtml(c.name || label) + ' <span class="badge badge-blue">' + escapeHtml((c.country || '').toUpperCase()) + '</span></h3>' +
-                    '<span style="margin-left:auto;">' + statusBadge + '</span>' +
-                  '</div>' +
-                  '<div class="card-body">' +
-                    _voiceCallbackUrlsHtml(c) +
-                    '<form onsubmit="saveVoiceConfig(event, ' + c.id + ')">' +
-                      '<div class="form-grid">' +
-                        '<div class="form-group"><label>URL de la API</label><input type="text" name="api_domain" value="' + escapeHtml(c.api_domain || '') + '" placeholder="host:puerto (ej: mex.infin8link.com:4434)"></div>' +
-                        '<div class="form-group"><label>AppID</label><input type="text" name="voice_appid" value="' + escapeHtml(c.voice_appid || '') + '" placeholder="AppID autorizado"></div>' +
-                        '<div class="form-group"><label>AccessKey</label><input type="password" name="voice_accesskey" placeholder="' + (c.has_accesskey ? '******** (configurada - dejar vacia para conservar)' : 'AccessKey autorizada') + '"></div>' +
-                        '<div class="form-group"><label>Numero remitente / DID (disnumber)</label><input type="text" name="from_number" value="' + escapeHtml(c.from_number || '') + '" placeholder="Ej. 528332613611 (dejar vacio = aleatorio)"></div>' +
-                        '<div class="form-group"><label>Prefijo de marcado (dest_prefix)</label><input type="text" name="dest_prefix" value="' + escapeHtml(c.dest_prefix || '') + '" placeholder="Ej. Mexico movil: 521 / vacio = 52 nacional"></div>' +
-                      '</div>' +
-                      '<div class="alert alert-danger" style="font-size:13px;margin-top:4px;"><strong>Importante:</strong> el numero remitente (disnumber) debe ser un <strong>DID real asignado por Infinity</strong> en formato internacional (<code>52</code> + 10 digitos para Mexico, ej. <code>528332613611</code>). <strong>Nunca</strong> ponga aqui un numero de extension interno (402079xxx): Infinity aceptara el comando MakeCall pero no conectara la llamada ni devolvera CDR (la llamada se queda en &quot;Iniciada&quot;). Dejelo vacio para que Infinity asigne uno aleatorio.</div>' +
-                      '<div class="alert alert-warning" style="font-size:13px;margin-top:4px;"><strong>Prefijo de marcado:</strong> se antepone al numero (sin el codigo del pais) en cada llamada. Mexico movil usa <code>521</code>, fijo/linea usa <code>52</code> (deje vacio si su troncal ya enruta con 52). Si Infinity devuelve "destnumber no coincide", ajuste este valor.</div>' +
-                      '<div class="alert alert-warning" style="font-size:13px;margin-top:4px;"><strong>Infinity</strong> (infin8linx) <strong>MakeCall</strong> conecta primero la extension del agente con el numero destino (click-to-call); no es un broadcast TTS. El guion lo lee el agente. Las extensiones se gestionan por separado en la pagina <a href="#/extensions">Extensiones</a>.</div>' +
-                      '<div class="flex gap-2 mt-3">' +
-                        '<button type="submit" class="btn btn-primary">Guardar</button>' +
-                        '<button type="button" class="btn btn-secondary" onclick="testVoiceConfig(' + c.id + ', \'' + escapeHtml(c.country || '') + '\')">Probar conexion</button>' +
-                      '</div>' +
-                      '<div class="vc-result mt-3"></div>' +
-                    '</form>' +
-                  '</div>' +
-                '</div>';
-        }).join('');
+        var anyConfigured = configs.some(c => c.configured);
+        var cards = configs.map(c => _voiceConfigCardHtml(c, true)).join('');
 
         container.innerHTML =
             '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Configuracion de Voz (电呼)</h1></div>' +

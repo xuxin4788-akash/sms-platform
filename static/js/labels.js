@@ -1203,8 +1203,6 @@ window.panelLabels = {
   "Limite diario: Sin limite": "每日限额：不限",
   "Cobertura del periodo": "已覆盖所选时段",
   "Plataforma": "平台",
-  "SMTP pausado": "SMTP 已暂停",
-  "Mi equipo": "我的团队",
   "Total simulado": "试算合计",
   "Equipo al llamar": "通话时团队",
   "Conectadas de 0 s": "接通但时长为 0 秒",

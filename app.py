@@ -177,21 +177,6 @@ def table_columns(table):
 REPORT_TZ = 'America/Caracas'
 
 
-def ve_today_expr(db_type=None):
-    """SQL expression for Venezuela's current calendar day (UTC-4).
-
-    NOTA: los contadores de cupo diario (count_today_sms/count_today_emails)
-    usan _today_range_sql() (intervalo UTC semiabierto sobre la columna
-    created_at) y NO esta expresion — `date(created_at) = VE hoy` compararia
-    la fecha UTC de la columna con la fecha local de Venezuela y romperia el
-    conteo entre 20:00-23:59 VE (ver timezone architecture en AGENTS.md).
-    Se mantiene solo para queries administrativas heredadas."""
-    is_pg = (db_type or get_db_type()) == 'postgres'
-    if is_pg:
-        return "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' + INTERVAL '-4 hours')::date"
-    return "date('now', '-4 hours')"
-
-
 def ve_day_utc_bounds(date_from, date_to):
     """Convert a Venezuela calendar-day range (YYYY-MM-DD) into naive-UTC
     timestamp bounds that cover exactly that local day. Because Venezuela is
@@ -2976,26 +2961,6 @@ def sms_cost_for_scope(where, params, db=None):
         total += int(segs) * float(price)
     return round(total, 2)
 
-def sms_segment_breakdown(user_ids, date_filter_sql, date_params, db=None):
-    """Return (total_segments, sent_segments, failed_segments) for the given set
-    of user ids within the optional single-table date filter."""
-    own = db is None
-    if own:
-        db = get_db()
-    if not user_ids:
-        return 0, 0, 0
-    ph = ','.join('?' * len(user_ids))
-    row = db.execute(
-        f"SELECT COALESCE(SUM(billed_segments),0) AS total, "
-        f"COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN billed_segments ELSE 0 END),0) AS sent, "
-        f"COALESCE(SUM(CASE WHEN status='failed' THEN billed_segments ELSE 0 END),0) AS failed "
-        f"FROM sms_attempts WHERE created_by IN ({ph}) {date_filter_sql} "
-        f"AND LOWER(COALESCE(api_msg,'')) NOT LIKE '%simulado%'",
-        list(user_ids) + list(date_params)
-    ).fetchone()
-    return int(row['total'] or 0), int(row['sent'] or 0), int(row['failed'] or 0)
-
-
 def sms_segment_breakdown_grouped(user_ids, date_filter_sql, date_params, db=None):
     """Return {uid: {'total':n,'sent':n,'failed':n}} billable segments per user."""
     own = db is None
@@ -3127,13 +3092,6 @@ def set_sms_unit_price(price, db=None):
     if own:
         db.commit()
         invalidate_stats_cache()
-
-def calc_cost(count, price):
-    """Calcula el coste total redondeado a 2 decimales."""
-    try:
-        return round(float(count or 0) * float(price or 0), 2)
-    except (ValueError, TypeError):
-        return 0.0
 
 def login_required(f):
     @wraps(f)
@@ -6478,25 +6436,6 @@ def _scope_where_unnamed(uid: int, role, mode: str = 'auto') -> tuple[str, list]
         return (f"(created_by = ? OR created_by IN "
                 f"(SELECT id FROM users WHERE team_creator_id = ?))", [owner, owner])
     return "created_by = ?", [uid]
-
-
-def _scope_where_unnamed_aliased(alias: str, uid: int, role, mode: str = 'auto') -> tuple[str, list]:
-    """Same as _scope_where_unnamed but qualifies the owner column with an
-    explicit table alias (`alias.created_by`) to avoid ambiguity when the query
-    JOINs another table (e.g. contact_groups LEFT JOIN contacts) that also has a
-    created_by column."""
-    if mode == 'own':
-        return f"{alias}.created_by = ?", [uid]
-    if role == 'admin':
-        return "1=1", []
-    if role == 'team_admin':
-        owner = uid
-    else:
-        owner = _team_scope_owner_id(uid, role)
-    if owner is not None:
-        return (f"({alias}.created_by = ? OR {alias}.created_by IN "
-                f"(SELECT id FROM users WHERE team_creator_id = ?))", [owner, owner])
-    return f"{alias}.created_by = ?", [uid]
 
 
 def _scope_user_ids(uid: int, role) -> list[int]:
@@ -11939,23 +11878,6 @@ def is_voice_configured(country=None):
     return _infinity_ready(resolve_voice_config(country))
 
 
-def infin8linx_parse_response(resp):
-    """Parse a standard infin8linx JSON envelope. Returns (ok, data, error_msg)."""
-    if resp.status_code >= 300:
-        return False, None, 'El servidor respondio HTTP %s (revisar URL/puerto)' % resp.status_code
-    try:
-        data = resp.json()
-    except Exception:
-        return False, None, 'Respuesta no JSON del servidor (revisar que la URL apunte al API de voz)'
-    if int(data.get('ret', 0)) != 200:
-        return False, data, str(data.get('msg') or 'Error ret=%s' % data.get('ret'))[:300]
-    body = data.get('data') or {}
-    if int(body.get('status', 1)) != 0:
-        errs = body.get('errors') or {}
-        return False, data, str(body.get('desc') or errs.get('codemsg') or 'Error en la operacion')[:300]
-    return True, data, ''
-
-
 # in-memory cache for Infinity auth tokens (one per gunicorn worker, per config row)
 # Keyed by voice_configs.id so each country's token is independent.
 _INFIN_TOKEN_CACHE = {}
@@ -15091,45 +15013,6 @@ def _app_senders_map(team_creator_id=None):
     return out
 
 
-def resolve_app_sender(app_name, cfg=None, team_creator_id=None):
-    """Return (from_email, from_name) to use for a contact.
-
-    Resolution precedence for a contact owned by team <team_creator_id>:
-      1) that team's APP sender (team rows);
-      2) the global default APP sender (NULL team), if any;
-      3) the global SMTP from address.
-    """
-    cfg = cfg if cfg is not None else get_email_config()
-    key = (app_name or '').strip().lower()
-    if key:
-        db = get_db()
-        clauses = []
-        params = []
-        # Team mapping first (when a team is given).
-        if team_creator_id is not None:
-            clauses.append("team_creator_id = ?")
-            params.append(team_creator_id)
-            clauses.append("is_active = 1 AND LOWER(TRIM(app_name)) = ?")
-            params.append(key)
-            row = db.execute(
-                "SELECT from_email, from_name FROM email_app_senders WHERE " + " AND ".join(clauses),
-                params
-            ).fetchone()
-            if row and (row['from_email'] or '').strip():
-                return (row['from_email'].strip(), (row['from_name'] or '').strip())
-        # Global default APP sender.
-        row = db.execute(
-            "SELECT from_email, from_name FROM email_app_senders "
-            "WHERE LOWER(TRIM(app_name))=? AND is_active=1 AND team_creator_id IS NULL",
-            (key,)
-        ).fetchone()
-        if row and (row['from_email'] or '').strip():
-            return (row['from_email'].strip(), (row['from_name'] or '').strip())
-    if cfg:
-        return ((cfg.get('from_email') or '').strip(), (cfg.get('from_name') or '').strip())
-    return ('', '')
-
-
 def _mail_baseline(db):
     row = db.execute("SELECT micros FROM mail_billing_baseline WHERE id=1").fetchone()
     if not row:
@@ -16315,12 +16198,6 @@ EMAIL_WORKERS = max(1, int(os.environ.get('EMAIL_WORKERS', '4') or 4))
 EMAIL_MAX_ATTEMPTS = max(1, int(os.environ.get('EMAIL_MAX_ATTEMPTS', '3') or 3))
 # Conservative global send rate (emails/second) shared across the thread pool.
 EMAIL_RATE_PER_SEC = max(1, int(os.environ.get('EMAIL_RATE_PER_SEC', '12') or 12))
-
-
-def _suppressed_emails_lower():
-    db = get_db()
-    return {row['email'].lower() for row in db.execute(
-        "SELECT LOWER(email) AS email FROM email_suppressions").fetchall()}
 
 
 class _PersistentSmtp:
