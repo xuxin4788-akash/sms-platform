@@ -4365,7 +4365,8 @@ def get_me():
     if g.user['role'] == 'data_agent':
         return jsonify(user=dict(id=g.user['id'], username=g.user['username'],
                             full_name=g.user['full_name'], role='data_agent',
-                            role_label='Data Agent', permissions=['agent-report'], permsConfigured=True))
+                            role_label='Data Agent', permissions=['agent-report'], permsConfigured=True,
+                            sidebar=_role_menu('data_agent')))
     db = get_db()
     # Permissions resolution: per-user overrides (assigned by an admin via the
     # user page) -> role_permissions -> role defaults.
@@ -4499,6 +4500,7 @@ def get_me():
             'role_label': ROLE_LABELS.get(g.user['role'], g.user['role']),
             'permissions': [p for p in permissions if p not in RETIRED_PAGE_IDS],
             'permsConfigured': perms_configured,
+            'sidebar': _role_menu(role) if role == 'admin' or not has_user_config else None,
             'extnumber': g.user['extnumber'] if 'extnumber' in g.user.keys() else None,
             'country': normalize_country(g.user['country']) if 'country' in g.user.keys() else '',
             'country_label': COUNTRY_LABELS.get(normalize_country(g.user['country'])) if 'country' in g.user.keys() else '',
@@ -5977,6 +5979,32 @@ AUTO_GRANT_PAGES = {'email', 'email-records', 'email-records-team', 'email-repli
 # Older role and user overrides may still contain these menu IDs.
 RETIRED_PAGE_IDS = ('calls', 'webphone-stats', 'sip-trunks', 'client-trunks')
 
+# Sidebar preferences are never consulted by authorization decorators.
+ROLE_MENU_IDS = [p['id'] for p in AVAILABLE_PAGES] + [
+    'voice-cdr', 'voice-cdr-stats', 'extension-stats', 'voice-monitor',
+    'settlement', 'work-quality', 'activity', 'role-permissions', 'team-api-select', 'ai-assist']
+ROLE_MENU_KEY = 'sidebar.role.'
+
+
+def _role_menu(role):
+    raw = _setting_get(ROLE_MENU_KEY + role)
+    return json.loads(raw) if raw else None
+
+
+def _valid_menu(items):
+    return (isinstance(items, list) and all(isinstance(i, str) and i in ROLE_MENU_IDS for i in items)
+            and len(set(items)) == len(items))
+
+
+def _default_sidebar(role, permissions):
+    if role == 'admin':
+        return ROLE_MENU_IDS
+    if role == 'data_agent':
+        return []
+    visible = set(permissions) | AUTO_GRANT_PAGES | {'voice-cdr','voice-cdr-stats','voice-monitor'}
+    return [k for k in ROLE_MENU_IDS if k in visible and k not in ADMIN_ONLY_PAGES]
+
+
 @app.route('/api/role-permissions', methods=['GET'])
 @admin_required
 def get_role_permissions():
@@ -6009,7 +6037,9 @@ def get_role_permissions():
         elif key == 'data_agent':
             permissions = ['agent-report']
             label = 'Data Agent'
-        role_perms.append(dict(role=key, role_label=ROLE_LABELS.get(key, label or key),
+        menu = _role_menu(key)
+        role_perms.append(dict(menu=menu if menu is not None else _default_sidebar(key, permissions),
+                               role=key, role_label=ROLE_LABELS.get(key, label or key),
                                is_builtin=key in DEFAULT_ROLE_PERMISSIONS,
                                label=label, permissions=permissions))
     return jsonify(available_pages=[dict(p, admin_only=p['id'] in ADMIN_ONLY_PAGES,
@@ -6020,19 +6050,32 @@ def get_role_permissions():
 @admin_required
 def update_role_permissions(role):
     """Update permissions for a specific role."""
-    if role == 'data_agent':
-        return jsonify(error='Rol reservado. Use Usuarios → Accesos.'), 403
     import json as _json
     db = get_db()
-
-    data = request.get_json()
-    permissions = data.get('permissions', [])
+    data = request.get_json() or {}
+    if not isinstance(data, dict) or not ('menu' in data or 'permissions' in data):
+        return jsonify(error='Falta el menú'), 400
+    if 'menu' in data:
+        menu = data['menu']
+        if not _valid_menu(menu):
+            return jsonify(error='Menú inválido'), 400
+        if role not in DEFAULT_ROLE_PERMISSIONS and not db.execute(
+                'SELECT 1 FROM role_permissions WHERE role=?', (role,)).fetchone():
+            return jsonify(error='Rol no encontrado'), 404
+        _setting_set(ROLE_MENU_KEY + role, json.dumps(menu), commit=False)
+        if role in ('admin', 'data_agent'):
+            db.commit()
+            return jsonify(success=True, role=role, menu=menu)
+        permissions = [p['id'] for p in AVAILABLE_PAGES if p['id'] in menu]
+    else:
+        if role == 'data_agent':
+            return jsonify(error='Rol reservado. Use Usuarios → Accesos.'), 403
+        permissions = data.get('permissions', [])
+        db.execute("UPDATE system_settings SET value='', updated_at=CURRENT_TIMESTAMP WHERE key=?", (ROLE_MENU_KEY + role,))
 
     # Validate permissions
-    valid_ids = [p['id'] for p in AVAILABLE_PAGES]
-    for p in permissions:
-        if p not in valid_ids:
-            return jsonify({'error': 'Invalid permission: ' + p}), 400
+    if not _valid_menu(permissions) or any(p not in {item['id'] for item in AVAILABLE_PAGES} for p in permissions):
+        return jsonify(error='Permisos inválidos'), 400
 
     # Admin role always has all permissions
     if role == 'admin':
@@ -6052,7 +6095,7 @@ def update_role_permissions(role):
         db.execute("INSERT INTO role_permissions (role, permissions) VALUES (?, ?)", (role, perms_json))
     db.commit()
 
-    return jsonify({'success': True, 'role': role, 'permissions': permissions})
+    return jsonify(success=True, role=role, permissions=permissions, menu=data.get('menu'))
 
 @app.route('/api/role-permissions', methods=['POST'])
 @admin_required
@@ -6074,10 +6117,12 @@ def create_role_permission():
     if role in ('admin', 'team_admin', 'team_member', 'data_agent'):
         return jsonify({'error': 'No puede crear un rol con un identifador reservado'}), 400
 
-    valid_ids = [p['id'] for p in AVAILABLE_PAGES]
-    for p in permissions:
-        if p not in valid_ids:
-            return jsonify({'error': 'Invalid permission: ' + p}), 400
+    if 'menu' in data:
+        if not _valid_menu(data['menu']):
+            return jsonify(error='Menú inválido'), 400
+        permissions = [p['id'] for p in AVAILABLE_PAGES if p['id'] in data['menu']]
+    if not _valid_menu(permissions) or any(p not in {item['id'] for item in AVAILABLE_PAGES} for p in permissions):
+        return jsonify(error='Permisos inválidos'), 400
     # Custom roles are always non-admin -> admin-only pages cannot be granted.
     permissions = [p for p in permissions if p not in ADMIN_ONLY_PAGES]
 
@@ -6087,6 +6132,8 @@ def create_role_permission():
 
     db.execute("INSERT INTO role_permissions (role, permissions, label) VALUES (?, ?, ?)",
                (role, _json.dumps(permissions), label))
+    if 'menu' in data:
+        _setting_set(ROLE_MENU_KEY + role, json.dumps(data['menu']), commit=False)
     db.commit()
     return jsonify({'success': True, 'role': role, 'label': label, 'permissions': permissions}), 201
 
@@ -6105,6 +6152,7 @@ def delete_role_permission(role):
     if in_use:
         return jsonify({'error': 'El rol esta asignado a ' + str(in_use) + ' usuarios. Reasignelos antes de eliminar.'}), 409
     db.execute("DELETE FROM role_permissions WHERE role = ?", (role,))
+    db.execute("UPDATE system_settings SET value='', updated_at=CURRENT_TIMESTAMP WHERE key=?", (ROLE_MENU_KEY + role,))
     db.commit()
     return jsonify({'success': True, 'role': role})
 @admin_required
@@ -10102,8 +10150,10 @@ def admin_settlement():
                   unowned_calls=sum(r['completed'] for r in voice_rows if r['created_by'] not in acc),
                   zero_price_segments=sum(a['sms_segments'] for a in acc.values()
                                           if a['sms_segments'] and not price_for(a['user_id'])))
+    basis = infinity_archive.settlement_basis(sys.modules[__name__], db, lo, hi)
     return jsonify({
-        'infinity_basis': infinity_archive.settlement_basis(sys.modules[__name__], db, lo, hi),
+        'infinity_basis': basis,
+        'infinity_preview': infinity_archive.preview_totals(basis),
         'review': review, 'outside_teams': outside, 'pool': pool,
         'countries': by_country,
         'teams': teams,

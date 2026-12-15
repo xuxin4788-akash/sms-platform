@@ -1990,3 +1990,7 @@ button.var-chip:active {
 #role-delete {margin-right:auto;color:var(--danger)}
 .role-note {justify-content:space-between;padding:15px 0;color:var(--text-secondary)}
 .role-note a {color:var(--primary);font-weight:600}
+.sidebar-nav [aria-disabled="true"] {cursor:not-allowed;color:var(--text-secondary)}
+.sidebar-nav [aria-disabled="true"]::after {content:attr(title);margin-left:auto;font-size:10px;line-height:1.25}
+.role-grid label span {min-width:0;overflow-wrap:anywhere}
+.role-grid label small {font-size:11px;line-height:1.2}

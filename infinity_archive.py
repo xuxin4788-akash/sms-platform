@@ -202,7 +202,11 @@ PREVIEW_RATES = {'ar': ('0.18', 1), 'pe': ('0.009', 1), 'co': ('0.01', 1), 'mx':
 def _preview_usd(rate, seconds):
     if rate is None:
         return None
-    return str((Decimal(rate) * seconds / 60).quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP))
+    return _usd_from_weighted_seconds(Decimal(rate) * seconds)
+
+
+def _usd_from_weighted_seconds(weighted):
+    return str((weighted / 60).quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP))
 
 
 def settlement_basis(api, db, lo, hi):
@@ -266,3 +270,30 @@ def settlement_basis(api, db, lo, hi):
         total = sum(g['rated_seconds'] for g in groups) if rate else None
         route.update(rated_seconds=total, estimate_usd=_preview_usd(rate, total))
     return routes
+
+
+def preview_totals(routes):
+    """Consolidate by immutable team ID. Defer currency rounding until each subtotal."""
+    totals = {}
+    incomplete = []
+    for route in routes:
+        rate = route['usd_per_minute']
+        if route['status'] != 'covered' or not rate:
+            incomplete.append(route['country'])
+        if not rate:
+            continue
+        for group in route['groups']:
+            owner = group['owner_id'] if group['state'] == 'matched' else None
+            for key in (owner, 'total'):
+                row = totals.setdefault(key, dict(owner_id=key, names=[], calls=0, connected=0,
+                    seconds=0, rated_seconds=0, numerator=Decimal(0), excluded=0))
+                if key not in (None, 'total') and group['owner_name'] not in row['names']:
+                    row['names'].append(group['owner_name'])
+                for field in ('calls', 'connected', 'seconds', 'rated_seconds'):
+                    row[field] += group[field]
+                row['excluded'] += group['inbound_excluded'] + group['direction_review']
+                row['numerator'] += Decimal(rate) * group['rated_seconds']
+    for row in totals.values():
+        row['estimate_usd'] = _usd_from_weighted_seconds(row.pop('numerator'))
+    return dict(incomplete=incomplete, total=totals.pop('total', None),
+                pending=totals.pop(None, None), teams=list(totals.values()))

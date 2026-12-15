@@ -661,11 +661,6 @@ function showMainApp() {
     // Permission-based navigation visibility
     var perms = state.user.permissions || [];
     var role = state.user.role;
-    if (role === 'data_agent') {
-        document.querySelectorAll('.nav-item').forEach(el => el.style.display = 'none');
-        closeSidebar();
-        return navigateTo('agent-report');
-    }
     // Fallback defaults: when the backend reports no permissions AND the
     // session does not carry an explicit permsConfigured flag, show core
     // menu items so the sidebar is never blank on fresh databases. The
@@ -682,22 +677,11 @@ function showMainApp() {
                      'records', 'email', 'email-records', 'email-replies', 'my-account'];
         }
     }
-    document.querySelectorAll('.nav-item').forEach(function(el) {
-        var page = el.dataset.page;
-        // Admin always sees everything
-        if (role === 'admin') {
-            el.style.display = 'flex';
-            return;
-        }
-        // CDR 话单明细/分机统计 requieren sesión: visibles para todos.
-        if (page === 'voice-cdr' || page === 'voice-cdr-stats' || page === 'voice-monitor') {
-            el.style.display = 'flex';
-            return;
-        }
-        // Check permissions list
-        var show = perms.indexOf(page) !== -1;
-        el.style.display = show ? 'flex' : 'none';
-    });
+    applyRoleSidebar(role, state.user.sidebar, perms);
+    if (role === 'data_agent') {
+        closeSidebar();
+        return navigateTo('agent-report');
+    }
     navigateTo(state.currentPage || 'dashboard');
     syncSystemBubble();
 }
@@ -3646,6 +3630,20 @@ async function compareVoiceReports(route, from, to) {
         }
     }
     if (!same(expected,teams)) throw new Error('Diferencia entre los equipos y los registros.');
+    if (route.usd_per_minute) {
+        // Verify the displayed USD separately, using integer microdollars.
+        const [whole,fraction=''] = route.usd_per_minute.split('.');
+        const minute = BigInt(whole + fraction.padEnd(6,'0'));
+        function checkAmount(row, seconds) {
+            const micros = (minute * BigInt(seconds) + 30n) / 60n;
+            const expectedUSD = String(micros / 1000000n)+'.'+String(micros % 1000000n).padStart(6,'0');
+            if (row.rated_seconds !== seconds || row.estimate_usd !== expectedUSD)
+                throw new Error('Diferencia en segundos facturables o importe USD.');
+        }
+        for (const g of route.groups)
+            checkAmount(g,teams.get(teamKey(g.state,g.owner_id,g.owner_name))[3]);
+        checkAmount(route,[...teams.values()].reduce((sum,row) => sum+row[3],0));
+    }
     params.delete('page');
     for (const name of ['extension-stats','extension-summary']) {
         const d = await read(name), summary = counts();
@@ -3655,7 +3653,22 @@ async function compareVoiceReports(route, from, to) {
     return 'Los tres informes coinciden · '+total+' llamadas';
 }
 
-function infinityBasisHtml(routes, from, to) {
+function voicePreviewHtml(preview) {
+    if (!preview?.total) return '';
+    const row = (label,r) => '<tr><td>'+escapeHtml(label)+'</td><td>'+r.calls+'</td><td>'+r.connected+
+        '</td><td>'+r.seconds+'</td><td>'+r.rated_seconds+'</td><td>'+r.estimate_usd+'</td></tr>';
+    return '<h4>Resumen por equipo · Países con tarifa</h4>' +
+        (preview.incomplete.length ? '<p class="alert alert-warning">Cobertura parcial o sin datos · '+
+            escapeHtml(preview.incomplete.join(', ').toUpperCase())+'</p>' : '') +
+        (preview.total.excluded ? '<p>Conectadas sin tarifa por dirección · '+preview.total.excluded+'</p>' : '') +
+        '<div class="table-container mb-4"><table><thead><tr><th>Equipo</th><th>Llamadas</th><th>Conectadas</th>'+
+        '<th>Segundos</th><th>Seg. facturables</th><th>USD estimados</th></tr></thead><tbody>'+
+        preview.teams.map(t => row(t.names.join(' / ')+' (#'+t.owner_id+')',t)).join('')+
+        (preview.pending ? row('Sin equipo confirmado',preview.pending) : '')+
+        '</tbody><tfoot>'+row('Total simulado',preview.total)+'</tfoot></table></div>';
+}
+
+function infinityBasisHtml(routes, from, to, preview) {
     if (!routes?.length) return '';
     const labels = {unknown:'Sin historial', unassigned:'Sin asignar', conflict:'Revisar vínculo'};
     const headers = ['Equipo al llamar','Empleados','Llamadas','Conectadas','Sin conexión','Segundos','Seg. conectados','Conectadas de 0 s','Seg. facturables','USD estimados'];
@@ -3663,7 +3676,7 @@ function infinityBasisHtml(routes, from, to) {
     const cells = list => list.map(v => '<td>'+v+'</td>').join('');
     return '<div class="card mb-4"><div class="card-header"><h3>Infinity · Consumo por equipo</h3></div>' +
         '<div class="card-body"><p class="text-secondary">Simulación en USD · Fuera de la liquidación. Solo llamadas conectadas con segundos positivos. Cada total se calcula antes de redondear. Hora de Venezuela.</p>' +
-        routes.map((route,index) => {
+        voicePreviewHtml(preview) + routes.map((route,index) => {
             const cc = escapeHtml(route.country.toUpperCase());
             const tariff = route.usd_per_minute ? ' · USD ' + escapeHtml(route.usd_per_minute) + '/min · ' +
                 (route.increment_seconds === 60 ? 'minuto iniciado por llamada' : 'por segundo') +
@@ -3759,7 +3772,7 @@ async function renderSettlement(container) {
                 ['sms_cost','voice_cost','legacy_cost','mail_cost','total_cost'].map(k=>'<td>'+formatCost(r[k])+'</td>').join('') +
                 '</tr>').join('') + '</tbody></table></div></div>';
 
-        html += infinityBasisHtml(data.infinity_basis, data.date_from, data.date_to);
+        html += infinityBasisHtml(data.infinity_basis, data.date_from, data.date_to, data.infinity_preview);
 
         // ---- By team ----
         const teamNames = new Map(teams.map(t => [t.team_id, t.team_username]));
@@ -4905,6 +4918,35 @@ async function updateTeamApiConfig(teamAdminId, apiConfigId) {
     } catch (err) { showToast(err.message, 'error'); }
 }
 
+function menuRestriction(role, id) {
+    if (role === 'admin') return '';
+    if (role === 'data_agent') return 'Solo informe';
+    if (['settlement','work-quality','activity','role-permissions','api-config','extensions',
+         'team-api-select','email-pricing','all-teams'].includes(id)) return 'Solo admin';
+    if (role === 'team_member' && ['my-team','email-records-team'].includes(id)) return 'Solo equipo';
+    if (role !== 'team_admin' && ['users','retention','email-senders'].includes(id)) return 'Solo gestión';
+    return '';
+}
+
+function applyRoleSidebar(role, menu, perms) {
+    document.querySelectorAll('.sidebar-nav [data-page]').forEach(el => {
+        const id = el.dataset.page;
+        const visible = Array.isArray(menu) ? menu.includes(id) : role === 'admin' ||
+            (role !== 'data_agent' && (perms.includes(id) || ['voice-cdr','voice-cdr-stats','voice-monitor'].includes(id)));
+        el.style.display = visible ? 'flex' : 'none';
+        const reason = menuRestriction(role,id);
+        if (reason) {
+            el.removeAttribute('href');
+            el.setAttribute('aria-disabled','true');
+            el.title = reason;
+        } else {
+            el.setAttribute('href','#/'+id);
+            el.removeAttribute('aria-disabled');
+            el.removeAttribute('title');
+        }
+    });
+}
+
 let roleMenuCatalog = [];
 
 async function renderRolePermissions(container, selectedRole) {
@@ -4912,9 +4954,8 @@ async function renderRolePermissions(container, selectedRole) {
     container.innerHTML = loadingHtml();
     try {
         const data = await api('/api/role-permissions');
-        roleMenuCatalog = data.available_pages.filter(p => !p.admin_only);
         const roles = data.roles;
-        const sidebar = Array.from(document.querySelectorAll('.sidebar-nav [data-page]'), el =>
+        roleMenuCatalog = Array.from(document.querySelectorAll('.sidebar-nav [data-page]'), el =>
             ({id: el.dataset.page, label: el.querySelector('span')?.textContent || el.dataset.page}));
         const heading = role => escapeHtml(role.role_label || role.role);
         container.innerHTML = `<section class="role-center">
@@ -4940,7 +4981,7 @@ async function renderRolePermissions(container, selectedRole) {
         const find = selector => container.querySelector(selector);
         const tabs = [...container.querySelectorAll('.role-switch button')];
         const save = find('#role-save'), reset = find('#role-reset'), remove = find('#role-delete');
-        const drafts = roles.map(r => new Set(r.permissions));
+        const drafts = roles.map(r => new Set(r.menu));
         const sections = [
             ['Inicio y contactos', ['dashboard','contacts','groups','templates','content-search','retention']],
             ['SMS y correo', ['send','records','email','email-records','email-records-team','email-replies','email-senders']],
@@ -4949,24 +4990,20 @@ async function renderRolePermissions(container, selectedRole) {
             ['Administración', []]
         ];
         function show(i) {
-            const r = roles[i], admin = r.role === 'admin', agent = r.role === 'data_agent';
-            const locked = admin || agent;
-            const fixed = sidebar.filter(p => ['voice-cdr','voice-cdr-stats','voice-monitor'].includes(p.id));
-            const pages = admin ? sidebar : agent ? [{id:'agent-report',label:'Informe de agentes autorizados'}]
-                : [...roleMenuCatalog, ...fixed.map(p => ({...p, automatic:true}))];
+            const r = roles[i], pages = roleMenuCatalog;
             tabs.forEach((button,k) => button.setAttribute('aria-pressed',String(k===i)));
             find('.role-center h2').textContent = r.role_label;
-            find('.role-help').textContent = admin ? 'Acceso completo del sistema. Menú de solo lectura.'
-                : agent ? 'Solo lectura. Asigna los empleados que puede consultar desde Usuarios.'
-                : 'Las opciones fijas se muestran automáticamente. Guardar solo cambia el menú del rol.';
-            find('.role-actions').hidden = locked;
-            remove.hidden = locked || r.is_builtin;
+            find('.role-help').textContent = r.role === 'admin'
+                ? 'Ocultar páginas conserva el acceso de administrador. Para volver, usa #/role-permissions.'
+                : r.role === 'data_agent' ? 'El informe autorizado sigue disponible. Los demás enlaces seleccionados aparecen bloqueados.'
+                : 'Los enlaces restringidos se muestran bloqueados. Cada usuario conserva su ámbito de datos.';
+            remove.hidden = r.role === 'data_agent' || r.is_builtin;
             const groups = find('.role-groups');
             groups.replaceChildren();
             function update() {
-                const n = pages.filter(p => locked || p.automatic || drafts[i].has(p.id)).length;
-                find('.role-center .badge').textContent = n + ' de ' + pages.length + ' visibles';
-                const dirty = drafts[i].size !== r.permissions.length || r.permissions.some(k => !drafts[i].has(k));
+                const n = drafts[i].size;
+                find('.role-center .badge').textContent = n + ' de ' + pages.length + ' seleccionados';
+                const dirty = drafts[i].size !== r.menu.length || r.menu.some(k => !drafts[i].has(k));
                 reset.disabled = save.disabled = !dirty;
                 tabs[i].classList.toggle('dirty',dirty);
             }
@@ -4977,11 +5014,12 @@ async function renderRolePermissions(container, selectedRole) {
                 block.innerHTML = '<h3>'+name+'</h3><div class="role-grid"></div>';
                 entries.forEach(p => {
                     const label = document.createElement('label');
+                    const reason = menuRestriction(r.role,p.id);
                     label.innerHTML = '<input type="checkbox"><span>'+escapeHtml(p.label)+'</span>' +
-                        (!locked && p.automatic ? '<small>Fijo</small>' : '');
+                        (reason ? '<small>'+reason+'</small>' : '');
                     const check = label.firstChild;
-                    check.disabled = locked || !!p.automatic;
-                    check.checked = check.disabled || drafts[i].has(p.id);
+                    check.value = p.id;
+                    check.checked = drafts[i].has(p.id);
                     check.onchange = () => {
                         if (check.checked) drafts[i].add(p.id);
                         else drafts[i].delete(p.id);
@@ -4991,19 +5029,23 @@ async function renderRolePermissions(container, selectedRole) {
                 });
                 groups.append(block);
             }
-            reset.onclick = () => { drafts[i] = new Set(r.permissions); show(i); };
+            reset.onclick = () => { drafts[i] = new Set(r.menu); show(i); };
             remove.onclick = () => deleteRole(r.role);
             save.onclick = async () => {
-                const permissions = roleMenuCatalog.filter(p => drafts[i].has(p.id)).map(p => p.id);
+                const menu = roleMenuCatalog.filter(p => drafts[i].has(p.id)).map(p => p.id);
                 save.disabled = true;
                 try {
                     const result = await api('/api/role-permissions/' + encodeURIComponent(r.role),
-                        {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({permissions})});
-                    r.permissions = result.permissions;
+                        {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({menu})});
+                    r.menu = result.menu;
+                    if (r.role === state.user.role) {
+                        state.user.sidebar = r.menu;
+                        applyRoleSidebar(r.role,r.menu,state.user.permissions);
+                    }
                     showToast('Menú guardado · ' + r.role_label);
                 } catch (err) { showToast(err.message,'error'); }
                 if (tabs[i].getAttribute('aria-pressed') === 'true') update();
-                else tabs[i].classList.toggle('dirty',drafts[i].size !== r.permissions.length || r.permissions.some(k => !drafts[i].has(k)));
+                else tabs[i].classList.toggle('dirty',drafts[i].size !== r.menu.length || r.menu.some(k => !drafts[i].has(k)));
             };
             update();
         }
@@ -5014,10 +5056,10 @@ async function renderRolePermissions(container, selectedRole) {
 }
 
 function showCreateRoleModal() {
-    var checkboxes = roleMenuCatalog.filter(item => !item.automatic).map(function(item) {
-        return '<label style="display:flex;align-items:center;gap:8px;padding:8px 0;cursor:pointer;border-bottom:1px solid var(--border);"><input type="checkbox" class="new-role-perm" value="' + item.id + '" style="width:16px;height:16px;accent-color:var(--primary);"><span style="font-size:14px;">' + item.label + '</span></label>';
+    var checkboxes = roleMenuCatalog.map(function(item) {
+        return '<label style="display:flex;align-items:center;gap:8px;padding:8px 0;cursor:pointer;border-bottom:1px solid var(--border);"><input type="checkbox" class="new-role-perm" value="' + item.id + '" style="width:16px;height:16px;accent-color:var(--primary);"><span style="font-size:14px;">' + escapeHtml(item.label) + ' ' + menuRestriction('',item.id) + '</span></label>';
     }).join('');
-    showModal('Crear Rol', '<form onsubmit="createRole(event)"><div class="form-group"><label>Identifador del rol</label><input type="text" name="role" required placeholder="ej. data_specialist" pattern="[a-z0-9_]+" title="Solo minusculas, numeros y guiones bajos"><small class="text-secondary">Clave unica del rol (minusculas, sin espacios).</small></div><div class="form-group"><label>Nombre del rol</label><input type="text" name="label" required placeholder="ej. Analista de Datos"><small class="text-secondary">Nombre que se muestra en la lista de usuarios.</small></div><div class="form-group"><label style="font-weight:600;">Permisos</label><div style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:0 12px;">' + checkboxes + '</div><small class="text-secondary">Selecciona los menus a los que este rol tendra acceso.</small></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Crear Rol</button></div></form>');
+    showModal('Crear Rol', '<form onsubmit="createRole(event)"><div class="form-group"><label>Identifador del rol</label><input type="text" name="role" required placeholder="ej. data_specialist" pattern="[a-z0-9_]+" title="Solo minusculas, numeros y guiones bajos"><small class="text-secondary">Clave unica del rol (minusculas, sin espacios).</small></div><div class="form-group"><label>Nombre del rol</label><input type="text" name="label" required placeholder="ej. Analista de Datos"><small class="text-secondary">Nombre que se muestra en la lista de usuarios.</small></div><div class="form-group"><label style="font-weight:600;">Permisos</label><div style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:0 12px;">' + checkboxes + '</div><small class="text-secondary">Los enlaces restringidos serán visibles pero estarán bloqueados.</small></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Crear Rol</button></div></form>');
 }
 
 async function createRole(e) {
@@ -5028,7 +5070,7 @@ async function createRole(e) {
     var permissions = [];
     form.querySelectorAll('.new-role-perm:checked').forEach(function(cb) { permissions.push(cb.value); });
     try {
-        await api('/api/role-permissions', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({role: role, label: label, permissions: permissions}) });
+        await api('/api/role-permissions', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({role: role, label: label, menu: permissions}) });
         CUSTOM_ROLES_CACHE = null;
         hideModal(); showToast('Rol creado', 'success');
         renderRolePermissions(document.getElementById('page-content'), role);

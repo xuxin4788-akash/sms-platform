@@ -54,3 +54,25 @@ class VoiceRateTest(base.PolicyTest):
                 self.assertEqual(group['connected_seconds'],123)
                 self.assertEqual(group['direction_review'],int(cc=='co'))
                 self.assertEqual(group['inbound_excluded'],int(cc=='co'))
+            preview = after['infinity_preview']
+            self.assertEqual(preview['total'],dict(preview['pending'],owner_id='total'))
+            self.assertEqual(preview['total']['estimate_usd'],'0.647617')
+            self.assertEqual(preview['total']['excluded'],2)
+            self.assertEqual(preview['total']['rated_seconds'],607)
+            self.assertEqual(preview['incomplete'],[])
+
+    def test_team_totals(self):
+        def group(owner, seconds):
+            return dict(state='matched' if owner else 'unknown',owner_id=owner,
+                owner_name='Same name', calls=1,connected=1,seconds=seconds,rated_seconds=seconds,
+                inbound_excluded=0,direction_review=0)
+        routes = [dict(country='co', status='partial', usd_per_minute='0.01',
+                       groups=[group(1,1),group(2,1),group(None,1)]),
+                  dict(country='mx',status='covered',usd_per_minute='0.05',groups=[group(1,60)]),
+                  dict(country='pe',status='not_synced',usd_per_minute='0.009',groups=[])]
+        preview = archive.preview_totals(routes)
+        self.assertEqual(preview['total']['estimate_usd'],'0.050500')
+        self.assertEqual(preview['pending']['estimate_usd'],'0.000167')
+        self.assertEqual(preview['incomplete'],['co','pe'])
+        self.assertEqual([r['estimate_usd'] for r in preview['teams']],['0.050167','0.000167'])
+        self.assertIsNone(archive.preview_totals(routes[-1:])['total'])
