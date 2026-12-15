@@ -1,4 +1,5 @@
 """Explicit channel assignments. Missing policy means legacy routing and limits."""
+import hashlib
 import json
 from flask import g, jsonify, request
 from access_policy import COUNTRIES, audit, grants, replace
@@ -149,7 +150,7 @@ def staff_routes(api, db):
     """Current assignments only. Keep archived accounts in settlement and history."""
     global_cap = api.get_global_daily_sms_limit(db)
     rows = db.execute("""SELECT u.id,u.username,u.extnumber,u.is_active,u.daily_limit,
-        t.username AS team,t.country,p.settings AS personal,b.settings AS parent,c.daily_sms_limit
+        t.username AS team,t.id AS team_id,t.country,p.settings AS personal,b.settings AS parent,c.daily_sms_limit
         FROM users u JOIN users t ON u.team_creator_id=t.id AND t.role='team_admin'
         LEFT JOIN business_access p ON p.uid=u.id LEFT JOIN business_access b ON b.uid=t.id
         LEFT JOIN team_config c ON c.team_admin_id=t.id
@@ -173,6 +174,8 @@ def staff_routes(api, db):
         caps = [global_cap,r['daily_sms_limit'],r['daily_limit'],parent.get('sms_cap'),own.get('sms_limit')]
         item['total_cap'] = min((v for v in caps if v and v > 0), default=0)
         item['country_cap'] = parent.get('sms_cap_'+key[0],0)
+        item.update(mail=allowed(own,'mail'), sms_limit=own.get('sms_limit',0), mail_limit=own.get('mail_limit',0))
+        item['version'] = hashlib.sha256(json.dumps([dict(r),item],sort_keys=True).encode()).hexdigest()
         result.append(item)
     return result
 
@@ -182,8 +185,10 @@ def channel_status(db, lo, hi):
     # Aggregate observed activity only, without contacting providers.
     for name, table, route in [('SMS','sms_attempts','quota_country'),
                                ('Infinity','voice_records','country'),('Correo','email_records',"''")]:
-        rows = db.execute(f"""SELECT COALESCE({route},'') AS route,status,COUNT(*) AS n
-            FROM {table} WHERE created_at>=? AND created_at<? GROUP BY 1,2""",(lo,hi)).fetchall()
+        exclude = "AND COALESCE(api_msg,'') NOT LIKE '%simulado%'" if name == 'SMS' else ''
+        rows = db.execute(f"""SELECT LOWER(TRIM(COALESCE({route},''))) AS route,status,COUNT(*) AS n,
+            MIN(created_at) AS oldest FROM {table}
+            WHERE created_at>=? AND created_at<? {exclude} GROUP BY 1,2""",(lo,hi)).fetchall()
         groups = {}
         for row in rows:
             if row['status'] in ('simulated','suppressed'):
@@ -192,15 +197,89 @@ def channel_status(db, lo, hi):
             bucket['total'] += row['n']
             if row['status'] == 'failed':
                 bucket['failed'] += row['n']
+            elif row['status'] in ('no-answer','busy','canceled'):
+                bucket['unanswered'] = bucket.get('unanswered', 0) + row['n']
             elif row['status'] in ('initiated','pending','verifying','ringing','answered'):
                 bucket['pending'] += row['n']
+                bucket['oldest'] = min(row['oldest'], bucket.get('oldest', row['oldest']))
         if not groups:
             groups[''] = dict(total=0,failed=0,pending=0)
         stats.extend(dict(channel=name,country=code,**values) for code,values in groups.items())
     return stats
 
 
+def bulk_staff_policy(api, db, body):
+    """One field, one active team and one transaction. Preserve all routes."""
+    if not isinstance(body, dict) or set(body) != {'members', 'field', 'value'}:
+        return jsonify(error='Solicitud no válida'), 400
+    members, field, value = body['members'], body['field'], body['value']
+    if not isinstance(members, list) or not 1 <= len(members) <= 500:
+        return jsonify(error='Seleccione de 1 a 500 miembros'), 400
+    if field in ('mail','sms','voice'):
+        valid = type(value) is bool
+    else:
+        valid = field in ('mail_limit','sms_limit') and type(value) is int and 0 <= value <= 2147483647
+    if not valid:
+        return jsonify(error='Cambio no permitido'), 400
+    versions = {}
+    for item in members:
+        if not isinstance(item, dict) or type(item.get('id')) is not int or not 0 < item['id'] <= 2147483647 or item['id'] in versions:
+            return jsonify(error='Miembro no válido o repetido'), 400
+        versions[item['id']] = item.get('version')
+    for uid in sorted(versions):
+        api.lock_user_row(db, uid)
+    rows = db.execute("SELECT id, team_creator_id, extnumber FROM users WHERE id IN (" +
+                      ','.join('?' for _ in versions) + ") AND role='team_member' AND is_active=1 AND deleted_at IS NULL",
+                      tuple(versions)).fetchall()
+    teams = {r['team_creator_id'] for r in rows}
+    if len(rows) != len(versions) or len(teams) != 1 or None in teams:
+        return jsonify(error='Seleccione miembros activos del mismo equipo'), 409
+    team = teams.pop()
+    api.lock_user_row(db, team)
+    if not db.execute("SELECT id FROM users WHERE id=? AND role='team_admin' AND is_active=1 AND deleted_at IS NULL", (team,)).fetchone():
+        return jsonify(error='Equipo inactivo'), 409
+    current = {r['id']:r for r in staff_routes(api, db) if r['id'] in versions}
+    parent = load(db, team)
+    home = api.get_user_api_country(dict(id=team, role='team_admin'))
+    pending = []
+    for row in rows:
+        uid = row['id']
+        entry = current.get(uid)
+        if not entry or versions[uid] != entry['version']:
+            return jsonify(error='Los permisos cambiaron. Actualice la lista.'), 409
+        old = load(db, uid)
+        if field in ('sms','voice') and value:
+            code = entry[field+'_country']
+            if code not in countries(parent, field, home):
+                return jsonify(error='País fuera de la delegación del equipo'), 403
+            if field == 'sms':
+                cfg = api.get_sms_config_for_country(code, old.get('channel_id'))
+                if not cfg or not all(cfg[k].strip() for k in ('domain','spid','api_pwd')):
+                    return jsonify(error='Revise el canal SMS de ' + entry['username']), 409
+            else:
+                cfg = api.get_voice_config(code)
+                binding = db.execute('''SELECT id FROM extensions WHERE country=? AND assigned_to=?
+                              AND extnumber=?''' + (' FOR UPDATE' if db.db_type=='postgres' else ''),
+                              (code,uid,row['extnumber'])).fetchone()
+                if (not api._infinity_ready(cfg) or cfg.get('country') != code or not binding
+                        or not row['extnumber'] or old.get('extension',binding['id']) != binding['id']):
+                    return jsonify(error='Revise la telefonía de ' + entry['username']), 409
+        if old.get(field, 0 if field.endswith('_limit') else True) != value:
+            pending.append((uid,old))
+    for uid, old in pending:
+        save(db, uid, team, {**old,field:value}, old)
+    db.commit()
+    if pending:
+        api.invalidate_stats_cache()
+    return jsonify(changed=len(pending))
+
+
 def install_operations(api):
+    @api.app.put('/api/admin/operations/staff')
+    @api.admin_required
+    def update_staff():
+        return bulk_staff_policy(api, api.get_db(), request.get_json(silent=True))
+
     @api.app.get('/api/admin/operations')
     @api.admin_required
     def operations():
@@ -218,7 +297,11 @@ def install_operations(api):
         except (ValueError, OverflowError):
             return jsonify(error='Fechas no válidas'), 400
         if view == 'channels':
-            return jsonify(rows=channel_status(db,lo,hi))
+            rows = channel_status(db,lo,hi)
+            for row in rows:
+                if row.get('oldest'):
+                    row['oldest'] = api._utc_to_ve(row['oldest'])
+            return jsonify(rows=rows, mail_paused=api.email_paused(api.get_email_config()))
         page = request.args.get('page',1,type=int)
         if view != 'audit' or not 1 <= page <= 100000:
             return jsonify(error='Filtro no válido'),400
@@ -239,7 +322,7 @@ def install_operations(api):
 
     @api.app.after_request
     def protect_operations(response):
-        if request.endpoint in ('operations','admin_settlement'):
+        if request.endpoint in ('operations','update_staff','admin_settlement'):
             response.headers['Cache-Control'] = 'private, no-store'
         return response
 

@@ -3643,6 +3643,19 @@ async function renderSettlement(container) {
             sCard('Total', formatCost(summary.total_cost), '#0F766E') +
             '</div>';
 
+        const review = data.review;
+        if (review) {
+            const notes = [];
+            if (review.mail_paused) notes.push('SMTP pausado');
+            if (!review.mail_unit) notes.push('Tarifa de correo en cero · ' + summary.mail_sent + ' correos enviados con cuenta');
+            if (review.zero_price_segments) notes.push(review.zero_price_segments + ' segmentos de cuenta sin tarifa SMS');
+            if (review.unowned_mail_sent || review.unowned_calls) notes.push('Fuera de la liquidación por falta de cuenta · ' +
+                review.unowned_mail_sent + ' correos enviados y ' + review.unowned_calls + ' llamadas conectadas');
+            html += '<div class="alert ' + (review.balanced ? 'alert-success' : 'alert-error') + '">' +
+                (review.balanced ? 'Los importes por país, equipo y cuenta coinciden con el total de la plataforma.' :
+                    'Hay diferencias en los importes. Revise el desglose antes de liquidar.') + '</div>';
+            if (notes.length) html += '<div class="alert alert-warning">' + notes.join('<br>') + '</div>';
+        }
         if (summary.unassigned_sms?.sms_total) {
             const u = summary.unassigned_sms;
             html += '<p class="text-secondary">Incluido en el total sin asignar a cuentas individuales · ' +
@@ -3655,7 +3668,11 @@ async function renderSettlement(container) {
                 '</tr>').join('') + '</tbody></table></div></div>';
 
         // ---- By team ----
-        var teamRows = teams.map(function(t) {
+        const teamNames = new Map(teams.map(t => [t.team_id, t.team_username]));
+        const teamDisplay = [...teams];
+        if (data.outside_teams) teamDisplay.push({...data.outside_teams, team_name:'Cuentas fuera de equipos'});
+        if (data.pool?.sms_total) teamDisplay.push({...data.pool, team_name:'SMS sin asignar'});
+        var teamRows = teamDisplay.map(function(t) {
             return '<tr><td><strong>' + escapeHtml(t.team_name || t.team_username) + '</strong><br><small class="text-secondary">' + escapeHtml(t.team_username || '-') + '</small></td>' +
                 '<td style="text-align:center;">' + t.member_count + '</td>' +
                 '<td style="text-align:right;">' + t.sms_total + '</td><td style="text-align:right;">' + t.sms_segments + '</td><td style="text-align:right;color:#2563EB;font-weight:600;" title="SMS facturados (segmentos) x precio del pais">' + formatCost(t.sms_cost) + '</td>' +
@@ -3667,28 +3684,28 @@ async function renderSettlement(container) {
         html += '<div class="card mb-4"><div class="card-header card-header-wrap"><h3 style="margin:0;">Resumen por Equipo</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + teams.length + ' equipos</span></div><div class="card-body"><div class="table-container"><table><thead><tr>' +
             '<th>Equipo</th><th style="text-align:center;">Cuentas</th>' +
             '<th style="text-align:right;">Intentos SMS</th><th style="text-align:right;">Segmentos</th><th style="text-align:right;">Costo SMS</th>' +
-            '<th style="text-align:right;">Llamadas</th><th style="text-align:right;">Duracion</th><th style="text-align:right;">Costo Voz</th>' +
+            '<th style="text-align:right;">Conectadas</th><th style="text-align:right;">Duracion</th><th style="text-align:right;">Costo Voz</th>' +
             '<th style="text-align:right;">Cargos historicos</th>' +
-            '<th style="text-align:right;">Mails</th><th style="text-align:right;">Costo Mail</th>' +
+            '<th style="text-align:right;">Correos enviados</th><th style="text-align:right;">Costo Mail</th>' +
             '<th style="text-align:right;">Total</th></tr></thead><tbody>' + (teamRows || '<tr><td colspan="12" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
 
         // ---- By account ----
         var acctRows = accounts.map(function(a) {
             return '<tr><td><strong>' + escapeHtml(a.full_name || a.username) + '</strong><br><small class="text-secondary">' + escapeHtml(a.username) + (a.archived ? ' · Archivado' : '') + (a.role ? ' · ' + escapeHtml(a.role) : '') + '</small></td>' +
-                '<td style="text-align:center;">' + a.team_id + '</td>' +
+                '<td style="text-align:center;">' + escapeHtml(teamNames.get(a.team_id) || 'Sin equipo') + '</td><td>' + escapeHtml((a.country || '—').toUpperCase()) + '</td>' +
                 '<td style="text-align:right;">' + a.sms_total + '</td><td style="text-align:right;">' + a.sms_segments + '</td><td style="text-align:right;color:#2563EB;font-weight:600;">' + formatCost(a.sms_cost) + '</td>' +
-                '<td style="text-align:right;">' + a.voice_total + '</td><td style="text-align:right;color:#7C3AED;">' + formatCost(a.voice_cost) + '</td>' +
+                '<td style="text-align:right;">' + a.voice_completed + '</td><td style="text-align:right;color:#7C3AED;">' + formatCost(a.voice_cost) + '</td>' +
                 '<td style="text-align:right;">' + formatCost(a.legacy_cost) + '</td>' +
-                '<td style="text-align:right;">' + a.mail_total + '</td><td style="text-align:right;color:#D97706;">' + formatCost(a.mail_cost) + '</td>' +
+                '<td style="text-align:right;">' + a.mail_sent + '</td><td style="text-align:right;color:#D97706;">' + formatCost(a.mail_cost) + '</td>' +
                 '<td style="text-align:right;color:#0F766E;font-weight:700;">' + formatCost(a.total_cost) + '</td></tr>';
         }).join('');
         html += '<div class="card mb-4"><div class="card-header card-header-wrap"><h3 style="margin:0;">Resumen por Cuenta</h3><span class="badge header-badge" style="background:var(--secondary);color:#fff;">' + accounts.length + ' cuentas</span></div><div class="card-body"><div class="table-container"><table><thead><tr>' +
-            '<th>Cuenta</th><th style="text-align:center;">Equipo</th>' +
+            '<th>Cuenta</th><th style="text-align:center;">Equipo</th><th>País</th>' +
             '<th style="text-align:right;">Intentos SMS</th><th style="text-align:right;">Segmentos</th><th style="text-align:right;">Cost.</th>' +
-            '<th style="text-align:right;">Voz</th><th style="text-align:right;">Cost.</th>' +
+            '<th style="text-align:right;">Conectadas</th><th style="text-align:right;">Cost.</th>' +
             '<th style="text-align:right;">Cargos historicos</th>' +
-            '<th style="text-align:right;">Mail</th><th style="text-align:right;">Cost.</th>' +
-            '<th style="text-align:right;">Total</th></tr></thead><tbody>' + (acctRows || '<tr><td colspan="11" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
+            '<th style="text-align:right;">Correos enviados</th><th style="text-align:right;">Cost.</th>' +
+            '<th style="text-align:right;">Total</th></tr></thead><tbody>' + (acctRows || '<tr><td colspan="12" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
 
         // ---- Action stats by account ----
         var actionRows = actions.map(function(x) {

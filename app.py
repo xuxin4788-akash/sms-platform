@@ -9835,14 +9835,15 @@ def admin_settlement():
     is_pg = getattr(db, 'db_type', 'sqlite') == 'postgres'
     date_from, date_to = date_range_params()
 
-    def _norm_date(v):
-        v = (v or '').strip()
-        m = re.match(r'^(\d{4})-(\d{2})-(\d{2})', v)
-        return m.group(0) if m else ''
-
-    date_from, date_to = _norm_date(date_from), _norm_date(date_to)
-    if date_from and date_to and date_from > date_to:
-        date_from, date_to = date_to, date_from
+    try:
+        for value in (date_from, date_to):
+            if value and not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+                raise ValueError()
+        lo, hi = ve_day_utc_bounds(date_from, date_to)
+        if lo and hi and lo >= hi:
+            raise ValueError()
+    except (ValueError, OverflowError):
+        return jsonify(error='Fechas de liquidación no válidas'), 400
 
     # ---- all users (admin sees everyone) ----
     users = db.execute(
@@ -9977,30 +9978,25 @@ def admin_settlement():
     for a in acc.values():
         a['total_cost'] = round(a['sms_cost'] + a['voice_cost'] + a['legacy_cost'] + a['mail_cost'], 2)
 
-    # ---- group accounts by team ----
-    team_admin_ids = [u['id'] for u in users if u['role'] == 'team_admin']
-    teams = []
-    for ta_id in team_admin_ids:
-        members = [a for a in acc.values() if a['team_id'] == ta_id]
-        ta_row = next((u for u in users if u['id'] == ta_id), None)
-        teams.append({
-            'team_id': ta_id,
-            'team_name': (ta_row['full_name'] or ta_row['username']) if ta_row else '',
-            'team_username': ta_row['username'] if ta_row else '',
-            'member_count': sum(not m['archived'] for m in members),
-            'sms_total': sum(m['sms_total'] for m in members),
-            'sms_segments': sum(m['sms_segments'] for m in members),
-            'sms_segments_sent': sum(m['sms_segments_sent'] for m in members),
-            'sms_cost': round(sum(m['sms_cost'] for m in members), 2),
-            'voice_completed': sum(m['voice_completed'] for m in members),
-            'voice_duration': sum(m['voice_duration'] for m in members),
-            'voice_cost': round(sum(m['voice_cost'] for m in members), 2),
-            'legacy_cost': round(sum(m['legacy_cost'] for m in members), 2),
-            'mail_sent': sum(m['mail_sent'] for m in members),
-            'mail_cost': round(sum(m['mail_cost'] for m in members), 2),
-            'total_cost': round(sum(m['total_cost'] for m in members), 2),
-        })
+    # Each roll-up uses the posted (rounded) account values. Keep the
+    # original team membership rule and expose the residual separately.
+    costs = ('sms_cost','voice_cost','mail_cost','legacy_cost','total_cost')
+    def rollup(members):
+        totals = {k: sum(round(m[k]*100) for m in members)/100 for k in costs}
+        for k in ('sms_total','sms_segments','sms_segments_sent','voice_completed','voice_duration','mail_sent'):
+            totals[k] = sum(m[k] for m in members)
+        totals['member_count'] = sum(not m['archived'] for m in members)
+        return totals
+
+    leaders = {u['id']:u for u in users if u['role']=='team_admin'}
+    buckets = {uid: [] for uid in leaders}
+    separate = []
+    for a in acc.values():
+        buckets.get(a['team_id'], separate).append(a)
+    teams = [dict(team_id=uid, team_name=u['full_name'] or u['username'],
+                  team_username=u['username'], **rollup(buckets[uid])) for uid,u in leaders.items()]
     teams.sort(key=lambda t: t['total_cost'], reverse=True)
+    outside = rollup(separate)
 
     # ---- action stats per account (counts of performed actions) ----
     # templates are shared platform-wide (no created_by, no owner), so template
@@ -10048,20 +10044,28 @@ def admin_settlement():
         summary[key] = round(summary[key] + value, 2)
     summary['total_cost'] = round(summary['total_cost'] + unassigned['sms_cost'], 2)
     summary['unassigned_sms'] = unassigned
-    # Sum already-rounded account charges, irrespective of the current channel.
-    costs = ('sms_cost','voice_cost','mail_cost','legacy_cost','total_cost')
     groups = {}
     for account in acc.values():
         code = (account['country'] or '').strip().upper() or 'Sin país'
-        bucket = groups.setdefault(code, {k:0 for k in costs})
-        for k in costs:
-            bucket[k] += round(account[k]*100)
-    by_country = [dict(country=code, **{k:v/100 for k,v in bucket.items()})
-                  for code,bucket in sorted(groups.items())]
+        groups.setdefault(code, []).append(account)
+    by_country = [dict(country=code, **rollup(rows)) for code,rows in sorted(groups.items())]
+    pool = {**rollup([]), **unassigned, 'total_cost':unassigned['sms_cost']}
     if unassigned['sms_total']:
-        by_country.append(dict(country='Sin asignar', sms_cost=unassigned['sms_cost'],
-                               voice_cost=0, mail_cost=0, legacy_cost=0, total_cost=unassigned['sms_cost']))
+        by_country.append(dict(country='Sin asignar', **pool))
+
+    def differences(rows):
+        return {k: (sum(round(r[k]*100) for r in rows) - round(summary[k]*100))/100 for k in costs}
+
+    deltas = dict(countries=differences(by_country), teams=differences(teams+[outside,pool]),
+                  accounts=differences(list(acc.values())+[pool]))
+    review = dict(deltas=deltas, balanced=not any(any(d.values()) for d in deltas.values()),
+                  mail_unit=mail_unit, mail_paused=email_paused(get_email_config()),
+                  unowned_mail_sent=sum(r['sent'] for r in mail_rows if r['created_by'] not in acc),
+                  unowned_calls=sum(r['completed'] for r in voice_rows if r['created_by'] not in acc),
+                  zero_price_segments=sum(a['sms_segments'] for a in acc.values()
+                                          if a['sms_segments'] and not price_for(a['user_id'])))
     return jsonify({
+        'review': review, 'outside_teams': outside, 'pool': pool,
         'countries': by_country,
         'teams': teams,
         'accounts': sorted(acc.values(), key=lambda x: x['team_id']),

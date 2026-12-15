@@ -228,11 +228,14 @@ async function renderAgentReport(container) {
                     return;
                 }
                 const keys = ['fecha', ...Object.keys(rows[0] || {}).filter(k => k !== 'fecha')];
-                results.innerHTML = '<p>' + total + ' registros · Página ' + page + '</p>' +
+                results.innerHTML = '<button class="btn btn-secondary btn-sm" data-summary>Volver al resumen</button>' +
+                    '<p>' + escapeHtml(item.username) + ' · ' + escapeHtml(date.value) + ' VE · ' + total +
+                    ' registros · Página ' + page + ' de ' + Math.max(1,Math.ceil(total/50)) + '</p>' +
                     (rows.length ? '<div class="table-container"><table><thead><tr>' +
                     keys.map(k => '<th>' + escapeHtml(k) + '</th>').join('') + '</tr></thead><tbody>' +
                     rows.map(r => '<tr>' + keys.map(k => '<td>' + escapeHtml(String(r[k] ?? '')) + '</td>').join('') +
                     '</tr>').join('') + '</tbody></table></div>' : '');
+                results.querySelector('[data-summary]').onclick = () => { select.value = 'all'; load(1); };
                 if (item.export && total) {
                     const link = document.createElement('a');
                     link.className = 'btn btn-secondary';
@@ -270,11 +273,16 @@ async function renderAgentReport(container) {
         }
         kind.onchange = () => { members(); load(1); };
         select.onchange = date.onchange = card.querySelector('button').onclick = () => load(1);
+        const reset = document.createElement('button');
+        reset.className = 'btn btn-secondary';
+        reset.textContent = 'Hoy';
+        reset.onclick = () => { date.value = todayLocalStr(); load(1); };
+        date.after(reset);
         await load(1);
     } catch (err) { card.textContent = err.message; }
 }
 
-// Administrative read models. Editing continues through the same policy dialog.
+// Administrative reports and single-field team updates.
 function renderOperations(container, view = 'staff') {
     if (state.user?.role !== 'admin') return;
     container.innerHTML = '<div class="flex-between mb-4"><h1>Control operativo</h1>' +
@@ -307,10 +315,10 @@ function renderOperations(container, view = 'staff') {
             if (view === 'staff') {
                 const search = q.value.trim().toLowerCase();
                 rows = rows.filter(r => (r.username+' '+r.team).toLowerCase().includes(search));
-                columns = ['Equipo','Miembro','Telefonía','Extensión','SMS','Canal SMS','Tope país','Tope total',''];
+                columns = ['','Equipo','Miembro','Telefonía','Extensión','SMS','Canal SMS','Tope país','Tope total','Correo','Adicional SMS / correo',''];
                 note = 'Configuración actual · Límites diarios por miembro. Se aplican ambos topes de SMS.';
-                cells = r => [text(r.team),text(r.username)+(r.is_active ? '' : ' · Inactivo'),route(r,'voice'),text(r.extnumber || '—'),
-                    route(r,'sms'),text(r.channel || 'Sin canal'),cap(r.country_cap),cap(r.total_cap),
+                cells = r => [r.is_active ? '<input type="checkbox" aria-label="Seleccionar cuenta '+r.id+'" data-member="'+r.id+'">' : '',text(r.team),text(r.username)+(r.is_active ? '' : ' · Inactivo'),route(r,'voice'),text(r.extnumber || '—'),
+                    route(r,'sms'),text(r.channel || 'Sin canal'),cap(r.country_cap),cap(r.total_cap),r.mail ? 'Permitido' : 'Bloqueado',cap(r.sms_limit)+' / '+cap(r.mail_limit),
                     '<button class="btn btn-secondary btn-sm" data-uid="'+r.id+'">Permisos</button>'];
             } else if (view === 'audit') {
                 columns = ['Fecha VE','Operador','Cuenta','Equipo','Cambios'];
@@ -319,15 +327,18 @@ function renderOperations(container, view = 'staff') {
                     '<details><summary>Comparar</summary><div style="max-width:420px;white-space:normal;overflow-wrap:anywhere">' +
                     '<strong>Antes</strong> '+text(r.previous)+'<br><strong>Después</strong> '+text(r.current_grants)+'</div></details>'];
             } else {
-                columns = ['Canal','País de ruta','Registros','Fallidos','En curso','Estado'];
-                note = 'Actividad registrada en el período · Revisar si hay fallos. Los pendientes no indican una avería. Sin consultas al proveedor.';
-                cells = r => [text(r.channel),text(r.country.toUpperCase() || '—'),r.total,r.failed,r.pending,
-                    r.failed ? '<strong style="color:var(--danger)">Revisar</strong>' : r.total ? 'Sin fallos registrados' : 'Sin actividad'];
+                columns = ['Canal','País de ruta','Registros','Fallidos','% fallidos','Sin conexión','En curso','Pendiente más antiguo (VE)','Estado'];
+                note = 'Solo actividad del período. Sin conexión incluye ocupado, cancelado y sin respuesta. Los pendientes no confirman una avería. Sin consultas al proveedor.';
+                cells = r => [text(r.channel),text(r.country.toUpperCase() || '—'),r.total,r.failed,
+                    r.total ? (100*r.failed/r.total).toFixed(2)+'%' : '—', r.channel==='Infinity' ? r.unanswered || 0 : '—',
+                    r.pending,text(r.oldest), (r.channel==='Correo' && data.mail_paused ? 'SMTP pausado · ' : '') +
+                    (r.failed ? '<strong style="color:var(--danger)">Revisar</strong>' : r.total ? 'Sin fallos registrados' : 'Sin actividad')];
             }
             output.innerHTML = '<p class="text-secondary" style="margin:16px 0">'+note+'</p><div class="table-container"><table><thead><tr>'+
                 columns.map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>'+
                 (rows.map(r=>'<tr>'+cells(r).map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('') ||
                     '<tr><td colspan="'+columns.length+'">Sin registros</td></tr>')+'</tbody></table></div>';
+            if (view === 'staff') bulkStaffControls(output,rows,load);
             output.querySelectorAll('[data-uid]').forEach(b=>b.onclick=()=>showPermModal(Number(b.dataset.uid),()=>load(page)));
             if (view === 'audit') {
                 for (const [offset,label] of [[-1,'Anterior'],[1,'Siguiente']]) {
@@ -353,4 +364,59 @@ function renderOperations(container, view = 'staff') {
     };
     form.elements.view.value = view;
     form.elements.view.onchange();
+}
+
+function bulkStaffControls(output, rows, reload) {
+    const bar = document.createElement('div');
+    bar.className = 'filter-row filter-row-multi';
+    bar.innerHTML = '<button type="button" class="btn btn-secondary">Seleccionar visibles</button>' +
+        '<select class="form-control" aria-label="Permiso por lote"><option value="sms">SMS</option>' +
+        '<option value="voice">Telefonía</option><option value="mail">Correo</option>' +
+        '<option value="sms_limit">Límite SMS adicional</option><option value="mail_limit">Límite correo adicional</option></select>' +
+        '<select class="form-control" aria-label="Acción"><option value="off">Desactivar</option><option value="on">Activar</option></select>' +
+        '<label hidden>Límite diario (0 quita el adicional)<input class="form-control" type="number" min="0" max="2147483647" required></label>' +
+        '<button type="button" class="btn btn-primary" disabled>Aplicar a 0</button>';
+    output.prepend(bar);
+    const [field, action] = bar.querySelectorAll('select');
+    const limit = bar.querySelector('input');
+    const [toggle, apply] = bar.querySelectorAll('button');
+    const boxes = [...output.querySelectorAll('[data-member]')];
+    const selected = () => rows.filter(r => boxes.some(b => b.checked && Number(b.dataset.member) === r.id));
+    field.onchange = () => {
+        action.hidden = field.value.endsWith('_limit');
+        limit.parentElement.hidden = !action.hidden;
+        limit.value = '';
+    };
+    function sync() {
+        const n = selected().length;
+        apply.textContent = 'Aplicar a ' + n;
+        apply.disabled = !n;
+        toggle.textContent = n && n === boxes.length ? 'Deseleccionar' : 'Seleccionar visibles';
+    }
+    boxes.forEach(b => b.onchange = sync);
+    toggle.onclick = () => {
+        const on = boxes.some(b => !b.checked);
+        boxes.forEach(b => b.checked = on);
+        sync();
+    };
+    apply.onclick = async () => {
+        const targets = selected();
+        if (!targets.length || new Set(targets.map(r => r.team)).size !== 1) {
+            return showToast('Seleccione miembros activos del mismo equipo', 'error');
+        }
+        if (action.hidden && !limit.reportValidity()) return;
+        const value = action.hidden ? limit.valueAsNumber : action.value === 'on';
+        const label = action.hidden ? String(value) : action.selectedOptions[0].text;
+        const names = targets.slice(0,8).map(r => r.username).join(', ') + (targets.length > 8 ? '…' : '');
+        if (!confirm(targets[0].team + ' · ' + targets.length + ' miembros\n' + names + '\n' +
+            field.selectedOptions[0].text + ' · ' + label + '\nSe conservan las rutas y extensiones.')) return;
+        apply.disabled = true;
+        try {
+            const members = targets.map(({id,version}) => ({id,version}));
+            const data = await api('/api/admin/operations/staff',{method:'PUT',body:{members,field:field.value,value}});
+            showToast('Cuentas modificadas: ' + data.changed, 'success');
+            if (bar.isConnected) await reload();
+        } catch (err) { showToast(err.message,'error'); }
+        finally { sync(); }
+    };
 }
