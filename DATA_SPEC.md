@@ -278,7 +278,7 @@
 
 **可补充（已存，非必需）**：`answer_at` 接通时刻、`finished_at` 结束时刻、`record_file` 是否留存录音（可作通话真实性的证据链）、`price`（供应商计费）、`extnumber` 用哪个分机呼出、`country` 归属国家。
 
-**存储口径（2026-12 统一为 UTC/VE 双基线）**：`initiated_at`/`created_at` = 本平台发起时刻（naive UTC，与 `datetime('now')` 一致）；`answer_at`/`finished_at` = Infinity CDR 回调原始时刻经 `parse_infinity_time` 识别来源时区后**统一转 UTC 存储**（`_parse_cdr_datetime`；不再直接存原始服务器时间）；**`callback_received_at` = 平台收到（最后一次）回调的系统接收时刻**——与真实话单时间分开管理：首次回调缺 `endtime`/`answertime` 时**保持 NULL、不落接收时刻作假的结束时间**，后续完整回调经 `COALESCE(时间列, ?)` 仅回填缺失的真实时间，重复回调绝不覆盖已确认的 `answer_at`/`finished_at`/时长/挂断原因（终态幂等）。**展示一律转委内瑞拉时间**：`/api/voice/records`、`/api/voice/statistics`、`/api/activity`（`_activity_phone` 的 `at`）等返回前用 `_utc_to_ve` 把 DB naive UTC 转 `America/Caracas` naive 字符串；前端直接展示后端字符串、不二次转换。因此**主动查询（GetBill）与 CDR/状态回调两条链路最终展示出的同一通电话时间一致**。
+**存储口径（2026-12 统一为 UTC/VE 双基线）**：`initiated_at`/`created_at` = 本平台发起时刻（naive UTC，与 `datetime('now')` 一致）；`answer_at`/`finished_at` = Infinity CDR 回调原始时刻经 `parse_infinity_time` 识别来源时区后**统一转 UTC 存储**（`_parse_cdr_datetime`；不再直接存原始服务器时间）；**`callback_received_at` = 平台收到（最后一次）回调的系统接收时刻**——与真实话单时间分开管理：首次回调缺 `endtime`/`answertime` 时**保持 NULL、不落接收时刻作假的结束时间**，后续完整回调经 `COALESCE(时间列, ?)` 仅回填缺失的真实时间，重复回调绝不覆盖已确认的 `answer_at`/`finished_at`/时长/挂断原因（终态幂等）。**展示一律转委内瑞拉时间**：`/api/voice/records`、`/api/voice/statistics`等返回前用 `_utc_to_ve` 把 DB naive UTC 转 `America/Caracas` naive 字符串；前端直接展示后端字符串、不二次转换。因此**主动查询（GetBill）与 CDR/状态回调两条链路最终展示出的同一通电话时间一致**。
 
 **回调幂等与回填**：GetBill 主动查询和话单回调共用 `_voice_save_bill`。缺少、非法或负数的 `billsec`，以及无挂断原因且无有效结束时间的零秒话单，均保留原状态和时长，仅补缺失元数据。完整话单到达后，正秒数记为 completed，明确零秒按挂断原因等判定。已确认终态不重写状态和时长，元数据只补空值。只有实际收到回调才更新 `callback_received_at`。时间参数经 `_voice_db_dt` 适配 PostgreSQL datetime 或 SQLite 字符串，按 `COALESCE(时间列, ?)` 补录。
 
@@ -351,12 +351,12 @@
 平台已提供 `GET /api/activity` 与前端 `#/activity`（Actividad Consolidado），把电话/短信/邮件**混排成明细流**，每行即 10.1–10.3 的一条行为，并额外注入：
 
 - `kind`：`phone` | `sms` | `email`
-- `at`：统一时点（各自 `initiated_at`/`sent_at`，空则 `created_at`）
+- `at`：统一时点（电话用归档 `started_at`，短信和邮件用 `sent_at`，空则 `created_at`。列表返回 UTC，前端转 VE 一次，CSV 直接输出 VE）
 - `account` + `team_name`：发起账户姓名 + 所属团队（团队负责人归入自己的团队，成员按 `users.team_creator_id` 归属，无团队显示 "Sin equipo"）。选定团队后，账户下拉只列出可见的本团队启用账户，切换团队重置账户与页码。列表和 CSV 对团队、账户取交集。
-- 电话：`answered`（1=completed/answered 即拨通）+ `duration_sec` + `country`
+- 电话：只取现用 Infinity 来源同步区间内的 matched 归档，必须有员工、团队 ID 和名称。使用通话开始时的员工、团队快照和归档 answered、seconds、country。按 source + call_key 唯一，不叠加本地拨号、不联网补录。团队筛选同时约束可见账户和快照团队，未匹配不进入综合活动。此变更不影响正式结算。
 - 邮件：`reply_count`（该邮件收到的回复条数，0=无回复，`null`=该类无此维度字段）
 
-筛选支持：`kind`、`date_from/date_to`、`team`（按团队单元=负责人+成员）、`account`（单个账户）、`search`（目标/联系人/内容/状态）、分页；`?export=1` 输出 UTF-8-BOM CSV（Tipo, Fecha y hora, Cuenta, Equipo, Destino, Contacto, Resultado, Duracion(s), Con respuesta），导出上限 `ACTIVITY_EXPORT_MAX_ROWS`。
+筛选支持：`kind`、`date_from/date_to`、`team`（按团队单元=负责人+成员）、`account`（单个账户）、`search`（目标/联系人/内容/状态）、分页；`?export=1` 输出 UTF-8-BOM CSV（Tipo, Fecha y hora, Cuenta, Equipo, Destino, Contacto, Resultado, Duracion(s), Con respuesta），导出上限 100000 条（`_activity_cap()`）。按时间降序，同一时刻电话、短信、邮件依次排序，短信按 ID 和重试序号降序，电话按来源和归档键升序。
 
 内容搜索和团队邮件与综合活动共用团队及账户交集规则。空筛选保留登录账户原有范围，非法编号、越权或不相交的筛选返回零条。个人记录始终限本人。短信和邮件记录按委内瑞拉日历日筛选创建时间，搜索包含发送账户用户名；记录数及 CSV 使用相同条件，按创建时间、记录 ID、短信重试序号降序。CSV 忽略页码和每页条数，受 `SMS_EXPORT_MAX_ROWS` 限制。团队邮件导出仅供拥有该页面和导出权限的管理员使用，不含正文与费用。
 

@@ -70,6 +70,46 @@ class ActivityScope(base.PolicyTest):
                                   VALUES (?,?,?,'subject','body','sent')""", values)
             db.commit()
 
+        # Same destination and same extension on different teams, plus a local dial
+        # attempt, must give one row per covered, attributed archive key.
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("INSERT INTO voice_configs(name,country) VALUES('test','mx') ON CONFLICT(country) DO NOTHING")
+            db.execute("""UPDATE voice_configs SET provider='infin8linx',api_domain='test.invalid',
+                        voice_appid='demo',voice_accesskey='demo',is_active=1 WHERE country='mx'""")
+            src = a.infinity_archive.source(a._real_infin8linx_rows()[0])
+            for source in (src, 'retired'):
+                db.execute("INSERT INTO infinity_progress VALUES(?,'mx','2021-12-15 04:00:00','2021-12-16 04:00:00')",
+                           (source,))
+            db.execute("""INSERT INTO voice_records(phone,script,status,country,price,created_by,created_at)
+                          VALUES('555','','completed','mx',0,?,'2021-12-15 04:00:00')""", (worker,))
+            for key, owner, leader, source, stamp, state in [
+                    ('one',worker,ak,src,'2021-12-15 04:00:00','matched'),
+                    ('two',other,ag,src,'2021-12-15 04:00:01','matched'),
+                    ('old',worker,ak,'retired','2021-12-15 04:00:00','matched'),
+                    ('unknown',worker,ak,src,'2021-12-15 04:00:00','unknown'),
+                    ('other-team',worker,ag,src,'2021-12-15 04:00:00','matched'),
+                    ('end',worker,ak,src,'2021-12-16 04:00:00','matched')]:
+                db.execute("""INSERT INTO infinity_cdr VALUES(?,?,'mx',?,'700',1,31,
+                           '{"destnumber":"555"}',?,?,'snapshot',?,?)""",
+                           (source,key,stamp,state,owner,leader,'AK-MX' if leader==ak else 'AG-MX'))
+            db.commit()
+        for c in (admin,manager):
+            q = dict(team=ak,kind='phone',search='555')
+            res = c.get('/api/activity',query_string=q).json
+            self.assertEqual(res['total'],1)
+            row = res['rows'][0]
+            self.assertEqual((row['account'],row['team_name'],row['duration_sec'],row['answered']),
+                             ('snapshot','AK-MX',31,1))
+            self.assertNotIn('raw_json',row)
+            self.assertEqual(c.get('/api/activity',query_string=dict(q,account=other)).json['total'],0)
+            export = c.get('/api/activity',query_string=dict(q,export=1))
+            rows = list(csv.DictReader(io.StringIO(export.data.decode('utf-8-sig'))))
+            self.assertEqual([r['Fecha y hora'] for r in rows],['2021-12-15 00:00:00'])
+            mixed = c.get('/api/activity',query_string=dict(team=ak,date_from='2021-12-15',date_to='2021-12-15',per_page=200)).json
+            self.assertEqual([r['id'] for r in mixed['rows'] if r['kind']=='phone'],[row['id']])
+        self.assertEqual(manager.get('/api/activity?kind=phone').json['total'],1)
+
         member = client(worker, 'test')
         for channel, field, label in [('sms', 'phone', 'Telefono'), ('email', 'recipient_email', 'Correo')]:
             path = '/api/' + channel + '/records'

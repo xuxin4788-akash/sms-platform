@@ -448,7 +448,7 @@ window.panelLabels = {
   "No hay datos de equipos disponibles.": "暂无团队数据。",
   "Cargando actividad...": "加载活动中…",
   "Sin registros para este filtro": "无符合条件的记录",
-  "Un registro por llamada, SMS o correo enviado, con su cuenta y equipo.": "每条通话、短信或邮件单独列出，并显示账户和团队。",
+  "SMS, correos y llamadas de Infinity sincronizadas con cuenta y equipo identificados.": "短信、邮件及已同步并明确归属员工和团队的 Infinity 通话。",
   "Buscar destino / contacto...": "搜索目标号码或联系人…",
   "Exportar CSV": "导出 CSV",
   "Tipo": "类型",

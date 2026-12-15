@@ -3614,7 +3614,7 @@ async function renderActivityFeed(container) {
                     (rep ? ' · <span data-ui class="' + (r.reply_count > 0 ? 'text-success' : '') + '">' + rep + '</span>' : '') + '</div>';
             }
             return '<tr>' +
-                '<td>' + kindBadge(r.kind) + ' <span class="cell-sub">#' + r.id + '</span></td>' +
+                '<td>' + kindBadge(r.kind) + ' <span class="cell-sub">#' + escapeHtml(r.kind === 'phone' ? String(r.id).slice(-12) : String(r.id)) + '</span></td>' +
                 '<td><div class="cell-main">' + escapeHtml(r.account || '-') + '</div><div class="cell-sub muted">' + escapeHtml(r.team_name || '-') + '</div></td>' +
                 '<td><div class="cell-main">' + escapeHtml(r.target || '-') + '</div>' + (r.contact ? '<div class="cell-sub muted">' + escapeHtml(r.contact) + '</div>' : '') + '</td>' +
                 '<td>' + (r.at ? formatFullDate(String(r.at).replace(' ', 'T')) : '-') + '</td>' +
@@ -3628,7 +3628,7 @@ async function renderActivityFeed(container) {
         const exportUrl = '/api/activity?export=1&' + params.toString();
         container.innerHTML =
             '<div class="page-head"><h2>Actividad (Consolidado)</h2>' +
-            '<p class="muted">Un registro por llamada, SMS o correo enviado, con su cuenta y equipo.</p></div>' +
+            '<p class="muted">SMS, correos y llamadas de Infinity sincronizadas con cuenta y equipo identificados.</p></div>' +
             '<div class="card">' +
             '  <div class="filter-row filter-row-multi">' +
             '    <select class="form-control" onchange="state.activity.kind=this.value;state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +

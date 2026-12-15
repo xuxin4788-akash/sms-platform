@@ -8443,107 +8443,105 @@ def _export_records(channel):
 @app.route('/api/activity', methods=['GET'])
 @login_required
 def activity_feed():
-    """Unified per-action detail feed: one row per voice call, per SMS and per
-    email (+ reply flag). 'kind'=phone|sms|email. Team column resolves each
-    account's team leader. Supports report_tz, date range, team, account, kind,
-    search, pagination and CSV export (?export=1). Powers the 'Actividad'
-    (Consolidado) page and the employee-work-monitoring layer."""
-    from datetime import datetime as _dt
+    """Use one ordered set for the page, count and export. Never add dial attempts to CDRs."""
+    db = get_db()
     kind = request.args.get('kind', '').strip().lower()
     date_from, date_to = date_range_params()
+    lo, hi = ve_day_utc_bounds(date_from, date_to)
     search = request.args.get('search', '').strip()
-    page, per_page, _ = pagination_params(25, 200)
+    page, per_page, offset = pagination_params(25, 200)
     export = request.args.get('export', '').strip() == '1'
-    tz = request.args.get('report_tz', 'local').strip()
-    tz = tz if tz in ('carrier', 'local') else 'local'
-
-    db = get_db()
     uid, role = g.user['id'], g.user['role']
+    scope = _record_scope_ids(uid, role)
+    parts, params = [], []
 
-    scope_ids = _record_scope_ids(uid, role)
-
-    # PostgreSQL does not accept IN () for disjoint account/team filters.
-    if scope_ids == []:
-        if export:
-            return _activity_csv([], 0, kind, date_from, date_to)
-        return jsonify(rows=[], total=0, total_pages=0, page=page, per_page=per_page,
-                       date_from=date_from, date_to=date_to)
-
-    kind_ok = lambda k: (not kind) or kind == k
-    rows = []
-    # ---- voice calls ----
-    if kind_ok('phone'):
-        sql = ("SELECT v.id, v.created_by, v.phone, v.contact_name, v.status, "
-               "v.duration, v.initiated_at, v.created_at, v.country "
-               "FROM voice_records v WHERE 1=1")
-        prm = []
-        if scope_ids is not None:
-            sql += " AND v.created_by IN (%s)" % ','.join(['?'] * len(scope_ids))
-            prm.extend(scope_ids)
-        if date_from or date_to:
-            _alo, _ahi = ve_day_utc_bounds(date_from, date_to)
-            if _alo:
-                sql += " AND COALESCE(v.initiated_at, v.created_at) >= ?"; prm.append(_alo)
-            if _ahi:
-                sql += " AND COALESCE(v.initiated_at, v.created_at) < ?"; prm.append(_ahi)
+    def add(select, source, owner, at, fields, conditions=(), values=()):
+        where = list(conditions)
+        params.extend(values)
+        if scope is not None:
+            where.append(owner + ' IN (' + ','.join('?' * len(scope)) + ')')
+            params.extend(scope)
+        for op, bound in [(' >= ?', lo), (' < ?', hi)]:
+            if bound:
+                where.append(at + op)
+                params.append(bound)
         if search:
-            sql += (" AND (v.phone LIKE ? OR v.contact_name LIKE ? OR v.status LIKE ?)")
-            prm.extend(['%' + search + '%'] * 3)
-        sql += " ORDER BY COALESCE(v.initiated_at, v.created_at) DESC, v.id DESC"
-        for r in db.execute(sql, prm).fetchall():
-            rows.append(_activity_phone(r))
-    # ---- sms ----
-    if kind_ok('sms'):
-        sql = ("SELECT r.id, r.created_by, r.phone, r.contact_name, r.status, "
-               "r.content, r.sent_at, r.created_at, r.billed_segments "
-               "FROM sms_attempts r WHERE 1=1")
-        prm = []
-        if scope_ids is not None:
-            sql += " AND r.created_by IN (%s)" % ','.join(['?'] * len(scope_ids))
-            prm.extend(scope_ids)
-        if date_from or date_to:
-            _alo, _ahi = ve_day_utc_bounds(date_from, date_to)
-            if _alo:
-                sql += " AND COALESCE(r.sent_at, r.created_at) >= ?"; prm.append(_alo)
-            if _ahi:
-                sql += " AND COALESCE(r.sent_at, r.created_at) < ?"; prm.append(_ahi)
-        if search:
-            sql += (" AND (r.phone LIKE ? OR r.contact_name LIKE ? OR r.content LIKE ? OR r.status LIKE ?)")
-            prm.extend(['%' + search + '%'] * 4)
-        sql += " ORDER BY COALESCE(r.sent_at, r.created_at) DESC, r.id DESC, r.retry_index DESC"
-        for r in db.execute(sql, prm).fetchall():
-            rows.append(_activity_sms(r))
-    # ---- email ----
-    if kind_ok('email'):
-        sql = ("SELECT e.id, e.created_by, e.recipient_email, e.contact_name, "
-               "e.status, e.subject, e.sent_at, e.created_at, e.from_email, e.app_name, "
-               "(SELECT COUNT(*) FROM email_replies rp "
-               " WHERE rp.original_record_id = e.id) AS reply_count "
-               "FROM email_records e WHERE 1=1")
-        prm = []
-        if scope_ids is not None:
-            sql += " AND e.created_by IN (%s)" % ','.join(['?'] * len(scope_ids))
-            prm.extend(scope_ids)
-        if date_from or date_to:
-            _alo, _ahi = ve_day_utc_bounds(date_from, date_to)
-            if _alo:
-                sql += " AND COALESCE(e.sent_at, e.created_at) >= ?"; prm.append(_alo)
-            if _ahi:
-                sql += " AND COALESCE(e.sent_at, e.created_at) < ?"; prm.append(_ahi)
-        if search:
-            sql += (" AND (e.recipient_email LIKE ? OR e.contact_name LIKE ? OR e.subject LIKE ? OR e.status LIKE ? OR e.app_name LIKE ?)")
-            prm.extend(['%' + search + '%'] * 5)
-        sql += " ORDER BY COALESCE(e.sent_at, e.created_at) DESC, e.id DESC"
-        for r in db.execute(sql, prm).fetchall():
-            rows.append(_activity_email(r))
+            where.append('(' + ' OR '.join(f + ' LIKE ?' for f in fields) + ')')
+            params.extend(['%' + search + '%'] * len(fields))
+        parts.append('SELECT ' + select + ' FROM ' + source + ' WHERE ' + (' AND '.join(where) or '1=1'))
 
-    rows.sort(key=lambda x: (x['at'] or ''), reverse=True)
-    total = len(rows)
+    if scope != [] and kind in ('', 'phone'):
+        # A route may have been replaced. Both its identity and synced window must match.
+        routes = [(infinity_archive.source(c), c['country']) for c in _real_infin8linx_rows()]
+        if routes:
+            target = ("v.raw_json::jsonb->>'destnumber'" if db.db_type == 'postgres'
+                      else "CAST(json_extract(v.raw_json,'$.destnumber') AS TEXT)")
+            status = "CASE WHEN v.answered=1 THEN 'completed' ELSE 'no_answer' END"
+            conditions = ["v.binding='matched'", "v.account_id IS NOT NULL", "v.team_id IS NOT NULL",
+                          "TRIM(COALESCE(v.account_name,''))<>''", "TRIM(COALESCE(v.team_name,''))<>''",
+                          "v.started_at>=p.first_start", "v.started_at<p.through_utc",
+                          '(' + ' OR '.join(['(v.source=? AND v.country=?)'] * len(routes)) + ')']
+            values = [value for pair in routes for value in pair]
+            # Current account visibility alone cannot authorize a previous team's calls.
+            for team in request.args.getlist('team') + ([] if role == 'admin' else [
+                    _team_scope_owner_id(uid, role) or g.user.get('team_creator_id') or -1]):
+                if str(team).strip():
+                    conditions.append('v.team_id=?')
+                    values.append(int(team))
+            add(f"""0 AS priority, v.started_at AS event_at, 0 AS seq, 0 AS retry,
+                    v.source AS origin,v.call_key AS token,v.account_id AS owner_id,
+                    v.account_name AS actor,v.team_name AS unit,{target} AS target,
+                    '' AS contact,{status} AS status,v.seconds AS duration_sec,v.country AS country,
+                    v.answered AS answered,'' AS content""",
+                'infinity_cdr v JOIN infinity_progress p ON p.source=v.source AND p.country=v.country',
+                'v.account_id', 'v.started_at', [target, 'v.extension', status], conditions, values)
+
+    for channel, priority, table, target, content, extra in [
+            ('sms', 1, 'sms_attempts', 'r.phone', 'r.content', []),
+            ('email', 2, 'email_records', 'r.recipient_email', 'r.subject', ['r.app_name'])]:
+        if scope == [] or kind not in ('', channel):
+            continue
+        retry = 'r.retry_index' if channel == 'sms' else '0'
+        at = 'COALESCE(r.sent_at,r.created_at)'
+        add(f"""{priority} AS priority,{at} AS event_at,r.id AS seq,{retry} AS retry,
+                '' AS origin,'' AS token,r.created_by AS owner_id,'' AS actor,'' AS unit,
+                {target} AS target,r.contact_name AS contact,r.status AS status,0 AS duration_sec,
+                '' AS country,0 AS answered,substr({content},1,120) AS content""",
+            table + ' r', 'r.created_by', at, [target, 'r.contact_name', content, 'r.status'] + extra)
+
+    total, rows = 0, []
+    if parts:
+        limit, skip = (_activity_cap(), 0) if export else (per_page, offset)
+        source = ' UNION ALL '.join(parts)
+        sql = f"""SELECT a.*, CASE WHEN priority=2 THEN
+                  (SELECT COUNT(*) FROM email_replies rp WHERE rp.original_record_id=a.seq)
+                  END AS reply_count FROM (
+                  SELECT events.*,COUNT(*) OVER() AS n FROM ({source}) events
+                  ORDER BY event_at DESC,priority,seq DESC,retry DESC,origin,token LIMIT ? OFFSET ?
+                  ) a ORDER BY event_at DESC,priority,seq DESC,retry DESC,origin,token"""
+        result = db.execute(sql, params+[limit, skip]).fetchall()
+        if result:
+            total = result[0]['n']
+        elif skip:
+            total = db.execute(f'SELECT COUNT(*) AS n FROM ({source}) events', params).fetchone()['n']
+        for r in result:
+            phone = r['priority'] == 0
+            item = dict(kind=('phone','sms','email')[r['priority']],
+                        id=r['origin'] + ':' + r['token'] if phone else r['seq'],
+                        at=str(r['event_at'] or ''), account_id=r['owner_id'],
+                        account=r['actor'], team_name=r['unit'], target=r['target'] or '',
+                        contact=r['contact'] or '', status=r['status'] or '', duration_sec=r['duration_sec'],
+                        country=r['country'], reply_count=r['reply_count'], content=r['content'] or '')
+            if phone:
+                item['answered'] = r['answered']
+            elif r['priority'] == 1:
+                item['retry_index'] = r['retry']
+            rows.append(item)
 
     # account/team display maps
     acc = {}
     team_map = {}
-    acc_ids = list({r['account_id'] for r in rows})
+    acc_ids = list({r['account_id'] for r in rows if r['kind'] != 'phone' and r['account_id']})
     if acc_ids:
         marks = ','.join(['?'] * len(acc_ids))
         for u in db.execute("SELECT id, username, full_name, role, team_creator_id FROM users WHERE id IN (%s)" % marks, acc_ids).fetchall():
@@ -8554,6 +8552,8 @@ def activity_feed():
             for u in db.execute("SELECT id, username, full_name FROM users WHERE id IN (%s)" % tmarks, tids).fetchall():
                 team_map[u['id']] = u['full_name'] or u['username']
     for x in rows:
+        if x['kind'] == 'phone':
+            continue
         a = acc.get(x['account_id'])
         tc = a['team_creator_id'] if a else None
         x['account'] = (a['full_name'] or a['username']) if a else ''
@@ -8562,48 +8562,8 @@ def activity_feed():
     if export:
         return _activity_csv(rows, total, kind, date_from, date_to)
 
-    start = (page - 1) * per_page
-    page_rows = rows[start:start + per_page]
-    return jsonify({'rows': page_rows, 'total': total, 'page': page, 'total_pages': (total + per_page - 1) // per_page,
+    return jsonify({'rows': rows, 'total': total, 'page': page, 'total_pages': (total + per_page - 1) // per_page,
                     'per_page': per_page, 'date_from': date_from, 'date_to': date_to})
-
-
-def _activity_phone(r):
-    # `at` is returned as naive UTC (like sms/email rows) so the frontend
-    # formatFullDate() converts it ONCE to Venezuela local time. Returning a
-    # pre-converted VE string here made the frontend convert a second time
-    # (double -4h, phone rows showed 4h too early). The CSV exporter
-    # (_activity_csv) applies _utc_to_ve() to match what the page displays.
-    return {'kind': 'phone', 'id': r['id'],
-            'at': str(r['initiated_at'] or r['created_at'] or ''),
-            'account_id': r['created_by'],
-            'target': r['phone'] or '', 'contact': r['contact_name'] or '',
-            'status': r['status'] or '',
-            'answered': 1 if (r['status'] in ('completed', 'answered')) else 0,
-            'duration_sec': r['duration'] or 0,
-            'country': r['country'] or '',
-            'reply_count': None, 'content': ''}
-
-
-def _activity_sms(r):
-    return {'kind': 'sms', 'id': r['id'],
-            'at': str(r['sent_at'] or r['created_at'] or ''),
-            'account_id': r['created_by'],
-            'target': r['phone'] or '', 'contact': r['contact_name'] or '',
-            'status': r['status'] or '', 'duration_sec': 0,
-            'country': '', 'reply_count': None,
-            'content': (r['content'] or '')[:120]}
-
-
-def _activity_email(r):
-    return {'kind': 'email', 'id': r['id'],
-            'at': str(r['sent_at'] or r['created_at'] or ''),
-            'account_id': r['created_by'],
-            'target': r['recipient_email'] or '', 'contact': r['contact_name'] or '',
-            'status': r['status'] or '', 'duration_sec': 0,
-            'country': '',
-            'reply_count': r['reply_count'] or 0,
-            'content': (r['subject'] or '')[:120]}
 
 
 def _team_user_ids(team_id):

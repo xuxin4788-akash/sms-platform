@@ -163,7 +163,8 @@ class LanguageRegression(unittest.TestCase):
                     params = parse_qs(urlsplit(export.get_attribute('href')).query)
                     self.assertEqual(params['team'], [team.input_value()])
                     self.assertEqual(params['account'], [account.input_value()])
-                    self.assertEqual([row['Cuenta'] for row in download(export)], ['worker'])
+                    self.assertCountEqual([(r['Cuenta'], r['Tipo']) for r in download(export)],
+                                          [('worker','Email'), ('worker','Telefono')])
                     picker.select_option('zh')
                     expect(account).to_have_value(params['account'][0])
                     team.select_option(label='other')
