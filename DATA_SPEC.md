@@ -147,7 +147,8 @@
 | `pending` | `status='pending'` |
 | `suppressed` | `status='suppressed'` |
 | `success_rate` | `sent / total * 100`（1 位小数） |
-| `configured` | 是否已配置 SMTP |
+| `configured` | SMTP 已启用且连接资料齐全 |
+| `paused` | SMTP 配置已停用。拒绝新提交和测试发送，待发邮件保留，恢复后继续。暂停期间不生成模拟记录，不改变单价。 |
 
 ### 4.2 计费口径（facturacion **全局**，非按国家）
 - **单价**：`email_config.unit_price`（单一全局值，`get_email_unit_price()`）。

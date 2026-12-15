@@ -14974,9 +14974,15 @@ def get_email_fixed_template():
     return dict(row)
 
 
-def is_email_configured():
-    cfg = get_email_config()
-    return bool(cfg and cfg.get('host') and cfg.get('username') and cfg.get('password')
+EMAIL_PAUSED = 'El envio de correos esta pausado por el administrador.'
+
+
+def email_paused(cfg):
+    return bool(cfg and not cfg.get('is_active'))
+
+
+def is_email_configured(cfg):
+    return bool(cfg and not email_paused(cfg) and cfg.get('host') and cfg.get('username') and cfg.get('password')
                 and cfg.get('from_email'))
 
 
@@ -15120,6 +15126,8 @@ def send_email_via_smtp(cfg, to_email, subject, body_html, from_email=None, from
             server.starttls()
             server.ehlo()
         server.login(cfg['username'].strip(), cfg.get('password') or '')
+        if email_paused(get_email_config()):
+            raise RuntimeError(EMAIL_PAUSED)
         server.send_message(msg)
     finally:
         try:
@@ -15152,7 +15160,8 @@ def get_email_config_api():
     if not cfg:
         return jsonify({'configured': False, 'has_password': False})
     cfg.pop('password', None)
-    cfg['configured'] = is_email_configured()
+    cfg['is_active'] = bool(cfg['is_active'])
+    cfg['configured'] = is_email_configured(cfg)
     cfg['has_password'] = bool(get_email_config_row()['password'])
     return jsonify(cfg)
 
@@ -15173,7 +15182,9 @@ def save_email_config_api():
     unit_price, price_err = parse_unit_price(data)
     if price_err:
         return jsonify({'error': price_err}), 400
-    is_active = bool(data.get('is_active', True))
+    is_active = data.get('is_active')
+    if 'is_active' in data and not isinstance(is_active, bool):
+        return jsonify({'error': 'Estado SMTP invalido'}), 400
     password = data.get('password')  # None/'' => keep existing
 
     db = get_db()
@@ -15185,19 +15196,20 @@ def save_email_config_api():
             new_pwd = password
         db.execute(
             "UPDATE email_config SET provider=?, host=?, port=?, use_ssl=?, use_tls=?, "
-            "username=?, password=?, from_email=?, from_name=?, unit_price=?, is_active=?, updated_at=? "
+            "username=?, password=?, from_email=?, from_name=?, unit_price=COALESCE(?,unit_price), is_active=COALESCE(?,is_active), updated_at=? "
             "WHERE id=?",
             (provider, host, port, use_ssl, use_tls, username, new_pwd,
-             from_email, from_name, unit_price, is_active, now, row['id'])
+             from_email, from_name, unit_price if 'unit_price' in data else None, is_active, now, row['id'])
         )
     else:
         db.execute(
             "INSERT INTO email_config (provider, host, port, use_ssl, use_tls, username, password, "
             "from_email, from_name, unit_price, is_active, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (provider, host, port, use_ssl, use_tls, username,
-             password or '', from_email, from_name, unit_price, is_active, now)
+             password or '', from_email, from_name, unit_price, data.get('is_active', True), now)
         )
     db.commit()
+    invalidate_stats_cache()
     return jsonify({'message': 'Configuracion de correo guardada'})
 
 
@@ -15205,6 +15217,8 @@ def save_email_config_api():
 @admin_required
 def test_email_config_api():
     cfg = get_email_config()
+    if email_paused(cfg):
+        return jsonify({'error': EMAIL_PAUSED}), 503
     if not cfg:
         return jsonify({'error': 'El correo no esta configurado'}), 400
     data = json_body()
@@ -15661,6 +15675,7 @@ def set_email_pricing():
             "INSERT INTO email_config (unit_price, updated_at) VALUES (?, ?)",
             (unit_price, now))
     db.commit()
+    invalidate_stats_cache()
     return jsonify({'message': 'Precio actualizado', 'unit_price': unit_price})
 
 
@@ -16088,7 +16103,9 @@ def send_email():
                 }), 429
 
     cfg = get_email_config()
-    simulated = not (cfg and is_email_configured())
+    if email_paused(cfg):
+        return jsonify({'error': EMAIL_PAUSED}), 503
+    simulated = not is_email_configured(cfg)
     # Per-APP sender override, resolved per recipient's team: a contact whose
     # APP has a mapping in ITS team goes out through that team's mailbox; if
     # the team has no mapping (or for a global NULL-team sender) the global
@@ -16235,14 +16252,29 @@ class _PersistentSmtp:
         server.login(cfg['username'].strip(), cfg.get('password') or '')
         self.server = server
 
+    def _still_active(self):
+        # A pause can occur during rate limiting, login or reconnect.
+        # Do not share the queue coordinator's connection between threads.
+        try:
+            with app.app_context():
+                current = get_email_config()
+                return is_email_configured(current) and current['updated_at'] == self.cfg['updated_at']
+        except Exception:
+            app.logger.exception('SMTP state unavailable, deferring delivery')
+            return False
+
     def send(self, msg):
         last = None
         for _ in range(2):
             try:
                 if self.server is None:
+                    if not self._still_active():
+                        return False
                     self._connect()
+                if not self._still_active():
+                    return False
                 self.server.send_message(msg)
-                return
+                return True
             except Exception as e:  # reconnect once on a stale connection
                 last = e
                 self.close()
@@ -16351,7 +16383,7 @@ def _process_email_queue_once():
 
     try:
         cfg = get_email_config()
-        if not cfg or not is_email_configured():
+        if not is_email_configured(cfg):
             # Release the lock before returning; otherwise this PG session holds
             # the advisory lock forever and no other worker can ever drain.
             _release_lock()
@@ -16435,7 +16467,8 @@ def _process_email_queue_once():
             try:
                 msg = _build_email_message(cfg, to_email, subject, html,
                                            from_email=from_email, from_name=from_name)
-                get_smtp().send(msg)
+                if get_smtp().send(msg) is False:
+                    return rid, 'deferred', '', attempts
                 return rid, 'sent', '', attempts + 1
             except Exception as e:
                 err = str(e)[:500]
@@ -16447,7 +16480,8 @@ def _process_email_queue_once():
         try:
             with ThreadPoolExecutor(max_workers=EMAIL_WORKERS) as ex:
                 for r in ex.map(deliver, sendable):
-                    results.append(r)
+                    if r[1] != 'deferred':
+                        results.append(r)
         finally:
             # Best-effort close of this thread's connection; pool threads die here.
             pass
@@ -17225,11 +17259,12 @@ def email_statistics_api():
     ).fetchone()
     sent_n = int(sent_count['n'] or 0)
     total_cost = round(unit_price * sent_n, 6)
+    cfg = get_email_config()
     return jsonify({
         'total': total, 'sent': sent, 'failed': failed,
         'pending': pending, 'suppressed': suppressed,
         'success_rate': round(sent * 100.0 / total, 1) if total else 0.0,
-        'configured': is_email_configured(),
+        'configured': is_email_configured(cfg), 'paused': email_paused(cfg),
         'cost': total_cost,
         'unit_price': unit_price,
         'last_7_days': [{'date': r['d'], 'count': int(r['n'] or 0)} for r in chart],

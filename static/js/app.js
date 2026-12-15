@@ -6486,7 +6486,7 @@ function applyQuotaUI(channel, bannerElId, btnId, selectedCount) {
     if (banner) banner.innerHTML = quotaBannerHTML(channel, selectedCount);
     var btn = document.getElementById(btnId);
     if (btn && !btn.dataset.busy) {
-        var ex = quotaExceeded(channel, selectedCount);
+        var ex = !!btn.dataset.paused || quotaExceeded(channel, selectedCount);
         btn.disabled = ex;
         btn.style.opacity = ex ? '0.6' : '';
         btn.style.cursor = ex ? 'not-allowed' : '';
@@ -6503,7 +6503,7 @@ async function renderEmailSend(container) {
     state.emailSend = { mode: 'contacts', contactList: [], filtered: [], selected: new Set(), search: '' };
     try {
         var [stats, groupsData, fixedData] = await Promise.all([
-            api('/api/email/statistics'),
+            api('/api/email/statistics?refresh=1'),
             api('/api/groups'),
             api('/api/email/fixed-template').catch(function() { return { exists: false, enabled: false, subject: '', body: '' }; }),
             refreshMyQuota()
@@ -6513,8 +6513,10 @@ async function renderEmailSend(container) {
         var groupOpts = window._emailGroups.map(function(g) {
             return '<option value="' + g.id + '">' + escapeHtml(g.name) + ' (' + g.contact_count + ')</option>';
         }).join('');
-        var simBanner = stats.configured
-            ? ''
+        var simBanner = stats.paused
+            ? '<div class="alert alert-warning mb-4">Pausado. Los correos pendientes se enviarán al reactivar el servicio. Vuelve a cargar la página cuando esté activo.</div>'
+            : stats.configured
+            ? '<div class="alert alert-success mb-4">Activo · SMTP</div>'
             : '<div class="alert alert-warning" style="margin-bottom:16px;">El servidor SMTP no esta configurado. Los correos se registraran en <strong>modo simulacion</strong>.' +
               (state.user.role === 'admin' ? ' Configurelo en <a href="#/email-config" style="color:inherit;text-decoration:underline;">Configuracion de Correo</a>.' : ' Pida al administrador que configure el correo empresarial.') + '</div>';
 
@@ -6569,7 +6571,7 @@ async function renderEmailSend(container) {
                 '<div class="form-group mt-3"><label>Asunto *' + (fixedEnabled ? ' <span style="font-weight:400;color:#1D4ED8;">(plantilla fija)</span>' : '') + '</label><input type="text" id="email-subject" maxlength="500"' + subjectAttr + ' value="' + fixedSubject + '" placeholder="Ej: Tu estado de cuenta / Recordatorio de pago"></div>' +
                 '<div class="form-group"><label>Mensaje *' + (fixedEnabled ? ' <span style="font-weight:400;color:#1D4ED8;">(plantilla fija)</span>' : '') + '</label><textarea id="email-body" rows="8"' + bodyAttr + ' placeholder="Estimado {nombre}, le recordamos que...">' + fixedBody + '</textarea><div class="var-chips" id="email-var-chips">' + chipsHtml + '</div><small class="text-secondary">Variables por contacto: {nombre}, {telefono}, {app_name}, {amount}, {discount}, {payment_link}. Los saltos de linea se conservan.' + (fixedEnabled ? ' La reduccion de enlaces y el texto fijo los aplica el servidor.' : '') + '</small></div>' +
                 '<div id="email-error" class="alert alert-error" style="display:none;"></div>' +
-                '<div style="display:flex;gap:8px;margin-top:8px;align-items:center;"><button class="btn btn-primary" id="email-send-btn" onclick="handleSendEmail()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg> Enviar Correo(s)</button><span id="email-send-hint" class="text-secondary text-sm"></span></div>' +
+                '<div style="display:flex;gap:8px;margin-top:8px;align-items:center;"><button class="btn btn-primary" id="email-send-btn" ' + (stats.paused ? 'disabled data-paused="1"' : '') + ' onclick="handleSendEmail()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg> Enviar Correo(s)</button><span id="email-send-hint" class="text-secondary text-sm"></span></div>' +
             '</div></div>';
 
         loadEmailContactsForSelection();
@@ -7141,7 +7143,7 @@ async function renderEmailConfig(container) {
     try {
         var results = await Promise.all([
             api('/api/config/email/providers'),
-            api('/api/config/email').catch(function() { return { configured: false }; }),
+            api('/api/config/email'),
             api('/api/config/email/senders').catch(function() { return { senders: [] }; }),
             api('/api/email/fixed-template').catch(function() { return { exists: false, enabled: false, subject: '', body: '', updated_by: '' }; })
         ]);
@@ -7160,7 +7162,7 @@ async function renderEmailConfig(container) {
             '<h1 class="mb-4" style="font-size:22px;font-weight:700;">Configuracion de Correo (SMTP)</h1>' +
             '<div class="card mb-4"><div class="card-body">' +
               '<div class="' + (cfg.configured ? 'alert alert-success' : 'alert alert-warning') + '" style="margin-bottom:16px;">' +
-                (cfg.configured ? 'SMTP configurado. Los correos se envian realmente.' : 'Aun no configurado: los envios quedan en modo simulacion.') +
+                (cfg.is_active === false ? 'Pausado. Al reactivar SMTP se reanudan los envíos pendientes.' : cfg.configured ? 'Activo. Los correos se envían realmente.' : 'Sin configurar. Los envíos quedan en modo simulación.') +
               '</div>' +
               '<form onsubmit="handleSaveEmailConfig(event)">' +
                 '<div class="form-group"><label>Proveedor</label><select id="em-provider" onchange="applyEmailProviderPreset(this.value)">' + provOpts + '</select><small class="text-secondary">Elegir un proveedor autocompleta servidor y puerto; puedes ajustarlos despues.</small></div>' +
@@ -7181,7 +7183,7 @@ async function renderEmailConfig(container) {
                 '<div class="form-group"><label>Correo para la prueba</label><input id="em-test-to" type="email" placeholder="business@rileciones.com" value=""><small class="text-secondary">En modo sandbox de SES, usa una direccion verificada. Si se deja vacio, se envia al correo remitente.</small></div>' +
                 '<div class="form-group"><label>APP del remitente para la prueba (opcional)</label><select id="em-test-app"><option value="">-- Remitente global por defecto --</option>' + appTestOpts + '</select><small class="text-secondary">Al elegir una APP, la prueba sale con la direccion configurada para esa APP, exactamente igual que un envio real. Sirve para verificar las direcciones por APP.</small></div>' +
                 '<div id="em-msg"></div>' +
-                '<div style="display:flex;gap:8px;flex-wrap:wrap;"><button type="submit" class="btn btn-primary">Guardar configuracion</button><button type="button" class="btn btn-secondary" onclick="handleTestEmailConfig()">Enviar correo de prueba</button></div>' +
+                '<div style="display:flex;gap:8px;flex-wrap:wrap;"><button type="submit" class="btn btn-primary">Guardar configuracion</button><button type="button" class="btn btn-secondary" onclick="handleTestEmailConfig()" ' + (cfg.is_active === false ? 'disabled' : '') + '>Enviar correo de prueba</button></div>' +
               '</form>' +
             '</div></div>' +
             '<div class="card"><div class="card-body"><h3 style="margin-bottom:8px;">Proveedores soportados</h3><p class="text-secondary text-sm" style="margin-bottom:8px;">Microsoft 365 / Google Workspace usan autenticacion de aplicacion: en Google activa la verificacion en 2 pasos y crea una "contrasena de aplicacion"; en Microsoft usa una cuenta con SMTP AUTH habilitado. Amazon SES, Mailgun y SendGrid generan credenciales SMTP dedicadas en su consola.</p></div></div>' +
