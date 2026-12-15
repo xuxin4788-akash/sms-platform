@@ -764,6 +764,8 @@ function renderAccessDenied(content) {
 }
 
 function navigateTo(page) {
+    clearTimeout(_userSearchTimer);
+    ++_userListRequest;
     if (state.user && state.user.role === 'data_agent') {
         return renderAgentReport(document.getElementById('page-content'));
     }
@@ -818,7 +820,7 @@ function navigateTo(page) {
             renderRetention(content); break;
         case 'ai-assist': renderAiAssist(content); break;
         case 'content-search': renderContentSearch(content); break;
-        case 'users': renderUsers(content); break;
+        case 'users': renderUsers(content, true); break;
         case 'my-account': renderMyAccount(content); break;
         case 'my-team': renderMyTeam(content); break;
         case 'all-teams': renderAllTeams(content); break;
@@ -2303,9 +2305,28 @@ async function equipoSelectHtml(selectedId) {
     return '<div class="form-group" id="equipo-field-group"><label>Equipo (Administrador de equipo)</label><select name="team_creator_id" id="user-equipo-select">' + opts + '</select><small class="text-secondary">Asigna esta cuenta a un equipo. Comparte el alcance de datos de ese equipo.</small></div>';
 }
 
-async function renderUsers(container) {
+async function renderUsers(container, resetFilters = false) {
+    if (!state.user || state.currentPage !== 'users') return;
     if (!['admin', 'team_admin'].includes(state.user.role)) { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3><p>Solo administradores pueden ver esta seccion.</p></div>'; return; }
-    container.innerHTML = loadingHtml();
+    clearTimeout(_userSearchTimer);
+    const requestId = ++_userListRequest;
+    const viewer = state.user;
+    const isCurrent = () => requestId === _userListRequest && state.user === viewer && state.currentPage === 'users';
+    // Keep the controls and input focus while refreshing the table.
+    const filter = !resetFilters && container.querySelector('#user-role-filter');
+    const search = !resetFilters && container.querySelector('#user-search');
+    const tbody = filter && container.querySelector('tbody');
+    function replaceRows(html, users) {
+        tbody.innerHTML = html;
+        window._users = users;
+        container.querySelector('#user-select-all').checked = false;
+        updateBulkSelectionUI();
+    }
+    if (tbody) {
+        replaceRows('<tr><td colspan="11">Cargando…</td></tr>', []);
+    } else {
+        container.innerHTML = loadingHtml();
+    }
     try {
         var myRole = state.user.role;
         var title = myRole === 'admin' ? 'Gestion de Usuarios' : 'Mi Equipo';
@@ -2313,13 +2334,14 @@ async function renderUsers(container) {
 
         // Build filter params
         var params = new URLSearchParams();
-        var searchVal = document.getElementById('user-search') ? document.getElementById('user-search').value.trim() : '';
-        var roleFilterVal = document.getElementById('user-role-filter') ? document.getElementById('user-role-filter').value : '';
+        var searchVal = search ? search.value.trim() : '';
+        var roleFilterVal = filter ? filter.value : '';
         if (searchVal) params.set('search', searchVal);
         if (roleFilterVal) params.set('role', roleFilterVal);
         var qs = params.toString();
 
         var data = await api('/api/users' + (qs ? '?' + qs : ''));
+        if (!isCurrent()) return;
         var rows = data.users.map(function(u) {
             var canEdit = false;
             if (myRole === 'admin') canEdit = u.id !== state.user.id;
@@ -2347,14 +2369,20 @@ async function renderUsers(container) {
             return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + accessBtn + editBtn + roleBtn + deleteBtn + '</td></tr>';
         }).join('');
 
-        // Role filter options based on current user role
-        var customRoles = await loadCustomRoles();
+        if (tbody) {
+            replaceRows(rows || '<tr><td colspan="11" class="empty-state">Sin usuarios</td></tr>', data.users);
+            return;
+        }
+
+        // The full role catalogue is restricted to system administrators.
+        var customRoles = myRole === 'admin' ? await loadCustomRoles() : [];
+        if (!isCurrent()) return;
         var roleOptions = '<option value="">Todos los roles</option>';
         if (myRole === 'admin') {
             roleOptions += '<option value="admin">Administrador del Sistema</option><option value="team_admin">Administrador de Equipo</option><option value="team_member">Miembro de Equipo</option>';
             roleOptions += customRolesOptionHTML(customRoles);
         } else {
-            roleOptions += '<option value="team_member">Miembro de Equipo</option>';
+            roleOptions += '<option value="team_member">Miembro de Equipo</option><option value="data_agent">Data Agent</option>';
         }
 
         var userCols = (myRole === 'admin' || myRole === 'team_admin') ? 11 : 10;
@@ -2364,14 +2392,21 @@ async function renderUsers(container) {
             container.querySelector('h1').insertAdjacentHTML('afterend',
                 '<button class="btn btn-secondary btn-sm" onclick="openAccountAccess(' + state.user.id + ')">Mis países autorizados</button>');
         }
-        // Restore role filter selection
-        if (roleFilterVal) { var sel = document.getElementById('user-role-filter'); if (sel) sel.value = roleFilterVal; }
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
+    } catch (err) {
+        if (!isCurrent()) return;
+        if (tbody) {
+            replaceRows('<tr><td colspan="11" class="empty-state">' + escapeHtml(err.message) + '</td></tr>', []);
+        } else {
+            container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
+        }
+    }
 }
 
+var _userListRequest = 0;
 var _userSearchTimer = null;
 function debounceRenderUsers() {
     clearTimeout(_userSearchTimer);
+    ++_userListRequest;
     _userSearchTimer = setTimeout(function() { renderUsers(document.getElementById('page-content')); }, 300);
 }
 
