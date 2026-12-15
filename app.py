@@ -4557,9 +4557,13 @@ def my_send_quota():
             'enforced': enforced,
         }
 
+    # Lowering a cap preserves attempts already used. Available SMS cannot be negative.
+    sms.update(_block(sms['used'], sms['limit'], sms_enforced))
+    if sms['remaining'] is not None:
+        sms['remaining'] = max(0, sms['remaining'])
     return jsonify({
         'role': role,
-        'sms': {**sms, **_block(sms['used'], sms['limit'], sms_enforced)},
+        'sms': sms,
         'email': _block(mail_used, mail_limit, mail_enforced),
     })
 

@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 import test_access_policy as base
 
@@ -62,7 +63,7 @@ class RestoredQuota(base.PolicyTest):
             for team,name,cc,cap in teams:
                 cur.execute("INSERT INTO users(id,username,country,role,password_hash) VALUES(%s,%s,%s,'team_admin','x')",
                             (team,name,cc))
-                for uid,n in [(team+1000,cap-1),(team+2000,308)]:
+                for uid,n in [(team+1000,cap-1),(team+2000,308),(team+3000,cap)]:
                     cur.execute("INSERT INTO users(id,username,role,team_creator_id,password_hash) VALUES(%s,%s,'team_member',%s,'x')",
                                 (uid,str(uid),team))
                     cur.execute("""INSERT INTO sms_records(created_by,phone,content,status,quota_country)
@@ -70,6 +71,21 @@ class RestoredQuota(base.PolicyTest):
             cur.execute(sql)
         with a.app.app_context():
             for team,name,cc,cap in teams:
-                for uid,n in [(team+1000,cap-1),(team+2000,308)]:
+                for uid,n in [(team+1000,cap-1),(team+2000,308),(team+3000,cap)]:
                     q = a.member_sms_quota(a.get_db(),dict(id=uid,team_creator_id=team))
                     self.assertEqual((q['country'],q['limit'],q['used']),(cc,cap,n))
+        with db, db.cursor() as cur:
+            cur.execute("UPDATE users SET session_token='quota' WHERE role='team_member'")
+        with patch.object(a, 'sms_api_send_single') as provider:
+            for team,name,cc,cap in teams:
+                for uid,n in [(team+1000,cap-1),(team+2000,308),(team+3000,cap)]:
+                    with self.subTest(team=name,used=n):
+                        client = a.app.test_client()
+                        with client.session_transaction() as session:
+                            session.update(user_id=uid,session_token='quota')
+                        phones = ['5551112222','5551112223'] if n < cap else ['5551112222']
+                        reply = client.post('/api/sms/send',json=dict(phones=phones,content='quota test'))
+                        self.assertEqual(reply.status_code,429,reply.json)
+                        q = client.get('/api/my/send-quota').json['sms']
+                        self.assertEqual((q['used'],q['limit'],q['remaining']),(n,cap,max(0,cap-n)))
+            provider.assert_not_called()
