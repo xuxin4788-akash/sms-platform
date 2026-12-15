@@ -80,6 +80,7 @@ class LanguageRegression(unittest.TestCase):
                     x.checked, x.disabled, x.options ? [...x.options].map(o => o.value) : null])""")
 
             cases = [
+                ('agent-report', 'Todos los equipos activos', '全部启用团队'),
                 ('dashboard', 'Envios por hora', '每小时发送量'),
                 ('send', 'Escriba su mensaje aqui...', '请输入消息…'),
                 ('voice-cdr', '10 / pág', '每页 10 条'),
@@ -112,6 +113,10 @@ class LanguageRegression(unittest.TestCase):
                                     x => [x.title,x.placeholder,x.getAttribute('aria-label')]
                                         .some(v => v?.includes(label)));
                         }""", arg=label, timeout=4000)
+                        if route == 'agent-report':
+                            expect(page.locator('.agent-grid tbody')).to_contain_text('worker')
+                            expect(page.locator('.agent-grid tbody button')).to_have_count(0)
+                            expect(page.locator('select[name=team] option')).to_have_count(2)
                         if route == 'api-config':
                             expect(page.locator('#em-active')).not_to_be_checked()
                         if not i:

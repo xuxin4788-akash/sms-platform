@@ -83,6 +83,43 @@ class FiveMemberScope(base.PolicyTest):
             for uid in (staff[-1],foreign):
                 self.assertEqual(c.get(path+f'&account_id={uid}&export=1').status_code,403)
         overview = '/api/agent/report?kind=overview&day=2026-12-15'
+        def signed_in(uid):
+            client = a.app.test_client()
+            with client.session_transaction() as sess:
+                sess.update(user_id=uid, session_token='test')
+            return client
+
+        with a.app.app_context():
+            db = a.get_db()
+            root = add('root-reader','admin')
+            db.commit()
+        admin, leader = signed_in(root), signed_in(team)
+        self.assertEqual(leader.get(overview).status_code,403)
+        self.assertEqual(signed_in(staff[0]).get(overview).status_code,403)
+        team_url = '/api/role-permissions/team_admin'
+        self.assertEqual(admin.put(team_url,json={'menu':['agent-report']}).status_code,200)
+        for viewer, ids, calls in [(admin,staff+[foreign],575),(leader,staff,574)]:
+            result = viewer.get(overview)
+            self.assertEqual(result.status_code,200,result.data)
+            self.assertCountEqual([r['id'] for r in result.json['rows']],ids)
+            self.assertEqual(sum(r['calls'] for r in result.json['rows']),calls)
+            self.assertTrue(all(r['sms']==r['mail']==1 for r in result.json['rows']))
+            self.assertNotIn('cost',result.get_data(as_text=True).lower())
+            self.assertEqual(viewer.get('/api/agent/report?kind=read_mail&member='+str(staff[0])).status_code,403)
+        self.assertEqual(leader.get(overview+'&export=1&member='+str(foreign)).status_code,403)
+        self.assertEqual(leader.get(overview+'&member='+str(foreign)).status_code,403)
+        self.assertEqual(leader.get(overview+'&export=1').status_code,200)
+        self.assertEqual(admin.put(team_url,json={'menu':[]}).status_code,200)
+        self.assertEqual(leader.get(overview).status_code,403)
+        personal = '/api/permissions/'+str(team)
+        self.assertEqual(admin.put(personal,json={'permissions':[]}).status_code,200)
+        self.assertEqual(leader.get(overview).status_code,403)
+        self.assertEqual(admin.put(personal,json={'permissions':['agent-report']}).status_code,200)
+        self.assertEqual(leader.get(overview).status_code,200)
+        agent_url = '/api/role-permissions/data_agent'
+        self.assertEqual(admin.put(agent_url,json={'menu':[]}).status_code,200)
+        self.assertEqual(c.get(overview).status_code,403)
+        self.assertEqual(admin.put(agent_url,json={'menu':['agent-report']}).status_code,200)
         response = c.get(overview)
         self.assertEqual(response.status_code,200,response.data)
         self.assertTrue(response.cache_control.no_store)
@@ -122,3 +159,16 @@ class FiveMemberScope(base.PolicyTest):
         self.assertEqual(sum(r['total'] for r in c.get(path).json['rows']),101)
         self.assertEqual(c.get(overview+f'&member={allowed[0]}&export=1').status_code,403)
         self.assertEqual(sum(r['calls'] for r in c.get(overview).json['rows']),101)
+
+        self.assertEqual(leader.get(overview+'&member='+str(allowed[0])).status_code,403)
+        transferred = admin.get(overview+'&member='+str(allowed[0])).json['rows'][0]
+        self.assertEqual(transferred['team'],'groupB')
+        self.assertEqual(transferred['calls'],1)  # Only mx:old belongs to groupB.
+        self.assertEqual(transferred['extensions'],'old')
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                       (team,team,json.dumps({'export':False})))
+            db.commit()
+        self.assertEqual(leader.get(overview).status_code,200)
+        self.assertEqual(leader.get(overview+'&export=1').status_code,403)

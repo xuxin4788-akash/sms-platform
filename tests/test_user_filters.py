@@ -83,16 +83,16 @@ class UserFilters(unittest.TestCase):
                     language = page.locator('.topbar .language-picker')
                     language.select_option('zh')
                     page.click('[data-page="role-permissions"]')
-                    expect(page.locator('.role-grid input:enabled')).to_have_count(30)
+                    expect(page.locator('.role-grid input:enabled')).to_have_count(31)
                     page.reload(wait_until='domcontentloaded')
-                    expect(page.locator('.role-grid input:enabled')).to_have_count(30)
+                    expect(page.locator('.role-grid input:enabled')).to_have_count(31)
                     # Simulate a previous page resolving after leaving it.
                     page.evaluate("""() => {
                         navigateTo('settlement');
                         window.previousView = document.querySelector('#page-content');
                         navigateTo('role-permissions');
                     }""")
-                    expect(page.locator('.role-grid input:enabled')).to_have_count(30)
+                    expect(page.locator('.role-grid input:enabled')).to_have_count(31)
                     page.evaluate("previousView.innerHTML = 'late response'")
                     page.locator('.role-switch button').nth(1).click()
                     page.locator('.role-grid input').first.click()
@@ -112,7 +112,7 @@ class UserFilters(unittest.TestCase):
                         ).map(x => x.value)'''), [])
                     expect(page.locator('#role-save')).to_be_enabled()
                     page.locator('#role-reset').click()
-                    expect(page.locator('.role-grid input:enabled')).to_have_count(30)
+                    expect(page.locator('.role-grid input:enabled')).to_have_count(31)
                     page.click('[data-page="settlement"]')
                     detail = page.locator('[data-estimate-lines]')
                     expect(detail).to_be_visible()

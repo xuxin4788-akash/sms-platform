@@ -9,6 +9,8 @@ window.panelLabels = {
   "Contrasena": "密码",
   "Ingrese su contrasena": "请输入密码",
   "Iniciar Sesion": "登录",
+  "Hora de Venezuela · Todos los equipos activos": "委内瑞拉时间 · 全部启用团队",
+  "Hora de Venezuela · Mi equipo": "委内瑞拉时间 · 本团队",
   "Resumen de agentes": "员工综合报表",
   "Panel Principal": "首页",
   "Contactos": "联系人",

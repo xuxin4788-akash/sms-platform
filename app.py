@@ -3210,7 +3210,7 @@ def _resolve_user_permissions(user):
     uid = user.get('id')
     permissions = []
     if role == 'data_agent':
-        return ['agent-report']
+        return _agent_pages()
     if role == 'admin':
         return [p['id'] for p in AVAILABLE_PAGES] + ['role-permissions']
     # user-level override
@@ -4365,7 +4365,7 @@ def get_me():
     if g.user['role'] == 'data_agent':
         return jsonify(user=dict(id=g.user['id'], username=g.user['username'],
                             full_name=g.user['full_name'], role='data_agent',
-                            role_label='Data Agent', permissions=['agent-report'], permsConfigured=True,
+                            role_label='Data Agent', permissions=_agent_pages(), permsConfigured=True,
                             agent_voice=bool(access_policy.voice_members(get_db(), g.user['id'])),
                             sidebar=_role_menu('data_agent')))
     db = get_db()
@@ -4397,7 +4397,7 @@ def get_me():
         role = g.user['role']
         if role == 'admin':
             # Admin always has all permissions
-            permissions = ['dashboard', 'contacts', 'groups', 'templates', 'send', 'records', 'content-search', 'users', 'my-account', 'my-team', 'all-teams', 'api-config', 'email-senders', 'extensions', 'email', 'email-records', 'email-config', 'retention', 'role-permissions']
+            permissions = ['agent-report', 'dashboard', 'contacts', 'groups', 'templates', 'send', 'records', 'content-search', 'users', 'my-account', 'my-team', 'all-teams', 'api-config', 'email-senders', 'extensions', 'email', 'email-records', 'email-config', 'retention', 'role-permissions']
             perms_configured = True
         elif has_user_config:
             permissions = user_perms or []
@@ -5919,6 +5919,7 @@ def bulk_delete_users():
 
 # Available menu pages that can be assigned
 AVAILABLE_PAGES = [
+    {'id': 'agent-report', 'label': 'Resumen de agentes', 'icon': 'grid'},
     {'id': 'dashboard', 'label': 'Panel Principal', 'icon': 'grid'},
     {'id': 'contacts', 'label': 'Contactos', 'icon': 'users'},
     {'id': 'groups', 'label': 'Grupos', 'icon': 'folder'},
@@ -5989,8 +5990,22 @@ ROLE_MENU_IDS = [p['id'] for p in AVAILABLE_PAGES] + [
 ROLE_MENU_KEY = 'sidebar.role.'
 
 
+def _sidebar_key(role):
+    return 'sidebar.v2.' + role if role in ('admin','data_agent') else ROLE_MENU_KEY + role
+
+
+def _agent_pages():
+    menu = _role_menu('data_agent')
+    return ['agent-report'] if menu is None or 'agent-report' in menu else []
+
+
 def _role_menu(role):
-    raw = _setting_get(ROLE_MENU_KEY + role)
+    raw = _setting_get(_sidebar_key(role), None)
+    if raw is None and role in ('admin','data_agent'):
+        # Legacy menus could not express a choice for the report.
+        legacy = _setting_get(ROLE_MENU_KEY + role)
+        if legacy:
+            return list(dict.fromkeys([*json.loads(legacy), 'agent-report']))
     return json.loads(raw) if raw else None
 
 
@@ -6003,7 +6018,7 @@ def _default_sidebar(role, permissions):
     if role == 'admin':
         return ROLE_MENU_IDS
     if role == 'data_agent':
-        return []
+        return _agent_pages()
     visible = set(permissions) | AUTO_GRANT_PAGES | {'voice-cdr','voice-cdr-stats','voice-monitor'}
     return [k for k in ROLE_MENU_IDS if k in visible and k not in ADMIN_ONLY_PAGES]
 
@@ -6038,7 +6053,7 @@ def get_role_permissions():
         if key == 'admin':
             permissions = DEFAULT_ROLE_PERMISSIONS['admin']
         elif key == 'data_agent':
-            permissions = ['agent-report']
+            permissions = _agent_pages()
             label = 'Data Agent'
         menu = _role_menu(key)
         role_perms.append(dict(menu=menu if menu is not None else _default_sidebar(key, permissions),
@@ -6065,7 +6080,7 @@ def update_role_permissions(role):
         if role not in DEFAULT_ROLE_PERMISSIONS and not db.execute(
                 'SELECT 1 FROM role_permissions WHERE role=?', (role,)).fetchone():
             return jsonify(error='Rol no encontrado'), 404
-        _setting_set(ROLE_MENU_KEY + role, json.dumps(menu), commit=False)
+        _setting_set(_sidebar_key(role), json.dumps(menu), commit=False)
         if role in ('admin', 'data_agent'):
             db.commit()
             return jsonify(success=True, role=role, menu=menu)
@@ -6074,7 +6089,7 @@ def update_role_permissions(role):
         if role == 'data_agent':
             return jsonify(error='Rol reservado. Use Usuarios → Accesos.'), 403
         permissions = data.get('permissions', [])
-        db.execute("UPDATE system_settings SET value='', updated_at=CURRENT_TIMESTAMP WHERE key=?", (ROLE_MENU_KEY + role,))
+        db.execute("UPDATE system_settings SET value='', updated_at=CURRENT_TIMESTAMP WHERE key=?", (_sidebar_key(role),))
 
     # Validate permissions
     if not _valid_menu(permissions) or any(p not in {item['id'] for item in AVAILABLE_PAGES} for p in permissions):
@@ -17600,7 +17615,7 @@ def audit_member_routes():
 business_policy.install(sys.modules[__name__])
 access_policy.install(app, get_db, manager_required, login_required, lock_user_row,
                       ve_day_utc_bounds, _utc_to_ve, resolve_voice_config, lambda *args: infin8linx_get_record_url(*args),
-                      lambda: _real_infin8linx_rows())
+                      lambda: _real_infin8linx_rows(), _resolve_user_permissions)
 
 # init_db() runs migrations that query schema via get_db()/table_columns(),
 # which require a Flask app context (they read flask.g). At import time there

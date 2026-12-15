@@ -457,7 +457,8 @@ def install(api):
                     WHERE assigned_to IS NULL OR assigned_to=? ORDER BY country,extnumber""",(uid,)).fetchall():
                 if r['country'] in countries(parent,'voice',home):
                     extensions.append(dict(id=r['id'],country=r['country'],number=r['extnumber'],mine=r['assigned_to']==uid))
-        pages = [p['id'] for p in api.AVAILABLE_PAGES if p['id'] not in api.ADMIN_ONLY_PAGES]
+        pages = [p['id'] for p in api.AVAILABLE_PAGES if p['id'] not in api.ADMIN_ONLY_PAGES
+                 and (p['id'] != 'agent-report' or user['role'] == 'team_admin')]
         history = db.execute('''SELECT actor_id,created_at,previous,current_grants FROM access_history
             WHERE subject_id=? AND team_id=? ORDER BY id DESC LIMIT 10''',(uid,team)).fetchall()
         count = db.execute('''SELECT COUNT(*) n FROM users WHERE team_creator_id=? AND role='team_member'

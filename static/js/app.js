@@ -682,7 +682,6 @@ function showMainApp() {
                      'records', 'email', 'email-records', 'email-replies', 'my-account'];
         }
     }
-    document.getElementById('agent-home').style.display = role==='data_agent' ? 'flex' : 'none';
     applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement, state.user.agent_voice);
     if (role === 'data_agent') {
         closeSidebar();
@@ -765,16 +764,20 @@ function navigateTo(page) {
     previous.replaceWith(content);
     if (state.user && state.user.role === 'data_agent') {
         closeSidebar();
-        if (!state.user.agent_voice || page !== 'voice-cdr') page = 'agent-report';
+        if (!state.user.permissions.includes('agent-report')) {
+            if (!state.user.agent_voice) return renderAccessDenied(content);
+            page = 'voice-cdr';
+        } else if (!state.user.agent_voice || page !== 'voice-cdr') page = 'agent-report';
     }
     state.currentPage = page;
     document.querySelectorAll('.nav-item').forEach(function(el) {
-        el.classList.toggle('active', el.dataset.page === page || (el.id==='agent-home' && page==='agent-report'));
+        el.classList.toggle('active', el.dataset.page === page);
     });
     closeSidebar();
     switch (page) {
         case 'agent-report':
-            if (state.user?.role === 'data_agent') renderAgentReport(content);
+            if (state.user?.role === 'admin' || (['team_admin','data_agent'].includes(state.user?.role)
+                && state.user.permissions.includes(page))) renderAgentReport(content);
             else renderAccessDenied(content);
             break;
         case 'dashboard': renderDashboard(content); break;
@@ -2703,6 +2706,7 @@ async function releaseUserExtension(id) {
 
 // Permission menu items definition
 var PERM_ITEMS = [
+    { key: 'agent-report', label: 'Resumen de agentes', icon: 'grid' },
     { key: 'dashboard', label: 'Panel Principal', icon: 'grid' },
     { key: 'contacts', label: 'Contactos', icon: 'users' },
     { key: 'groups', label: 'Grupos', icon: 'folder' },
@@ -4335,7 +4339,8 @@ function changeVoiceAccount(key, field, value) {
 
 function voiceSourceNotice(data) {
     if (state.user?.role === 'data_agent') return '<div class="alert alert-info">Solo agentes asignados · Infinity · ' +
-        escapeHtml(data.through_ve || '') + ' VE · 仅显示已授权且通话时归属明确的话单 · <a href="#/agent-report">Resumen de agentes</a></div>';
+        escapeHtml(data.through_ve || '') + ' VE · 仅显示已授权且通话时归属明确的话单 · ' +
+        (state.user.permissions.includes('agent-report') ? '<a href="#/agent-report">Resumen de agentes</a>' : '') + '</div>';
     if (data.report_source === 'historical') return '<div class="alert alert-warning">归档开始前的 GetBill 数据，无历史绑定快照。</div>';
     if (data.report_source !== 'archive') return '';
     return '<div class="alert alert-' + (data.partial ? 'warning' : 'info') + '">Infinity 归档 · 已同步至 ' +
@@ -5148,6 +5153,7 @@ async function updateTeamApiConfig(teamAdminId, apiConfigId) {
 
 function menuRestriction(role, id) {
     if (role === 'admin') return '';
+    if (id === 'agent-report') return role === 'data_agent' ? 'Según asignación' : role === 'team_admin' ? '' : 'Solo gestión';
     if (role === 'data_agent') return ['records','email-records','voice-cdr','voice-cdr-stats','extension-stats'].includes(id) ? 'Según asignación' : 'Solo informe';
     if (role === 'team_admin' && id === 'settlement') return 'Requiere permiso';
     if (['settlement','work-quality','activity','role-permissions','api-config','extensions',
@@ -5161,7 +5167,7 @@ function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=fa
     document.querySelectorAll('.sidebar-nav [data-page]').forEach(el => {
         const id = el.dataset.page;
         if (role==='data_agent') {
-            const visible = id==='voice-cdr' && agentVoice;
+            const visible = id==='agent-report' ? perms.includes(id) : id==='voice-cdr' && agentVoice;
             el.style.display = visible ? 'flex' : 'none';
             if (visible) {
                 el.setAttribute('href','#/'+id);

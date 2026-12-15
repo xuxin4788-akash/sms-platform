@@ -6,7 +6,7 @@ import test_access_policy as base
 class SidebarTest(base.PolicyTest):
     def check_policy(self, a):
         pages = re.findall(r'data-page="([^"]+)"', Path('templates/index.html').read_text())
-        self.assertEqual(len(pages), 30)
+        self.assertEqual(len(pages), 31)
         self.assertCountEqual(pages, a.ROLE_MENU_IDS)
         with a.app.app_context():
             db = a.get_db()
@@ -21,6 +21,10 @@ class SidebarTest(base.PolicyTest):
                 sess.update(user_id=ids[role],session_token='demo',role=role)
             return client
         admin = login('admin')
+        with a.app.app_context():
+            for role in ('admin','data_agent'):
+                a._setting_set('sidebar.role.'+role, '["voice-cdr"]')
+                self.assertEqual(a._role_menu(role), ['voice-cdr','agent-report'])
         url = '/api/role-permissions'
         self.assertEqual(admin.post(url,json=dict(role='custom',label='Test',menu=pages)).status_code,201)
         self.assertEqual(admin.put(url+'/team_member',json=dict(menu=['bad'])).status_code,400)

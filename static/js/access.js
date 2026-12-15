@@ -207,6 +207,9 @@ function agentRollup(rows) {
 
 async function renderAgentReport(container) {
     const viewer = state.user;
+    const analyst = viewer.role === 'data_agent';
+    const scopeLabel = analyst ? 'Solo lectura · Hora de Venezuela · Solo cuentas asignadas' :
+        viewer.role === 'admin' ? 'Hora de Venezuela · Todos los equipos activos' : 'Hora de Venezuela · Mi equipo';
     const active = () => container.isConnected && state.user === viewer;
     const esc = v => escapeHtml(String(v ?? '—'));
     const cols = {
@@ -220,9 +223,10 @@ async function renderAgentReport(container) {
     const format = (k,v) => v == null || v === '' ? '—' : k==='rate' ? v.toFixed(2)+'%' :
         ['seconds','average'].includes(k) ? voiceCdrClock(v) : esc(v);
     container.innerHTML = `<div class="agent-overview">
-        <h1>Resumen de agentes</h1><p>Solo lectura · Hora de Venezuela · Solo cuentas asignadas</p>
+        <h1>Resumen de agentes</h1><p>${scopeLabel}</p>
         <form class="card"><label>Desde<input type="date" name="start" required></label>
         <label>Hasta<input type="date" name="end" required></label>
+        ${viewer.role === 'admin' ? '<label>Equipo<select name="team"><option value="">Todos</option></select></label>' : ''}
         <label>País de cuenta<select name="country"><option value="">Todos</option></select></label>
         <label>Buscar cuenta<input name="query" type="search" placeholder="Nombre de usuario"></label>
         <details class="agent-picker"><summary>Miembros</summary><div></div></details>
@@ -231,7 +235,7 @@ async function renderAgentReport(container) {
         <button type="button" class="btn btn-secondary" data-reset>Restablecer</button>
         <button type="button" class="btn btn-secondary" data-export disabled>Excel</button></form>
         <section aria-live="polite"></section><dialog></dialog></div>`;
-    const form = container.querySelector('form'), {start,end,country,query} = form.elements;
+    const form = container.querySelector('form'), {start,end,country,query,team} = form.elements;
     const output = container.querySelector('section'), modal = container.querySelector('dialog');
     const picker = form.querySelector('details'), excel = form.querySelector('[data-export]');
     let data, visible=[], sequence=0, sort='name', sign=1;
@@ -246,7 +250,7 @@ async function renderAgentReport(container) {
     start.value = end.value = todayLocalStr();
     function draw() {
         if (!data) return;
-        visible = data.rows.filter(r => !hidden.has(r.id) && (!country.value || country.value===r.country)
+        visible = data.rows.filter(r => !hidden.has(r.id) && (!team?.value || team.value===r.team) && (!country.value || country.value===r.country)
             && r.name.toLowerCase().includes(query.value.trim().toLowerCase()));
         visible.sort((a,b)=>sign*(typeof a[sort]==='number' && typeof b[sort]==='number' ?
             a[sort]-b[sort] : String(a[sort]??'').localeCompare(String(b[sort]??''),'es',{numeric:true})));
@@ -264,7 +268,7 @@ async function renderAgentReport(container) {
                 '<th><button data-sort="'+k+'">'+cols[k]+(sort===k?(sign>0?' ↑':' ↓'):'')+'</button></th>').join('')+
             '</tr></thead><tbody>'+visible.map((r,i)=>'<tr>'+keys.map(k=>{
                 const value = format(k,r[k]);
-                const clickable = r[k]>0 && ['calls','answered','missed','sms','sms_ok','sms_failed','mail','mail_ok','mail_failed'].includes(k);
+                const clickable = analyst && r[k]>0 && ['calls','answered','missed','sms','sms_ok','sms_failed','mail','mail_ok','mail_failed'].includes(k);
                 return '<td>'+(clickable ? '<button data-row="'+i+'" data-field="'+k+'">'+value+'</button>' : value)+'</td>';
             }).join('')+'</tr>').join('')+'</tbody></table></div>' :
             '<p>'+(data.rows.length?'Sin coincidencias':'No hay miembros asignados.')+'</p>');
@@ -344,6 +348,17 @@ async function renderAgentReport(container) {
             country.length=1;
             for (const cc of new Set(data.rows.map(r=>r.country).filter(Boolean))) country.add(new Option(cc,cc));
             country.value=previous; if (!country.value) country.value='';
+            if (team) {
+                const current=team.value;
+                team.length=1;
+                for (const name of new Set(data.rows.map(r=>r.team).sort())) {
+                    const option=new Option(name,name);
+                    option.setAttribute('translate','no');
+                    team.add(option);
+                }
+                team.value=current;
+                if (!team.value) team.value='';
+            }
             const list=picker.querySelector('div');
             list.innerHTML='<button type="button">Todos</button> <button type="button">Ninguno</button>';
             for (const r of data.rows) {
@@ -361,8 +376,9 @@ async function renderAgentReport(container) {
     }
     form.onsubmit=e=>{e.preventDefault();refresh();};
     country.onchange=query.oninput=draw;
+    if (team) team.onchange=draw;
     form.querySelector('[data-reset]').onclick=()=>{
-        hidden.clear(); query.value=country.value=''; start.value=end.value=todayLocalStr();refresh();
+        hidden.clear(); if (team) team.value=''; query.value=country.value=''; start.value=end.value=todayLocalStr();refresh();
     };
     excel.onclick=async()=>{
         const args=new URLSearchParams({kind:'overview',export:1,day:data.start,end:data.end});

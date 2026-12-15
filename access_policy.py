@@ -102,15 +102,30 @@ def voice_members(db, uid):
     return {str(r['id']):dict(r) for r in rows}
 
 
-def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export):
+# Constant SQL, never derived from request parameters. Match the call-time team
+# as well as the employee so a transfer cannot reveal the previous team's calls.
+MANAGER_SCOPE = """ FROM users m JOIN users t ON t.id=m.team_creator_id
+            CROSS JOIN (SELECT 'read_sms' AS capability UNION ALL SELECT 'read_mail'
+                        UNION ALL SELECT 'read_voice' UNION ALL SELECT 'read_export') a
+            WHERE t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
+            AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
+
+
+def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, manager=False):
     """Only service activity for currently assigned members, no settlement fields."""
     import infinity_archive as archive
     from collections import defaultdict
 
+    scope, params = AGENT_SCOPE, (uid,)
+    if manager:
+        scope, params = MANAGER_SCOPE, ()
+        if team is not None:
+            scope += ' AND t.id=?'
+            params = (team,)
     people = {}
     rights = defaultdict(set)
     for grant in db.execute("""SELECT m.id,m.username,m.country,t.username AS team,a.capability"""
-                            + AGENT_SCOPE, (uid,)).fetchall():
+                            + scope, params).fetchall():
         mid = grant['id']
         cap = grant['capability']
         rights[mid].add(cap)
@@ -145,9 +160,9 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export):
             SUM(CASE WHEN {ok} THEN 1 ELSE 0 END) AS {service}_ok,
             SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END) AS {service}_failed {extra}
             FROM {REPORTS[cap][0]} r WHERE r.created_at>=? AND r.created_at<?
-            AND r.created_by IN (SELECT m.id {AGENT_SCOPE} AND a.capability=?)
+            AND r.created_by IN (SELECT m.id {scope} AND a.capability=?)
             GROUP BY r.created_by"""
-        for result in db.execute(sql,(lo,hi,uid,cap)).fetchall():
+        for result in db.execute(sql,(lo,hi,*params,cap)).fetchall():
             row = people.get(result['id'])
             if row and service in row:
                 row.update({k:int(result[k] or 0) for k in result.keys() if k!='id'})
@@ -181,10 +196,10 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export):
                  COUNT(DISTINCT NULLIF({dest},'')) AS unique_calls
                  FROM infinity_cdr
                  WHERE source=? AND country=? AND started_at>=? AND started_at<? AND binding='matched'
-                 AND team_id=? AND TRIM(COALESCE(account_name,''))<>'' AND TRIM(COALESCE(team_name,''))<>''
-                 AND account_id IN (SELECT m.id {AGENT_SCOPE} AND a.capability='read_voice')
+                 AND TRIM(COALESCE(account_name,''))<>'' AND TRIM(COALESCE(team_name,''))<>''
+                 AND (account_id,team_id) IN (SELECT m.id,t.id {scope} AND a.capability='read_voice')
                  GROUP BY account_id"""
-            records = db.execute(sql,(src,cc,archive.stamp(begin),archive.stamp(stop),team,uid))
+            records = db.execute(sql,(src,cc,archive.stamp(begin),archive.stamp(stop),*params))
             for call in records.fetchall():
                 row = people.get(call['account_id'])
                 if not row or 'calls' not in row:
@@ -236,7 +251,7 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export):
                     headers={'Content-Disposition':f'attachment; filename="resumen-{start}-{end}.xlsx"'})
 
 
-def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record, routes):
+def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record, routes, permissions):
     import business_policy as policy
     @app.route('/api/access/<int:uid>', methods=['GET', 'PUT'])
     @manager_required
@@ -328,15 +343,20 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
     @app.get('/api/agent/report')
     @login_required
     def agent_report():
-        if g.user['role'] != 'data_agent':
+        role = g.user['role']
+        manager = role in ('admin','team_admin')
+        if (not manager and role != 'data_agent') or 'agent-report' not in permissions(g.user):
             return jsonify(error='Acceso denegado'), 403
+        if manager and request.args.get('kind') != 'overview':
+            return jsonify(error='Solo resumen'), 403
         db = get_db()
         # Re-check both ends of every grant, even after a transfer or suspension.
         scope = AGENT_SCOPE
         uid = g.user['id']
         today = (datetime.now(timezone.utc) - timedelta(hours=4)).date().isoformat()
-        rights = grants(db,uid)
-        can_export = policy.allowed(policy.load(db,g.user['team_creator_id']),'export')
+        team = (None if role == 'admin' else uid if manager else g.user['team_creator_id'])
+        can_export = role == 'admin' or policy.allowed(policy.load(db,team),'export')
+        rights = [] if manager else grants(db,uid)
         if not request.args:
             rows = db.execute('SELECT m.id,m.username,a.capability' + scope +
                               ' ORDER BY m.username,a.capability', (uid,)).fetchall()
@@ -353,7 +373,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
         except (ValueError,OverflowError):
             return jsonify(error='Fecha no válida'),400
         if key == 'overview':
-            return agent_overview(db,uid,g.user['team_creator_id'],lo,hi,day,end,routes,can_export)
+            return agent_overview(db,uid,team,lo,hi,day,end,routes,can_export,manager=manager)
         member = request.args.get('member', type=int)
         page = request.args.get('page', 1, type=int)
         summary = request.args.get('member') == 'all'
