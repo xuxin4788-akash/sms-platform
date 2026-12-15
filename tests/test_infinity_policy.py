@@ -165,3 +165,27 @@ class ArchiveTest(base.PolicyTest):
             self.assertEqual([r[5] for r in rows if r[3]=='candidate'],[uid])
             self.assertTrue(all(r[-1]==182 for r in rows))
             self.assertNotIn('private-',str(rows))
+            # A single dial attempt near two CDRs must not be credited twice.
+            for i in (1,2,3):
+                cur.execute("""INSERT INTO infinity_cdr VALUES
+                    ('origin',%s,'pe','2026-12-14 05:00:00','901',0,0,%s,'unknown',
+                     NULL,NULL,NULL,NULL)""", (str(i),dumps(dict(callmethod=2 if i<3 else '3',
+                        destnumber='123456789' if i<3 else '123456780'))))
+            for phone in ('+123456789','123456780'):
+                cur.execute("""INSERT INTO voice_records
+                     (phone,script,provider,country,extnumber,initiated_at,created_by)
+                     VALUES (%s,'','infin8linx','pe','901','2026-12-14 05:00:30',%s)""",(phone,uid))
+            sql = (Path(__file__).resolve().parents[1] / 'scripts/audit_infinity_origin.sql').read_text()
+            results = []
+            for statement in sql.split('\\set ON_ERROR_STOP on')[1].split(';'):
+                if statement.strip():
+                    cur.execute(statement)
+                    if cur.description:
+                        self.assertEqual(self.read_only(conn),'on')
+                        results.append(cur.fetchall())
+            self.assertIn(('pe','unknown','manual',2,0,0,185), results[-3])
+            self.assertIn(('pe','unknown','api',1,0,0,185), results[-3])
+            self.assertIn(('pe','unknown','ambiguous',2),results[-1])
+            self.assertIn(('pe','unknown','review_only',1),results[-1])
+            self.assertEqual(sum(r[-1] for r in results[-1]),185)
+            self.assertNotIn('12345678',str(results))

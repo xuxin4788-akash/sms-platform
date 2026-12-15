@@ -484,3 +484,5 @@
 ### Infinity 拨号证据只读核查
 
 scripts/audit_infinity_evidence.sql 按全量归档统计，每条话单只归入一种结果。以同类型 customuuid 或 uuid 对照 voice_records 的 customuuid 或 provider_uuid，排除空值和占位符，排除重复、标识冲突、国家或分机不一致。拨号记录发起时间与话单开始时间相差超过 120 秒转人工核查，此阈值仅用于筛查。员工需在通话时已创建、未归档且当前角色为普通成员。first_map_only 仅为首次快照对早期话单的提示，不能证明历史归属。candidate 是待复核的拨号人，corroborated 表示拨号人与快照一致，均不推断历史团队。country_reason_total 和 archive_total 为重复展示的合计，不跨行累加。查询不回写、不计费。
+
+scripts/audit_infinity_origin.sql 按归档原始 callmethod 汇总呼叫方式，另按已同步时间窗统计本地 Infinity 拨号尝试。两组数据不能相加。辅助核对使用同国家、同分机、去除非数字后完整被叫号码一致（至少七位）、发起时间相差不超过 120 秒，检查双向唯一性。review_only 仅表示存在可人工复核的线索，未排除唯一标识冲突，不据此补录员工或团队，不切换报表或计费。
