@@ -31,3 +31,17 @@ test('filtered Colombian totals round only once and CSV escapes spreadsheet form
     assert.equal(ctx.estimateText(rate*3n),'0.000500');
     assert.equal(ctx.estimateCsv([['=1+2','a,"b',' @foo']]),'\uFEFF"\'=1+2","a,""b","\' @foo"');
 });
+
+test('team posted totals include local voice even without an Infinity quote and reject drift',()=>{
+    const data = {scope:'team',teams:[{team_id:2,team_username:'leader',total_cost:2.35}],
+        accounts:[{user_id:7,username:'U',country:'mx',team_id:2,sms_cost:1.22,
+                   mail_cost:0.01,legacy_cost:0.02,voice_cost:1.10}],
+        infinity_basis:[],infinity_preview:{combined:null},summary:{total_cost:2.35}};
+    const {rows,balanced} = ctx.settlementLines(data);
+    assert.equal(balanced,true);
+    const r=ctx.sumSettlement(rows);
+    assert.equal(ctx.estimateText(r.sms+r.mail+r.legacy+r.local),'2.350000');
+    assert.equal(ctx.estimateText(r.voice),'0.000000');
+    data.summary.total_cost=2.34;
+    assert.equal(ctx.settlementLines(data).balanced,false);
+});

@@ -29,6 +29,18 @@ def allowed(settings, key):
     return settings.get(key, True)
 
 
+def settlement_rights(db, user):
+    """A grant belongs to the current manager's own billing team only."""
+    if user['role'] != 'team_admin':
+        return False, False
+    row = db.execute("SELECT team_id,settings FROM business_access WHERE uid=?", (user['id'],)).fetchone()
+    if not row or row['team_id'] != user['id']:
+        return False, False
+    settings = json.loads(row['settings'])
+    view = allowed(settings, 'settlement')
+    return view, view and allowed(settings, 'export') is True
+
+
 def countries(settings, channel, home):
     values = settings.get(channel + '_countries', [home] if home else [])
     return values if settings.get('cross', True) else [c for c in values if c == home]
@@ -73,19 +85,22 @@ def user_actions(db, user):
     return flags
 
 
+def channel_enabled(db, user, channel):
+    if user['role'] == 'admin':
+        return True
+    if user['role'] == 'team_member':
+        return allowed(member(db, user), channel)
+    team = user['id'] if user['role'] == 'team_admin' else user.get('team_creator_id')
+    leader = db.execute('SELECT country FROM users WHERE id=?', (team,)).fetchone() if team else None
+    home = ((leader['country'] if leader else '') or '').strip().lower()
+    return home_allowed(load(db, team), channel, home)
+
+
 def guard(db, user):
     endpoint = request.endpoint
     if user['role'] != 'admin' and endpoint in ('send_sms','voice_place_call_route','send_email'):
         channel = {'send_sms':'sms','voice_place_call_route':'voice','send_email':'mail'}[endpoint]
-        if user['role'] == 'team_member':
-            enabled = allowed(member(db, user), channel)
-        else:
-            # Team admins and legacy roles use the team home route, never a personal assignment.
-            team = user['id'] if user['role'] == 'team_admin' else user.get('team_creator_id')
-            leader = db.execute('SELECT country FROM users WHERE id=?', (team,)).fetchone() if team else None
-            home = ((leader['country'] if leader else '') or '').strip().lower()
-            enabled = home_allowed(load(db, team), channel, home)
-        if not enabled:
+        if not channel_enabled(db, user, channel):
             return jsonify(error='Canal no autorizado para esta cuenta'), 403
     if user['role'] != 'team_admin':
         return
@@ -327,7 +342,7 @@ def install_operations(api):
 
     @api.app.after_request
     def protect_operations(response):
-        if request.endpoint in ('operations','update_staff','admin_settlement','team_settlement'):
+        if request.endpoint in ('operations','update_staff','admin_settlement','team_settlement','team_export_check','get_me'):
             response.headers['Cache-Control'] = 'private, no-store'
         return response
 

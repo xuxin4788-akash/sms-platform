@@ -200,6 +200,7 @@ class BusinessPermissions(base.PolicyTest):
         team_path = '/api/team/settlement'
         for actor in (leader, member, observer, root):
             self.assertEqual(actor.get(team_path).status_code,403)
+            self.assertEqual(actor.get(team_path+'/export-check').status_code,403)
         change(root,team,settlement=True)
         scoped = leader.get(team_path).json
         self.assertEqual(scoped['scope'],'team')
@@ -223,6 +224,7 @@ class BusinessPermissions(base.PolicyTest):
         self.assertEqual(member.post('/api/sms/send',json=payload).status_code,403)
         self.assertEqual(member.post('/api/voice/call',json=payload).status_code,403)
         change(leader,user,mail=False)
+        self.assertIn('email',member.get('/api/auth/me').json['user']['blocked_pages'])
         self.assertEqual(member.post('/api/email/send',json={}).status_code,403)
         route = '/api/access/'+str(analyst)
         rights = [['read_voice',str(user)],['read_export',str(user)],['read_audio',str(user)]]

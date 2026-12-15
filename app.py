@@ -4501,6 +4501,9 @@ def get_me():
     except Exception:
         pass
 
+    can_settle, can_export_settlement = business_policy.settlement_rights(db, g.user)
+    blocked_pages = [page for page, channel in (('send','sms'),('email','mail'))
+                     if not business_policy.channel_enabled(db, g.user, channel)]
     return jsonify({
         'user': {
             'id': g.user['id'],
@@ -4510,8 +4513,9 @@ def get_me():
             'role_label': ROLE_LABELS.get(g.user['role'], g.user['role']),
             'permissions': [p for p in permissions if p not in RETIRED_PAGE_IDS],
             'permsConfigured': perms_configured,
-            'team_settlement': g.user['role']=='team_admin' and business_policy.allowed(
-                business_policy.load(db,g.user['id']), 'settlement'),
+            'team_settlement': can_settle,
+            'team_export': can_export_settlement,
+            'blocked_pages': blocked_pages,
             'sidebar': _role_menu(role) if role == 'admin' or not has_user_config else None,
             'extnumber': g.user['extnumber'] if 'extnumber' in g.user.keys() else None,
             'country': normalize_country(g.user['country']) if 'country' in g.user.keys() else '',
@@ -9779,19 +9783,30 @@ def admin_settlement():
     return _settlement_report()
 
 
+@app.get('/api/team/settlement/export-check')
+@manager_required
+def team_export_check():
+    # CSV uses the displayed, filtered snapshot. Reauthorize immediately before download.
+    if not business_policy.settlement_rights(get_db(), g.user)[1]:
+        return jsonify(error='Exportación no autorizada'), 403
+    if request.args:
+        return jsonify(error='Parámetros no admitidos'), 400
+    return jsonify(team_id=g.user['id'])
+
+
 @app.route('/api/team/settlement', methods=['GET'])
 @manager_required
 def team_settlement():
     db = get_db()
-    if g.user['role'] != 'team_admin' or not business_policy.allowed(
-            business_policy.load(db, g.user['id']), 'settlement'):
+    view, can_export = business_policy.settlement_rights(db, g.user)
+    if not view:
         return jsonify(error='Liquidación no autorizada'), 403
-    if set(request.args) - {'date_from', 'date_to'}:
+    if set(request.args) - {'date_from', 'date_to'} or any(len(request.args.getlist(k)) != 1 for k in request.args):
         return jsonify(error='Solo se admiten fechas'), 400
-    return _settlement_report(g.user['id'])
+    return _settlement_report(g.user['id'], can_export=can_export)
 
 
-def _settlement_report(team_scope=None):
+def _settlement_report(team_scope=None, *, can_export=False):
     """Panel de liquidacion: consumo y facturacion por EQUIPO y por CUENTA,
     cruzando los 3 canales (SMS segmentado, voz, correo) y cargos historicos junto a
     estadisticas de acciones por cuenta. El equipo se determina en el servidor.
@@ -9990,7 +10005,7 @@ def _settlement_report(team_scope=None):
         summary = rollup(list(acc.values()))
         preview['combined'] = infinity_archive.combined_preview(preview, summary, teams, {}, {}, team_only=True)
         # Explicit response: no platform review, outside accounts, global pool or activity.
-        return jsonify(scope='team', teams=teams, accounts=list(acc.values()), summary=summary,
+        return jsonify(scope='team', can_export=can_export, teams=teams, accounts=list(acc.values()), summary=summary,
                        infinity_basis=basis, infinity_preview=preview, date_from=date_from, date_to=date_to)
 
     # ---- action stats per account (counts of performed actions) ----
@@ -13123,6 +13138,8 @@ def voice_cdr_export(include_accounts=False):
     extra = {}
     if include_accounts:
         rows, extra = _filter_voice_accounts(rows)
+    elif g.user['role'] == 'team_admin':
+        extra['can_export'] = business_policy.allowed(business_policy.load(get_db(), g.user['id']), 'export')
     if request.args.get('export') in ('1', 'true', 'True'):
         def _hhmmss(s):
             s = int(s or 0)
@@ -13208,6 +13225,8 @@ def voice_extension_stats(include_accounts=False):
     extra = {}
     if include_accounts:
         rows, extra = _filter_voice_accounts(rows)
+    elif g.user['role'] == 'team_admin':
+        extra['can_export'] = business_policy.allowed(business_policy.load(get_db(), g.user['id']), 'export')
     if request.args.get('export') in ('1', 'true', 'True'):
         headers = ['日期', '分机号码', '总呼叫次数', '接通次数', '未接通次数',
                    '接通率', '总通话时长(秒)']

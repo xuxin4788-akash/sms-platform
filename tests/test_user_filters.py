@@ -155,6 +155,8 @@ class UserFilters(unittest.TestCase):
                     box.check()
                     panel.get_by_text('Guardar Gestión').click()
                     expect(panel).not_to_be_visible()
+                    with a.app.app_context():
+                        a._setting_set('sidebar.role.team_admin','["users"]')
                 else:
                     expect(page.get_by_text('Control operativo',exact=True)).to_have_count(0)
                     expect(page.get_by_text('Creacion Masiva', exact=True)).not_to_be_visible()
@@ -190,6 +192,38 @@ class UserFilters(unittest.TestCase):
                     expect(detail).not_to_contain_text('outside')
                     expect(page.get_by_text('Exportar CSV')).to_have_count(0)
                     expect(page.locator('#page-content')).not_to_contain_text('plataforma')
+                    def set_grants(settings):
+                        with a.app.app_context():
+                            db = a.get_db()
+                            db.execute("UPDATE business_access SET settings=? WHERE uid=(SELECT id FROM users WHERE username='leader')",
+                                       (settings,))
+                            db.commit()
+                    set_grants('{"settlement":true,"export":true}')
+                    page.evaluate('refreshManagerMenu()')
+                    export = detail.get_by_text('Exportar CSV')
+                    expect(export).to_be_visible()
+                    picker = detail.locator('select').last
+                    picker.select_option(label=next(x for x in picker.locator('option').all_text_contents()
+                                                    if x.startswith('worker (#')))
+                    with page.expect_download() as result:
+                        export.click()
+                    with result.value.path().open(encoding='utf-8-sig') as file:
+                        table = list(csv.reader(file))
+                    self.assertEqual(len(table),3)
+                    self.assertIn('Total liquidado USD',table[0])
+                    self.assertIn('Total simulado USD',table[0])
+                    self.assertIn('leader',table[1][4])
+                    self.assertIn('worker',table[1][5])
+                    self.assertNotIn('outside',str(table))
+                    self.assertEqual(table[1][7:],table[2][7:])
+                    set_grants('{"settlement":false,"export":true}')
+                    with page.expect_response('**/api/team/settlement/export-check') as check:
+                        export.click()
+                    self.assertEqual(check.value.status,403)
+                    page.evaluate('refreshManagerMenu()')
+                    expect(page.locator('[data-page="settlement"]')).not_to_be_visible()
+                    expect(detail).to_have_count(0)
+                    set_grants('{"manage":false,"create":false,"create_data":true,"export":false,"voice":false,"settlement":true}')
                 page.close()
             page = browser.new_page()
             page.set_default_timeout(5000)

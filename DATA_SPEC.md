@@ -508,7 +508,7 @@ scripts/audit_infinity_origin.sql 按归档原始 callmethod 汇总呼叫方式�
 
 ### 团队管理员只读结算
 
-系统管理员在 Usuarios → Permisos → Gestión 为每个团队管理员单独开启“Consultar liquidación del equipo”。缺省关闭，需同时允许“Ver costos del equipo”。关闭成本权限会撤销结算许可，之后须单独重新授权。菜单勾选只控制入口。团队端仅接受日期参数，每次请求按登录人的数据库身份检查权限，不支持综合结算导出。管理员全平台接口保持独立。
+系统管理员在 Usuarios → Permisos → Gestión 为每个团队管理员单独开启“Consultar liquidación del equipo”。缺省关闭，需同时允许“Ver costos del equipo”。关闭成本权限会撤销结算许可，之后须单独重新授权。团队结算入口随有效业务授权显示，独立于角色和个人菜单。策略归属必须与当前团队管理员 ID 一致。团队查询仅接受日期参数。导出还需具备 Exportar datos 权限（沿用未配置时允许的规则），下载前通过 /api/team/settlement/export-check 复核登录身份、团队及授权。CSV 取本团队已加载的试算明细，沿用当前筛选和合计。管理员全平台接口保持独立。
 
 本团队的短信、邮件、本地电话及旧话机与系统结算中的团队行使用相同口径，计入团队管理员本人和当前归属该团队的员工（含归档）。Infinity 试算仅取通话时团队 ID 一致且已匹配、员工与团队快照完整的归档。无匹配不推断、不回填。平台未分配费用、其他团队、全局对账及操作统计不返回给团队。撤销授权后后续请求拒绝访问。
 

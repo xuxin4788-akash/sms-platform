@@ -55,7 +55,7 @@ async function showPermModal(uid, onSaved) {
                     if (!panelConfirm('Aplicar a ' + d.members + ' miembros activos. Las rutas no autorizadas quedarán bloqueadas.')) return false;
                     return putPolicy(changes);
                 });
-            tab('Gestión','<p>La liquidación requiere Ver costos del equipo y no permite exportar. El administrador deberá actualizar la página al recibir el permiso.</p><div class="perm-grid">' +
+            tab('Gestión','<p>La liquidación aparece al activar Ver costos del equipo y Consultar liquidación del equipo. El CSV requiere además Exportar datos.</p><div class="perm-grid">' +
                 Object.entries(flags).map(([k,v]) => check(k,v,k==='settlement' ? cfg[k]===true : cfg[k] !== false,disabled(k))).join('') + '</div>',
                 self || !d.active ? null : form => putPolicy(Object.fromEntries(Object.keys(flags).map(k=>[k,form.elements[k].checked]))));
         } else if (role === 'team_member') {

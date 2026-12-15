@@ -685,7 +685,7 @@ function showMainApp() {
                      'records', 'email', 'email-records', 'email-replies', 'my-account'];
         }
     }
-    applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement, state.user.agent_voice);
+    applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement, state.user.agent_voice, state.user.blocked_pages);
     if (role === 'data_agent') {
         closeSidebar();
         return navigateTo(window.location.hash.slice(2) || 'agent-report');
@@ -695,6 +695,31 @@ function showMainApp() {
     navigateTo(known ? requested : 'dashboard');
     syncSystemBubble();
 }
+
+// Re-check grants on return to a manager tab, without reloading unrelated forms.
+async function refreshManagerMenu() {
+    const prior = state.user;
+    if (prior?.role !== 'team_admin' || document.hidden) return;
+    try {
+        const {user} = await api('/api/auth/me');
+        if (state.user !== prior) return;
+        if (prior.id !== user.id || prior.role !== user.role) return location.reload();
+        state.user = user;
+        applyRoleSidebar(user.role,user.sidebar,user.permissions,user.team_settlement,false,user.blocked_pages);
+        if ((state.currentPage === 'settlement' &&
+             (prior.team_settlement !== user.team_settlement || prior.team_export !== user.team_export)) ||
+            (state.currentPage === 'agent-report' &&
+             prior.permissions.includes('agent-report') !== user.permissions.includes('agent-report')) ||
+            user.blocked_pages?.includes(state.currentPage)) navigateTo(state.currentPage);
+    } catch (err) {
+        if (state.user === prior && state.currentPage === 'settlement') {
+            ++settlementRequest;
+            renderAccessDenied(document.getElementById('page-content'));
+        }
+    }
+}
+document.addEventListener('visibilitychange', refreshManagerMenu);
+window.addEventListener('focus', refreshManagerMenu);
 
 async function logout() {
     await api('/api/auth/logout', { method: 'POST' });
@@ -777,6 +802,7 @@ function navigateTo(page) {
         el.classList.toggle('active', el.dataset.page === page);
     });
     closeSidebar();
+    if (state.user?.blocked_pages?.includes(page)) return renderAccessDenied(content);
     switch (page) {
         case 'agent-report':
             if (state.user?.role === 'admin' || (['team_admin','data_agent'].includes(state.user?.role)
@@ -3846,7 +3872,7 @@ function settlementLines(data) {
     function line(country,team,account,teamLabel,accountLabel) {
         const key = JSON.stringify([country,team,account]);
         if (!lines.has(key)) lines.set(key,{country,team,account,teamLabel,accountLabel,ext:new Set(),
-            sms:0n,mail:0n,legacy:0n,voice:0n,calls:0,connected:0,seconds:0,rated:0});
+            sms:0n,mail:0n,legacy:0n,local:0n,voice:0n,calls:0,connected:0,seconds:0,rated:0});
         return lines.get(key);
     }
     for (const a of data.accounts) {
@@ -3856,6 +3882,7 @@ function settlementLines(data) {
         r.sms = estimateUnits(a.sms_cost)*60n;
         r.mail = estimateUnits(a.mail_cost)*60n;
         r.legacy = estimateUnits(a.legacy_cost)*60n;
+        r.local = estimateUnits(a.voice_cost ?? 0)*60n;
     }
     if (data.pool?.sms_total) line('Sin país','pool','pool','Sin asignar','Sin asignar').sms = estimateUnits(data.pool.sms_cost)*60n;
     let balanced = true;
@@ -3887,6 +3914,11 @@ function settlementLines(data) {
     const rows = [...lines.values()];
     const totals = sumSettlement(rows);
     const preview = data.infinity_preview;
+    if (data.scope === 'team') {
+        const posted = totals.sms + totals.mail + totals.legacy + totals.local;
+        if (posted !== estimateUnits(data.summary.total_cost)*60n ||
+            posted !== estimateUnits(data.teams[0].total_cost)*60n) balanced = false;
+    }
     if (preview?.combined) {
         if (estimateText(totals.voice)!==preview.total.estimate_usd ||
             estimateText(totals.sms+totals.mail+totals.legacy+totals.voice)!==preview.combined.total.combined) balanced=false;
@@ -3903,7 +3935,7 @@ function settlementLines(data) {
     return {rows,balanced};
 }
 function sumSettlement(rows) {
-    const totals = {sms:0n,mail:0n,legacy:0n,voice:0n,calls:0,connected:0,seconds:0,rated:0};
+    const totals = {sms:0n,mail:0n,legacy:0n,local:0n,voice:0n,calls:0,connected:0,seconds:0,rated:0};
     for (const r of rows) for (const k of Object.keys(totals)) totals[k]+=r[k];
     return totals;
 }
@@ -3922,9 +3954,11 @@ function renderSettlementLines(el,data) {
     const coverage = !preview?.total ? 'Sin datos de voz con tarifa' :
         (missing ? 'Cobertura parcial · '+missing : teamOnly ? 'Solo llamadas archivadas y asignadas al equipo' : 'Cobertura del periodo')+
         (preview.total.excluded ? ' · Sin tarifa por dirección '+preview.total.excluded : '');
-    const headers = ['País','Equipo','Cuenta','Extensiones','Llamadas','Conectadas','Segundos','Seg. facturables','SMS','Correo','Telefonía anterior','Infinity','Total USD'];
+    const headers = ['País','Equipo','Cuenta','Extensiones','Llamadas','Conectadas','Segundos','Seg. facturables','SMS','Correo','Telefonía anterior',
+        ...(teamOnly ? ['Voz local','Total liquidado USD','Infinity','Total simulado USD'] : ['Infinity','Total USD'])];
     const label = (name,id) => /^\d+$/.test(id) ? name+' (#'+id+')' : name;
     const values = r => [r.calls,r.connected,r.seconds,r.rated,...[r.sms,r.mail,r.legacy].map(estimateText),
+        ...(teamOnly ? [estimateText(r.local),estimateText(r.sms+r.mail+r.legacy+r.local)] : []),
         ...(preview?.total ? [estimateText(r.voice),estimateText(r.sms+r.mail+r.legacy+r.voice)] : ['—','—'])];
     el.innerHTML = '<div class="card-header"><h3>Detalle de la simulación · USD</h3></div><div class="card-body">'+
         '<p class="text-secondary">País de la cuenta para SMS, correo y telefonía anterior. Para Infinity se usa el país de la llamada y el equipo al llamar. Los filtros solo afectan este detalle.</p>'+
@@ -3940,7 +3974,8 @@ function renderSettlementLines(el,data) {
         select.style.maxWidth='100%';
     }
     const [clear,download] = el.querySelectorAll('button');
-    if (teamOnly) download.remove();
+    const exportAllowed = !teamOnly || data.can_export === true;
+    if (!exportAllowed) download.remove();
     function options(select,title,list,key) {
         const entries = new Map(list.map(r=>[r[key],key==='country' ? r.country : label(r[key+'Label'],r[key])]));
         select.replaceChildren(new Option(title,''),...[...entries].sort((a,b)=>a[1].localeCompare(b[1])).map(([v,t])=>new Option(t,v)));
@@ -3958,9 +3993,23 @@ function renderSettlementLines(el,data) {
         const total = ['Total filtrado','','','',...values(sumSettlement(selected))];
         el.querySelector('tbody').innerHTML=body.map(c=>tableRow(c)).join('');
         el.querySelector('tfoot').innerHTML=tableRow(total,'th');
-        if (teamOnly) return;
+        if (!exportAllowed) return;
         download.disabled=!balanced || !body.length;
-        download.onclick=()=>{
+        download.onclick=async ()=>{
+            if (teamOnly) {
+                const current = download.onclick;
+                download.disabled = true;
+                try {
+                    const check = await api('/api/team/settlement/export-check');
+                    if (!download.isConnected || current !== download.onclick) return;
+                    if (check.team_id !== data.teams[0].team_id) throw new Error('Acceso denegado');
+                } catch (err) {
+                    showToast(err.message,'error');
+                    return;
+                } finally {
+                    if (current === download.onclick) download.disabled = false;
+                }
+            }
             const matrix = [['Desde VE','Hasta VE','Simulación',...headers],
                 ...[...body,total].map(r=>[data.date_from,data.date_to,coverage,...r])];
             const url=URL.createObjectURL(new Blob([estimateCsv(matrix)],{type:'text/csv;charset=utf-8'}));
@@ -3989,7 +4038,10 @@ async function renderSettlement(container) {
         if (state.settlement.dateTo) params.set('date_to', state.settlement.dateTo);
         const teamView = state.user.role==='team_admin';
         var data = await api((teamView ? '/api/team/settlement?' : '/api/admin/settlement?') + params.toString());
-        if (teamView && data.scope !== 'team') throw new Error('Respuesta de equipo inválida');
+        if (teamView && (data.scope !== 'team' || data.teams?.length !== 1 ||
+            data.teams[0].team_id !== state.user.id || data.pool || data.outside_teams ||
+            data.accounts.some(r=>r.team_id !== state.user.id) ||
+            data.infinity_basis.some(route=>route.groups.some(g=>g.state!=='matched' || g.owner_id!==state.user.id)))) throw new Error('Respuesta de equipo inválida');
         if (requestId !== settlementRequest || !container.isConnected) return;
         var accounts = data.accounts || [];
         var teams = data.teams || [];
@@ -4043,7 +4095,7 @@ async function renderSettlement(container) {
             html += '<p class="text-secondary">Incluido en el total sin asignar a cuentas individuales · ' +
                 u.sms_total + ' intentos SMS · ' + u.sms_segments + ' segmentos · ' + formatCost(u.sms_cost) + '</p>';
         }
-        html += '<div class="card mb-4"><div class="card-header"><h3>Costos por país de la cuenta</h3></div>' +
+        if (!teamView) html += '<div class="card mb-4"><div class="card-header"><h3>Costos por país de la cuenta</h3></div>' +
             '<div class="table-container"><table><thead><tr><th>País</th><th>SMS</th><th>Voz</th><th>Cargos históricos</th><th>Correo</th><th>Total</th></tr></thead><tbody>' +
             (data.countries || []).map(r => '<tr><td data-ui>' + escapeHtml(r.country) + '</td>' +
                 ['sms_cost','voice_cost','legacy_cost','mail_cost','total_cost'].map(k=>'<td>'+formatCost(r[k])+'</td>').join('') +
@@ -5248,7 +5300,7 @@ function menuRestriction(role, id) {
     return '';
 }
 
-function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=false) {
+function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=false, blocked=[]) {
     document.querySelectorAll('.sidebar-nav [data-page]').forEach(el => {
         const id = el.dataset.page;
         if (role==='data_agent') {
@@ -5262,11 +5314,15 @@ function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=fa
             return;
         }
         const granted = id==='settlement' && role==='team_admin' && teamSettlement;
-        const visible = Array.isArray(menu) ? menu.includes(id) : role === 'admin' ||
-            granted || (role !== 'data_agent' && (perms.includes(id) || ['voice-cdr','voice-cdr-stats','voice-monitor'].includes(id)));
+        let visible = Array.isArray(menu) ? menu.includes(id) : role === 'admin' ||
+            perms.includes(id) || ['voice-cdr','voice-cdr-stats','voice-monitor'].includes(id);
+        if (role === 'team_admin' && id === 'settlement') visible = granted;
+        if (role === 'team_admin' && id === 'agent-report') visible = perms.includes(id);
+        if (role !== 'admin' && (blocked.includes(id) ||
+            (['groups','email-records-team'].includes(id) && !perms.includes(id)))) visible = false;
         el.style.display = visible ? 'flex' : 'none';
         const reason = granted ? '' : menuRestriction(role,id);
-        if (reason) {
+        if (!visible || reason) {
             el.removeAttribute('href');
             el.setAttribute('aria-disabled','true');
             el.title = reason;

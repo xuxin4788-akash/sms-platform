@@ -162,7 +162,44 @@ class ArchiveTest(base.PolicyTest):
         for param in ('team_id=2','account_id=1','export=1','team=other'):
             self.assertEqual(team_client.get(team_url+'&'+param).status_code,400)
         self.assertEqual(team_client.get(base_url).status_code,403)
+        export_url = '/api/team/settlement/export-check'
+        self.assertTrue(data['can_export'])
+        check = team_client.get(export_url)
+        self.assertTrue(check.cache_control.no_store)
+        self.assertEqual(check.json, {'team_id':team})
+        self.assertEqual(team_client.get(export_url+'?team_id=999').status_code,400)
+        self.assertEqual(team_client.get(team_url+'&date_from=2026-12-14').status_code,400)
+        self.assertEqual(team_client.get('/api/admin/export-teams').status_code,403)
+        if a.app.config.get('DATABASE_URL','').startswith('postgres'):
+            import psycopg2
+            with psycopg2.connect(a.app.config['DATABASE_URL']) as conn, conn.cursor() as cur:
+                cur.execute(Path('scripts/audit_team_settlement.sql').read_text().split('ROLLBACK;')[0])
+                audit = {row[0]: row for row in cur.fetchall()}
+                self.assertEqual(audit[team][5:8], (True,True,False))
+                self.assertEqual(audit[team][-1], 'ready')
+                conn.rollback()
+        grant(export=False)
+        with patch.object(a,'_infinity_walk_records',side_effect=AssertionError('no fallback')):
+            for route in ('cdr','extension-stats'):
+                voice_url='/api/voice/'+route+'?country=mx&date_from=2026-12-14&date_to=2026-12-14'
+                self.assertFalse(team_client.get(voice_url).json['can_export'])
+                self.assertEqual(team_client.get(voice_url+'&export=1').status_code,403)
+        self.assertFalse(team_client.get(team_url).json['can_export'])
+        self.assertEqual(team_client.get(export_url).status_code,403)
+        grant(export=True)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE business_access SET team_id=? WHERE uid=?", (worker,team))
+            db.commit()
+        self.assertFalse(team_client.get('/api/auth/me').json['user']['team_settlement'])
+        for url_checked in (team_url,export_url):
+            self.assertEqual(team_client.get(url_checked).status_code,403)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE business_access SET team_id=uid WHERE uid=?", (team,))
+            db.commit()
         grant(cost=False)
+        self.assertEqual(team_client.get(export_url).status_code,403)
         self.assertEqual(team_client.get(team_url).status_code,403)
         grant(cost=True)
         self.assertEqual(team_client.get(team_url).status_code,403)

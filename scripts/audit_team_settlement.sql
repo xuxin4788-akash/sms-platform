@@ -4,7 +4,7 @@ SET LOCAL statement_timeout = '30s';
 SELECT CURRENT_TIMESTAMP AT TIME ZONE 'America/Caracas' AS now_ve,
        count(*) AS mail_configs, bool_or(is_active) AS mail_active FROM email_config;
 
--- Matches business_policy.allowed, get_me and applyRoleSidebar.
+-- Matches business_policy.settlement_rights, get_me and applyRoleSidebar.
 WITH settings AS (
     SELECT u.id, u.username AS team,
            u.is_active IS TRUE AND u.deleted_at IS NULL AS active,
@@ -20,16 +20,17 @@ WITH settings AS (
            COALESCE(cfg->'settlement','false'::jsonb)='true'::jsonb AS settlement
     FROM settings
 ), access AS (
-    SELECT *, active AND cost AND settlement AS can_view,
+    SELECT *, active AND NOT owner_mismatch AND cost AND settlement AS can_view,
            CASE WHEN jsonb_typeof(menu)='array' THEN menu ? 'settlement'
-                ELSE cost AND settlement END AS menu_selected
+                ELSE NULL END AS role_menu_selected
     FROM flags
 )
-SELECT id,team,active,cost,settlement,can_view,owner_mismatch,
+SELECT id,team,active,cost,settlement,can_view,
+       can_view AND COALESCE(cfg->'export','true'::jsonb)='true'::jsonb AS can_export,
+       owner_mismatch,role_menu_selected,
        CASE WHEN NOT active THEN 'inactive'
-            WHEN can_view AND menu_selected THEN 'ready'
-            WHEN can_view THEN 'authorized_menu_hidden'
-            WHEN menu_selected THEN 'locked_menu'
+            WHEN owner_mismatch THEN 'invalid_owner'
+            WHEN can_view THEN 'ready'
             ELSE 'denied' END AS entry_status
 FROM access ORDER BY active DESC,team;
 ROLLBACK;

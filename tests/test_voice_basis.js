@@ -93,3 +93,24 @@ test('agent overview uses weighted rates and distinguishes missing permissions f
     assert.equal(totals.sms,0);
     assert.equal(totals.mail,undefined);
 });
+
+test('effective grants override stale role entries without widening data agent access', () => {
+    const src = fs.readFileSync(path.join(__dirname,'../static/js/app.js'),'utf8');
+    const links = ['settlement','agent-report','send','email','groups','email-records-team','voice-cdr'].map(page => ({
+        dataset:{page},style:{},setAttribute(k,v){this[k]=v},removeAttribute(k){delete this[k]}
+    }));
+    const ctx = vm.createContext({document:{querySelectorAll:()=>links}});
+    vm.runInContext(src.slice(src.indexOf('function menuRestriction'),src.indexOf('const roleMenuCatalog')),ctx);
+    const visible = () => links.filter(x=>x.style.display==='flex' && x.href).map(x=>x.dataset.page);
+    const all = links.map(x=>x.dataset.page);
+    ctx.applyRoleSidebar('team_admin',[],['agent-report'],true);
+    assert.deepEqual(visible(),['settlement','agent-report']);
+    ctx.applyRoleSidebar('team_admin',all,[],false,false,['email','send']);
+    assert.deepEqual(visible(),['voice-cdr']);
+    ctx.applyRoleSidebar('team_admin',null,[],true);
+    assert.deepEqual(visible(),['settlement','voice-cdr']);
+    ctx.applyRoleSidebar('data_agent',all,['agent-report'],true,true);
+    assert.deepEqual(visible(),['agent-report','voice-cdr']);
+    ctx.applyRoleSidebar('admin',all,[]);
+    assert.deepEqual(visible(),all);
+});
