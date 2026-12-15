@@ -46,11 +46,6 @@ app.config['APP_ENVIRONMENT'] = (os.environ.get('APP_ENVIRONMENT') or 'productio
 app.config['APP_LABEL'] = os.environ.get('APP_LABEL') or (
     'ENTORNO DE PRUEBAS' if app.config['APP_ENVIRONMENT'] == 'test' else '')
 
-# Cache for recently generated plaintext passwords.
-# The database only stores bcrypt hashes; existing passwords cannot be recovered.
-# This map keeps plaintext only for passwords generated/reset in the current
-# process so they can be included in the next user export, then it is cleared.
-EXPORTABLE_PASSWORDS = {}
 
 # Enable Gzip compression
 Compress(app)
@@ -4928,7 +4923,6 @@ def create_user():
             (new_user_id,)
         )
     db.commit()
-    EXPORTABLE_PASSWORDS[int(new_user_id)] = password
     response = {'message': 'Usuario creado exitosamente'}
     if generated_password:
         response['generated_password'] = generated_password
@@ -5120,7 +5114,6 @@ def _archive_user(db, uid, actor_id):
                   updated_at=CURRENT_TIMESTAMP, is_active=0, session_token=NULL, extnumber=NULL
                   WHERE id=? AND deleted_at IS NULL""", (actor_id, uid))
     db.execute("UPDATE extensions SET assigned_to=NULL WHERE assigned_to=?", (uid,))
-    EXPORTABLE_PASSWORDS.pop(uid, None)
 
 
 @app.route('/api/users/<int:user_id>', methods=['DELETE'])
@@ -5165,7 +5158,7 @@ def delete_user(user_id):
 def _bulk_create_users_core(current_user, users, default_api_config_id, default_password=None, assign_extensions=False, default_country=None, default_category_id=None):
     """Core bulk-creation logic shared by JSON and Excel upload.
 
-    Returns (created, errors). Each created item includes the plain-text
+    Returns (created, errors, role). Each created item includes the plain-text
     password used (for the password-list export); existing/hashed passwords
     are never returned elsewhere.
 
@@ -5322,13 +5315,10 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             seen_usernames.add(uname_lower)
         except Exception as e:
             db.execute("ROLLBACK TO SAVEPOINT create_account")
-            errors.append({'index': idx, 'username': username, 'error': 'Error al crear: ' + str(e)})
+            errors.append({'index': idx, 'username': username, 'error': 'Error al crear la cuenta'})
         finally:
             db.execute("RELEASE SAVEPOINT create_account")
 
-    db.commit()
-    for item in created:
-        EXPORTABLE_PASSWORDS[int(item['id'])] = item['password']
     return created, errors, role
 
 
@@ -5340,32 +5330,14 @@ def bulk_create_users():
     Team_admin -> creates team_members under their management.
     Payload: { "users": [ {"username":..,"password":..,"full_name":..,"api_config_id":..}, ... ], "api_config_id": <optional default>, "default_password": <optional> }
     """
-    data = request.get_json() or {}
-    users = data.get('users', [])
+    data = request.get_json(silent=True)
+    users = data.get('users') if isinstance(data, dict) else None
     if not isinstance(users, list) or not users:
         return jsonify({'error': 'Debe proporcionar una lista de usuarios'}), 400
     if len(users) > 500:
         return jsonify({'error': 'No se pueden crear mas de 500 usuarios a la vez'}), 400
 
-    default_api_config_id = data.get('api_config_id')
-    default_password = data.get('default_password')
-    assign_extensions = bool(data.get('assign_extensions', False))
-    default_country = data.get('country')
-    default_category_id = data.get('category_id')
-    result = _bulk_create_users_core(g.user, users, default_api_config_id, default_password, assign_extensions=assign_extensions, default_country=default_country, default_category_id=default_category_id)
-    if result[0] is None:
-        # Special case: pre-validation error (e.g. empty pool when assigning)
-        if len(result) > 2 and isinstance(result[1], list) and result[1] and result[1][0].get('index') == -1:
-            return jsonify({'error': result[1][0]['error']}), 409
-        return jsonify({'error': 'Permisos insuficientes'}), 403
-    created, errors, role = result
-    return jsonify({
-        'message': 'Creacion masiva completada',
-        'created_count': len(created),
-        'error_count': len(errors),
-        'created': created,
-        'errors': errors
-    }), 200
+    return _create_batch(users, data, bool(data.get('assign_extensions')))
 
 
 def _parse_excel_users(file_storage):
@@ -5406,6 +5378,8 @@ def _parse_excel_users(file_storage):
             return 'co'
         if s in ('pe', 'peru', 'perú', '51', '+51'):
             return 'pe'
+        if s in ('ar', 'argentina', '54', '+54'):
+            return 'ar'
         if s in ('ar', 'argentina', '54', '+54'):
             return 'ar'
         return ''
@@ -5453,7 +5427,7 @@ def _parse_excel_users(file_storage):
 @app.route('/api/users/bulk-import', methods=['POST'])
 @manager_required
 def bulk_import_users():
-    """Bulk create users from an uploaded Excel file (.xlsx/.xls).
+    """Bulk create users from an uploaded Excel file (.xlsx).
 
     Form fields: api_config_id (required for admin), default_password (optional).
     """
@@ -5462,114 +5436,158 @@ def bulk_import_users():
     file = request.files['file']
     if not file.filename:
         return jsonify({'error': 'Archivo invalido'}), 400
-    if not file.filename.lower().endswith(('.xlsx', '.xls')):
-        return jsonify({'error': 'El archivo debe ser Excel (.xlsx o .xls)'}), 400
+    if not file.filename.lower().endswith('.xlsx'):
+        return jsonify({'error': 'El archivo debe ser Excel (.xlsx)'}), 400
 
     try:
         users = _parse_excel_users(file)
-    except Exception as e:
-        return jsonify({'error': 'No se pudo leer el archivo Excel: ' + str(e)}), 400
+    except Exception:
+        return jsonify({'error': 'No se pudo leer el archivo Excel'}), 400
 
     if not users:
         return jsonify({'error': 'El archivo no contiene usuarios validos'}), 400
     if len(users) > 500:
         return jsonify({'error': 'No se pueden crear mas de 500 usuarios a la vez'}), 400
 
-    default_api_config_id = request.form.get('api_config_id')
-    if default_api_config_id:
-        try:
-            default_api_config_id = int(default_api_config_id)
-        except (TypeError, ValueError):
-            default_api_config_id = None
-    default_password = request.form.get('default_password')
-    assign_extensions = request.form.get('assign_extensions', 'false').lower() in ('1', 'true', 'on', 'yes')
-    default_country = request.form.get('country')
-    default_category_id = request.form.get('category_id')
+    assign = request.form.get('assign_extensions', '').lower() in ('1','true','on','yes')
+    return _create_batch(users, request.form, assign)
 
-    result = _bulk_create_users_core(g.user, users, default_api_config_id, default_password, assign_extensions=assign_extensions, default_country=default_country, default_category_id=default_category_id)
-    if result[0] is None:
-        if result[1]:
-            return jsonify({'error': result[1][0].get('error', 'Permisos insuficientes')}), 409
-        return jsonify({'error': 'Permisos insuficientes'}), 403
-    created, errors, role = result
-    return jsonify({
-        'message': 'Importacion completada',
-        'created_count': len(created),
-        'error_count': len(errors),
-        'created': created,
-        'errors': errors
-    }), 200
+
+def _password_file(rows):
+    """Only newly issued credentials. Never spool plaintext XML to disk."""
+    import base64
+    import io
+    import xlsxwriter
+
+    buf = io.BytesIO()
+    with xlsxwriter.Workbook(buf, {'in_memory': True}) as book:
+        sheet = book.add_worksheet('Cuentas')
+        sheet.freeze_panes(1, 0)
+        sheet.set_column(0, 3, 28)
+        heading = book.add_format({'bold': True, 'bg_color': '#DBEAFE'})
+        sheet.write_row(0, 0, ['Equipo', 'Usuario', 'Nombre completo', 'Contraseña'], heading)
+        for i, row in enumerate(rows, 1):
+            for j, key in enumerate(('team', 'username', 'full_name', 'password')):
+                if sheet.write_string(i, j, row[key] or '') != 0:
+                    raise ValueError('Invalid spreadsheet field')
+    return base64.b64encode(buf.getvalue()).decode('ascii')
+
+
+def _batch_result(kind, rows, errors, export=True):
+    db = get_db()
+    try:
+        payload = {kind: [{k: v for k, v in row.items() if k != 'password'} for row in rows],
+                   kind + '_count': len(rows), 'errors': errors, 'error_count': len(errors)}
+        if export and rows:
+            payload['xlsx'] = _password_file(rows)
+        response = jsonify(payload)
+        response.headers['Cache-Control'] = 'private, no-store'
+        db.commit()
+    except Exception:
+        db.rollback()
+        app.logger.error('Account batch failed actor=%s operation=%s', g.user['id'], kind)
+        return jsonify(error='Error al preparar el lote. Verifique las cuentas antes de repetir.'), 500
+    app.logger.warning('Account batch actor=%s operation=%s excel=%s ids=%s',
+                       g.user['id'], kind, 'xlsx' in payload, [r['id'] for r in rows])
+    return response
+
+
+def _lock_batch(db, targets=()):
+    # Policy writes also lock the manager. Recheck session and role after waiting.
+    for uid in sorted(set(targets) | {g.user['id']}):
+        lock_user_row(db, uid)
+    actor = db.execute('''SELECT * FROM users WHERE id=? AND is_active=1
+                          AND deleted_at IS NULL AND role=? AND session_token=?''',
+                       (g.user['id'], g.user['role'], session['session_token'])).fetchone()
+    if not actor:
+        db.rollback()
+        return jsonify(error='Sesión caducada'), 401
+    g.user = dict(actor)
+    denial = business_policy.guard(db, g.user)
+    if denial:
+        db.rollback()
+        return denial
+
+
+def _create_batch(users, defaults, assign_extensions):
+    db = get_db()
+    default = defaults.get('default_password') or ''
+    if not isinstance(default, str) or any(not isinstance(u, dict) or
+            any(not isinstance(u.get(k) or '', str) for k in ('username','password','full_name','country'))
+            for u in users):
+        return jsonify(error='Formato inválido'), 400
+    # SQLite SAVEPOINTs must have an outer transaction.
+    denial = _lock_batch(db)
+    if denial:
+        return denial
+    export = business_policy.user_actions(db, g.user).get('export', True) is True
+    if not export and not default.strip() and any(not (u.get('password') or '').strip() for u in users):
+        db.rollback()
+        return jsonify(error='Sin permiso de exportación, indique todas las contraseñas.'), 403
+    created, errors, _ = _bulk_create_users_core(
+        g.user, users, defaults.get('api_config_id'), default, assign_extensions=assign_extensions,
+        default_country=defaults.get('country'), default_category_id=defaults.get('category_id'))
+    if created is None:
+        db.rollback()
+        return jsonify(error=errors[0]['error']), 409
+    for item in created:
+        item['team'] = item['username'] if g.user['role'] == 'admin' else g.user['username']
+    return _batch_result('created', created, errors, export)
 
 
 @app.route('/api/users/bulk-password', methods=['POST'])
 @manager_required
 def bulk_update_passwords():
-    """Bulk reset passwords for users, generating a random password per user.
+    """Confirm exactly the reviewed accounts. Changes invalidate all pending previews."""
+    import hmac
+    from itsdangerous import URLSafeTimedSerializer, BadSignature
 
-    Admin can reset team_admins/team_members (not other admins).
-    Team_admin can reset only their own team_members.
-    Payload: { "ids": [1, 2, 3] } (each gets a unique random 10-char password).
-    Cannot change own password here.
-    """
-    data = request.get_json() or {}
-    ids = data.get('ids')
-    # Backwards compatibility: accept { "items": [{"id":1}, ...] } as well
-    if ids is None:
-        items = data.get('items', [])
-        if isinstance(items, list):
-            ids = [it.get('id') for it in items if isinstance(it, dict)]
-    if not isinstance(ids, list) or not ids:
-        return jsonify({'error': 'Debe proporcionar una lista de usuarios'}), 400
-    if len(ids) > 500:
-        return jsonify({'error': 'No se pueden actualizar mas de 500 usuarios a la vez'}), 400
-
+    data = request.get_json(silent=True)
+    ids = data.get('ids') if isinstance(data, dict) else None
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 500 or any(
+            type(uid) is not int or not 0 < uid <= 2147483647 for uid in ids) or len(set(ids)) != len(ids):
+        return jsonify(error='Selección inválida'), 400
+    preview = data.get('preview') is True
+    if not preview and not isinstance(data.get('confirmation'), str):
+        return jsonify(error='Confirme la selección'), 400
     db = get_db()
-    current = g.user
-    updated = []
-    errors = []
+    if not preview:
+        denial = _lock_batch(db, ids)
+        if denial:
+            return denial
+    marks = ','.join('?' for _ in ids)
+    rows = [dict(r) for r in db.execute(f"""
+        SELECT u.id,u.username,u.full_name,u.role,u.team_creator_id,u.password_hash,
+               CASE WHEN u.role='team_admin' THEN u.username ELSE t.username END AS team
+          FROM users u LEFT JOIN users t ON t.id=u.team_creator_id
+         WHERE u.id IN ({marks}) AND u.deleted_at IS NULL ORDER BY u.id""", ids).fetchall()]
+    if len(rows) != len(ids) or any(
+            r['id'] == g.user['id'] or r['role'] == 'admin' or
+            (g.user['role'] == 'team_admin' and
+             (r['role'] != 'team_member' or r['team_creator_id'] != g.user['id'])) for r in rows):
+        db.rollback()
+        return jsonify(error='Selección no autorizada'), 403
 
-    for idx, uid in enumerate(ids):
-        if not uid:
-            errors.append({'index': idx, 'error': 'ID de usuario requerido'})
-            continue
-        if type(uid) not in (str, int) or not str(uid).isascii() or not str(uid).isdigit() or len(str(uid)) > 10 or not 0 < int(uid) <= 2147483647:
-            errors.append({'index': idx, 'error': 'ID no válido'})
-            continue
-        uid = int(uid)
-        lock_user_row(db, uid)
-        new_password = generate_password(10)
-
-        row = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (uid,)).fetchone()
-        if not row:
-            errors.append({'index': idx, 'id': uid, 'error': 'Usuario no encontrado'})
-            continue
-        if int(uid) == int(current['id']):
-            errors.append({'index': idx, 'id': uid, 'username': row['username'], 'error': 'Use "Mi Cuenta" para cambiar su propia contrasena'})
-            continue
-        if current['role'] == 'team_admin':
-            if row['role'] != 'team_member' or row['team_creator_id'] != current['id']:
-                errors.append({'index': idx, 'id': uid, 'error': 'Solo puede restablecer miembros de su equipo'})
-                continue
-        elif current['role'] == 'admin':
-            if row['role'] == 'admin':
-                errors.append({'index': idx, 'id': uid, 'username': row['username'], 'error': 'No puede modificar a otro administrador del sistema'})
-                continue
-
-        try:
-            db.execute("UPDATE users SET password_hash=?, session_token=NULL WHERE id=? AND deleted_at IS NULL", (hash_password(new_password), uid))
-            updated.append({'id': uid, 'username': row['username'], 'password': new_password})
-            EXPORTABLE_PASSWORDS[int(uid)] = new_password
-        except Exception as e:
-            errors.append({'index': idx, 'id': uid, 'username': row['username'], 'error': 'Error al actualizar: ' + str(e)})
-
-    db.commit()
-    return jsonify({
-        'message': 'Contrasenas actualizadas',
-        'updated_count': len(updated),
-        'error_count': len(errors),
-        'updated': updated,
-        'errors': errors
-    }), 200
+    signer = URLSafeTimedSerializer(app.secret_key, salt='account-batch-v1')
+    state = json.dumps([g.user['id'], session['session_token'], rows], sort_keys=True)
+    digest = hmac.new(signer.secret_key, state.encode(), hashlib.sha256).hexdigest()
+    if preview:
+        response = jsonify(confirmation=signer.dumps(digest), usernames=[r['username'] for r in rows])
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
+    try:
+        valid = secrets.compare_digest(signer.loads(data['confirmation'], max_age=120), digest)
+    except BadSignature:
+        valid = False
+    if not valid:
+        db.rollback()
+        return jsonify(error='Confirmación caducada o selección modificada'), 409
+    for row in rows:
+        del row['password_hash']
+        row['password'] = generate_password(10)
+        db.execute("UPDATE users SET password_hash=?, session_token=NULL WHERE id=?",
+                   (hash_password(row['password']), row['id']))
+    return _batch_result('updated', rows, [])
 
 
 def _users_for_export(current_user, *, directory=False):
@@ -5616,15 +5634,7 @@ def _users_for_export(current_user, *, directory=False):
     return rows
 
 
-def _build_users_workbook(rows, include_passwords=False, password_map=None, viewer_role='admin'):
-    """Build an openpyxl Workbook for user export.
-
-    include_passwords=True adds a 'Contrasena' column using password_map {id: plain},
-    intended only for freshly created/reset passwords. Existing accounts show
-    'Configurada (no visible)'.
-    """
-    from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill, Alignment
+def _build_users_workbook(rows, viewer_role='admin'):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
     wb = Workbook()
@@ -5639,9 +5649,6 @@ def _build_users_workbook(rows, include_passwords=False, password_map=None, view
     rows = [dict(r) for r in rows]
 
     headers = ['ID', 'Usuario', 'Nombre Completo', 'Rol', 'Extension', 'Pais Agente', 'Equipo/Admin', 'Pais/Config API', 'Estado', 'Creado', 'Ultimo Login IP', 'Ultimo Login']
-    if include_passwords:
-        headers.append('Contrasena')
-
     header_font = Font(bold=True, color='FFFFFF')
     header_fill = PatternFill(start_color='2563EB', end_color='2563EB', fill_type='solid')
     for ci, h in enumerate(headers, start=1):
@@ -5650,7 +5657,6 @@ def _build_users_workbook(rows, include_passwords=False, password_map=None, view
         cell.fill = header_fill
         cell.alignment = Alignment(horizontal='center')
 
-    password_map = password_map or {}
     for ri, r in enumerate(rows, start=2):
         creator = r['creator_username'] if viewer_role == 'admin' else None
         config_name = r['config_name'] if viewer_role == 'admin' else None
@@ -5679,15 +5685,13 @@ def _build_users_workbook(rows, include_passwords=False, password_map=None, view
             r['last_login_ip'] or '',
             _utc_to_ve(r['last_login_at'])
         ]
-        if include_passwords:
-            values.append(password_map.get(r['id'], 'Configurada (no visible)'))
         for ci, v in enumerate(values, start=1):
-            ws.cell(row=ri, column=ci, value=v)
+            cell = ws.cell(row=ri, column=ci, value=v)
+            if isinstance(v, str):
+                cell.data_type = "s"
 
     # Auto-ish column widths
     widths = [6, 18, 24, 26, 14, 14, 18, 20, 10, 22, 18, 22]
-    if include_passwords:
-        widths.append(18)
     for ci, w in enumerate(widths, start=1):
         ws.column_dimensions[chr(64 + ci) if ci <= 26 else 'A' + chr(64 + ci - 26)].width = w
 
@@ -5770,19 +5774,11 @@ def download_user_template():
 def export_users():
     """Export the visible user list as an .xlsx file (no password column).
 
-    Plain-text passwords are only exported immediately after a batch password
-    reset via /api/users/export-passwords. The general user list intentionally
-    omits passwords to avoid leaking credentials.
     """
     from io import BytesIO
     from flask import send_file
     rows = _users_for_export(g.user, directory=True)
-    wb = _build_users_workbook(
-        rows,
-        include_passwords=False,
-        viewer_role=g.user['role'],
-        password_map={}
-    )
+    wb = _build_users_workbook(rows, viewer_role=g.user['role'])
     buf = BytesIO()
     wb.save(buf)
     buf.seek(0)
@@ -5797,43 +5793,7 @@ def export_users():
 @app.route('/api/users/export-passwords', methods=['POST'])
 @manager_required
 def export_passwords():
-    """Export an .xlsx that includes plain-text passwords for the given ids.
-
-    Only ids present in `ids` AND freshly known via `passwords` map (created/reset
-    in the same operation) get their plain text. Others are marked as not visible.
-    Payload: { "ids": [1,2], "passwords": {"1": "plain123"} }
-    """
-    from io import BytesIO
-    from flask import send_file
-    data = request.get_json() or {}
-    ids = data.get('ids') or []
-    passwords = data.get('passwords') or {}
-    # Normalize keys to int
-    try:
-        id_set = set(int(i) for i in ids)
-    except (TypeError, ValueError):
-        return jsonify({'error': 'Lista de IDs invalida'}), 400
-    password_map = {}
-    for k, v in passwords.items():
-        try:
-            password_map[int(k)] = v
-        except (TypeError, ValueError):
-            continue
-
-    rows = _users_for_export(g.user)
-    # If ids provided, restrict to those; otherwise export all visible with known pw
-    if id_set:
-        rows = [r for r in rows if r['id'] in id_set]
-    wb = _build_users_workbook(rows, include_passwords=True, password_map=password_map, viewer_role=g.user['role'])
-    buf = BytesIO()
-    wb.save(buf)
-    buf.seek(0)
-    return send_file(
-        buf,
-        as_attachment=True,
-        download_name='contrasenas_usuarios.xlsx',
-        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-    )
+    return jsonify(error='Actualice la página. La descarga se incluye en el lote original.'), 410
 
 
 @app.route('/api/users/bulk-delete', methods=['POST'])

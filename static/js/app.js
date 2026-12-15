@@ -564,12 +564,15 @@ function applyMobileTableLabels(root) {
 // Modal
 // ============================================================
 function showModal(title, bodyHtml) {
+    clearBatch();
     document.getElementById('modal-title').textContent = title;
     document.getElementById('modal-body').innerHTML = bodyHtml;
     document.getElementById('modal-overlay').style.display = 'flex';
 }
 
 function hideModal() {
+    if (document.querySelector('#modal-body form[data-batch] [data-busy]')) return;
+    clearBatch();
     document.getElementById('modal-overlay').style.display = 'none';
 }
 
@@ -630,6 +633,7 @@ function goLogin() {
 }
 
 function showLogin() {
+    clearBatch();
     document.getElementById('login-screen').style.display = 'flex';
     document.getElementById('main-layout').style.display = 'none';
 }
@@ -703,6 +707,7 @@ document.addEventListener('visibilitychange', refreshManagerMenu);
 window.addEventListener('focus', refreshManagerMenu);
 
 async function logout() {
+    clearBatch();
     await api('/api/auth/logout', { method: 'POST' });
     state.user = null;
     showLogin();
@@ -2423,7 +2428,7 @@ async function renderUsers(container, resetFilters = false) {
         function applyActions() {
             const visibility = {
                 showBulkCreateModal: actions.create, showBulkImportModal: actions.create,
-                showBulkPasswordModal: actions.manage, bulkDeleteUsers: actions.manage,
+                showBulkPasswordModal: actions.manage !== false && actions.export !== false, bulkDeleteUsers: actions.manage,
                 exportUsers: actions.export,
                 showAddUserModal: actions.create !== false || actions.create_data !== false
             };
@@ -2874,7 +2879,7 @@ async function showBulkCreateModal() {
         : 'Se crearan Miembros de Equipo bajo tu gestion.';
 
     showModal('Creacion Masiva de Usuarios',
-        '<form onsubmit="handleBulkCreate(event)">' +
+        '<form data-batch onsubmit="handleBulkCreate(event)">' + batchHint() +
             '<div style="margin-bottom:12px;">' +
                 '<a href="/api/users/template" download="plantilla_usuarios.xlsx" class="btn btn-secondary" style="font-size:13px;padding:6px 12px;">⬇ Descargar plantilla Excel</a>' +
             '</div>' +
@@ -2886,12 +2891,12 @@ async function showBulkCreateModal() {
             '</div>' +
             '<div class="form-group"><label>Lista de usuarios *</label>' +
                 '<textarea name="users_text" id="bulk-users-text" rows="10" style="width:100%;font-family:monospace;font-size:13px;" placeholder="usuario,contrasena,nombre_completo,pais&#10;jperez,,Juan Perez,mx&#10;mlopez,,Maria Lopez,co&#10;garcia,,," required></textarea>' +
-                '<small class="text-secondary">Formato: <strong>usuario,contrasena,nombre_completo,pais</strong> (una linea por usuario). Solo el <strong>usuario es obligatorio</strong>; contrasena, nombre y pais son opcionales. El pais acepta mx/co/pe. Las <strong>extensiones no se indican aqui</strong>: se asignan automaticamente marcando la opcion inferior. Si omite la contrasena se genera automaticamente una clave de 10 caracteres alfanumericos.' +
+                '<small class="text-secondary">Formato: <strong>usuario,contrasena,nombre_completo,pais</strong> (una linea por usuario). Solo el <strong>usuario es obligatorio</strong>; contrasena, nombre y pais son opcionales. El pais acepta mx/co/pe. Las <strong>extensiones no se indican aqui</strong>: se asignan automaticamente marcando la opcion inferior. ' +
                 '<br>Descargue la plantilla Excel o pegue datos desde Excel/CSV (use coma como separador).</small>' +
             '</div>' +
             '<div class="form-group"><label>Contrasena por defecto (opcional)</label>' +
-                '<input type="text" name="default_password" id="bulk-default-pwd" placeholder="Se usa cuando la linea no trae contrasena" minlength="6">' +
-                '<small class="text-secondary">Si una linea solo tiene usuario (o usuario,nombre), se asignara esta contrasena.</small>' +
+                '<input type="password" autocomplete="new-password" name="default_password" id="bulk-default-pwd" placeholder="Se usa cuando la linea no trae contrasena" minlength="6">' +
+                '<small class="text-secondary">Si falta la contraseña de una cuenta, se asignara esta contrasena.</small>' +
             '</div>' +
             '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="bulk-assign-ext" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar automaticamente una extension/telefono a cada usuario</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais para cada usuario nuevo. Si no hay suficientes extensiones, las filas restantes se marcan como error para que el administrador agregue mas.</small></div>' +
             apiConfigHtml +
@@ -2913,6 +2918,7 @@ function normalizeCountryInput(val) {
     if (['mx', 'mexico', 'méxico', 'mex', '52', '+52'].indexOf(v) >= 0) return 'mx';
     if (['co', 'colombia', 'col', '57', '+57'].indexOf(v) >= 0) return 'co';
     if (['pe', 'peru', 'perú', 'per', '51', '+51'].indexOf(v) >= 0) return 'pe';
+    if (['ar', 'argentina', '54', '+54'].indexOf(v) >= 0) return 'ar';
     return '';
 }
 
@@ -2936,7 +2942,7 @@ function parseBulkUsersText(text, defaultPassword, defaultCountry) {
             errors.push({ line: idx + 1, error: 'Usuario vacio' });
             return;
         }
-        if (!password || password.length < 6) {
+        if (password && password.length < 6) {
             errors.push({ line: idx + 1, username: username, error: 'Contrasena minima de 6 caracteres' });
             return;
         }
@@ -2987,6 +2993,8 @@ async function handleBulkCreate(event) {
     }
 
     var submitBtn = document.getElementById('bulk-create-submit');
+    if (submitBtn.disabled) return;
+    submitBtn.dataset.busy = '1';
     submitBtn.disabled = true;
     submitBtn.textContent = 'Creando...';
 
@@ -2995,6 +3003,7 @@ async function handleBulkCreate(event) {
         if (apiConfigId) body.api_config_id = apiConfigId;
         if (defaultCountry) body.country = defaultCountry;
         var result = await api('/api/users/bulk', { method: 'POST', body: body });
+        if (!submitBtn.isConnected) return;
         var html = '<strong>Creacion completada.</strong> Creados: ' + result.created_count + '.';
         if (assignExtensions && result.created && result.created.length) {
             var assigned = result.created.filter(function(u){ return u.extnumber; });
@@ -3007,15 +3016,17 @@ async function handleBulkCreate(event) {
                 result.errors.map(function(e) { return '<li>' + escapeHtml(e.username || ('#' + e.index)) + ': ' + escapeHtml(e.error) + '</li>'; }).join('') + '</ul>';
         }
         showResult(html, result.error_count > 0 ? 'error' : 'success');
+        deliverBatch(result, submitBtn, resultEl);
         showToast('Usuarios creados: ' + result.created_count, result.error_count > 0 ? 'error' : 'success');
         if (result.created_count > 0) {
             // Refresh user list in background after a short delay
-            setTimeout(function() { renderUsers(document.getElementById('page-content')); }, 800);
+            setTimeout(function() { if (document.getElementById('bulk-selected-count')) renderUsers(document.getElementById('page-content')); }, 800);
         }
     } catch (err) {
         showResult('Error: ' + escapeHtml(err.message), 'error');
     } finally {
-        submitBtn.disabled = false;
+        delete submitBtn.dataset.busy;
+        submitBtn.disabled = submitBtn.hidden;
         submitBtn.textContent = 'Crear Usuarios';
     }
 }
@@ -3027,7 +3038,7 @@ async function showBulkImportModal() {
     var apiConfigHtml = '<div class="form-group"><label>Configuracion API</label><p class="text-secondary" style="margin:4px 0 0;"><strong>Automatica por pais.</strong> Cada cuenta usa la configuracion SMS y voz del pais del Administrador de Equipo. Si un pais no esta configurado, esa funcionalidad devolvera error 404.</p></div>';
 
     showModal('Importar Usuarios desde Excel',
-        '<form onsubmit="handleBulkImport(event)" enctype="multipart/form-data">' +
+        '<form data-batch onsubmit="handleBulkImport(event)" enctype="multipart/form-data">' + batchHint() +
             '<div class="form-group">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">' +
                     '<label style="margin:0;">Archivo Excel (.xlsx) *</label>' +
@@ -3046,7 +3057,7 @@ async function showBulkImportModal() {
                     : '<small class="text-secondary">Define de que pool de extensiones se asigna cuando la fila no trae pais.</small>') +
             '</div>' +
             '<div class="form-group"><label>Contrasena por defecto (opcional)</label>' +
-                '<input type="text" name="default_password" id="bulk-import-default-pwd" minlength="6" placeholder="Se usa cuando la fila no trae contrasena">' +
+                '<input type="password" autocomplete="new-password" name="default_password" id="bulk-import-default-pwd" minlength="6" placeholder="Se usa cuando la fila no trae contrasena">' +
             '</div>' +
             '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="bulk-import-assign-ext" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar automaticamente una extension/telefono a cada usuario</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais para cada usuario nuevo. Si no hay suficientes extensiones, las filas restantes se marcan como error.</small></div>' +
             apiConfigHtml +
@@ -3082,6 +3093,8 @@ async function handleBulkImport(event) {
 
     var resultEl = document.getElementById('bulk-import-result');
     var submitBtn = document.getElementById('bulk-import-submit');
+    if (submitBtn.disabled) return;
+    submitBtn.dataset.busy = '1';
     submitBtn.disabled = true;
     submitBtn.textContent = 'Importando...';
     resultEl.style.display = 'block';
@@ -3093,31 +3106,28 @@ async function handleBulkImport(event) {
     resultEl.textContent = 'Procesando archivo...';
 
     try {
-        var response = await fetch('/api/users/bulk-import', {
-            method: 'POST',
-            credentials: 'include',
-            body: formData
-        });
-        var data = await response.json().catch(function() { return { error: 'Respuesta invalida del servidor' }; });
-        if (!response.ok) throw new Error(data.error || 'Error al importar');
+        var data = await api('/api/users/bulk-import', { method:'POST', body:formData });
+        if (!submitBtn.isConnected) return;
         var hasErrors = (data.errors || []).length > 0;
         resultEl.style.background = hasErrors ? '#FEF3C7' : '#ECFDF5';
         resultEl.style.color = hasErrors ? '#B45309' : 'var(--success)';
         var html = '<strong>Importacion completada.</strong> Creados: ' + data.created_count + '. Errores: ' + data.error_count + '.';
         if (hasErrors) {
             html += '<ul style="margin:6px 0 0;padding-left:18px;max-height:180px;overflow:auto;">' +
-                data.errors.map(function(e) { return '<li>Fila ' + e.row + (e.username ? ' (' + escapeHtml(e.username) + ')' : '') + ': ' + escapeHtml(e.error) + '</li>'; }).join('') + '</ul>';
+                data.errors.map(function(e) { return '<li>Fila ' + (e.index + 2) + (e.username ? ' (' + escapeHtml(e.username) + ')' : '') + ': ' + escapeHtml(e.error) + '</li>'; }).join('') + '</ul>';
         }
         resultEl.innerHTML = html;
+        deliverBatch(data, submitBtn, resultEl);
         showToast('Usuarios creados: ' + data.created_count, hasErrors ? 'error' : 'success');
-        if (data.created_count > 0) setTimeout(function() { renderUsers(document.getElementById('page-content')); }, 800);
+        if (data.created_count > 0) setTimeout(function() { if (document.getElementById('bulk-selected-count')) renderUsers(document.getElementById('page-content')); }, 800);
     } catch (err) {
         resultEl.style.background = '#FEE2E2';
         resultEl.style.color = 'var(--danger)';
         resultEl.textContent = 'Error: ' + err.message;
         showToast(err.message, 'error');
     } finally {
-        submitBtn.disabled = false;
+        delete submitBtn.dataset.busy;
+        submitBtn.disabled = submitBtn.hidden;
         submitBtn.textContent = 'Importar';
     }
 }
@@ -3126,13 +3136,13 @@ async function showBulkPasswordModal() {
     var selected = getSelectedUsers();
     if (!selected.length) { showToast('Selecciona al menos un usuario', 'error'); return; }
     showModal('Cambio Masivo de Contrasena',
-        '<form onsubmit="handleBulkPassword(event)">' +
+        '<form data-batch data-ids="' + JSON.stringify(selected.map(u => u.id)) + '" onsubmit="handleBulkPassword(event)">' +
             '<div class="form-group"><label>Usuarios seleccionados: ' + selected.length + '</label>' +
                 '<div style="max-height:120px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px;font-size:13px;">' +
                 selected.map(function(u) { return escapeHtml(u.username); }).join('<br>') + '</div>' +
             '</div>' +
             '<div class="form-group" style="background:var(--light-blue-bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-size:13px;color:var(--text-secondary);">' +
-                'Se generara automaticamente una contrasena aleatoria de 10 caracteres (letras y numeros) para cada usuario seleccionado. Podras verla y exportarla en el resultado.' +
+                batchHint() +
             '</div>' +
             '<div id="bulk-password-result" style="display:none;margin-bottom:12px;"></div>' +
             '<div class="modal-footer" style="padding:16px 0 0;">' +
@@ -3143,87 +3153,91 @@ async function showBulkPasswordModal() {
     );
 }
 
-async function handleBulkPassword(event) {
-    event.preventDefault();
-    var selected = getSelectedUsers();
-    var submitBtn = document.getElementById('bulk-password-submit');
-    var resultEl = document.getElementById('bulk-password-result');
-    submitBtn.disabled = true;
-    submitBtn.textContent = 'Generando...';
-    resultEl.style.display = 'block';
-    resultEl.style.padding = '10px 12px';
-    resultEl.style.borderRadius = '8px';
-    resultEl.style.fontSize = '13px';
-    resultEl.style.background = '#EFF6FF';
-    resultEl.textContent = 'Aplicando cambios...';
-    try {
-        var result = await api('/api/users/bulk-password', {
-            method: 'POST',
-            body: { ids: selected.map(function(u) { return u.id; }) }
-        });
-        var updated = result.updated || [];
-        var hasErrors = (result.errors || []).length > 0;
-        resultEl.style.background = hasErrors ? '#FEF3C7' : '#ECFDF5';
-        resultEl.style.color = hasErrors ? '#B45309' : 'var(--success)';
-        var html = '<strong>Contrasenas actualizadas: ' + result.updated_count + '.</strong>';
-        if (updated.length) {
-            html += '<div style="margin-top:8px;display:grid;gap:4px;max-height:200px;overflow:auto;">' +
-                updated.map(function(u) {
-                    return '<div style="display:flex;justify-content:space-between;gap:8px;padding:4px 8px;background:#fff;border:1px solid var(--border);border-radius:6px;">' +
-                        '<span style="font-weight:500;">' + escapeHtml(u.username) + '</span>' +
-                        '<code style="color:var(--primary-blue);font-weight:600;">' + escapeHtml(u.password) + '</code></div>';
-                }).join('') + '</div>';
-            html += '<div style="margin-top:10px;"><button type="button" class="btn btn-secondary" onclick="downloadResetPasswords()">Descargar Excel (.xlsx)</button></div>';
-        }
-        if (hasErrors) {
-            html += '<ul style="margin:6px 0 0;padding-left:18px;max-height:180px;overflow:auto;">' +
-                result.errors.map(function(e) { return '<li>' + escapeHtml(e.username || ('ID ' + e.id)) + ': ' + escapeHtml(e.error) + '</li>'; }).join('') + '</ul>';
-        }
-        resultEl.innerHTML = html;
-        if (updated.length) {
-            lastResetPasswords = { ids: updated.map(function(u) { return u.id; }), passwords: updated.reduce(function(acc, u) { acc[u.id] = u.password; return acc; }, {}) };
-            // Auto-download the account+password spreadsheet for this batch
-            downloadResetPasswords();
-        }
-        showToast('Contrasenas actualizadas: ' + result.updated_count, hasErrors ? 'error' : 'success');
-    } catch (err) {
-        resultEl.style.background = '#FEE2E2';
-        resultEl.style.color = 'var(--danger)';
-        resultEl.textContent = 'Error: ' + err.message;
-        showToast(err.message, 'error');
-    } finally {
-        submitBtn.disabled = false;
-        submitBtn.textContent = 'Generar Contrasenas';
+function batchText(es, zh) {
+    return document.documentElement.lang.startsWith('zh') ? zh : es;
+}
+
+function batchHint() {
+    return '<small>' + (state.user.userActions?.export === false
+        ? batchText('Sin exportación. Indique todas las contraseñas.', '没有导出权限，请为每个账户提供密码。')
+        : batchText('Las contraseñas se entregan en Excel. Guarde el archivo en un lugar seguro.', '密码通过 Excel 交付，请妥善保管文件。')) + '</small>';
+}
+
+function clearBatch() {
+    const form = document.querySelector('#modal-body form[data-batch]');
+    if (form) {
+        form.dispatchEvent(new Event('discard'));
+        form.remove();
     }
 }
 
-var lastResetPasswords = null;
+window.addEventListener('pagehide', clearBatch);
 
-async function downloadResetPasswords() {
-    if (!lastResetPasswords || !lastResetPasswords.ids.length) { return; }
+function deliverBatch(result, button, panel) {
+    if (!button.isConnected || !(result.created_count || result.updated_count)) return;
+    const form = button.form;
+    form.reset();
+    button.hidden = true;
+    button.style.display = 'none';
+    form.querySelectorAll('input,select,textarea').forEach(field => field.disabled = true);
+    if (!result.xlsx) return;
+    const bytes = Uint8Array.from(atob(result.xlsx), c => c.charCodeAt(0));
+    delete result.xlsx;
+    const url = URL.createObjectURL(new Blob([bytes], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    }));
+    const link = document.createElement('a');
+    link.download = 'cuentas_' + new Date().toISOString().replace(/[:.]/g, '-') + '.xlsx';
+    link.href = url;
+    link.className = 'btn btn-secondary';
+    link.textContent = batchText('Descargar Excel', '下载 Excel');
+    const hint = document.createElement('p');
+    hint.textContent = batchText('Si no se inició la descarga, use el enlace antes de cerrar (2 minutos).',
+        '若下载未开始，请在关闭前使用下方链接重试，链接有效期为 2 分钟。');
+    panel.append(hint, link);
+    const deadline = Date.now() + 120000;
+    function discard() {
+        clearTimeout(timer);
+        URL.revokeObjectURL(url);
+        link.remove();
+        hint.textContent = batchText('Enlace caducado', '下载链接已过期');
+        form.removeEventListener('discard', discard);
+    }
+    const timer = setTimeout(discard, 120000);
+    form.addEventListener('discard', discard);
+    link.onclick = e => {
+        if (Date.now() >= deadline) { e.preventDefault(); discard(); }
+    };
+    link.click();
+}
+
+async function handleBulkPassword(event) {
+    event.preventDefault();
+    const button = document.getElementById('bulk-password-submit');
+    if (button.disabled) return;
+    const panel = document.getElementById('bulk-password-result');
+    const ids = JSON.parse(button.form.dataset.ids);
+    const path = '/api/users/bulk-password';
+    button.disabled = true;
+    panel.style.display = 'block';
     try {
-        var response = await fetch('/api/users/export-passwords', {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(lastResetPasswords)
-        });
-        if (!response.ok) {
-            var data = await response.json().catch(function() { return {}; });
-            throw new Error(data.error || 'Error al exportar');
-        }
-        var blob = await response.blob();
-        var url = window.URL.createObjectURL(blob);
-        var a = document.createElement('a');
-        a.href = url;
-        a.download = 'contrasenas_usuarios_' + new Date().toISOString().slice(0,10) + '.xlsx';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url);
-        showToast('Archivo de contrasenas descargado', 'success');
+        const preview = await api(path, {method:'POST', body:{ids, preview:true}});
+        if (!button.isConnected || !confirm(batchText(
+            'Se invalidarán las contraseñas y sesiones de estas cuentas. ¿Continuar?',
+            '以下账户的原密码和登录会话将失效，确认重置？') + '\n' + preview.usernames.join(', '))) return;
+        button.dataset.busy = '1';
+        panel.textContent = batchText('Generando Excel…', '正在生成 Excel…');
+        const result = await api(path, {method:'POST', body:{ids, confirmation:preview.confirmation}});
+        if (!button.isConnected) return;
+        if (!result.xlsx) throw new Error(batchText('Verifique el resultado antes de repetir.', '请先核对操作结果，避免重复重置。'));
+        panel.textContent = batchText('Contraseñas actualizadas: ', '已重置密码的账户数：') + result.updated_count;
+        deliverBatch(result, button, panel);
     } catch (err) {
-        showToast(err.message, 'error');
+        panel.textContent = err.message + (button.dataset.busy ? batchText(
+            ' Verifique las cuentas antes de repetir.', ' 请先核对账户，避免重复重置。') : '');
+    } finally {
+        delete button.dataset.busy;
+        button.disabled = button.hidden;
     }
 }
 

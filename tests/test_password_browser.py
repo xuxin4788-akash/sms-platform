@@ -1,0 +1,81 @@
+"""End-to-end Excel handoff on isolated SQLite accounts."""
+import shutil
+import threading
+import unittest
+from io import BytesIO
+
+from openpyxl import Workbook, load_workbook
+from werkzeug.serving import make_server
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+@unittest.skipUnless(sync_playwright and shutil.which('chromium'), 'requires Playwright and Chromium')
+class BatchBrowser(unittest.TestCase):
+    def test_delivery(self):
+        import voice_test_util as V
+        a = V.setup_db()
+        self.addCleanup(V.teardown_db)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE users SET password_hash=? WHERE role='admin'", (a.hash_password('sample123'),))
+            db.commit()
+        server = make_server('127.0.0.1', 0, a.app, threaded=True)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+            page = browser.new_page()
+            page.set_default_timeout(5000)
+            errors = []
+            page.on('pageerror',lambda e: errors.append(str(e)))
+            page.route('https://**/*', lambda route: route.abort())
+            page.goto(f'http://127.0.0.1:{server.server_port}/', wait_until='domcontentloaded')
+            page.fill('#login-username', 'admin')
+            page.fill('#login-password', 'sample123')
+            page.press('#login-password', 'Enter')
+            page.click('[data-page="users"]')
+
+            def download(selector):
+                with page.expect_download() as event:
+                    page.click(selector)
+                content = event.value.path().read_bytes()
+                row = list(load_workbook(BytesIO(content)).active.values)[1]
+                self.assertNotIn(row[-1],page.locator('#modal-body').inner_text())
+                return row
+
+            page.click('[onclick="showBulkCreateModal()"]')
+            page.select_option('#bulk-country','mx')
+            page.fill('#bulk-users-text','sample-team')
+            row = download('#bulk-create-submit')
+            self.assertEqual(row[:2],('sample-team','sample-team'))
+            self.assertEqual(download('#bulk-result a[download]'),row)
+            page.evaluate('hideModal()')
+            self.assertEqual(page.locator('form[data-batch]').count(),0)
+            page.locator('[data-username="sample-team"].user-row-check').check()
+            page.click('[onclick="showBulkPasswordModal()"]')
+            page.once('dialog', lambda d: d.dismiss())
+            page.click('#bulk-password-submit')
+            page.wait_for_selector('#bulk-password-submit:enabled')
+            page.once('dialog', lambda d: d.accept())
+            new = download('#bulk-password-submit')
+            self.assertEqual(new[:2],row[:2])
+            self.assertNotEqual(new[-1],row[-1])
+            page.evaluate('hideModal()')
+            page.click('[onclick="showBulkImportModal()"]')
+            page.select_option('#bulk-import-country','mx')
+            buf = BytesIO()
+            wb = Workbook()
+            wb.active.append(['usuario','nombre'])
+            wb.active.append(['team-import','demo'])
+            wb.save(buf)
+            page.set_input_files('#bulk-import-file',dict(name='users.xlsx',mimeType='application/octet-stream',buffer=buf.getvalue()))
+            self.assertEqual(download('#bulk-import-submit')[1],'team-import')
+            page.evaluate('logout()')
+            self.assertEqual(page.locator('form[data-batch]').count(),0)
+            self.assertFalse(errors,errors)
+            browser.close()

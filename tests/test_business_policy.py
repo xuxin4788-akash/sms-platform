@@ -275,12 +275,25 @@ class BusinessPermissions(base.PolicyTest):
                 self.assertEqual(client.post(url,json={}).status_code,403)
         self.assertEqual(leader.post('/api/users/bulk',json=dict(users=[{'username':'blocked'}],assign_extensions=True)).status_code,403)
         change(root,team,voice_countries=['mx'],sms_countries=['mx'])
-        result = leader.post('/api/users/bulk-password', json={'ids':[unassigned,outsider,analyst,peer]}).json
+        reset = '/api/users/bulk-password'
+        for denied in (unassigned, outsider, analyst):
+            self.assertEqual(leader.post(reset,json=dict(ids=[peer,denied],preview=True)).status_code,403)
+        token = leader.post(reset,json=dict(ids=[peer],preview=True)).json['confirmation']
+        result = leader.post(reset,json=dict(ids=[peer],confirmation=token)).json
         self.assertEqual([r['id'] for r in result['updated']],[peer])
-        self.assertEqual(result['error_count'],3)
+        self.assertEqual(result['error_count'],0)
         for name in ('independent','outside'):
             login(name)
-        change(root,team,manage=False,data=True)
+        pending = leader.post(reset,json=dict(ids=[peer],preview=True)).json['confirmation']
+        change(root,team,export=False)
+        self.assertEqual(leader.post(reset,json=dict(ids=[peer],confirmation=pending)).status_code,403)
+        self.assertEqual(leader.post(reset,json=dict(ids=[peer],preview=True)).status_code,403)
+        self.assertEqual(leader.post('/api/users/bulk',json=dict(users=[dict(username='nodownload')])).status_code,403)
+        supplied = leader.post('/api/users/bulk',json=dict(users=[dict(username='nodownload',password='123456')]))
+        self.assertEqual(supplied.json['created_count'],1)
+        self.assertNotIn('xlsx',supplied.json)
+        self.assertNotIn('password',supplied.json['created'][0])
+        change(root,team,manage=False,data=True,export=True)
         self.assertEqual(leader.put(edit,json={'password':'newpassword'}).status_code,403)
         self.assertEqual(leader.put(route,json=dict(team=team,previous=sorted(rights),rights=[])).status_code,200)
         self.assertEqual(observer.get(report,query_string=query).status_code,403)
