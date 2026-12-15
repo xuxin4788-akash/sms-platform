@@ -5187,7 +5187,10 @@ function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=fa
     });
 }
 
-let roleMenuCatalog = [];
+// app.js runs after the sidebar markup and before deferred localization.
+// Keep original labels for both the role editor and the new-role dialog.
+const roleMenuCatalog = Array.from(document.querySelectorAll('.sidebar-nav [data-page]'), el =>
+    ({id: el.dataset.page, label: el.querySelector('span')?.textContent || el.dataset.page}));
 
 async function renderRolePermissions(container, selectedRole) {
     if (state.user.role !== 'admin') return renderAccessDenied(container);
@@ -5196,8 +5199,6 @@ async function renderRolePermissions(container, selectedRole) {
         const data = await api('/api/role-permissions');
         const roles = data.roles;
         if (!container.isConnected) return;
-        roleMenuCatalog = Array.from(document.querySelectorAll('.sidebar-nav [data-page]'), el =>
-            ({id: el.dataset.page, label: el.querySelector('span')?.textContent || el.dataset.page}));
         const heading = role => escapeHtml(role.role_label || role.role);
         container.innerHTML = `<section class="role-center">
             <div class="flex-between"><h1>Permisos por Rol</h1>
@@ -5298,7 +5299,9 @@ async function renderRolePermissions(container, selectedRole) {
 
 function showCreateRoleModal() {
     var checkboxes = roleMenuCatalog.map(function(item) {
-        return '<label style="display:flex;align-items:center;gap:8px;padding:8px 0;cursor:pointer;border-bottom:1px solid var(--border);"><input type="checkbox" class="new-role-perm" value="' + item.id + '" style="width:16px;height:16px;accent-color:var(--primary);"><span style="font-size:14px;">' + escapeHtml(item.label) + ' ' + menuRestriction('',item.id) + '</span></label>';
+        const reason = menuRestriction('', item.id);
+        return '<label style="display:flex;align-items:center;gap:8px;padding:8px 0;cursor:pointer;border-bottom:1px solid var(--border);"><input type="checkbox" class="new-role-perm" value="' + item.id + '" style="width:16px;height:16px;accent-color:var(--primary);"><span style="font-size:14px;">' + escapeHtml(item.label) + '</span>' +
+            (reason ? '<small>'+reason+'</small>' : '') + '</label>';
     }).join('');
     showModal('Crear Rol', '<form onsubmit="createRole(event)"><div class="form-group"><label>Identifador del rol</label><input type="text" name="role" required placeholder="ej. data_specialist" pattern="[a-z0-9_]+" title="Solo minusculas, numeros y guiones bajos"><small class="text-secondary">Clave unica del rol (minusculas, sin espacios).</small></div><div class="form-group"><label>Nombre del rol</label><input type="text" name="label" required placeholder="ej. Analista de Datos"><small class="text-secondary">Nombre que se muestra en la lista de usuarios.</small></div><div class="form-group"><label style="font-weight:600;">Permisos</label><div style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:0 12px;">' + checkboxes + '</div><small class="text-secondary">Los enlaces restringidos serán visibles pero estarán bloqueados.</small></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Crear Rol</button></div></form>');
 }

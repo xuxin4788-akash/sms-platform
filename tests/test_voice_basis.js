@@ -49,7 +49,7 @@ test('selected restricted menus are inert and recover when admin logs in', () =>
         dataset:{page},style:{},setAttribute(k,v){this[k]=v},removeAttribute(k){delete this[k]}
     }));
     const ctx = vm.createContext({document:{querySelectorAll:()=>links}});
-    vm.runInContext(src.slice(src.indexOf('function menuRestriction'),src.indexOf('let roleMenuCatalog')),ctx);
+    vm.runInContext(src.slice(src.indexOf('function menuRestriction'),src.indexOf('const roleMenuCatalog')),ctx);
     ctx.applyRoleSidebar('team_admin',['role-permissions','voice-cdr'],[]);
     assert.equal(links[0].style.display,'flex');
     assert.equal(links[0].href,undefined);

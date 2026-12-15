@@ -79,6 +79,9 @@ class UserFilters(unittest.TestCase):
                     expect(page.locator('#page-content section')).to_contain_text('Página 1')
                     page.locator('#ops-back').click()
                     expect(names).to_have_count(initial)
+                    # Enter with an already translated sidebar, then reload in Chinese.
+                    language = page.locator('.topbar .language-picker')
+                    language.select_option('zh')
                     page.click('[data-page="role-permissions"]')
                     expect(page.locator('.role-grid input:enabled')).to_have_count(30)
                     page.reload(wait_until='domcontentloaded')
@@ -93,6 +96,20 @@ class UserFilters(unittest.TestCase):
                     page.evaluate("previousView.innerHTML = 'late response'")
                     page.locator('.role-switch button').nth(1).click()
                     page.locator('.role-grid input').first.click()
+                    expect(page.locator('#role-save')).to_be_enabled()
+                    boxes = page.locator('.role-grid input')
+                    draft = boxes.evaluate_all('xs => xs.map(x => [x.value, x.checked])')
+                    for lang, home, restriction in [('es', 'Panel Principal', 'Requiere permiso'),
+                                                    ('zh', '首页', '需要授权'),
+                                                    ('es', 'Panel Principal', 'Requiere permiso')]:
+                        language.select_option(lang)
+                        expect(page.locator('.role-grid span').first).to_have_text(home)
+                        expect(page.locator('.role-grid input[value=settlement] ~ small')).to_have_text(restriction)
+                        self.assertEqual(boxes.evaluate_all('xs => xs.map(x => [x.value, x.checked])'), draft)
+                        self.assertEqual(boxes.evaluate_all('''xs => xs.filter(x =>
+                            x.nextElementSibling.textContent !== document.querySelector(
+                                '.sidebar-nav [data-page="' + x.value + '"] span').textContent
+                        ).map(x => x.value)'''), [])
                     expect(page.locator('#role-save')).to_be_enabled()
                     page.locator('#role-reset').click()
                     expect(page.locator('.role-grid input:enabled')).to_have_count(30)
