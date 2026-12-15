@@ -21,6 +21,10 @@ class BusinessPermissions(base.PolicyTest):
             other = add('other', 'team_admin')
             user = add('member', 'team_member', team)
             peer = add('peer', 'team_member', team)
+            unassigned = add('independent', 'team_member')
+            outsider = add('outside', 'team_member', other)
+            db.execute("INSERT INTO role_permissions(role,label,permissions) VALUES ('legacy','Legacy','[]')")
+            legacy = add('legacy-user','legacy',team)
             analyst = add('observer', 'data_agent', team)
             db.execute("""UPDATE sms_api_configs SET country='',name='Mexico',domain='test.invalid',
                        spid='test',api_pwd='test',is_active=1 WHERE lower(country)='mx'""")
@@ -146,12 +150,44 @@ class BusinessPermissions(base.PolicyTest):
         self.assertIsNone(leader.get(path(user)).json['previous']['config'].get('extension'))
         with a.app.app_context():
             self.assertIsNone(a.get_db().execute('SELECT assigned_to FROM extensions WHERE id=?',(ext,)).fetchone()['assigned_to'])
+        # Legacy edit must use the team country even when the form requests Argentina.
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("INSERT INTO extensions(country,extnumber) VALUES ('mx','771177')")
+            db.commit()
+        edit = '/api/users/' + str(peer)
+        self.assertEqual(leader.put(edit,json=dict(assign_extension=True,country='ar')).status_code,200)
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertEqual(db.execute('SELECT extnumber FROM users WHERE id=?',(peer,)).fetchone()['extnumber'],'771177')
+        self.assertEqual(leader.post('/api/users',json=dict(username='wrong',role='legacy')).status_code,403)
+        self.assertEqual(leader.post('/api/users',json=dict(username='no-pool',assign_extension=True)).status_code,409)
+        change(root,team,voice_countries=['ar'],sms_countries=['co'])
+        self.assertFalse(leader.get('/api/users').json['actions']['auto_voice'])
+        for client in (leader,login('legacy-user')):
+            for url in ('/api/voice/call','/api/sms/send'):
+                self.assertEqual(client.post(url,json={}).status_code,403)
+        self.assertEqual(leader.post('/api/users/bulk',json=dict(users=[{'username':'blocked'}],assign_extensions=True)).status_code,403)
+        change(root,team,voice_countries=['mx'],sms_countries=['mx'])
+        result = leader.post('/api/users/bulk-password', json={'ids':[unassigned,outsider,analyst,peer]}).json
+        self.assertEqual([r['id'] for r in result['updated']],[peer])
+        self.assertEqual(result['error_count'],3)
+        for name in ('independent','outside'):
+            login(name)
+        change(root,team,manage=False,data=True)
+        self.assertEqual(leader.put(edit,json={'password':'newpassword'}).status_code,403)
+        self.assertEqual(leader.put(route,json=dict(team=team,previous=sorted(rights),rights=[])).status_code,200)
+        self.assertEqual(observer.get(report,query_string=query).status_code,403)
+        self.assertEqual(leader.put(route,json=dict(team=team,previous=[],rights=rights)).status_code,200)
         change(root,team,create=False,create_data=True)
         self.assertEqual(leader.post('/api/users/bulk',json={'role':'data_agent'}).status_code,403)
         change(root,team,create=False,create_data=False,manage=False,sms=False,voice=False,
                mail=False,data=False,export=False,cost=False)
         self.assertEqual(observer.get(report,query_string=query).status_code,403)
         self.assertEqual(leader.put(route,json={}).status_code,403)
+        self.assertEqual(leader.post('/api/config/email/senders',json={}).status_code,403)
+        self.assertEqual(leader.post('/api/config/email/senders/bulk',json={}).status_code,403)
+        self.assertEqual(leader.post('/api/users/bulk-password',json={'ids':[peer]}).status_code,403)
         self.assertEqual(leader.get('/api/users/export').status_code,403)
         self.assertEqual(leader.post('/api/users',json={'role':'data_agent'}).status_code,403)
         self.assertEqual(leader.post('/api/users/bulk',json={}).status_code,403)

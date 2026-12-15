@@ -2342,15 +2342,30 @@ async function renderUsers(container, resetFilters = false) {
 
         var data = await api('/api/users' + (qs ? '?' + qs : ''));
         if (!isCurrent()) return;
+        const actions = viewer.userActions = data.actions || {};
+        function applyActions() {
+            const visibility = {
+                showBulkCreateModal: actions.create, showBulkImportModal: actions.create,
+                showBulkPasswordModal: actions.manage, bulkDeleteUsers: actions.manage,
+                exportUsers: actions.export,
+                showAddUserModal: actions.create !== false || actions.create_data !== false
+            };
+            for (const [fn, enabled] of Object.entries(visibility)) {
+                const button = container.querySelector('button[onclick="' + fn + '()"]');
+                if (button) button.style.display = enabled === false ? 'none' : '';
+            }
+        }
         var rows = data.users.map(function(u) {
             var canEdit = false;
             if (myRole === 'admin') canEdit = u.id !== state.user.id;
             else if (myRole === 'team_admin') canEdit = ['team_member','data_agent'].includes(u.role) && u.team_creator_id === state.user.id;
-            // Bulk-deletable: same rule as delete button
+            const canViewPolicy = myRole === 'admin' || canEdit;
+            canEdit = canEdit && actions.manage !== false;
+            // Management and service delegation are independent.
             var bulkDeletable = canEdit;
             var checkbox = bulkDeletable ? '<input type="checkbox" class="user-row-check" data-id="' + u.id + '" data-username="' + escapeHtml(u.username) + '" onchange="onBulkUserSelect()" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;">' : '';
             var editBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="showEditUserModal(' + u.id + ')" title="Editar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg></button>' : '';
-            var roleBtn = u.role !== 'admin' && (myRole === 'admin' || canEdit)
+            var roleBtn = u.role !== 'admin' && canViewPolicy
                 ? '<button class="btn btn-secondary btn-sm" onclick="showPermModal(' + u.id + ')">Permisos</button>' : '';
             var deleteBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="deleteUser(' + u.id + ')" title="Archivar" style="color:var(--danger);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button>' : '';
             var teamCell = u.team_affiliation ? '<span class="text-sm">' + escapeHtml(u.team_affiliation) + '</span>' : '<span class="text-sm text-secondary">-</span>';
@@ -2370,6 +2385,7 @@ async function renderUsers(container, resetFilters = false) {
 
         if (tbody) {
             replaceRows(rows || '<tr><td colspan="11" class="empty-state">Sin usuarios</td></tr>', data.users);
+            applyActions();
             return;
         }
 
@@ -2386,6 +2402,7 @@ async function renderUsers(container, resetFilters = false) {
 
         var userCols = (myRole === 'admin' || myRole === 'team_admin') ? 11 : 10;
         container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkImportModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg> Importar Excel</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Archivar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th><th>Extension</th><th>Pais</th>' + (userCols === 11 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
+        applyActions();
         window._users = data.users;
         if (myRole === 'team_admin') {
             container.querySelector('h1').insertAdjacentHTML('afterend',
@@ -2417,11 +2434,14 @@ async function showAddUserModal() {
         roleOptions = '<option value="team_admin">Administrador de Equipo</option><option value="team_member">Miembro de Equipo</option>';
         roleOptions += customRolesOptionHTML(customRoles);
     } else if (myRole === 'team_admin') {
-        roleOptions = '<option value="team_member">Miembro de Equipo</option><option value="data_agent">Data Agent</option>';
+        const actions = state.user.userActions || {};
+        if (actions.create !== false) roleOptions += '<option value="team_member">Miembro de Equipo</option>';
+        if (actions.create_data !== false) roleOptions += '<option value="data_agent">Data Agent</option>';
+        if (!roleOptions) return showToast('Creación no autorizada', 'error');
     }
     var infoText = myRole === 'admin'
         ? 'Se creara un Administrador de Equipo, un Miembro de Equipo o un rol personalizado (todas las cuentas son gestionadas por el sistema).'
-        : 'Data Agent comienza sin acceso. Seleccione Accesos después de crear la cuenta.';
+        : 'Data Agent comienza sin acceso. Use Permisos → Datos para asignar informes si tiene autorización.';
     // La configuracion de API ya no se asigna manualmente: todas las cuentas
     // siguen el pais del Administrador de Equipo automaticamente.
     var apiConfigHtml = '<div class="form-group"><label>Configuracion API</label><p class="text-secondary" style="margin:4px 0 0;"><strong>Automatica por pais.</strong> Las cuentas usan la configuracion SMS y voz del pais del Administrador de Equipo que las gestiona. Si ese pais no esta configurado, esa funcionalidad devolvera error 404.</p></div>';
@@ -2525,7 +2545,7 @@ function toggleApiConfig() {
     var isTeamAdmin = (roleSelect.value === 'team_admin');
     const ext = roleSelect.form.elements.assign_extension;
     if (ext) {
-        ext.disabled = roleSelect.value === 'data_agent';
+        ext.disabled = roleSelect.value === 'data_agent' || state.user.userActions?.auto_voice === false;
         if (ext.disabled) ext.checked = false;
     }
     // Pais: obligatorio para el Administrador de Equipo (todas las cuentas del
@@ -2589,7 +2609,8 @@ async function showEditUserModal(id) {
     } else {
         extHtml = '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" name="assign_extension" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar una extension/telefono automaticamente</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais. Si no hay disponibles, pida al administrador del sistema que agregue mas.</small></div>';
     }
-    if (u.role === 'data_agent') extHtml = '';
+    if (u.role === 'data_agent' || state.user.userActions?.voice === false ||
+        (!u.extnumber && state.user.userActions?.auto_voice === false)) extHtml = '';
     var currentCountry = u.country || '';
     var countryOpts = function(selected) {
         return '<option value="mx"' + (selected==='mx'?' selected':'') + '>Mexico</option>' +
@@ -2790,6 +2811,7 @@ async function showBulkCreateModal() {
             '</div>' +
         '</form>'
     );
+    if (state.user.userActions?.auto_voice === false) document.getElementById('bulk-assign-ext').disabled = true;
 }
 
 function normalizeCountryInput(val) {
@@ -2943,6 +2965,7 @@ async function showBulkImportModal() {
             '</div>' +
         '</form>'
     );
+    if (state.user.userActions?.auto_voice === false) document.getElementById('bulk-import-assign-ext').disabled = true;
 }
 
 async function handleBulkImport(event) {

@@ -3653,7 +3653,7 @@ def _leader_country(db, leader_id):
     return c or None
 
 
-def allocate_extension(exclude_id=None, country=None):
+def allocate_extension(exclude_id=None, country=None, catalog_only=False):
     """Auto-assign a free extension for a country.
 
     Prefers the extensions catalog (managed from the Extensiones page); when
@@ -3669,6 +3669,8 @@ def allocate_extension(exclude_id=None, country=None):
         picked = _extensions_allocate(country, exclude_id=exclude_id)
         if picked:
             return picked
+    if catalog_only:
+        return ''
     pool = _get_extension_pool(country)
     if not pool:
         return ''
@@ -4787,7 +4789,7 @@ def list_users():
         else:
             ud['team_affiliation'] = None
         result.append(ud)
-    return jsonify({'users': result})
+    return jsonify(users=result, actions=business_policy.user_actions(db, current))
 
 def _team_available_for_assignment(db, leader_id):
     # Serialize new memberships with the last-member check during archival.
@@ -4841,18 +4843,9 @@ def create_user():
             else:
                 team_creator_id = None
     elif current['role'] == 'team_admin':
-        # Team admin can create team members OR any custom role (e.g. a data
-        # agent). Both are placed under this team (team_creator_id = self), so
-        # they share the team's data scope. The default team_member behaviour
-        # is kept when no explicit role is supplied.
-        if not _is_custom_role(role):
-            if role != 'team_member':
-                return jsonify({'error': 'Solo puede crear Miembros de Equipo'}), 400
-        else:
-            # Ensure the custom role exists in role_permissions.
-            rp = db.execute("SELECT role FROM role_permissions WHERE role = ?", (role,)).fetchone()
-            if not rp:
-                return jsonify({'error': 'El rol no existe'}), 400
+        # Custom roles can expose team-wide data outside the Data Agent grant model.
+        if role not in ('team_member', 'data_agent'):
+            return jsonify(error='Solo puede crear miembros o Data Agents'), 403
         team_creator_id = current['id']
     else:
         return jsonify({'error': 'Permisos insuficientes'}), 403
@@ -4889,7 +4882,10 @@ def create_user():
     else:
         country = _leader_country(db, team_creator_id) or None
     if assign_extension:
-        extnumber = allocate_extension(country=country)
+        if team_creator_id and (not country or not business_policy.home_allowed(
+                business_policy.load(db, team_creator_id), 'voice', country)):
+            return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403
+        extnumber = allocate_extension(country=country, catalog_only=bool(team_creator_id))
         if not extnumber:
             label = {'mx': 'Mexico', 'co': 'Colombia', 'pe': 'Peru', 'ar': 'Argentina'}.get(country, 'el pool')
             return jsonify({'error': f'No hay extensiones disponibles para {label}. Pida al administrador del sistema que agregue mas extensiones en Configuracion de Voz.'}), 409
@@ -5055,12 +5051,14 @@ def update_user(user_id):
         # Si ya tenia una extension, se conserva; si no, se asigna una libre.
         had_ext = _normalize_extnumber(user['extnumber'] if 'extnumber' in user.keys() else None)
         if not had_ext:
-            member_country = normalize_country(data.get('country')) if 'country' in data else (
-                normalize_country(user['country'] if 'country' in user.keys() else None))
-            # Hereda el pais del lider/equipo si el miembro no tiene uno propio.
-            leader_id = user['team_creator_id'] if 'team_creator_id' in user.keys() else None
-            target_country = resolve_extension_pool_country(member_country, team_admin_id=leader_id)
-            new_ext = allocate_extension(exclude_id=user_id, country=target_country)
+            if new_team:
+                target_country = _leader_country(db, new_team)
+                if not target_country or not business_policy.home_allowed(
+                        business_policy.load(db, new_team), 'voice', target_country):
+                    return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403
+            else:
+                target_country = resolve_extension_pool_country(data.get('country', user['country']))
+            new_ext = allocate_extension(exclude_id=user_id, country=target_country, catalog_only=bool(new_team))
             if not new_ext:
                 label = {'mx': 'Mexico', 'co': 'Colombia', 'pe': 'Peru', 'ar': 'Argentina'}.get(target_country, 'el pool')
                 return jsonify({'error': f'No hay extensiones disponibles para {label}. Pida al administrador del sistema que agregue mas extensiones en la pagina de Extensiones.'}), 409
@@ -5242,6 +5240,10 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             continue
 
         if assign_extensions:
+            if team_creator_id and (not country or not use_catalog or not business_policy.home_allowed(
+                    business_policy.load(db, team_creator_id), 'voice', country)):
+                errors.append({'index': idx, 'username': username, 'error': 'Asigne la extensión desde Permisos del miembro'})
+                continue
             pool_info = pools_by_country.get(country) or pools_by_country[fallback_country] or pools_by_country['']
             free_pool = pool_info['free']
             if not free_pool:
@@ -5495,6 +5497,11 @@ def bulk_update_passwords():
         if not uid:
             errors.append({'index': idx, 'error': 'ID de usuario requerido'})
             continue
+        if type(uid) not in (str, int) or not str(uid).isascii() or not str(uid).isdigit() or len(str(uid)) > 10 or not 0 < int(uid) <= 2147483647:
+            errors.append({'index': idx, 'error': 'ID no válido'})
+            continue
+        uid = int(uid)
+        lock_user_row(db, uid)
         new_password = generate_password(10)
 
         row = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (uid,)).fetchone()
@@ -5505,8 +5512,8 @@ def bulk_update_passwords():
             errors.append({'index': idx, 'id': uid, 'username': row['username'], 'error': 'Use "Mi Cuenta" para cambiar su propia contrasena'})
             continue
         if current['role'] == 'team_admin':
-            if row['role'] != 'team_member' or (row['team_creator_id'] is not None and int(row['team_creator_id']) != int(current['id'])):
-                errors.append({'index': idx, 'id': uid, 'username': row['username'], 'error': 'Solo puede restablecer miembros de su equipo'})
+            if row['role'] != 'team_member' or row['team_creator_id'] != current['id']:
+                errors.append({'index': idx, 'id': uid, 'error': 'Solo puede restablecer miembros de su equipo'})
                 continue
         elif current['role'] == 'admin':
             if row['role'] == 'admin':
@@ -13739,6 +13746,9 @@ def voice_statistics():
     configured = is_voice_configured(caller_country)
     # Con infin8linx, el agente debe tener extension fija propia para llamar.
     can_call = route.get('voice', True) and configured and bool(caller_ext)
+    if g.user['role'] not in ('admin', 'team_member'):
+        team = g.user['id'] if g.user['role']=='team_admin' else g.user.get('team_creator_id')
+        can_call = can_call and business_policy.home_allowed(business_policy.load(db,team),'voice',get_user_api_country(g.user))
     return jsonify({
         'today_calls': today_calls, 'total': total, 'completed': completed,
         'failed': failed, 'pending': pending,

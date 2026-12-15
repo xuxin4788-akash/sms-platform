@@ -28,6 +28,9 @@ class UserFilters(unittest.TestCase):
                                      ('outside', 'data_agent', 'other')]:
                 db.execute("""INSERT INTO users(username,password_hash,role,team_creator_id)
                               SELECT ?,?,?,id FROM users WHERE username=?""", (name, password, role, team))
+            db.execute('''INSERT INTO business_access(uid,team_id,settings)
+                SELECT id,id,? FROM users WHERE username='leader' ''',
+                ('{"manage":false,"create":false,"create_data":true,"export":false,"voice":false}',))
             db.commit()
         server = make_server('127.0.0.1', 0, a.app, threaded=True)
         self.addCleanup(server.server_close)
@@ -64,6 +67,13 @@ class UserFilters(unittest.TestCase):
                     role.select_option('team_admin')
                     expect(names).to_have_count(2)
                 else:
+                    expect(page.get_by_text('Creacion Masiva', exact=True)).not_to_be_visible()
+                    expect(page.locator('button[onclick="exportUsers()"]')).not_to_be_visible()
+                    expect(page.locator('.user-row-check')).to_have_count(0)
+                    page.locator('button[onclick="showAddUserModal()"]').click()
+                    expect(page.locator('#add-user-role option')).to_have_text(['Data Agent'])
+                    expect(page.locator('input[name="assign_extension"]')).to_be_disabled()
+                    page.evaluate('hideModal()')
                     page.locator('tr').filter(has_text='observer').get_by_text('Permisos').click()
                     panel = page.locator('#perm-panel')
                     csv = panel.locator('input[name^="read_export:"]')
@@ -73,7 +83,7 @@ class UserFilters(unittest.TestCase):
                     expect(audio).to_be_disabled()
                     voice.check()
                     audio.check()
-                    csv.check()
+                    expect(csv).to_be_disabled()
                     voice.uncheck()
                     expect(audio).not_to_be_checked()
                     expect(csv).not_to_be_checked()

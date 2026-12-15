@@ -54,11 +54,32 @@ def limit(db, user, channel):
     return min((n for n in (own, cap) if n > 0), default=0)
 
 
+def home_allowed(settings, channel, home):
+    return channel + '_countries' not in settings or home in countries(settings, channel, home)
+
+
+def user_actions(db, user):
+    if user['role'] != 'team_admin':
+        return {}
+    settings = load(db, user['id'])
+    flags = {key: allowed(settings, key) for key in MANAGEMENT}
+    flags['auto_voice'] = flags['voice'] and home_allowed(settings, 'voice', (user.get('country') or '').lower())
+    return flags
+
+
 def guard(db, user):
     endpoint = request.endpoint
-    if user['role'] == 'team_member' and endpoint in ('send_sms','voice_place_call_route','send_email'):
+    if user['role'] != 'admin' and endpoint in ('send_sms','voice_place_call_route','send_email'):
         channel = {'send_sms':'sms','voice_place_call_route':'voice','send_email':'mail'}[endpoint]
-        if not allowed(member(db, user), channel):
+        if user['role'] == 'team_member':
+            enabled = allowed(member(db, user), channel)
+        else:
+            # Team admins and legacy roles use the team home route, never a personal assignment.
+            team = user['id'] if user['role'] == 'team_admin' else user.get('team_creator_id')
+            leader = db.execute('SELECT country FROM users WHERE id=?', (team,)).fetchone() if team else None
+            home = ((leader['country'] if leader else '') or '').strip().lower()
+            enabled = home_allowed(load(db, team), channel, home)
+        if not enabled:
             return jsonify(error='Canal no autorizado para esta cuenta'), 403
     if user['role'] != 'team_admin':
         return
@@ -83,10 +104,13 @@ def guard(db, user):
             assign = str(body.get('assign_extensions', '')).lower() in ('true','1','yes','on')
         if assign or body.get('release_extension'):
             checks.append('voice')
-        if assign and 'voice_countries' in settings:
+        if assign:
             home = (user.get('country') or '').lower()
-            if home not in countries(settings, 'voice', home):
+            if not home_allowed(settings, 'voice', home):
                 return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403
+    if endpoint in {'email_app_senders_create', 'email_app_senders_update',
+                    'email_app_senders_delete', 'email_app_senders_bulk'}:
+        checks.append('mail')
     if endpoint == 'access_settings' and request.method == 'PUT':
         checks.append('data')
     if endpoint == 'set_daily_limit':
