@@ -99,6 +99,34 @@ class ArchiveTest(base.PolicyTest):
         self.assertEqual((report['total'],report['answered'],report['seconds']),(169,117,695))
         self.assertTrue(report['more'])
 
+        # Same extension passes from Alice to Bob, then becomes disputed.
+        # Public routes may aggregate the calls but must never expose either owner.
+        with patch.object(a,'_infinity_walk_records',side_effect=AssertionError('unexpected live fetch')):
+            for report in ('cdr','extension-stats','extension-summary'):
+                url = '/api/admin/voice/'+report+'?country=mx&date_from=2026-12-14&date_to=2026-12-14'
+                response = client.get(url)
+                self.assertEqual(response.status_code,200,response.json)
+                data = response.json
+                self.assertEqual(data['report_source'],'archive')
+                self.assertTrue(data['partial'])
+                self.assertEqual(data['through_ve'],'2026-12-14 00:13:00')
+                key = 'records' if report=='cdr' else 'rows'
+                self.assertCountEqual([r['binding'] for r in data[key]],['unknown','matched','matched','conflict'])
+                self.assertEqual(sum(r.get('total',1) for r in data[key]),4)
+                selected = client.get(url+f'&account_id={worker}&team_id={team}').json[key]
+                self.assertEqual([r['account'] for r in selected],['alice'])
+                self.assertEqual(client.get(url+'&account_id=unknown').json['total'],1)
+                self.assertEqual(client.get(url+'&account_id=conflict').json['total'],1)
+                public = client.get(url.replace('/admin','')+'&account_id=unknown').json
+                self.assertNotIn('accounts',public)
+                self.assertNotIn('binding',public[key][0])
+                self.assertEqual(sum(r.get('total',1) for r in public[key]),4)
+                if report!='extension-summary':
+                    export = client.get(url+f'&export=1&account_id={bob}')
+                    self.assertIn(b'bob',export.data)
+                    self.assertNotIn(b'alice',export.data)
+                    self.assertEqual(export.headers['X-Archive-Until'],data['through_ve'])
+                self.assertEqual(client.get(url.replace('2026-12-14','2026-12-15')).status_code,502)
         if db.db_type == 'postgres':
             self.check_audit(a.app.config['DATABASE_URL'])
             self.check_evidence(a.app.config["DATABASE_URL"])

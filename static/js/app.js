@@ -3991,6 +3991,28 @@ function changeVoiceAccount(key, field, value) {
     render(document.getElementById('page-content'));
 }
 
+function voiceSourceNotice(data) {
+    if (data.report_source === 'historical') return '<div class="alert alert-warning">归档开始前的 GetBill 数据，无历史绑定快照。</div>';
+    if (data.report_source !== 'archive') return '';
+    return '<div class="alert alert-' + (data.partial ? 'warning' : 'info') + '">Infinity 归档 · 已同步至 ' +
+        escapeHtml(data.through_ve) + '（委内瑞拉时间，不含该秒）' +
+        (data.partial ? '。仅统计已同步部分。' : '') + '</div>';
+}
+
+function resetVoiceReport(key) {
+    var st = state[key];
+    st.country = st.resolvedCountry = '';
+    resetVoiceAccounts(st);
+    if (key === 'voiceCdr') {
+        setCdrToday();
+        st.page = 1;
+        renderVoiceCdr(document.getElementById('page-content'));
+    } else {
+        st.dateFrom = st.dateTo = todayLocalStr();
+        renderVoiceCdrStats(document.getElementById('page-content'));
+    }
+}
+
 function voiceAccountFilters(data, key) {
     if (!voiceAdminView()) return '';
     function select(field, label, choices) {
@@ -4009,13 +4031,13 @@ function voiceAccountFilters(data, key) {
             }).join('') + '</select>';
     }
     return select('teamId', '所属团队', data.teams) + select('accountId', '员工账户', data.accounts) +
-        '<span class="text-secondary text-sm">按分机当前绑定显示，历史通话可能发生在换绑前。</span>';
+        '<span class="text-secondary text-sm">' + (data.report_source === 'live' ? '按分机当前绑定显示' : '按通话时的绑定快照显示，换绑分行统计') + '</span>';
 }
 
 function voiceAccountCells(row) {
     if (!voiceAdminView()) return '';
     return '<td>' + escapeHtml(row.team || '—') + '</td><td>' +
-        escapeHtml(row.account || (row.binding === 'conflict' ? '绑定冲突' : '未匹配')) + '</td>';
+        escapeHtml(row.account || (row.binding === 'conflict' ? '绑定冲突' : row.binding === 'unknown' ? '无历史快照' : '未匹配')) + '</td>';
 }
 
 function voiceCdrExtUrl() {
@@ -4047,6 +4069,8 @@ async function downloadCsvExport(url, fallbackName) {
         var dataE = await response.json().catch(function () { return {}; });
         throw new Error(dataE.error || 'Error al exportar');
     }
+    var until = response.headers.get('X-Archive-Until');
+    if (until) showToast('仅导出已同步部分，截止 ' + until + '（VE，不含该秒）', 'warning');
     var truncated = response.headers.get('X-Export-Truncated') === '1';
     var fileName = fallbackName;
     var cd = response.headers.get('Content-Disposition') || '';
@@ -4266,7 +4290,7 @@ async function renderVoiceCdr(container) {
         var truncWarn = data.truncated
             ? '<div class="alert alert-warning" style="margin:0 0 12px;font-size:13px;">数据已截断：运营商共 <strong>' + (data.provider_total || 0) + '</strong> 条，仅拉取展示前 <strong>' + (data.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，以保证统计与运营商后台一致。</div>'
             : '';
-        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">呼叫记录（' + (data.total || 0) + ' 条，与 Infinity 后台一致）</h3></div><div class="card-body">' + truncWarn + '<div class="table-container" style="overflow-x:auto;"><table style="min-width:1180px;font-size:12.5px;"><thead><tr>' +
+        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">呼叫记录（' + (data.total || 0) + ' 条）</h3></div><div class="card-body">' + truncWarn + '<div class="table-container" style="overflow-x:auto;"><table style="min-width:1180px;font-size:12.5px;"><thead><tr>' +
             (voiceAdminView() ? VOICE_CDR_HEADERS.slice(0, 3).concat(VOICE_ACCOUNT_HEADERS, VOICE_CDR_HEADERS.slice(3)) : VOICE_CDR_HEADERS).map(function (h) { return '<th>' + h + '</th>'; }).join('') +
             '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
             '<div class="pagination" style="padding:12px 4px 0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">' +
@@ -4277,14 +4301,14 @@ async function renderVoiceCdr(container) {
             (curP < lastP ? '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.page=' + (curP + 1) + ';renderVoiceCdr(document.getElementById(\'page-content\'))">&rsaquo;</button><button class="btn btn-secondary btn-sm" onclick="state.voiceCdr.page=' + lastP + ';renderVoiceCdr(document.getElementById(\'page-content\'))">&raquo;</button>' : '') +
             '</div></div></div></div>';
 
-        container.innerHTML = filterHtml + statsHtml + tableHtml;
+        container.innerHTML = filterHtml + voiceSourceNotice(data) + statsHtml + tableHtml;
     } catch (err) {
-        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：呼叫记录需已配置 Infinity（infin8linx）语音 API 才能查看。</p></div>';
+        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><button class="btn btn-secondary" onclick="resetVoiceReport(\'voiceCdr\')">返回默认国家和今天</button></div>';
     }
 }
 
 // 通话统计 → 呼叫记录 详情跳转：重置筛选状态 + 预填日期/分机 + 切到 CDR 页
-function voiceCdrStatsDrillDown(fecha, ext) {
+function voiceCdrStatsDrillDown(fecha, ext, button) {
     var stats = state.voiceCdrStats || {};
     var resolvedCountry = stats.country || stats.resolvedCountry || '';
     state.voiceCdr = {
@@ -4298,7 +4322,7 @@ function voiceCdrStatsDrillDown(fecha, ext) {
         answered: '',
         direccion: '',
         metodo: '',
-        teamId: stats.teamId || '', accountId: stats.accountId || '',
+        teamId: button?.dataset.team || stats.teamId || '', accountId: button?.dataset.account || stats.accountId || '',
         country: resolvedCountry
     };
     if (location.hash === '#/voice-cdr') {
@@ -4359,7 +4383,7 @@ async function renderVoiceCdrStats(container) {
 
         // 汇总
         var total = 0, answered = 0, dur = 0, exts = {};
-        rows.forEach(function (r) { total += r.total; answered += r.contestadas; dur += r.duracion_total_seg; exts[r.extension] = 1; });
+        rows.forEach(function (r) { total += r.total; answered += r.contestadas; dur += r.duracion_total_seg; if (r.extension) exts[r.extension] = 1; });
         var rate = total ? (answered * 100.0 / total).toFixed(1) : '0.0';
 
         function sc(label, value, color) {
@@ -4375,7 +4399,7 @@ async function renderVoiceCdrStats(container) {
             '</div>';
 
         // 柱状图 (按分机聚合，最多前 15 个分机)
-        var byExt = {};
+        var byExt = Object.create(null);
         rows.forEach(function (r) {
             if (!byExt[r.extension]) byExt[r.extension] = { total: 0, answered: 0 };
             byExt[r.extension].total += r.total;
@@ -4433,19 +4457,19 @@ async function renderVoiceCdrStats(container) {
                     '<td style="text-align:right;color:#DC2626;">' + r.no_contestadas + '</td>' +
                     '<td style="text-align:right;color:' + rateColor + ';font-weight:600;">' + r.tasa.toFixed(2) + '%</td>' +
                     '<td style="text-align:right;">' + r.duracion_total_seg + ' s <span class="text-secondary text-sm">(' + voiceCdrClock(r.duracion_total_seg) + ')</span></td>' +
-                    '<td><button class="btn btn-secondary btn-sm" onclick="voiceCdrStatsDrillDown(\'' + r.fecha + '\',\'' + extq + '\')">详情</button></td>' +
+                    '<td><button class="btn btn-secondary btn-sm" data-team="' + escapeHtml(String(r.team_id || (r.binding ? 'none' : ''))) + '" data-account="' + escapeHtml(String(r.account_id || r.binding || '')) + '" onclick="voiceCdrStatsDrillDown(\'' + r.fecha + '\',\'' + extq + '\',this)">详情</button></td>' +
                     '</tr>';
             }).join('');
         var truncWarn = data.truncated
             ? '<div class="alert alert-warning" style="margin:0 0 12px;font-size:13px;">数据已截断：运营商共 <strong>' + (data.provider_total || 0) + '</strong> 条话单，仅拉取前 <strong>' + (data.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，否则统计可能与运营商后台不一致。</div>'
             : '';
-        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">通话统计（按日期+分机汇总，对应 Infinity 后台）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + rows.length + ' 行</span></div><div class="card-body">' + truncWarn + '<div class="table-container"><table><thead><tr>' +
+        var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">通话统计（按日期和分机汇总）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + rows.length + ' 行</span></div><div class="card-body">' + truncWarn + '<div class="table-container"><table><thead><tr>' +
             '<th>No</th><th>日期</th><th>分机号码</th>' + (voiceAdminView() ? '<th>所属团队</th><th>员工账户</th>' : '') + '<th style="text-align:right;">呼叫总数</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th><th style="text-align:right;">接通率</th><th style="text-align:right;">通话总时长</th><th style="text-align:center;">操作</th>' +
             '</tr></thead><tbody>' + tRows + '</tbody></table></div></div></div>';
 
-        container.innerHTML = filterHtml + statsHtml + chartHtml + tableHtml;
+        container.innerHTML = filterHtml + voiceSourceNotice(data) + statsHtml + chartHtml + tableHtml;
     } catch (err) {
-        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><p class="text-secondary text-sm">提示：分机话务统计需已配置 Infinity（infin8linx）语音 API 才能查看。</p></div>';
+        container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><button class="btn btn-secondary" onclick="resetVoiceReport(\'voiceCdrStats\')">返回默认国家和今天</button></div>';
     }
 }
 
@@ -6082,8 +6106,11 @@ function renderExtensionSummaryBody(d) {
             '<td class="text-sm">' + escapeHtml(r.last_active || '-') + '</td>' +
         '</tr>';
     }).join('');
-    var activeToday = (d.rows || []).filter(function(r) { return r.today_total > 0; }).length;
-    var noRec = (d.rows || []).filter(function(r) { return r.recorded_count > 0; }).length;
+    function countExt(test) {
+        return new Set((d.rows || []).filter(r => r.extension && test(r)).map(r => r.extension)).size;
+    }
+    var activeToday = countExt(r => r.today_total > 0);
+    var noRec = countExt(r => r.recorded_count > 0);
     var truncWarn = d.truncated
         ? '<div class="alert alert-warning" style="margin-bottom:12px;font-size:13px;">数据已截断：运营商共 <strong>' + (d.provider_total || 0) + '</strong> 条话单，仅拉取前 <strong>' + (d.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，否则汇总可能与运营商后台不一致。</div>'
         : '';
@@ -6091,9 +6118,9 @@ function renderExtensionSummaryBody(d) {
         (showAccounts ? '<div class="filter-row filter-row-multi mb-3">' +
             voiceAccountFilters(d, 'voiceSummary') +
             '<button type="button" class="btn btn-ghost btn-sm" onclick="changeVoiceAccount(\'voiceSummary\',\'teamId\',\'\')">清空筛选</button></div>' : '') +
-        truncWarn +
+        voiceSourceNotice(d) + truncWarn +
         '<div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:16px;">' +
-            '<div class="stat-mini"><div class="stat-num">' + d.total + '</div><div class="stat-label">分机总数</div></div>' +
+            '<div class="stat-mini"><div class="stat-num">' + countExt(() => true) + '</div><div class="stat-label">分机总数</div></div>' +
             '<div class="stat-mini"><div class="stat-num" style="color:var(--success);">' + activeToday + '</div><div class="stat-label">今日活跃</div></div>' +
             '<div class="stat-mini"><div class="stat-num" style="color:var(--primary);">' + noRec + '</div><div class="stat-label">有录音</div></div>' +
         '</div>' +

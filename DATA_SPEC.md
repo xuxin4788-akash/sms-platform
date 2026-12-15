@@ -110,9 +110,9 @@
 
 ---
 
-### 2.1 Infinity 后台三张复现表（实时 CDR 拉取，`/api/voice/cdr` `/api/voice/extension-stats` `/api/voice/extension-summary`）
+### 2.1 Infinity 后台三张复现表（Infinity 归档，`/api/voice/cdr` `/api/voice/extension-stats` `/api/voice/extension-summary`）
 
-这三张表的**话单数据不读本地 DB**，每次请求实时调 Infinity `App.Sip_Cdr.GetBill`（`_infinity_walk_records` 翻页拉全量），用于在平台上复现 Infinity 呼叫中心后台的"呼叫记录/通话统计/分机管理"：
+三张报表统一按当前国家、域名和 AppID 对应的 infinity_cdr 归档查询。按已存 UTC 开始时间换算 VE，截止时间 through_ve 为开区间。今日未同步部分在页面及导出中标记，刷新只重读归档。归档单次超过 50000 条要求缩小范围。已有同步进度但所选来源未成功时显示错误。完全早于归档起点的时段使用 GetBill，归属标记无历史快照；跨起点需分开查询。尚未启动任何同步的旧安装保留实时路径及当前绑定。下述运营商分页、缓存和刷新规则仅适用于实时路径。
 
 | 表 | 端点 | 聚合粒度 | 接通判定 | 时长口径 |
 |----|------|---------|---------|---------|
@@ -123,7 +123,7 @@
 **时间口径（2026-12 统一）**：与第 2 节平台内电话相反，这三张表的**话单来自 GetBill**，以 **委内瑞拉日历日（America/Caracas，UTC-4）** 为展示日界。原始时间统一经 `parse_infinity_time` 识别来源时区（naive → `INFINITY_CDR_TZ_HOURS` 默认 +8；`T`/`Z`/`+00:00` 显式时区按字面）→ `_voice_ts_to_ve` 转 VE naive 字符串展示。`_voice_cdr_window` **精确计算**运营商查询窗口：VE 日历日 `[00:00:00, 24:00:00)` → 换算为 Infinity 服务器本地时间戳（不再 ±1 天盲扩；仅裸日期 end 回踩 1 秒，秒级 end 保持含该秒）。日期入参支持：裸日期 `YYYY-MM-DD`（整日）、秒级 `YYYY-MM-DD HH:MM:SS`、浏览器省略秒格式 `YYYY-MM-DDT00:00`（`datetime.fromisoformat` 解析；前端 `normalizeCdrTime` 补 `:00`）；`date_from/date_to` 不传时：三张表统一默认 VE 当天，GetBill 请求传 `callmethod=0` 包含手拨及 API 呼叫。**行级过滤统一走 `voice_filter_bounds(date_from, date_to)`**（三个接口共用）：裸日期 end 回踩到 23:59:59（避免字符串比较时整日短于完整时间导致当天数据全被过滤）、`date_to < date_from` 抛 400、秒级 end 精确含该秒；返回 `'YYYY-MM-DD HH:MM:SS'` 对后再按 VE 时间比较（`_from_k <= ve_inicio[:19] <= _to_k`），即使运营商时区设置偏移，显示行也保持正确。呼叫记录按 `inicio` 倒序返回（最新在上）。**数据完整性**：单次 GetBill 拉取上限 `_VOICE_CDR_MAX_ROWS=50000`；翻页目标为运营商 `total`（`while len(items) < total`），超上限时中途 break 并置截断标志。响应中的 `truncated` 统一按循环后公式计算：**`truncated = provider_total > 0 and fetched < provider_total`**（不依赖 `min(total, MAX)` 边界——50,000 整 = false，50,001+ = true，分页提前返回空 = true），并返回 `provider_total`（运营商总记录数）+ `fetched`（实际拉取数），前端显示截断提示（缩小时间范围可避免）。**CSV 导出同样检查完整性**：`truncated` 时导出文件名追加 `_INCOMPLETO_{fetched}_{provider_total}` 并设置 `X-Export-Truncated`/`X-Provider-Total`/`X-Exported-Rows` 响应头，避免拿不完整数据当完整报表结算。**缓存（进程内 TTL + 双向内存上限，P1-02）**：同 (国家, 窗口, 分机) 组合 30 秒短缓存（`_voice_cdr_cache`，键含 country + 运营商账户配置标识 cfg_key，换配置不误用旧数据）；缓存写入口 `_voice_cache_set` 由 `threading.Lock` 保护，受**双向容量上限**约束——条目数 `VOICE_CDR_CACHE_MAX=64` + **聚合原始行数 `VOICE_CDR_CACHE_ROWS_MAX=200000`**（超限驱逐最大条目），**单次结果超过 `_VOICE_CDR_CACHE_SKIP_ROWS` 行不写缓存**（避免单条 5 万行 × 64 条的 320 万行理论峰值）；每次写入顺带 10 秒一次过期 GC + 最旧驱逐；CDR 回调到达时按国家失效对应缓存；手动刷新加 `refresh=1`（`force_refresh`）跳过缓存读取、重新拉取并更新缓存。**`truncated` 判定覆盖首分页空（P1-01）**：即使 `total>0` 但首分页拉取为空（运营商异常），`fetched(0) < total(>0)` 仍判 `truncated=true`——不完整报表必须能被识别，前端下载读 `X-Export-Truncated` 头并保留 `INCOMPLETO` 文件名。
 **接通率**：`contestadas / total × 100`（2 位小数）。
 **国家**：按 `country`（mx/co/pe/ar）选真实 `infin8linx` 配置；不传=自动挑第一个真实配置。
-**当前员工账户**：管理员专用 `/api/admin/voice/cdr`、`/api/admin/voice/extension-stats`、`/api/admin/voice/extension-summary` 在话单查询后按国家及分机号匹配本地有效用户，国家沿用成员、团队、默认配置的顺序。多个有效用户或分机池指向其他账户时标记冲突。仅展示当前绑定，不回写历史归属，不改变统计或计费。呼叫记录、通话统计和分机话务统计均支持按当前所属团队（team_id）和员工账户（account_id）组合筛选。分机话务统计的分机总数、今日活跃和有录音分机数均按筛选后的分机计算。呼叫记录先筛选再分页，两张可导出报表的 CSV 使用全部筛选结果。团队管理员归入本人团队，其他员工按 team_creator_id 匹配。公开接口不返回归属或筛选选项。
+管理员从归档取得通话时的团队和员工快照。日期和分机统计额外按绑定状态、员工及团队快照拆行，分机卡片按非空号码去重。管理员按 team_id、account_id 组合筛选，详情继承行归属，CSV 与页面同口径。无快照、未分配及冲突分开显示。非管理员接口不包含归属、筛选选项或按员工拆分的统计。
 
 **登录后只读**：CDR/统计/分机汇总均需登录。Data Agent 不可访问原始 CDR 报表及其录音接口。授权页的本地通话录音需同一员工同时授予通话和录音权限。授权页按员工 ID 和业务类型只读查询本地数据，短信使用 sms_attempts（含重试），电话使用 voice_records，邮件使用 email_records，新增联系人使用 contacts。按 created_at 筛选委内瑞拉日，未归属记录不进入个人报表。电话不等同于 Infinity GetBill；**分机账号页 `#/extensions` 需 admin**（扩展池管理、注册时间列 `created_at_ve`）；**录音接口 `/api/voice/cdr-recording` 需登录**（录音敏感，未登录前端隐藏操作列）。
 **私密字段近似**：Infinity 后台"注册状态/分机密码/注册节点"为运营商私密字段，API 不可得，分机话务统计视图以活跃度近似（今日有呼叫=活跃）并在 UI 注明口径——不得将其表述为真实注册状态。
@@ -478,7 +478,7 @@
 
 - 系统管理员在 Usuarios → Control operativo → Infinity · Historial CDR 查看独立归档。按呼叫开始的委内瑞拉自然日筛选，可搜索团队、员工、国家或分机。匹配数只计有明确员工归属的行。接通和时长沿用第 12 节。页面不返回原始 JSON、电话号码或录音链接。
 - 单独的 sms-infinity.timer 在手动安装后每次任务结束约 10 分钟再次运行。只调用启用且配置完整的 Infinity GetBill。首次从委内瑞拉当天零点起，结束留两分钟，后续重查最近两小时，长时间中断时每轮每来源向前补最多 12 小时。超过重查窗口才出现的话单有可能遗漏。进度按国家、域名和应用 ID 隔离。截断、批内重复键、无效时间等拒绝整窗，其他来源独立提交。
-- infinity_cdr 只追加首份原始话单。优先按 uuid 去重，缺失时采用开始 UTC、分机、customuuid、主被叫号码、方向和方式的组合。重复同步保留首次内容，不自动追改运营商更正。同步不回写历史 voice_records，不纳入结算，不改变已有实时页面的当前绑定含义。
+- infinity_cdr 只追加首份原始话单。优先按 uuid 去重，缺失时采用开始 UTC、分机、customuuid、主被叫号码、方向和方式的组合。重复同步保留首次内容，不自动追改运营商更正。同步不回写历史 voice_records，不纳入结算。
 - infinity_bindings 在首次同步、应用内账户与分机配置事务提交时及每轮同步前检查，有变化才新增快照。只匹配通话开始时已观察到的唯一在职普通成员、有效团队和同国家分机池的明确一致绑定。无快照为 unknown，冲突或缺少双向确认标为 conflict，空闲为 unassigned。先前历史不按当前绑定反推。绕过应用直接改库的换绑无法可靠追溯，需人工复核。
 
 ### Infinity 拨号证据只读核查

@@ -18,8 +18,8 @@ test('extension summary scopes cards and employees, resets filters and hides pri
         renderVoiceCdr() {}, renderVoiceCdrStats() {},
         async api(url) {
             urls.push(url);
-            const rows = url.includes('account_id=') ? [row] : [row, {...row, recorded_count: 0}];
-            return {rows, total: rows.length, teams: {17: 'AK-MX'}, accounts: {32: 'one'}};
+            const rows = url.includes('account_id=') ? [row] : [row, {...row, account: 'previous'}, {...row, extension: '9002', recorded_count: 0}];
+            return {rows, report_source:'archive', through_ve:'2026-12-15 12:07:08', partial:true, total: rows.length, teams: {17: 'AK-MX'}, accounts: {32: 'one'}};
         }
     });
     vm.runInContext(source.slice(source.indexOf('function voiceAdminView('),
@@ -29,6 +29,7 @@ test('extension summary scopes cards and employees, resets filters and hides pri
     const cards = () => [...body.innerHTML.matchAll(/class="stat-num"[^>]*>(\d+)/g)].map(m => Number(m[1]));
     await ctx.renderExtensionStats(page);
     assert.deepEqual(cards(), [2, 2, 1]);
+    assert.match(body.innerHTML, /仅统计已同步部分/);
     assert.match(body.innerHTML, /<td>AK-MX<\/td><td>one<\/td>/);
     await ctx.changeVoiceAccount('voiceSummary', 'teamId', '17');
     await ctx.changeVoiceAccount('voiceSummary', 'accountId', '32');
@@ -44,4 +45,15 @@ test('extension summary scopes cards and employees, resets filters and hides pri
     await ctx.renderExtensionStats(page);
     assert.equal(urls.at(-1), '/api/voice/extension-summary?country=co');
     assert.doesNotMatch(body.innerHTML, /所属团队|员工账户|AK-MX/);
+});
+
+test('daily drill-down narrows to the selected snapshot owner', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../static/js/app.js'), 'utf8');
+    const ctx = vm.createContext({state:{voiceCdrStats:{country:'mx'}}, location:{hash:''}});
+    vm.runInContext(source.slice(source.indexOf('function voiceCdrStatsDrillDown('),
+        source.indexOf('async function voiceCdrStatsExport(')),ctx);
+    ctx.voiceCdrStatsDrillDown('2026-12-15','700',{dataset:{team:'none',account:'unknown'}});
+    assert.equal(ctx.state.voiceCdr.accountId, 'unknown');
+    assert.equal(ctx.state.voiceCdr.teamId, 'none');
+    assert.equal(ctx.state.voiceCdr.country, 'mx');
 });

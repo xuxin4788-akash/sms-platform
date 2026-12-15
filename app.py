@@ -12763,6 +12763,9 @@ def _voice_cdr_csv(filename, headers, rows, meta=None):
         writer.writerow([('' if v is None else str(v)) for v in r])
     resp = _FlaskResponse(buf.getvalue(), mimetype='text/csv; charset=utf-8')
     meta = meta or {}
+    if meta.get('partial'):
+        resp.headers['X-Archive-Until'] = meta['until']
+        filename = filename.removesuffix('.csv') + '_PARCIAL_' + meta['until'].translate(str.maketrans(' ', '_', ':-'))
     if meta.get('truncated'):
         # Never hand out a truncated export as if it were the full report:
         # mark the file name and expose the actual totals in headers.
@@ -12985,9 +12988,63 @@ def admin_voice_report():
     return response
 
 
+def _voice_report_bills(cfg, lo, hi, ext, include_accounts):
+    """One source per query. Never combine live and archived rows or trust provider labels."""
+    db = get_db()
+    progress = db.execute('SELECT 1 FROM infinity_progress LIMIT 1').fetchone()
+    start = datetime.fromisoformat(lo) + timedelta(hours=4)
+    end = datetime.fromisoformat(hi) + timedelta(hours=4, seconds=1)
+    if progress:
+        if not _infinity_ready(cfg):
+            return [], 'Infinity 未启用或配置不完整', {}
+        src = infinity_archive.source(cfg)
+        p = db.execute('SELECT first_start,through_utc FROM infinity_progress WHERE source=?',(src,)).fetchone()
+        if not p or p['through_utc'] == p['first_start']:
+            return [], '该国家尚未成功同步，请检查 Infinity 授权和同步任务', {}
+        first = datetime.fromisoformat(str(p['first_start']))
+        until = datetime.fromisoformat(str(p['through_utc']))
+        if start < first < end:
+            return [], '查询跨越归档起点，请按委内瑞拉时间 %s 分开查询' % _utc_to_ve(first), {}
+        if start >= until:
+            return [], '尚未同步到所选时间，归档截止 %s（委内瑞拉时间）' % _utc_to_ve(until), {}
+        if start >= first:
+            args = [src, cfg['country'], infinity_archive.stamp(start), infinity_archive.stamp(min(end,until))]
+            sql = """SELECT started_at,raw_json,binding,account_id,account_name,team_id,team_name
+                     FROM infinity_cdr WHERE source=? AND country=? AND started_at>=? AND started_at<?"""
+            if ext:
+                sql += ' AND extension=?'
+                args.append(_normalize_extnumber(ext).lower())
+            sql += ' ORDER BY started_at DESC,call_key LIMIT ?'
+            records = db.execute(sql,args+[_VOICE_CDR_MAX_ROWS+1]).fetchall()
+            if len(records)>_VOICE_CDR_MAX_ROWS:
+                return [], '归档结果超过 50000 条，请缩小时间范围', {}
+            def archived():
+                for r in records:
+                    owner = (r['binding'],r['account_id'],r['account_name'],r['team_id'],r['team_name'])
+                    yield json.loads(r['raw_json']), _utc_to_ve(r['started_at']), owner if include_accounts else ()
+            return archived(), None, dict(total=len(records),fetched=len(records),source='archive',
+                                         until=_utc_to_ve(until),partial=end>until)
+    # For dates entirely before collection began, keep GetBill available without guessing owners.
+    w_start,w_end = _voice_cdr_window(lo, hi)
+    bills,err,meta = _infinity_walk_records(cfg,w_start,w_end,extnumber=ext,
+        force_refresh=request.args.get('refresh') in ('1','true','yes'))
+    owner = ('unknown',None,None,None,None) if progress and include_accounts else ()
+    return ((b,_voice_ts_to_ve(b.get('starttime')),owner) for b in (bills or []) if b),err,dict(
+        meta or {},source='historical' if progress else 'live')
+
+
+def _voice_owner_fields(owner):
+    return dict(zip(('binding','account_id','account','team_id','team'),owner))
+
+
+def _voice_account_label(row):
+    return row['account'] or {'unknown':'无历史快照','conflict':'绑定冲突'}.get(row['binding'],'未匹配')
+
+
 def _filter_voice_accounts(rows, country):
     """Build choices before pagination. Narrow employees by team, then filter rows."""
-    _extension_account_labels(rows, country)
+    if rows and "binding" not in rows[0]:
+        _extension_account_labels(rows, country)
     team = request.args.get('team_id', '').strip()
     account = request.args.get('account_id', '').strip()
     teams, accounts, selected = {}, {}, []
@@ -13003,20 +13060,20 @@ def _filter_voice_accounts(rows, country):
     return selected, {'teams': teams, 'accounts': accounts}
 
 
-def _append_voice_accounts_csv(headers, out, rows):
+def _append_voice_accounts_csv(headers, out, rows, meta):
     def cell(value):
         return "'" + value if value.lstrip().startswith(('=', '+', '-', '@')) else value
 
-    headers[2:2] = ['所属团队（当前）', '员工账户（当前）']
+    headers[2:2] = (['所属团队（当前）', '员工账户（当前）'] if meta['source']=='live' else ['所属团队（通话时）','员工账户（通话时）'])
     for values, row in zip(out, rows):
-        account = row['account'] or ('绑定冲突' if row['binding'] == 'conflict' else '未匹配')
+        account = _voice_account_label(row)
         values[2:2] = [cell(row['team'] or '—'), cell(account)]
 
 
 @app.route('/api/voice/cdr', methods=['GET'])
 @login_required
 def voice_cdr_export(include_accounts=False):
-    """话单明细（CDR，实时从 Infinity 拉取）：GET /api/voice/cdr
+    """话单明细（CDR，优先读取 Infinity 归档）：GET /api/voice/cdr
     Params: date_from/date_to (YYYY-MM-DD, default today in Venezuela), ext (分机过滤),
     country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
     page/per_page (JSON 分页), export=1 → 与 Infinity 后台话单同格式 CSV.
@@ -13026,7 +13083,7 @@ def voice_cdr_export(include_accounts=False):
         return err_resp, err_code
     country = normalize_country(cfg.get('country'))
     requested = normalize_country(request.args.get('country'))
-    if include_accounts and (not country or (requested and requested != country)):
+    if not country or (request.args.get('country') and requested != country):
         return jsonify({'error': 'No hay configuracion Infinity para este pais'}), 400
     date_from, date_to, _ve_today = _cdr_report_dates()
     try:
@@ -13038,19 +13095,15 @@ def voice_cdr_export(include_accounts=False):
     answered = (request.args.get('answered') or '').strip()  # si/no/'' = all
     direccion_filter = (request.args.get('direccion') or '').strip()  # 1/2/'' = all
     metodo_filter = (request.args.get('metodo') or '').strip()  # 1..6/'' = all
-    w_start, w_end = _voice_cdr_window(date_from, date_to)
-    force_refresh = request.args.get('refresh') in ('1', 'true', 'yes')
-    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext,
-                                                  force_refresh=force_refresh)
+    bills, err, cdr_meta = _voice_report_bills(cfg, _from_k, _to_k, ext, include_accounts)
     if err:
         return jsonify({'error': err}), 502
     rows = []
-    for b in bills:
-        b = b or {}
+    for b, ve_start, owner in bills:
         # Convert Infinity server-local times to Venezuela local, and keep
         # only records whose Venezuela timestamp falls in the requested range
         # (the server window was converted from VE so it covers the same span).
-        ve_inicio = _voice_ts_to_ve(b.get('starttime'))
+        ve_inicio = ve_start
         if not (_from_k <= ve_inicio[:19] <= _to_k):
             continue
         if dest and dest not in str(b.get('destnumber') or ''):
@@ -13065,6 +13118,7 @@ def voice_cdr_export(include_accounts=False):
         if metodo_filter and str(b.get('callmethod') or '') != metodo_filter:
             continue
         rows.append({
+            **_voice_owner_fields(owner),
             'empresa': str(b.get('companycode') or '') or (cfg.get('name') or ''),
             'extension': str(b.get('extnumber') or ''),
             'caller': str(b.get('disnumber') or ''),
@@ -13104,11 +13158,9 @@ def voice_cdr_export(include_accounts=False):
                 '', '', r['grabacion'], r['customuuid'],
             ])
         if include_accounts:
-            _append_voice_accounts_csv(headers, out, rows)
+            _append_voice_accounts_csv(headers, out, rows, cdr_meta)
         return _voice_cdr_csv('cdr_voice_%s_%s.csv' % (date_from, date_to), headers, out,
-                              {'truncated': cdr_meta.get('truncated', False),
-                               'total': cdr_meta.get('total', 0),
-                               'fetched': cdr_meta.get('fetched', len(out))})
+                              cdr_meta)
     per_page = min(max(request.args.get('per_page', 50, type=int) or 50, 1), 500)
     page = max(request.args.get('page', 1, type=int) or 1, 1)
     start_i = (page - 1) * per_page
@@ -13119,7 +13171,8 @@ def voice_cdr_export(include_accounts=False):
         'total': len(rows), 'page': page, 'per_page': per_page,
         'records': rows[start_i:start_i + per_page],
         # 截断提示：运营商总记录数 / 实际拉取数（翻页时可能超过 5 万条上限）
-        'provider_total': cdr_meta.get('total', 0),
+        'report_source': cdr_meta['source'], 'through_ve': cdr_meta.get('until'),
+        'partial': cdr_meta.get('partial', False), 'provider_total': cdr_meta.get('total', 0),
         'fetched': cdr_meta.get('fetched', len(rows)),
         'truncated': cdr_meta.get('truncated', False),
     })
@@ -13128,7 +13181,7 @@ def voice_cdr_export(include_accounts=False):
 @app.route('/api/voice/extension-stats', methods=['GET'])
 @login_required
 def voice_extension_stats(include_accounts=False):
-    """分机话务统计（按 日期+分机 分组，实时从 Infinity 拉取）：
+    """分机话务统计（按 日期+分机 分组，优先读取 Infinity 归档）：
     GET /api/voice/extension-stats
     Params: date_from/date_to (YYYY-MM-DD, default today in Venezuela), ext 过滤,
     country (mx/co/pe — 按国家选真实 Infinity 配置，缺省自动挑第一个真实配置),
@@ -13139,7 +13192,7 @@ def voice_extension_stats(include_accounts=False):
         return err_resp, err_code
     country = normalize_country(cfg.get('country'))
     requested = normalize_country(request.args.get('country'))
-    if include_accounts and (not country or (requested and requested != country)):
+    if not country or (request.args.get('country') and requested != country):
         return jsonify({'error': 'No hay configuracion Infinity para este pais'}), 400
     date_from, date_to, _ve_today = _cdr_report_dates()
     try:
@@ -13147,27 +13200,22 @@ def voice_extension_stats(include_accounts=False):
     except ValueError:
         return jsonify({'error': 'Formato de fecha/hora invalido (YYYY-MM-DD [HH:MM:SS])'}), 400
     ext = (request.args.get('ext') or '').strip()
-    w_start, w_end = _voice_cdr_window(date_from, date_to)
-    force_refresh = request.args.get('refresh') in ('1', 'true', 'yes')
-    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext,
-                                                  force_refresh=force_refresh)
+    bills, err, cdr_meta = _voice_report_bills(cfg, _from_k, _to_k, ext, include_accounts)
     if err:
         return jsonify({'error': err}), 502
     from collections import defaultdict
     agg = defaultdict(lambda: {'total': 0, 'contestadas': 0, 'seg': 0})
-    for b in bills:
-        b = b or {}
-        ve_start = _voice_ts_to_ve(b.get('starttime'))
+    for b, ve_start, owner in bills:
         # Keep only records whose Venezuela timestamp is inside the range.
         if not (_from_k <= ve_start[:19] <= _to_k):
             continue
-        key = (ve_start[:10] or date_from, str(b.get('extnumber') or ''))
+        key = (ve_start[:10] or date_from, str(b.get('extnumber') or ''), owner)
         agg[key]['total'] += 1
         if str(b.get('answertime') or '').strip():
             agg[key]['contestadas'] += 1
         agg[key]['seg'] += int(b.get('billsec') or 0)
     rows = [{
-        'fecha': k[0], 'extension': k[1],
+        'fecha': k[0], 'extension': k[1], **_voice_owner_fields(k[2]),
         'total': v['total'], 'contestadas': v['contestadas'],
         'no_contestadas': v['total'] - v['contestadas'],
         'tasa': round(v['contestadas'] * 100.0 / v['total'], 2) if v['total'] else 0,
@@ -13183,14 +13231,15 @@ def voice_extension_stats(include_accounts=False):
                 r['no_contestadas'], '%.2f%%' % r['tasa'], r['duracion_total_seg']]
                for r in rows]
         if include_accounts:
-            _append_voice_accounts_csv(headers, out, rows)
+            _append_voice_accounts_csv(headers, out, rows, cdr_meta)
         return _voice_cdr_csv('estadisticas_extensiones_%s_%s.csv' % (date_from, date_to),
                               headers, out, cdr_meta)
     return jsonify({'provider': 'infin8linx', 'date_from': date_from, 'date_to': date_to,
                     'country': cfg.get('country') or '',
                     'countries': voice_cdr_countries(), **extra,
                     'total': len(rows), 'rows': rows,
-                    'provider_total': cdr_meta.get('total', 0),
+                    'report_source': cdr_meta['source'], 'through_ve': cdr_meta.get('until'),
+                    'partial': cdr_meta.get('partial', False), 'provider_total': cdr_meta.get('total', 0),
                     'fetched': cdr_meta.get('fetched', len(rows)),
                     'truncated': cdr_meta.get('truncated', False)})
 
@@ -13248,7 +13297,7 @@ def voice_extension_summary(include_accounts=False):
     """话单分机汇总（Extensiones · 复现 Infinity 分机管理表）：GET /api/voice/extension-summary
     Params: country (mx/co/pe), date_from/date_to (YYYY-MM-DD, default today in Venezuela),
     ext filter. 登录后只读——仍要求已配置 Infinity 语音 API.
-    从 CDR 实时聚合每个分机（号码维度）：total/contestadas/no_contestadas/tasa/
+    从 CDR 聚合每个分机（号码维度）：total/contestadas/no_contestadas/tasa/
     duracion_total_seg, today_total/today_contestadas (今日=VE 日历日),
     last_active (VE 本地最近一次通话时间), recorded_count (有录音文件的话单数).
     这与 Infinity 后台的"注册状态/分机密码/注册节点"不同——那些是本机私有
@@ -13258,7 +13307,7 @@ def voice_extension_summary(include_accounts=False):
         return err_resp, err_code
     country = normalize_country(cfg.get('country'))
     requested = normalize_country(request.args.get('country'))
-    if (include_accounts and not country) or (requested and requested != country):
+    if not country or (request.args.get('country') and requested != country):
         return jsonify({'error': 'No hay configuracion Infinity para este pais'}), 400
     date_from, date_to, _ve_today = _cdr_report_dates()
     try:
@@ -13266,10 +13315,7 @@ def voice_extension_summary(include_accounts=False):
     except ValueError:
         return jsonify({'error': 'Formato de fecha/hora invalido (YYYY-MM-DD [HH:MM:SS])'}), 400
     ext = (request.args.get('ext') or '').strip()
-    w_start, w_end = _voice_cdr_window(date_from, date_to)
-    force_refresh = request.args.get('refresh') in ('1', 'true', 'yes')
-    bills, err, cdr_meta = _infinity_walk_records(cfg, w_start, w_end, extnumber=ext,
-                                                  force_refresh=force_refresh)
+    bills, err, cdr_meta = _voice_report_bills(cfg, _from_k, _to_k, ext, include_accounts)
     if err:
         return jsonify({'error': err}), 502
     from collections import defaultdict
@@ -13277,15 +13323,11 @@ def voice_extension_summary(include_accounts=False):
         'total': 0, 'contestadas': 0, 'seg': 0, 'recorded': 0,
         'today_total': 0, 'today_answered': 0, 'last_active': '',
     })
-    for b in bills:
-        b = b or {}
-        ve_start = _voice_ts_to_ve(b.get('starttime'))
+    for b, ve_start, owner in bills:
         if not (_from_k <= ve_start[:19] <= _to_k):
             continue
         extnum = str(b.get('extnumber') or '')
-        if not extnum:
-            continue
-        a = agg[extnum]
+        a = agg[extnum, owner]
         a['total'] += 1
         answered_now = bool(str(b.get('answertime') or '').strip())
         if answered_now:
@@ -13300,7 +13342,7 @@ def voice_extension_summary(include_accounts=False):
         if ve_start and ve_start > a['last_active']:
             a['last_active'] = ve_start
     rows = [{
-        'extension': k,
+        'extension': k[0], **_voice_owner_fields(k[1]),
         'total': v['total'],
         'contestadas': v['contestadas'],
         'no_contestadas': v['total'] - v['contestadas'],
@@ -13320,7 +13362,8 @@ def voice_extension_summary(include_accounts=False):
                     'countries': voice_cdr_countries(),
                     've_today': _ve_today, **extra,
                     'total': len(rows), 'rows': rows,
-                    'provider_total': cdr_meta.get('total', 0),
+                    'report_source': cdr_meta['source'], 'through_ve': cdr_meta.get('until'),
+                    'partial': cdr_meta.get('partial', False), 'provider_total': cdr_meta.get('total', 0),
                     'fetched': cdr_meta.get('fetched', len(rows)),
                     'truncated': cdr_meta.get('truncated', False)})
 
