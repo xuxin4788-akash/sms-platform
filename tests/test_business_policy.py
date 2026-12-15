@@ -170,6 +170,21 @@ class BusinessPermissions(base.PolicyTest):
         monitor = root.get(ops+'?view=channels').json['rows']
         self.assertTrue(any(r['channel']=='SMS' and r['country']=='co' and r['failed']==1 for r in monitor))
         settlement = root.get('/api/admin/settlement').json
+        team_path = '/api/team/settlement'
+        for actor in (leader, member, observer, root):
+            self.assertEqual(actor.get(team_path).status_code,403)
+        change(root,team,settlement=True)
+        scoped = leader.get(team_path).json
+        self.assertEqual(scoped['scope'],'team')
+        self.assertNotIn('pool',scoped)
+        self.assertNotIn('review',scoped)
+        self.assertFalse({other,outsider,unassigned} & {r['user_id'] for r in scoped['accounts']})
+        expected = next(t for t in settlement['teams'] if t['team_id']==team)
+        for field in ('sms_cost','voice_cost','mail_cost','legacy_cost','total_cost'):
+            self.assertEqual(scoped['summary'][field],expected[field])
+        self.assertEqual(login('other').get(team_path).status_code,403)
+        change(root,team,settlement=False)
+        self.assertEqual(leader.get(team_path).status_code,403)
         for field in ('sms_cost','voice_cost','mail_cost','legacy_cost','total_cost'):
             self.assertAlmostEqual(sum(r[field] for r in settlement['countries']),settlement['summary'][field])
         self.assertEqual(next(r for r in settlement['countries'] if r['country']=='MX')['sms_cost'],

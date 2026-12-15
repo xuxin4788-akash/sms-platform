@@ -209,7 +209,7 @@ def _usd_from_weighted_seconds(weighted):
     return str((weighted / 60).quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP))
 
 
-def settlement_basis(api, db, lo, hi):
+def settlement_basis(api, db, lo, hi, team_scope=None):
     """Read-only activity by route and owner at call time. Never post to the ledger."""
     routes = []
     for cfg in api._real_infin8linx_rows():
@@ -238,6 +238,12 @@ def settlement_basis(api, db, lo, hi):
         if cc == 'co':
             direction = ("TRIM(raw_json::json->>'direction')" if db.db_type == 'postgres'
                          else "TRIM(json_extract(raw_json, '$.direction'))")
+        scope_sql = ''
+        params = [src, cc, start, end]
+        if team_scope is not None:
+            scope_sql = """ AND binding='matched' AND team_id=? AND account_id IS NOT NULL
+                AND TRIM(COALESCE(team_name,''))<>'' AND TRIM(COALESCE(account_name,''))<>'' """
+            params.append(team_scope)
         rows = db.execute(f"""
             WITH scoped AS (
                 SELECT answered,seconds,account_id,account_name,extension,team_id,team_name,{direction} AS dir,
@@ -245,7 +251,7 @@ def settlement_basis(api, db, lo, hi):
                         (account_id IS NULL OR team_id IS NULL OR COALESCE(team_name,'')=''
                          OR COALESCE(account_name,'')='') THEN 'conflict'
                         ELSE binding END AS state
-                FROM infinity_cdr WHERE source=? AND country=? AND started_at>=? AND started_at<?
+                FROM infinity_cdr WHERE source=? AND country=? AND started_at>=? AND started_at<? {scope_sql}
             )
             SELECT state,CASE WHEN state='matched' THEN team_id END AS owner_id,
                    CASE WHEN state='matched' THEN team_name END AS owner_name,
@@ -261,7 +267,7 @@ def settlement_basis(api, db, lo, hi):
                    SUM(CASE WHEN answered=1 AND seconds>0 AND COALESCE(dir,'') NOT IN ('1','2')
                        THEN 1 ELSE 0 END) AS direction_review
             FROM scoped GROUP BY 1,2,3,4,5,6 ORDER BY 1,2,3,4,5,6
-        """,(src,cc,start,end)).fetchall()
+        """,params).fetchall()
         groups = route['groups']
         # One query for both levels. No join to current users or extension owners.
         metrics = ('calls','connected','seconds','connected_seconds','zero_seconds',
@@ -294,6 +300,8 @@ def settlement_basis(api, db, lo, hi):
         # Round once per displayed total. Never sum previously rounded amounts.
         total = sum(g['rated_seconds'] for g in groups) if rate else None
         route.update(rated_seconds=total, estimate_usd=_preview_usd(rate, total))
+    if team_scope is not None:
+        return [r for r in routes if r['groups']]
     return routes
 
 
@@ -324,7 +332,7 @@ def preview_totals(routes):
                 pending=totals.pop(None, None), teams=list(totals.values()))
 
 
-def combined_preview(preview, summary, teams, outside, pool):
+def combined_preview(preview, summary, teams, outside, pool, *, team_only=False):
     """Alternative cost using archived Infinity instead of local voice_records."""
     if not preview['total']:
         return None
@@ -342,9 +350,10 @@ def combined_preview(preview, summary, teams, outside, pool):
         rows.append(line(f"{team['team_username']} (#{uid})", team, by_id.pop(uid, None)))
     for uid, voice in by_id.items():
         rows.append(line(f"{' / '.join(voice['names'])} (#{uid})", {}, voice))
-    rows.append(line('Sin equipo de liquidación', outside, None))
-    rows.append(line('Sin asignar', pool, preview['pending']))
-    total = line('Plataforma', summary, preview['total'])
+    if not team_only:
+        rows.append(line('Sin equipo de liquidación', outside, None))
+        rows.append(line('Sin asignar', pool, preview['pending']))
+    total = line('Mi equipo' if team_only else 'Plataforma', summary, preview['total'])
     delta = Decimal(total['combined']) - sum(Decimal(r['combined']) for r in rows)
     return dict(rows=rows, total=total, rounding_delta=format(delta, '.6f'),
                 excluded_local_voice=format(Decimal(str(summary['voice_cost'])), '.2f'))

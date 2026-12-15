@@ -55,8 +55,8 @@ async function showPermModal(uid, onSaved) {
                     if (!confirm('Aplicar a ' + d.members + ' miembros activos. Las rutas no autorizadas quedarán bloqueadas.')) return false;
                     return putPolicy(changes);
                 });
-            tab('Gestión','<p>Acciones del administrador de equipo</p><div class="perm-grid">' +
-                Object.entries(flags).map(([k,v]) => check(k,v,cfg[k] !== false,disabled(k))).join('') + '</div>',
+            tab('Gestión','<p>La liquidación requiere Ver costos del equipo y no permite exportar. El administrador deberá actualizar la página al recibir el permiso.</p><div class="perm-grid">' +
+                Object.entries(flags).map(([k,v]) => check(k,v,k==='settlement' ? cfg[k]===true : cfg[k] !== false,disabled(k))).join('') + '</div>',
                 self || !d.active ? null : form => putPolicy(Object.fromEntries(Object.keys(flags).map(k=>[k,form.elements[k].checked]))));
         } else if (role === 'team_member') {
             const route = (ch, title, list) => {
@@ -126,6 +126,13 @@ async function showPermModal(uid, onSaved) {
                 (item.save ? '<button type="submit" class="btn btn-primary">Guardar '+item.title+'</button>' : '') + '</div></form>';
             const form = area.querySelector('form');
             function syncExtras() {
+                if (leader && item.title === 'Gestión') {
+                    const box = form.elements.settlement;
+                    if (box) {
+                        box.disabled = !!disabled('settlement') || !form.elements.cost.checked;
+                        if (!form.elements.cost.checked) box.checked = false;
+                    }
+                }
                 if (!data || item.title !== 'Datos') return;
                 for (const row of form.querySelectorAll('tbody tr')) {
                     const boxes = [...row.querySelectorAll('input')];

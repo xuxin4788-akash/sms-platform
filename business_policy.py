@@ -9,6 +9,7 @@ MANAGEMENT = {
     'manage': 'Gestionar cuentas', 'voice': 'Asignar telefonía y extensiones',
     'sms': 'Asignar SMS', 'mail': 'Asignar correo', 'data': 'Asignar acceso a datos',
     'export': 'Exportar datos', 'cost': 'Ver costos del equipo',
+    'settlement': 'Consultar liquidación del equipo (solo lectura)',
 }
 EXPORTS = {'export_users', 'export_passwords', 'export_sms_records', 'export_teams_stats'}
 EDITS = {'update_user', 'delete_user', 'bulk_delete_users', 'bulk_update_passwords'}
@@ -23,6 +24,8 @@ def load(db, uid):
 
 
 def allowed(settings, key):
+    if key == 'settlement':
+        return settings.get('settlement') is True and settings.get('cost', True) is True
     return settings.get(key, True)
 
 
@@ -325,7 +328,7 @@ def install_operations(api):
 
     @api.app.after_request
     def protect_operations(response):
-        if request.endpoint in ('operations','update_staff','admin_settlement'):
+        if request.endpoint in ('operations','update_staff','admin_settlement','team_settlement'):
             response.headers['Cache-Control'] = 'private, no-store'
         return response
 
@@ -384,6 +387,10 @@ def install(api):
                         return jsonify(error='País no válido'), 400
             updated = {**config, **patch}
             if leader:
+                if patch.get('settlement') and not allowed(updated,'cost'):
+                    return jsonify(error='Active Ver costos del equipo para consultar la liquidación.'), 400
+                if patch.get('cost') is False:
+                    updated['settlement'] = False
                 if set(patch) & {'voice_countries','sms_countries','cross'}:
                     for ch in ('sms','voice'):
                         updated.setdefault(ch+'_countries', [home] if home else [])

@@ -4500,6 +4500,8 @@ def get_me():
             'role_label': ROLE_LABELS.get(g.user['role'], g.user['role']),
             'permissions': [p for p in permissions if p not in RETIRED_PAGE_IDS],
             'permsConfigured': perms_configured,
+            'team_settlement': g.user['role']=='team_admin' and business_policy.allowed(
+                business_policy.load(db,g.user['id']), 'settlement'),
             'sidebar': _role_menu(role) if role == 'admin' or not has_user_config else None,
             'extnumber': g.user['extnumber'] if 'extnumber' in g.user.keys() else None,
             'country': normalize_country(g.user['country']) if 'country' in g.user.keys() else '',
@@ -9901,9 +9903,25 @@ def get_unified_stats():
 @app.route('/api/admin/settlement', methods=['GET'])
 @admin_required
 def admin_settlement():
+    return _settlement_report()
+
+
+@app.route('/api/team/settlement', methods=['GET'])
+@manager_required
+def team_settlement():
+    db = get_db()
+    if g.user['role'] != 'team_admin' or not business_policy.allowed(
+            business_policy.load(db, g.user['id']), 'settlement'):
+        return jsonify(error='Liquidación no autorizada'), 403
+    if set(request.args) - {'date_from', 'date_to'}:
+        return jsonify(error='Solo se admiten fechas'), 400
+    return _settlement_report(g.user['id'])
+
+
+def _settlement_report(team_scope=None):
     """Panel de liquidacion: consumo y facturacion por EQUIPO y por CUENTA,
     cruzando los 3 canales (SMS segmentado, voz, correo) y cargos historicos junto a
-    estadisticas de acciones por cuenta. Solo administrador.
+    estadisticas de acciones por cuenta. El equipo se determina en el servidor.
 
     Coste SMS = segmentos facturables x precio del pais de la cuenta
       (cada intento real por destinatario, incluso rechazos y tiempos de espera).
@@ -9924,9 +9942,15 @@ def admin_settlement():
     except (ValueError, OverflowError):
         return jsonify(error='Fechas de liquidación no válidas'), 400
 
-    # ---- all users (admin sees everyone) ----
+    # Match the existing billing buckets (leader + members, including archives).
+    where = ''
+    scope_args = []
+    if team_scope is not None:
+        where = " WHERE (id=? AND role='team_admin') OR (team_creator_id=? AND role='team_member')"
+        scope_args = [team_scope, team_scope]
     users = db.execute(
-        "SELECT id, username, full_name, role, team_creator_id, country, deleted_at FROM users ORDER BY id"
+        "SELECT id, username, full_name, role, team_creator_id, country, deleted_at FROM users" +
+        where + " ORDER BY id", scope_args
     ).fetchall()
 
     def _date_cond(alias, col='created_at'):
@@ -9934,6 +9958,9 @@ def admin_settlement():
         using the Venezuela local day (UTC-4) converted to naive-UTC bounds
         (half-open [start, next_start), so 23:59:59.999 still counts)."""
         cond, params = '', []
+        if team_scope is not None:
+            cond = f" AND {alias}.created_by IN (SELECT id FROM users{where})"
+            params = list(scope_args)
         _lo_st, _hi_st = ve_day_utc_bounds(date_from, date_to)
         if _lo_st:
             cond += f" AND {alias}.{col} >= ?"; params.append(_lo_st)
@@ -10081,6 +10108,17 @@ def admin_settlement():
                   team_username=u['username'], **rollup(buckets[uid])) for uid,u in leaders.items()]
     teams.sort(key=lambda t: t['total_cost'], reverse=True)
     outside = rollup(separate)
+
+    if team_scope is not None:
+        if len(teams) != 1 or teams[0]['team_id'] != team_scope:
+            return jsonify(error='Equipo no disponible'), 403
+        basis = infinity_archive.settlement_basis(sys.modules[__name__], db, lo, hi, team_scope)
+        preview = infinity_archive.preview_totals(basis)
+        summary = rollup(list(acc.values()))
+        preview['combined'] = infinity_archive.combined_preview(preview, summary, teams, {}, {}, team_only=True)
+        # Explicit response: no platform review, outside accounts, global pool or activity.
+        return jsonify(scope='team', teams=teams, accounts=list(acc.values()), summary=summary,
+                       infinity_basis=basis, infinity_preview=preview, date_from=date_from, date_to=date_to)
 
     # ---- action stats per account (counts of performed actions) ----
     # templates are shared platform-wide (no created_by, no owner), so template

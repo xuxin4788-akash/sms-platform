@@ -124,6 +124,35 @@ class ArchiveTest(base.PolicyTest):
         self.assertEqual(combined['rounding_delta'],'0.000000')
         self.assertEqual(client.get(base_url.replace('12-14','12-15')).json['infinity_basis'][0]['status'],'outside')
         self.assertNotIn('private-number',str(basis))
+        team_client = a.app.test_client()
+        with team_client.session_transaction() as sess:
+            sess.update(user_id=team,session_token='test',role='team_admin')
+        team_url = base_url.replace('/admin/', '/team/')
+        self.assertEqual(team_client.get(team_url).status_code,403)
+        policy = f'/api/users/{team}/policy'
+        def grant(**patch):
+            previous = client.get(policy).json['previous']
+            self.assertEqual(client.put(policy,json=dict(previous=previous,changes=patch)).status_code,200)
+        grant(settlement=True)
+        self.assertTrue(team_client.get('/api/auth/me').json['user']['team_settlement'])
+        scoped = team_client.get(team_url)
+        self.assertEqual(scoped.status_code,200,scoped.data)
+        self.assertTrue(scoped.cache_control.no_store)
+        data = scoped.json
+        self.assertEqual([t['team_id'] for t in data['teams']],[team])
+        self.assertEqual({u['user_id'] for u in data['accounts']},{worker,team})
+        self.assertEqual(data['infinity_preview']['total']['calls'],1)
+        self.assertEqual(data['infinity_preview']['combined']['total']['infinity'],'0.050000')
+        self.assertIsNone(data['infinity_preview']['pending'])
+        for value in ('beta','bob','private-number','Plataforma','outside_teams','unowned_calls'):
+            self.assertNotIn(value,scoped.get_data(as_text=True))
+        for param in ('team_id=2','account_id=1','export=1','team=other'):
+            self.assertEqual(team_client.get(team_url+'&'+param).status_code,400)
+        self.assertEqual(team_client.get(base_url).status_code,403)
+        grant(cost=False)
+        self.assertEqual(team_client.get(team_url).status_code,403)
+        grant(cost=True)
+        self.assertEqual(team_client.get(team_url).status_code,403)
         # Same extension passes from Alice to Bob, then becomes disputed.
         # Public routes may aggregate the calls but must never expose either owner.
         with patch.object(a,'_infinity_walk_records',side_effect=AssertionError('unexpected live fetch')):
