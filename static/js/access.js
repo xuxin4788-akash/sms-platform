@@ -100,15 +100,24 @@ async function showPermModal(uid, onSaved) {
                 });
         } else if (data) {
             if (data.team !== team || data.leader) throw new Error('El equipo cambió. Abra Permisos de nuevo.');
-            const actions = Object.entries(data.actions);
-            const rows = Object.entries(data.options).map(([id,name]) => '<tr><td>' + escapeHtml(name) + '</td>' +
-                actions.map(([k]) => '<td>' + check(k+':'+id,'',data.rights.some(([a,b])=>a===k && b===id),
-                    disabled('data') || (k==='read_export' && parent.export===false ? 'disabled' : '')) + '</td>').join('') + '</tr>');
-            tab('Datos','<p>Solo lectura. Seleccione informes por miembro. Detalle SMS y Detalle correo permiten ver destinatario y contenido en pantalla. La exportación excluye estos datos. Grabaciones requiere Llamadas. Exportar permite descargar todos los informes seleccionados de ese miembro. Todos / ninguno afecta solo a las filas visibles.</p>' +
-                '<input type="search" placeholder="Buscar miembro"><div class="perm-scroll"><table><thead><tr><th>Miembro</th>' +
-                actions.map(([k,v]) => '<th>' + escapeHtml(v) + '<br><button type="button" data-column="'+k+'">Todos / ninguno</button></th>').join('') +
-                '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>',disabled('data') ? null : form => {
-                    const rights = [...form.querySelectorAll('input:checked:not(:disabled)')].map(el=>el.name.split(':'));
+            const bundle = data.bundle;
+            const rows = Object.entries(data.options).map(([id,name]) => {
+                const existing = data.rights.filter(([key,mid]) => mid === id && bundle.includes(key));
+                const partial = existing.length > 0 && existing.length < bundle.length;
+                return '<label class="perm-line"><input type="checkbox" name="member" value="'+id+'" ' +
+                    (partial ? 'data-partial ' : existing.length ? 'checked ' : '') + disabled('data') + '>' +
+                    '<span>'+escapeHtml(name)+'</span>' + (partial ? '<small>Acceso parcial anterior</small>' : '') + '</label>';
+            });
+            tab('Datos','<p>Seleccione agentes para consultar SMS y correos con destinatario y contenido, llamadas locales y grabaciones. ' +
+                (bundle.includes('read_export') ? 'Incluye exportación de informes sin destinatarios ni mensajes.' : 'Exportación bloqueada por el equipo.') +
+                '</p><input class="form-control" type="search" placeholder="Buscar agente">' +
+                '<button type="button" class="btn btn-secondary btn-sm" data-all="1" '+disabled('data')+'>Seleccionar visibles</button> ' +
+                '<button type="button" class="btn btn-secondary btn-sm" data-all="0" '+disabled('data')+'>Deseleccionar visibles</button>' +
+                '<div class="perm-scroll">'+rows.join('')+'</div>',disabled('data') ? null : form => {
+                    const rights = [...form.querySelectorAll('[name=member]')].flatMap(box => {
+                        if (box.indeterminate) return data.rights.filter(([k,id]) => id===box.value && bundle.includes(k));
+                        return box.checked ? bundle.map(key => [key,box.value]) : [];
+                    });
                     return api('/api/access/'+uid,{method:'PUT',body:{team,rights,previous:data.rights}});
                 });
         }
@@ -133,38 +142,31 @@ async function showPermModal(uid, onSaved) {
                         if (!form.elements.cost.checked) box.checked = false;
                     }
                 }
-                if (!data || item.title !== 'Datos') return;
-                for (const row of form.querySelectorAll('tbody tr')) {
-                    const boxes = [...row.querySelectorAll('input')];
-                    for (const base of ['read_sms','read_mail']) {
-                        const report = boxes.find(x => x.name.startsWith(base+':'));
-                        const detail = boxes.find(x => x.name.startsWith(base+'_detail:'));
-                        detail.disabled = !!disabled('data') || !report.checked;
-                        if (!report.checked) detail.checked = false;
-                    }
-                    const audio = boxes.find(x => x.name.startsWith('read_audio:'));
-                    const csv = boxes.find(x => x.name.startsWith('read_export:'));
-                    const voice = boxes.find(x => x.name.startsWith('read_voice:'));
-                    const hasReport = boxes.some(x => x !== audio && x !== csv && x.checked);
-                    audio.disabled = !!disabled('data') || !voice.checked;
-                    csv.disabled = !!disabled('data') || parent.export === false || !hasReport;
-                    if (!voice.checked) audio.checked = false;
-                    if (!hasReport) csv.checked = false;
-                }
             }
-            syncExtras();
+            for (const box of form.querySelectorAll('[data-partial]')) box.indeterminate = true;
+            function refresh() {
+                syncExtras();
+                for (const box of form.querySelectorAll('[data-partial]'))
+                    box.parentElement.querySelector('small').hidden = !box.indeterminate;
+            }
+            refresh();
             form.oninput = e => {
-                if (e.target.type === 'checkbox') syncExtras();
+                if (e.target.type === 'checkbox') refresh();
                 if (e.target.type === 'search') {
-                    for (const row of form.querySelectorAll('tbody tr')) row.hidden = !row.cells[0].textContent.toLowerCase().includes(e.target.value.toLowerCase());
+                    const term = e.target.value.trim().toLowerCase();
+                    for (const box of form.querySelectorAll('[name=member]')) {
+                        const label = box.parentElement;
+                        label.style.display = label.querySelector('span').textContent.toLowerCase().includes(term) ? '' : 'none';
+                    }
                 } else form.dataset.dirty = 1;
             };
-            form.querySelectorAll('[data-all],[data-column]').forEach(b=>b.onclick=()=>{
-                const col = b.dataset.column;
-                const boxes = [...form.querySelectorAll('input[type=checkbox]:enabled')].filter(x=>!col || (x.name.startsWith(col+':') && !x.closest('tr').hidden));
-                const set = col ? boxes.some(x=>!x.checked) : b.dataset.all==='1';
-                boxes.forEach(x=>x.checked=set);
-                syncExtras();
+            form.querySelectorAll('[data-all]').forEach(b=>b.onclick=()=>{
+                for (const box of form.querySelectorAll('input[type=checkbox]:enabled')) {
+                    if (box.parentElement.style.display === 'none') continue;
+                    box.indeterminate = false;
+                    box.checked = b.dataset.all==='1';
+                }
+                refresh();
                 form.dataset.dirty = 1;
             });
             form.onsubmit = async e => {

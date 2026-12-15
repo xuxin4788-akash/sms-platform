@@ -515,5 +515,5 @@ scripts/audit_infinity_origin.sql 按归档原始 callmethod 汇总呼叫方式�
 
 ### Data Agent 短信和邮件记录
 
-Usuarios → Permisos → Datos 按在职同团队员工和渠道授权。SMS 统计 sms_attempts 的尝试行（含重试），Correos 统计 email_records 的记录行，均按 created_by 和各自 created_at 的委内瑞拉自然日筛选，默认当天。记录量包含各状态，不代表计费量。无主记录不展示。
-Detalle SMS 和 Detalle correo 需同时具有该员工对应报表权限，默认关闭。只读页面分别增加号码及短信正文、收件邮箱及主题和邮件正文，按纯文本展示。既有 CSV 授权不包含这些字段。角色菜单仅控制快捷入口，不能授予记录访问权限。撤销授权后下次查询生效。
+Usuarios → Permisos → Datos 按在职同团队员工勾选授权。SMS 统计 sms_attempts 的尝试行（含重试），Correos 统计 email_records 的记录行，均按 created_by 和各自 created_at 的委内瑞拉自然日筛选，默认当天。记录量包含各状态，不代表计费量。无主记录不展示。
+勾选员工即同时开启短信和邮件（含明细）、本地通话和录音，团队允许导出时同时授权报表导出。原有部分授权保持不变，除非显式选择或取消该员工。取消勾选并保存会撤销该员工的访问权限。新增联系人报表已停用，历史授权不再生效。只读页面分别增加号码及短信正文、收件邮箱及主题和邮件正文，按纯文本展示。既有 CSV 授权不包含这些字段。角色菜单仅控制快捷入口，不能授予记录访问权限。撤销授权后下次查询生效。

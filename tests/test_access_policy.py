@@ -96,6 +96,12 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(c.post('/api/users',json=create).status_code, 403)
         def grant(rights, previous=None):
             return manager.put(path, json=dict(team=team,rights=rights,previous=previous or []))
+        config = manager.get(path).json
+        self.assertCountEqual(config['bundle'], ['read_sms','read_sms_detail','read_mail',
+                                                 'read_mail_detail','read_audio','read_voice','read_export'])
+        self.assertNotIn('read_contacts',config['actions'])
+        self.assertEqual(grant([['read_contacts',str(member)]]).status_code,400)
+        self.assertEqual(c.get(report+'?kind=read_contacts&member=all').status_code,400)
         sms = [['read_sms',str(member)]]
         self.assertEqual(grant([['read_export', str(member)]]).status_code, 400)
         self.assertEqual(grant(sms + [['read_export', str(peer)]]).status_code, 400)

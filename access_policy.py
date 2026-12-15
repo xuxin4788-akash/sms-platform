@@ -79,7 +79,6 @@ REPORTS = {
     'read_sms': ('sms_attempts', 'SMS', 'r.status, r.billed_segments AS segmentos, r.retry_index AS reintento'),
     'read_voice': ('voice_records', 'Llamadas locales', 'r.status, r.duration AS segundos'),
     'read_mail': ('email_records', 'Correos', 'r.status'),
-    'read_contacts': ('contacts', 'Contactos nuevos', 'r.name AS nombre'),
 }
 
 
@@ -157,7 +156,13 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             return jsonify(ok=True)
         history = db.execute("""SELECT actor_id,created_at,previous,current_grants FROM access_history
             WHERE subject_id=? AND team_id=? ORDER BY id DESC LIMIT 10""", (uid, team)).fetchall()
+        # Explicit allowlist so future report types are never granted implicitly.
+        bundle = [] if leader else ['read_sms','read_sms_detail','read_mail','read_mail_detail',
+                                    'read_voice','read_audio']
+        if not leader and policy.allowed(policy.load(db,team),'export'):
+            bundle.append('read_export')
         return jsonify(team=team, leader=leader, options=options, actions=actions, rights=grants(db, uid),
+                       bundle=bundle,
                        history=[dict(dict(r), created_at=local_time(r['created_at'])) for r in history])
 
     @app.after_request
