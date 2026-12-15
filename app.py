@@ -5990,31 +5990,31 @@ def get_role_permissions():
         ORDER BY role
     """).fetchall()
 
+    by_role = {r['role']: dict(r) for r in roles}
     role_perms = []
-    for r in roles:
-        perms_raw = r['permissions'] or ''
+    for key in dict.fromkeys([*DEFAULT_ROLE_PERMISSIONS, 'data_agent', *by_role]):
+        row = by_role.get(key, {})
+        label = row.get('label') or ''
+        raw = row.get('permissions')
         try:
-            perms = _json.loads(perms_raw) if perms_raw else []
-        except Exception:
-            perms = []
-        label = ''
-        try:
-            label = (r['label'] or '') if 'label' in r.keys() else ''
-        except Exception:
-            label = ''
-        role_perms.append({
-            'role': r['role'],
-            'role_label': ROLE_LABELS.get(r['role'], label or r['role']),
-            'is_builtin': r['role'] in ('admin', 'team_admin', 'team_member'),
-            'label': label,
-            'permissions': [p for p in perms if p not in RETIRED_PAGE_IDS]
-        })
-
-    return jsonify({
-        'available_pages': [dict(p, admin_only=(p['id'] in ADMIN_ONLY_PAGES))
-                            for p in AVAILABLE_PAGES],
-        'roles': role_perms
-    })
+            stored = _json.loads(raw) if raw else DEFAULT_ROLE_PERMISSIONS.get(key, [])
+        except (TypeError, ValueError):
+            stored = DEFAULT_ROLE_PERMISSIONS.get(key, [])
+        if not isinstance(stored, list):
+            stored = []
+        valid = [p['id'] for p in AVAILABLE_PAGES if p['id'] not in ADMIN_ONLY_PAGES]
+        permissions = [k for k in valid if k in stored]
+        if key == 'admin':
+            permissions = DEFAULT_ROLE_PERMISSIONS['admin']
+        elif key == 'data_agent':
+            permissions = ['agent-report']
+            label = 'Data Agent'
+        role_perms.append(dict(role=key, role_label=ROLE_LABELS.get(key, label or key),
+                               is_builtin=key in DEFAULT_ROLE_PERMISSIONS,
+                               label=label, permissions=permissions))
+    return jsonify(available_pages=[dict(p, admin_only=p['id'] in ADMIN_ONLY_PAGES,
+                                         automatic=p['id'] in AUTO_GRANT_PAGES)
+                                    for p in AVAILABLE_PAGES], roles=role_perms)
 
 @app.route('/api/role-permissions/<role>', methods=['PUT'])
 @admin_required
@@ -6071,7 +6071,7 @@ def create_role_permission():
         return jsonify({'error': 'El identifador del rol no puede superar 40 caracteres'}), 400
     if not label:
         return jsonify({'error': 'El nombre del rol es requerido'}), 400
-    if role in ('admin', 'team_admin', 'team_member'):
+    if role in ('admin', 'team_admin', 'team_member', 'data_agent'):
         return jsonify({'error': 'No puede crear un rol con un identifador reservado'}), 400
 
     valid_ids = [p['id'] for p in AVAILABLE_PAGES]
@@ -10103,6 +10103,7 @@ def admin_settlement():
                   zero_price_segments=sum(a['sms_segments'] for a in acc.values()
                                           if a['sms_segments'] and not price_for(a['user_id'])))
     return jsonify({
+        'infinity_basis': infinity_archive.settlement_basis(sys.modules[__name__], db, lo, hi),
         'review': review, 'outside_teams': outside, 'pool': pool,
         'countries': by_country,
         'teams': teams,

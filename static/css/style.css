@@ -1965,3 +1965,28 @@ button.var-chip:active {
 #perm-panel td, #perm-panel th { padding:6px; text-align:center; }
 #perm-panel [data-all], #perm-panel [data-column] { cursor:pointer; font-size:12px; color:var(--primary); background:none; border:0; padding:6px; }
 #perm-panel .modal-footer { position:sticky; bottom:0; background:var(--surface); margin-top:16px; padding:12px 0 0; }
+
+/* Role menu editor */
+.role-center {max-width:1220px;margin:0 auto}
+.role-center h1 {font-size:23px;margin:0}
+.role-center h2 {font-size:18px;margin:0}
+.role-center p {margin:8px 0 20px;color:var(--text-secondary)}
+.role-switch,.role-actions,.role-note {display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.role-switch {margin-bottom:16px}
+.role-switch button {background:var(--surface,#fff);border:1px solid var(--border);border-radius:9px;color:inherit;padding:10px 14px;font:inherit;cursor:pointer}
+.role-switch button[aria-pressed=true] {background:var(--primary);border-color:var(--primary);color:white}
+.role-switch .dirty::after {content:' •';font-weight:bold}
+.role-groups section {padding:16px 0;border-top:1px solid var(--border)}
+.role-groups h3 {font-size:14px;margin:0 0 10px}
+.role-grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(220px,100%),1fr));gap:8px}
+.role-grid label {display:flex;align-items:center;gap:9px;min-height:42px;border:1px solid var(--border);border-radius:8px;padding:8px 12px;cursor:pointer;margin:0}
+.role-grid label:has(:checked) {background:#f3f7ff;border-color:#cfddff;color:#254986}
+.role-grid label:has(:disabled) {cursor:default}
+.role-grid input {width:16px;height:16px;accent-color:var(--primary);flex-shrink:0}
+.role-grid small {margin-left:auto;color:var(--text-secondary)}
+.role-actions {justify-content:flex-end;padding-top:16px;border-top:1px solid var(--border)}
+.role-center [hidden] {display:none!important}
+.role-actions button:disabled {opacity:.5;cursor:default}
+#role-delete {margin-right:auto;color:var(--danger)}
+.role-note {justify-content:space-between;padding:15px 0;color:var(--text-secondary)}
+.role-note a {color:var(--primary);font-weight:600}

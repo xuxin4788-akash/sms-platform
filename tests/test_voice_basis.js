@@ -1,0 +1,29 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+
+test('compares paged CDRs with both reports and rejects owner, duration or cutoff drift',async () => {
+    const src = fs.readFileSync(path.join(__dirname,'../static/js/app.js'),'utf8');
+    const route = {country:'mx',until:'2026-12-15 12:17:21',status:'partial',first:'2026-12-15 00:00:00',
+        groups:[{state:'matched',owner_id:17,owner_name:'AK-MX',calls:501,connected:501,seconds:1002}]};
+    const row = {binding:'matched',extension:'12',team_id:17,team:'AK-MX',account_id:4,account:'a'};
+    let change = {};
+    const ctx = vm.createContext({URLSearchParams,escapeHtml:String,async api(path) {
+        const url = new URL(path,'https://test.invalid');
+        const page = Number(url.searchParams.get('page'));
+        return {report_source:'archive',country:'mx',through_ve:route.until,
+            total:501,page,records:Array(page===1?500:1).fill({...row,respuesta:'yes',duracion_seg:2}),
+            rows:[{...row,total:501,contestadas:501,duracion_total_seg:1002,...change}]};
+    }});
+    vm.runInContext(src.slice(src.indexOf('async function compareVoiceReports'),src.indexOf('async function renderSettlement')),ctx);
+    const run = () => ctx.compareVoiceReports(route,'2026-12-15','2026-12-15');
+    assert.match(await run(),/501/);
+    assert.match(ctx.infinityBasisHtml([route],'2026-12-15','2026-12-15'),/Comparar 3 informes/);
+    change={account_id:9};
+    await assert.rejects(run(),/Diferencia/);
+    change={duracion_total_seg:999};
+    await assert.rejects(run(),/Diferencia/);
+    await assert.rejects(ctx.compareVoiceReports({...route,until:'later'},'a','b'),/corte/);
+});

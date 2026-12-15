@@ -192,3 +192,46 @@ def report(api, db, lo, hi, page, search):
                 progress=[dict(country=p['country'],until=api._utc_to_ve(p['through_utc'])) for p in progress],
                 rows=[dict({k:r[k] for k in r.keys() if k != 'started_at'},
                            start=api._utc_to_ve(r['started_at'])) for r in rows[:50]])
+
+
+def settlement_basis(api, db, lo, hi):
+    """Read-only activity by route and owner at call time. Never post to the ledger."""
+    routes = []
+    for cfg in api._real_infin8linx_rows():
+        cc = cfg['country']
+        src = source(cfg)
+        p = db.execute('SELECT first_start,through_utc FROM infinity_progress WHERE source=?',
+                       (src,)).fetchone()
+        route = dict(country=cc, status='not_synced', groups=[])
+        routes.append(route)
+        if not p or p['through_utc'] <= p['first_start']:
+            continue
+        first, until = (stamp(datetime.fromisoformat(str(p[k]))) for k in ('first_start','through_utc'))
+        start = max(first, stamp(datetime.fromisoformat(lo))) if lo else first
+        end = min(until, stamp(datetime.fromisoformat(hi))) if hi else until
+        route.update(first=api._utc_to_ve(first), until=api._utc_to_ve(until))
+        if start >= end:
+            route['status'] = 'outside'
+            continue
+        partial = (not lo or stamp(datetime.fromisoformat(lo)) < first or
+                   not hi or stamp(datetime.fromisoformat(hi)) > until)
+        route['status'] = 'partial' if partial else 'covered'
+        rows = db.execute("""
+            WITH scoped AS (
+                SELECT answered,seconds,account_id,team_id,team_name,
+                    CASE WHEN binding='matched' AND
+                        (account_id IS NULL OR team_id IS NULL OR COALESCE(team_name,'')=''
+                         OR COALESCE(account_name,'')='') THEN 'conflict'
+                        ELSE binding END AS state
+                FROM infinity_cdr WHERE source=? AND country=? AND started_at>=? AND started_at<?
+            )
+            SELECT state,CASE WHEN state='matched' THEN team_id END AS owner_id,
+                   CASE WHEN state='matched' THEN team_name END AS owner_name,
+                   COUNT(DISTINCT CASE WHEN state='matched' THEN account_id END) AS employees,
+                   COUNT(*) AS calls,SUM(answered) AS connected,SUM(seconds) AS seconds,
+                   SUM(CASE WHEN answered=1 THEN seconds ELSE 0 END) AS connected_seconds,
+                   SUM(CASE WHEN answered=1 AND seconds=0 THEN 1 ELSE 0 END) AS zero_seconds
+            FROM scoped GROUP BY 1,2,3 ORDER BY 1,2,3
+        """,(src,cc,start,end)).fetchall()
+        route['groups'] = [dict(r) for r in rows]
+    return routes

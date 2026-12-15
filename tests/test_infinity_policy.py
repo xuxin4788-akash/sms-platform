@@ -99,6 +99,23 @@ class ArchiveTest(base.PolicyTest):
         self.assertEqual((report['total'],report['answered'],report['seconds']),(169,117,695))
         self.assertTrue(report['more'])
 
+        roles = client.get('/api/role-permissions').json
+        builtins = {r['role']: r['permissions'] for r in roles['roles']}
+        self.assertIn('dashboard',builtins['admin'])
+        self.assertEqual(builtins['data_agent'],['agent-report'])
+        self.assertTrue(next(p['automatic'] for p in roles['available_pages'] if p['id']=='email'))
+        self.assertEqual(client.post('/api/role-permissions',json={'role':'data_agent','label':'fake'}).status_code,400)
+        base_url = '/api/admin/settlement?date_from=2026-12-14&date_to=2026-12-14'
+        settlement = client.get(base_url).json
+        self.assertEqual(settlement['summary']['voice_cost'],0)
+        self.assertEqual(sum(r['voice_total'] for r in settlement['accounts']),0)
+        basis = settlement['infinity_basis']
+        self.assertEqual([(b['country'],b['status']) for b in basis],[('mx','partial')])
+        groups = basis[0]['groups']
+        self.assertEqual({g['owner_name'] for g in groups if g['state']=='matched'},{'alpha','beta'})
+        self.assertEqual(sum(g['calls'] for g in groups),4)
+        self.assertEqual(client.get(base_url.replace('12-14','12-15')).json['infinity_basis'][0]['status'],'outside')
+        self.assertNotIn('private-number',str(basis))
         # Same extension passes from Alice to Bob, then becomes disputed.
         # Public routes may aggregate the calls but must never expose either owner.
         with patch.object(a,'_infinity_walk_records',side_effect=AssertionError('unexpected live fetch')):
@@ -113,6 +130,12 @@ class ArchiveTest(base.PolicyTest):
                 key = 'records' if report=='cdr' else 'rows'
                 self.assertCountEqual([r['binding'] for r in data[key]],['unknown','matched','matched','conflict'])
                 self.assertEqual(sum(r.get('total',1) for r in data[key]),4)
+                totals = {}
+                for r in data[key]:
+                    pair = (r['binding'],r['team'])
+                    totals[pair] = (r.get('total',1),r['contestadas'] if report!='cdr' else int(bool(r['respuesta'])),
+                                    r['duracion_seg'] if report=='cdr' else r['duracion_total_seg'])
+                self.assertEqual(totals,{(g['state'],g['owner_name']):(g['calls'],g['connected'],g['seconds']) for g in groups})
                 selected = client.get(url+f'&account_id={worker}&team_id={team}').json[key]
                 self.assertEqual([r['account'] for r in selected],['alice'])
                 self.assertEqual(client.get(url+'&account_id=unknown').json['total'],1)

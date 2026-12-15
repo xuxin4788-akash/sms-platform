@@ -3604,6 +3604,83 @@ function stResetActivity() {
 // ------------------------------------------------------------
 // Liquidacion (Settlement): cross-channel billing by team & account
 // ------------------------------------------------------------
+// Compare the same archive cutoff and owner breakdown across all admin reports.
+async function compareVoiceReports(route, from, to) {
+    const params = new URLSearchParams({country:route.country,date_from:from,date_to:to,per_page:'500'});
+    const counts = () => new Map();
+    function add(map, key, n, answered, seconds) {
+        const sum = map.get(key) || [0,0,0];
+        map.set(key,[sum[0]+n,sum[1]+answered,sum[2]+seconds]);
+    }
+    function same(a,b) {
+        return a.size===b.size && [...a].every(([key,value]) =>
+            b.has(key) && value.every((n,i) => n===b.get(key)[i]));
+    }
+    const key = r => JSON.stringify([r.extension,r.binding,r.team_id,r.team,r.account_id,r.account]);
+    const teamKey = (binding,id,name) => JSON.stringify([binding,id,name]);
+    const expected = counts(), teams = counts(), records = counts();
+    let total = 0;
+    for (const g of route.groups) {
+        add(expected,teamKey(g.state,g.owner_id,g.owner_name),g.calls,g.connected,g.seconds);
+        total += g.calls;
+    }
+    if (!total) throw new Error('Sin llamadas para comparar.');
+    async function read(name) {
+        const d = await api('/api/admin/voice/'+name+'?'+params.toString());
+        if (d.report_source!=='archive' || d.country!==route.country || d.through_ve!==route.until || d.truncated)
+            throw new Error('El corte cambió o está incompleto. Actualiza la liquidación.');
+        return d;
+    }
+    for (let page=1; page<=Math.ceil(total/500); page++) {
+        params.set('page',String(page));
+        const d = await read('cdr');
+        if (d.total!==total || d.page!==page || d.records.length!==Math.min(500,total-(page-1)*500))
+            throw new Error('Revisa el total de llamadas y la paginación.');
+        for (const r of d.records) {
+            add(records,key(r),1,Number(!!r.respuesta),r.duracion_seg);
+            add(teams,teamKey(r.binding,r.team_id,r.team),1,Number(!!r.respuesta),r.duracion_seg);
+        }
+    }
+    if (!same(expected,teams)) throw new Error('Diferencia entre los equipos y los registros.');
+    params.delete('page');
+    for (const name of ['extension-stats','extension-summary']) {
+        const d = await read(name), summary = counts();
+        d.rows.forEach(r => add(summary,key(r),r.total,r.contestadas,r.duracion_total_seg));
+        if (!same(records,summary)) throw new Error('Diferencia por extensión o cuenta en '+name);
+    }
+    return 'Los tres informes coinciden · '+total+' llamadas';
+}
+
+function infinityBasisHtml(routes, from, to) {
+    if (!routes?.length) return '';
+    const labels = {unknown:'Sin historial', unassigned:'Sin asignar', conflict:'Revisar vínculo'};
+    const headers = ['Equipo al llamar','Empleados','Llamadas','Conectadas','Sin conexión','Segundos','Seg. conectados','Conectadas de 0 s'];
+    const values = g => [g.calls,g.connected,g.calls-g.connected,g.seconds,g.connected_seconds,g.zero_seconds];
+    const cells = list => list.map(v => '<td>'+v+'</td>').join('');
+    return '<div class="card mb-4"><div class="card-header"><h3>Infinity · Consumo por equipo</h3></div>' +
+        '<div class="card-body"><p class="text-secondary">Vista previa · Tarifas pendientes. Estos registros no se suman a los importes de la liquidación. Hora de Venezuela.</p>' +
+        routes.map((route,index) => {
+            const cc = escapeHtml(route.country.toUpperCase());
+            if (route.status === 'not_synced') return '<p class="alert alert-warning">'+cc+' · Sin sincronización confirmada</p>';
+            const range = 'Archivo desde '+escapeHtml(route.first)+' hasta '+escapeHtml(route.until)+' (fin excluido)';
+            if (route.status === 'outside') return '<p class="alert alert-warning">'+cc+' · Periodo fuera del archivo. '+range+'</p>';
+            const totals = Array(6).fill(0);
+            const rows = route.groups.map(g => {
+                const nums = values(g);
+                nums.forEach((n,i) => totals[i] += n);
+                const team = g.state === 'matched' ? g.owner_name+' (#'+g.owner_id+')' : labels[g.state] || 'Revisar';
+                return '<tr><td>'+escapeHtml(team)+'</td><td>'+(g.employees || '—')+'</td>'+cells(nums)+'</tr>';
+            }).join('');
+            return '<h4>'+cc+' · '+(route.status === 'partial' ? 'Cobertura parcial' : 'Periodo cubierto')+'</h4>' +
+                '<p class="text-secondary">'+range+'</p>' +
+                (from && to && totals[0] && from+' 00:00:00'>=route.first ?
+                    '<button class="btn btn-secondary btn-sm mb-2" data-voice-check="'+index+'">Comparar 3 informes</button> <span role="status"></span>' : '') +
+                '<div class="table-container mb-4"><table><thead><tr>'+
+                headers.map(h => '<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows+
+                '<tr><td colspan="2"><strong>Total '+cc+'</strong></td>'+cells(totals)+'</tr></tbody></table></div>';
+        }).join('')+'</div></div>';
+}
+
 async function renderSettlement(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando liquidacion...</p></div>';
     try {
@@ -3670,6 +3747,8 @@ async function renderSettlement(container) {
                 ['sms_cost','voice_cost','legacy_cost','mail_cost','total_cost'].map(k=>'<td>'+formatCost(r[k])+'</td>').join('') +
                 '</tr>').join('') + '</tbody></table></div></div>';
 
+        html += infinityBasisHtml(data.infinity_basis, data.date_from, data.date_to);
+
         // ---- By team ----
         const teamNames = new Map(teams.map(t => [t.team_id, t.team_username]));
         const teamDisplay = [...teams];
@@ -3724,6 +3803,18 @@ async function renderSettlement(container) {
             (actionRows || '<tr><td colspan="6" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
 
         container.innerHTML = html;
+        container.querySelectorAll('[data-voice-check]').forEach(button => {
+            button.onclick = async () => {
+                const status = button.nextElementSibling;
+                button.disabled = true;
+                status.textContent = 'Comparando…';
+                try {
+                    status.textContent = await compareVoiceReports(data.infinity_basis[button.dataset.voiceCheck],
+                        data.date_from,data.date_to);
+                } catch (err) { status.textContent = err.message; }
+                finally { button.disabled = false; }
+            };
+        });
     } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
 }
 
@@ -4802,62 +4893,117 @@ async function updateTeamApiConfig(teamAdminId, apiConfigId) {
     } catch (err) { showToast(err.message, 'error'); }
 }
 
-async function renderRolePermissions(container) {
-    if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
+let roleMenuCatalog = [];
+
+async function renderRolePermissions(container, selectedRole) {
+    if (state.user.role !== 'admin') return renderAccessDenied(container);
     container.innerHTML = loadingHtml();
     try {
-        var data = await api('/api/role-permissions');
-        var pages = data.available_pages || [];
-        var roles = (data.roles || []).filter(r => r.role !== 'data_agent');
-
-        var html = '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Permisos por Rol</h1><button class="btn btn-primary btn-sm" onclick="showCreateRoleModal()">+ Crear Rol</button></div>';
-        html += '<p class="text-secondary mb-4">Configura que menus puede ver cada rol. Los cambios se aplican inmediatamente al iniciar sesion.</p>';
-
-        roles.forEach(function(role) {
-            var rolePerms = role.permissions || [];
-            var isBuiltin = role.is_builtin;
-            // Admin-only pages (system-wide config) cannot be granted to any
-            // non-admin role, so do not even show them for those role cards.
-            var assignablePages = role.role === 'admin'
-                ? pages
-                : pages.filter(function(p) { return !p.admin_only; });
-            html += '<div class="card mb-4"><div class="card-header flex-between"><h3 style="margin:0;">' + escapeHtml(role.role_label) + '</h3>' + (isBuiltin ? '' : '<button class="btn btn-ghost btn-sm btn-icon" onclick="deleteRole(\'' + escapeHtml(role.role) + '\')" title="Eliminar rol" style="color:var(--danger);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"></path><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"></path><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button>') + '</div><div class="card-body">';
-            html += '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;">';
-
-            assignablePages.forEach(function(page) {
-                var checked = rolePerms.indexOf(page.id) >= 0 ? 'checked' : '';
-                var disabled = role.role === 'admin' ? 'disabled' : '';
-                html += '<label style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--border);border-radius:8px;cursor:pointer;">';
-                html += '<input type="checkbox" class="role-perm-check" data-role="' + escapeHtml(role.role) + '" data-page="' + escapeHtml(page.id) + '" ' + checked + ' ' + disabled + '>';
-                html += '<span>' + escapeHtml(page.label) + '</span>';
-                html += '</label>';
-            });
-
-            html += '</div>';
-            if (role.role !== 'admin') {
-                html += '<div style="margin-top:16px;text-align:right;"><button class="btn btn-primary btn-sm" onclick="saveRolePermissions(\'' + escapeHtml(role.role) + '\')">Guardar</button></div>';
+        const data = await api('/api/role-permissions');
+        roleMenuCatalog = data.available_pages.filter(p => !p.admin_only);
+        const roles = data.roles;
+        const sidebar = Array.from(document.querySelectorAll('.sidebar-nav [data-page]'), el =>
+            ({id: el.dataset.page, label: el.querySelector('span')?.textContent || el.dataset.page}));
+        const heading = role => escapeHtml(role.role_label || role.role);
+        container.innerHTML = `<section class="role-center">
+            <div class="flex-between"><h1>Permisos por Rol</h1>
+                <button class="btn btn-primary" id="role-create">+ Crear rol</button></div>
+            <p class="text-secondary">Define el menú de cada rol. Los permisos individuales tienen prioridad.</p>
+            <div class="role-switch" aria-label="Seleccionar rol">${roles.map(r =>
+                '<button type="button" aria-pressed="false">'+heading(r)+'</button>').join('')}</div>
+            <div class="card">
+                <div class="card-header flex-between"><h2></h2><span class="badge badge-blue"></span></div>
+                <div class="card-body">
+                    <p class="role-help"></p><div class="role-groups"></div>
+                    <div class="role-actions">
+                        <button class="btn btn-ghost" id="role-delete">Eliminar rol</button>
+                        <button class="btn btn-secondary" id="role-reset">Deshacer cambios</button>
+                        <button class="btn btn-primary" id="role-save">Guardar cambios</button>
+                    </div>
+                </div>
+            </div>
+            <div class="role-note"><span>Configura telefonía, SMS por país, límites y acceso a datos por usuario.</span>
+                <a href="#/users">Usuarios → Permisos</a></div>
+        </section>`;
+        const find = selector => container.querySelector(selector);
+        const tabs = [...container.querySelectorAll('.role-switch button')];
+        const save = find('#role-save'), reset = find('#role-reset'), remove = find('#role-delete');
+        const drafts = roles.map(r => new Set(r.permissions));
+        const sections = [
+            ['Inicio y contactos', ['dashboard','contacts','groups','templates','content-search','retention']],
+            ['SMS y correo', ['send','records','email','email-records','email-records-team','email-replies','email-senders']],
+            ['Voz', ['voice-cdr','voice-cdr-stats','extension-stats','voice-monitor','extensions']],
+            ['Equipo y cuenta', ['users','my-account','my-team','all-teams','agent-report']],
+            ['Administración', []]
+        ];
+        function show(i) {
+            const r = roles[i], admin = r.role === 'admin', agent = r.role === 'data_agent';
+            const locked = admin || agent;
+            const fixed = sidebar.filter(p => ['voice-cdr','voice-cdr-stats','voice-monitor'].includes(p.id));
+            const pages = admin ? sidebar : agent ? [{id:'agent-report',label:'Informe de agentes autorizados'}]
+                : [...roleMenuCatalog, ...fixed.map(p => ({...p, automatic:true}))];
+            tabs.forEach((button,k) => button.setAttribute('aria-pressed',String(k===i)));
+            find('.role-center h2').textContent = r.role_label;
+            find('.role-help').textContent = admin ? 'Acceso completo del sistema. Menú de solo lectura.'
+                : agent ? 'Solo lectura. Asigna los empleados que puede consultar desde Usuarios.'
+                : 'Las opciones fijas se muestran automáticamente. Guardar solo cambia el menú del rol.';
+            find('.role-actions').hidden = locked;
+            remove.hidden = locked || r.is_builtin;
+            const groups = find('.role-groups');
+            groups.replaceChildren();
+            function update() {
+                const n = pages.filter(p => locked || p.automatic || drafts[i].has(p.id)).length;
+                find('.role-center .badge').textContent = n + ' de ' + pages.length + ' visibles';
+                const dirty = drafts[i].size !== r.permissions.length || r.permissions.some(k => !drafts[i].has(k));
+                reset.disabled = save.disabled = !dirty;
+                tabs[i].classList.toggle('dirty',dirty);
             }
-            html += '</div></div>';
-        });
-
-        container.innerHTML = html;
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
-}
-
-async function saveRolePermissions(role) {
-    var checks = document.querySelectorAll('.role-perm-check[data-role="' + role + '"]');
-    var permissions = [];
-    checks.forEach(function(cb) { if (cb.checked) permissions.push(cb.dataset.page); });
-
-    try {
-        await api('/api/role-permissions/' + role, { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({permissions: permissions}) });
-        showToast('Permisos actualizados para ' + role);
-    } catch (err) { showToast('Error: ' + err.message, 'error'); }
+            for (const [name,ids] of sections) {
+                const entries = pages.filter(p => ids.length ? ids.includes(p.id) : !sections.some(s => s[1].includes(p.id)));
+                if (!entries.length) continue;
+                const block = document.createElement('section');
+                block.innerHTML = '<h3>'+name+'</h3><div class="role-grid"></div>';
+                entries.forEach(p => {
+                    const label = document.createElement('label');
+                    label.innerHTML = '<input type="checkbox"><span>'+escapeHtml(p.label)+'</span>' +
+                        (!locked && p.automatic ? '<small>Fijo</small>' : '');
+                    const check = label.firstChild;
+                    check.disabled = locked || !!p.automatic;
+                    check.checked = check.disabled || drafts[i].has(p.id);
+                    check.onchange = () => {
+                        if (check.checked) drafts[i].add(p.id);
+                        else drafts[i].delete(p.id);
+                        update();
+                    };
+                    block.lastChild.append(label);
+                });
+                groups.append(block);
+            }
+            reset.onclick = () => { drafts[i] = new Set(r.permissions); show(i); };
+            remove.onclick = () => deleteRole(r.role);
+            save.onclick = async () => {
+                const permissions = roleMenuCatalog.filter(p => drafts[i].has(p.id)).map(p => p.id);
+                save.disabled = true;
+                try {
+                    const result = await api('/api/role-permissions/' + encodeURIComponent(r.role),
+                        {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({permissions})});
+                    r.permissions = result.permissions;
+                    showToast('Menú guardado · ' + r.role_label);
+                } catch (err) { showToast(err.message,'error'); }
+                if (tabs[i].getAttribute('aria-pressed') === 'true') update();
+                else tabs[i].classList.toggle('dirty',drafts[i].size !== r.permissions.length || r.permissions.some(k => !drafts[i].has(k)));
+            };
+            update();
+        }
+        tabs.forEach((button,i) => button.onclick = () => show(i));
+        find('#role-create').onclick = showCreateRoleModal;
+        show(Math.max(0,roles.findIndex(r => r.role === selectedRole)));
+    } catch (err) { container.innerHTML = '<div class="empty-state">'+escapeHtml(err.message)+'</div>'; }
 }
 
 function showCreateRoleModal() {
-    var checkboxes = PERM_ITEMS.filter(function(item) { return !item.adminOnly; }).map(function(item) {
-        return '<label style="display:flex;align-items:center;gap:8px;padding:8px 0;cursor:pointer;border-bottom:1px solid var(--border);"><input type="checkbox" class="new-role-perm" value="' + item.key + '" style="width:16px;height:16px;accent-color:var(--primary);"><span style="font-size:14px;">' + item.label + '</span></label>';
+    var checkboxes = roleMenuCatalog.filter(item => !item.automatic).map(function(item) {
+        return '<label style="display:flex;align-items:center;gap:8px;padding:8px 0;cursor:pointer;border-bottom:1px solid var(--border);"><input type="checkbox" class="new-role-perm" value="' + item.id + '" style="width:16px;height:16px;accent-color:var(--primary);"><span style="font-size:14px;">' + item.label + '</span></label>';
     }).join('');
     showModal('Crear Rol', '<form onsubmit="createRole(event)"><div class="form-group"><label>Identifador del rol</label><input type="text" name="role" required placeholder="ej. data_specialist" pattern="[a-z0-9_]+" title="Solo minusculas, numeros y guiones bajos"><small class="text-secondary">Clave unica del rol (minusculas, sin espacios).</small></div><div class="form-group"><label>Nombre del rol</label><input type="text" name="label" required placeholder="ej. Analista de Datos"><small class="text-secondary">Nombre que se muestra en la lista de usuarios.</small></div><div class="form-group"><label style="font-weight:600;">Permisos</label><div style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:0 12px;">' + checkboxes + '</div><small class="text-secondary">Selecciona los menus a los que este rol tendra acceso.</small></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Crear Rol</button></div></form>');
 }
@@ -4871,8 +5017,9 @@ async function createRole(e) {
     form.querySelectorAll('.new-role-perm:checked').forEach(function(cb) { permissions.push(cb.value); });
     try {
         await api('/api/role-permissions', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({role: role, label: label, permissions: permissions}) });
+        CUSTOM_ROLES_CACHE = null;
         hideModal(); showToast('Rol creado', 'success');
-        renderRolePermissions(document.getElementById('page-content'));
+        renderRolePermissions(document.getElementById('page-content'), role);
     } catch (err) { showToast('Error: ' + err.message, 'error'); }
 }
 
@@ -4880,6 +5027,7 @@ async function deleteRole(role) {
     if (!confirm('Esta seguro de eliminar el rol "' + role + '"?')) return;
     try {
         await api('/api/role-permissions/' + role, { method: 'DELETE' });
+        CUSTOM_ROLES_CACHE = null;
         showToast('Rol eliminado', 'success');
         renderRolePermissions(document.getElementById('page-content'));
     } catch (err) { showToast(err.message, 'error'); }
