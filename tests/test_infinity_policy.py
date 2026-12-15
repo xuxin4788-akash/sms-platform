@@ -1,5 +1,6 @@
 """Use synthetic GetBill data with both databases. No provider calls."""
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import test_access_policy as base
@@ -97,3 +98,32 @@ class ArchiveTest(base.PolicyTest):
         report = client.get(url+'&q=ar').json
         self.assertEqual((report['total'],report['answered'],report['seconds']),(169,117,695))
         self.assertTrue(report['more'])
+
+        if db.db_type == 'postgres':
+            self.check_audit(a.app.config['DATABASE_URL'])
+
+    def check_audit(self, url):
+        import psycopg2
+        from contextlib import closing
+        sql = (Path(__file__).resolve().parents[1] / 'scripts/audit_infinity.sql').read_text()
+        with closing(psycopg2.connect(url)) as conn, conn.cursor() as cur:
+            conn.autocommit = True
+            results = []
+            for statement in sql.split('\\set ON_ERROR_STOP on')[1].split(';'):
+                if not statement.strip():
+                    continue
+                cur.execute(statement)
+                if cur.description:
+                    self.assertEqual(self.read_only(conn), 'on')
+                    results.append(cur.fetchall())
+            self.assertNotIn('private-number', str(results))
+            self.assertNotIn('demo', str(results))
+            self.assertIn(('mx','matched',2,2,0), results[-1])
+            self.assertTrue(all(row[-1] == 0 for row in results[-1]))
+            self.assertIn(('mx','700','multiple_accounts'),[(r[0],r[1],r[-1]) for r in results[-2]])
+            self.assertIn(('co','700','missing_pool'),[(r[0],r[1],r[-1]) for r in results[-2]])
+
+    def read_only(self, conn):
+        with conn.cursor() as cur:
+            cur.execute('SHOW transaction_read_only')
+            return cur.fetchone()[0]
