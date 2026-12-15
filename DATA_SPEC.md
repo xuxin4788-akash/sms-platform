@@ -352,7 +352,7 @@
 
 - `kind`：`phone` | `sms` | `email`
 - `at`：统一时点（各自 `initiated_at`/`sent_at`，空则 `created_at`）
-- `account` + `team_name`：发起账户姓名 + 所属团队（`users.team_creator_id` → 团队负责人名；无团队显示 "Sin equipo"）
+- `account` + `team_name`：发起账户姓名 + 所属团队（团队负责人归入自己的团队，成员按 `users.team_creator_id` 归属，无团队显示 "Sin equipo"）。选定团队后，账户下拉只列出可见的本团队启用账户，切换团队重置账户与页码。列表和 CSV 对团队、账户取交集。
 - 电话：`answered`（1=completed/answered 即拨通）+ `duration_sec` + `country`
 - 邮件：`reply_count`（该邮件收到的回复条数，0=无回复，`null`=该类无此维度字段）
 

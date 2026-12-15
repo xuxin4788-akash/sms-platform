@@ -2,6 +2,7 @@
 import shutil
 import threading
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 from werkzeug.serving import make_server
 
@@ -124,6 +125,30 @@ class LanguageRegression(unittest.TestCase):
                         else:
                             self.assertEqual(state(), before)
                             self.assertEqual(page.url.split('#/')[-1], route)
+
+                if route == 'activity':
+                    team = page.locator('#page-content select[onchange^="state.activity.team"]')
+                    account = page.locator('#page-content select[onchange^="state.activity.account"]')
+                    choices = account.locator('option')
+                    team.select_option(label='leader')
+                    expect(choices).to_have_count(4, timeout=2000)
+                    expect(choices).to_contain_text(['Todas las cuentas','leader','observer','worker'])
+                    account.select_option(label='worker')
+                    export = page.locator('#page-content a[href*="export=1"]')
+                    expect(export).to_be_visible()
+                    params = parse_qs(urlsplit(export.get_attribute('href')).query)
+                    self.assertEqual(params['team'], [team.input_value()])
+                    self.assertEqual(params['account'], [account.input_value()])
+                    picker.select_option('zh')
+                    expect(account).to_have_value(params['account'][0])
+                    team.select_option(label='other')
+                    expect(account).to_have_value('')
+                    expect(choices).to_have_count(3)
+                    expect(choices).to_contain_text(['全部账户','other','outside'])
+                    self.assertNotIn('account=',export.get_attribute('href'))
+                    team.select_option(value='')
+                    expect(choices).to_have_count(7)
+                    expect(account).to_have_value('')
 
             # Names and message bodies may coincide with actual menu labels.
             page.evaluate("""() => document.querySelector('#page-content').insertAdjacentHTML(

@@ -3503,8 +3503,15 @@ async function renderActivityFeed(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando actividad...</p></div>';
     const st = state.activity;
     try {
-        let filters = { teams: [], accounts: [] };
-        try { filters = await api('/api/records/filters'); } catch (e) { /* optional */ }
+        const filters = await api('/api/records/filters' +
+            (st.team ? '?team=' + encodeURIComponent(st.team) : ''));
+        if (st.team && !filters.teams.some(t => String(t.id) === String(st.team))) {
+            return renderAccessDenied(container);
+        }
+        if (st.account && !filters.accounts.some(a => String(a.id) === String(st.account))) {
+            st.account = '';
+            st.page = 1;
+        }
         const params = new URLSearchParams();
         if (st.kind) params.set('kind', st.kind);
         if (st.dateFrom) params.set('date_from', st.dateFrom);
@@ -3556,7 +3563,9 @@ async function renderActivityFeed(container) {
         const empty = '<tr><td colspan="5" class="text-center muted">Sin registros para este filtro</td></tr>';
         const totalPages = Math.max(1, Math.ceil((data.total || 0) / (st.perPage || 25)));
 
-        const exportUrl = '/api/activity?export=1&' + params.toString().replace(/(page|per_page)=[^&]*&?/g, '');
+        params.delete('page');
+        params.delete('per_page');
+        const exportUrl = '/api/activity?export=1&' + params.toString();
         container.innerHTML =
             '<div class="page-head"><h2>Actividad (Consolidado)</h2>' +
             '<p class="muted">Un registro por llamada, SMS o correo enviado, con su cuenta y equipo.</p></div>' +
@@ -3569,7 +3578,7 @@ async function renderActivityFeed(container) {
             '    <input type="date" lang="es" class="form-control" value="' + (st.dateFrom || '') + '" onchange="state.activity.dateFrom=this.value;state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
             '    <span class="text-secondary filter-sep">a</span>' +
             '    <input type="date" lang="es" class="form-control" value="' + (st.dateTo || '') + '" onchange="state.activity.dateTo=this.value;state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
-            '    <select class="form-control" onchange="state.activity.team=this.value;state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
+            '    <select class="form-control" onchange="state.activity.team=this.value;state.activity.account=\'\';state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
             '      <option value="">Todos los equipos</option>' + teamOpts + '</select>' +
             '    <select class="form-control" onchange="state.activity.account=this.value;state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
             '      <option value="">Todas las cuentas</option>' + accOpts + '</select>' +

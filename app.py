@@ -8226,13 +8226,10 @@ def send_sms():
 @login_required
 def records_filters_api():
     """Options for the team / account (sender) filter dropdowns used on the
-    team-scoped pages (Buscar Contenido, Correos del Equipo). Only exposes
-    teams and accounts inside the current user's visible scope, so a
-    team_admin / data agent only gets their own team."""
+    team-scoped pages. An optional team narrows the caller-visible accounts."""
     db = get_db()
     uid = g.user['id']
     role = g.user['role']
-    visible = _scope_user_ids(uid, role)   # [] for admin => all
     teams = []
     accounts = []
 
@@ -8264,6 +8261,12 @@ def records_filters_api():
         else:
             all_users = db.execute(
                 "SELECT id, username, full_name, role FROM users WHERE id=?", (uid,)).fetchall()
+
+    # Activity keeps the team picker intact and narrows only visible senders.
+    selected = request.args.get('team', '').strip()
+    if selected:
+        members = set(_team_user_ids(selected)) if any(str(t['id']) == selected for t in teams) else set()
+        all_users = [u for u in all_users if u['id'] in members]
 
     for u in all_users:
         accounts.append({
@@ -8512,6 +8515,13 @@ def activity_feed():
             aid = 0
         scope_ids = [aid] if (scope_ids is None or aid in scope_ids) else []
 
+    # PostgreSQL does not accept IN () for disjoint account/team filters.
+    if scope_ids == []:
+        if export:
+            return _activity_csv([], 0, kind, date_from, date_to)
+        return jsonify(rows=[], total=0, page=page, per_page=per_page,
+                       date_from=date_from, date_to=date_to)
+
     kind_ok = lambda k: (not kind) or kind == k
     rows = []
     # ---- voice calls ----
@@ -8589,8 +8599,8 @@ def activity_feed():
     acc_ids = list({r['account_id'] for r in rows})
     if acc_ids:
         marks = ','.join(['?'] * len(acc_ids))
-        for u in db.execute("SELECT id, username, full_name, team_creator_id FROM users WHERE id IN (%s)" % marks, acc_ids).fetchall():
-            acc[u['id']] = {'username': u['username'], 'full_name': u['full_name'], 'team_creator_id': u['team_creator_id']}
+        for u in db.execute("SELECT id, username, full_name, role, team_creator_id FROM users WHERE id IN (%s)" % marks, acc_ids).fetchall():
+            acc[u['id']] = {'username': u['username'], 'full_name': u['full_name'], 'team_creator_id': u['id'] if u['role'] == 'team_admin' else u['team_creator_id']}
         tids = list({u['team_creator_id'] for u in acc.values() if u['team_creator_id']})
         if tids:
             tmarks = ','.join(['?'] * len(tids))
@@ -8656,7 +8666,7 @@ def _team_user_ids(team_id):
         leader = int(team_id)
     except (TypeError, ValueError):
         return []
-    n = db.execute("SELECT COUNT(*) AS n FROM users WHERE id=?", (leader,)).fetchone()['n']
+    n = db.execute("SELECT COUNT(*) AS n FROM users WHERE id=? AND role='team_admin'", (leader,)).fetchone()['n']
     if not n:
         return []
     ids = [leader] + [r['id'] for r in db.execute(
