@@ -5,6 +5,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from decimal import Decimal, ROUND_HALF_UP
 
 
 class InvalidWindow(Exception):
@@ -194,6 +195,16 @@ def report(api, db, lo, hi, page, search):
                            start=api._utc_to_ve(r['started_at'])) for r in rows[:50]])
 
 
+# USD/minute, seconds per billing increment. Simulation only.
+PREVIEW_RATES = {'ar': ('0.18', 1), 'pe': ('0.009', 1), 'co': ('0.01', 1), 'mx': ('0.05', 60)}
+
+
+def _preview_usd(rate, seconds):
+    if rate is None:
+        return None
+    return str((Decimal(rate) * seconds / 60).quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP))
+
+
 def settlement_basis(api, db, lo, hi):
     """Read-only activity by route and owner at call time. Never post to the ledger."""
     routes = []
@@ -202,7 +213,9 @@ def settlement_basis(api, db, lo, hi):
         src = source(cfg)
         p = db.execute('SELECT first_start,through_utc FROM infinity_progress WHERE source=?',
                        (src,)).fetchone()
-        route = dict(country=cc, status='not_synced', groups=[])
+        rate, step = PREVIEW_RATES.get(cc, (None, 1))
+        route = dict(country=cc, status='not_synced', groups=[], usd_per_minute=rate,
+                     increment_seconds=step, outbound_only=cc == 'co')
         routes.append(route)
         if not p or p['through_utc'] <= p['first_start']:
             continue
@@ -216,9 +229,14 @@ def settlement_basis(api, db, lo, hi):
         partial = (not lo or stamp(datetime.fromisoformat(lo)) < first or
                    not hi or stamp(datetime.fromisoformat(hi)) > until)
         route['status'] = 'partial' if partial else 'covered'
-        rows = db.execute("""
+        # Only parse the archived JSON when a direction-specific contract needs it.
+        direction = "'2'"
+        if cc == 'co':
+            direction = ("TRIM(raw_json::json->>'direction')" if db.db_type == 'postgres'
+                         else "TRIM(json_extract(raw_json, '$.direction'))")
+        rows = db.execute(f"""
             WITH scoped AS (
-                SELECT answered,seconds,account_id,team_id,team_name,
+                SELECT answered,seconds,account_id,team_id,team_name,{direction} AS dir,
                     CASE WHEN binding='matched' AND
                         (account_id IS NULL OR team_id IS NULL OR COALESCE(team_name,'')=''
                          OR COALESCE(account_name,'')='') THEN 'conflict'
@@ -230,8 +248,21 @@ def settlement_basis(api, db, lo, hi):
                    COUNT(DISTINCT CASE WHEN state='matched' THEN account_id END) AS employees,
                    COUNT(*) AS calls,SUM(answered) AS connected,SUM(seconds) AS seconds,
                    SUM(CASE WHEN answered=1 THEN seconds ELSE 0 END) AS connected_seconds,
-                   SUM(CASE WHEN answered=1 AND seconds=0 THEN 1 ELSE 0 END) AS zero_seconds
+                   SUM(CASE WHEN answered=1 AND seconds=0 THEN 1 ELSE 0 END) AS zero_seconds,
+                   SUM(CASE WHEN answered=1 AND seconds>0 AND dir='2'
+                       THEN ((CAST(seconds AS BIGINT)+{step}-1)/{step})*{step} ELSE 0 END) AS rated_seconds,
+                   SUM(CASE WHEN answered=1 AND seconds>0 AND dir='1' THEN 1 ELSE 0 END) AS inbound_excluded,
+                   SUM(CASE WHEN answered=1 AND seconds>0 AND COALESCE(dir,'') NOT IN ('1','2')
+                       THEN 1 ELSE 0 END) AS direction_review
             FROM scoped GROUP BY 1,2,3 ORDER BY 1,2,3
         """,(src,cc,start,end)).fetchall()
-        route['groups'] = [dict(r) for r in rows]
+        groups = route['groups']
+        for row in rows:
+            group = dict(row)
+            seconds = int(group['rated_seconds']) if rate else None
+            group.update(rated_seconds=seconds, estimate_usd=_preview_usd(rate, seconds))
+            groups.append(group)
+        # Round once per displayed total. Never sum previously rounded amounts.
+        total = sum(g['rated_seconds'] for g in groups) if rate else None
+        route.update(rated_seconds=total, estimate_usd=_preview_usd(rate, total))
     return routes

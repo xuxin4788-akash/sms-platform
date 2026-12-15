@@ -3608,9 +3608,9 @@ function stResetActivity() {
 async function compareVoiceReports(route, from, to) {
     const params = new URLSearchParams({country:route.country,date_from:from,date_to:to,per_page:'500'});
     const counts = () => new Map();
-    function add(map, key, n, answered, seconds) {
-        const sum = map.get(key) || [0,0,0];
-        map.set(key,[sum[0]+n,sum[1]+answered,sum[2]+seconds]);
+    function add(map, key, n, answered, seconds, rated=0) {
+        const sum = map.get(key) || [0,0,0,0];
+        map.set(key,[sum[0]+n,sum[1]+answered,sum[2]+seconds,sum[3]+rated]);
     }
     function same(a,b) {
         return a.size===b.size && [...a].every(([key,value]) =>
@@ -3621,7 +3621,7 @@ async function compareVoiceReports(route, from, to) {
     const expected = counts(), teams = counts(), records = counts();
     let total = 0;
     for (const g of route.groups) {
-        add(expected,teamKey(g.state,g.owner_id,g.owner_name),g.calls,g.connected,g.seconds);
+        add(expected,teamKey(g.state,g.owner_id,g.owner_name),g.calls,g.connected,g.seconds,g.rated_seconds ?? 0);
         total += g.calls;
     }
     if (!total) throw new Error('Sin llamadas para comparar.');
@@ -3638,7 +3638,11 @@ async function compareVoiceReports(route, from, to) {
             throw new Error('Revisa el total de llamadas y la paginación.');
         for (const r of d.records) {
             add(records,key(r),1,Number(!!r.respuesta),r.duracion_seg);
-            add(teams,teamKey(r.binding,r.team_id,r.team),1,Number(!!r.respuesta),r.duracion_seg);
+            const eligible = route.usd_per_minute && r.respuesta && r.duracion_seg > 0 &&
+                (!route.outbound_only || String(r.direccion).trim() === '2');
+            const step = route.increment_seconds;
+            const rated = eligible ? Math.ceil(r.duracion_seg / step) * step : 0;
+            add(teams,teamKey(r.binding,r.team_id,r.team),1,Number(!!r.respuesta),r.duracion_seg,rated);
         }
     }
     if (!same(expected,teams)) throw new Error('Diferencia entre los equipos y los registros.');
@@ -3654,30 +3658,38 @@ async function compareVoiceReports(route, from, to) {
 function infinityBasisHtml(routes, from, to) {
     if (!routes?.length) return '';
     const labels = {unknown:'Sin historial', unassigned:'Sin asignar', conflict:'Revisar vínculo'};
-    const headers = ['Equipo al llamar','Empleados','Llamadas','Conectadas','Sin conexión','Segundos','Seg. conectados','Conectadas de 0 s'];
+    const headers = ['Equipo al llamar','Empleados','Llamadas','Conectadas','Sin conexión','Segundos','Seg. conectados','Conectadas de 0 s','Seg. facturables','USD estimados'];
     const values = g => [g.calls,g.connected,g.calls-g.connected,g.seconds,g.connected_seconds,g.zero_seconds];
     const cells = list => list.map(v => '<td>'+v+'</td>').join('');
     return '<div class="card mb-4"><div class="card-header"><h3>Infinity · Consumo por equipo</h3></div>' +
-        '<div class="card-body"><p class="text-secondary">Vista previa · Tarifas pendientes. Estos registros no se suman a los importes de la liquidación. Hora de Venezuela.</p>' +
+        '<div class="card-body"><p class="text-secondary">Simulación en USD · Fuera de la liquidación. Solo llamadas conectadas con segundos positivos. Cada total se calcula antes de redondear. Hora de Venezuela.</p>' +
         routes.map((route,index) => {
             const cc = escapeHtml(route.country.toUpperCase());
-            if (route.status === 'not_synced') return '<p class="alert alert-warning">'+cc+' · Sin sincronización confirmada</p>';
+            const tariff = route.usd_per_minute ? ' · USD ' + escapeHtml(route.usd_per_minute) + '/min · ' +
+                (route.increment_seconds === 60 ? 'minuto iniciado por llamada' : 'por segundo') +
+                (route.outbound_only ? ' · solo salientes' : '') : ' · Tarifa pendiente';
+            if (route.status === 'not_synced') return '<p class="alert alert-warning">'+cc+tariff+' · Sin sincronización confirmada</p>';
             const range = 'Archivo desde '+escapeHtml(route.first)+' hasta '+escapeHtml(route.until)+' (fin excluido)';
-            if (route.status === 'outside') return '<p class="alert alert-warning">'+cc+' · Periodo fuera del archivo. '+range+'</p>';
+            if (route.status === 'outside') return '<p class="alert alert-warning">'+cc+tariff+' · Periodo fuera del archivo. '+range+'</p>';
             const totals = Array(6).fill(0);
+            const charge = g => cells([g.rated_seconds ?? '—', g.estimate_usd ?? '—']);
+            let inbound = 0, review = 0;
             const rows = route.groups.map(g => {
+                inbound += g.inbound_excluded || 0;
+                review += g.direction_review || 0;
                 const nums = values(g);
                 nums.forEach((n,i) => totals[i] += n);
                 const team = g.state === 'matched' ? g.owner_name+' (#'+g.owner_id+')' : labels[g.state] || 'Revisar';
-                return '<tr><td>'+escapeHtml(team)+'</td><td>'+(g.employees || '—')+'</td>'+cells(nums)+'</tr>';
+                return '<tr><td>'+escapeHtml(team)+'</td><td>'+(g.employees || '—')+'</td>'+cells(nums)+charge(g)+'</tr>';
             }).join('');
-            return '<h4>'+cc+' · '+(route.status === 'partial' ? 'Cobertura parcial' : 'Periodo cubierto')+'</h4>' +
+            return '<h4>'+cc+tariff+' · '+(route.status === 'partial' ? 'Cobertura parcial' : 'Periodo cubierto')+'</h4>' +
                 '<p class="text-secondary">'+range+'</p>' +
+                (route.outbound_only ? '<p>Sin tarifa · Entrantes con duración '+inbound+' · Dirección por revisar '+review+'</p>' : '') +
                 (from && to && totals[0] && from+' 00:00:00'>=route.first ?
                     '<button class="btn btn-secondary btn-sm mb-2" data-voice-check="'+index+'">Comparar 3 informes</button> <span role="status"></span>' : '') +
                 '<div class="table-container mb-4"><table><thead><tr>'+
                 headers.map(h => '<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows+
-                '<tr><td colspan="2"><strong>Total '+cc+'</strong></td>'+cells(totals)+'</tr></tbody></table></div>';
+                '<tr><td colspan="2"><strong>Total '+cc+'</strong></td>'+cells(totals)+charge(route)+'</tr></tbody></table></div>';
         }).join('')+'</div></div>';
 }
 
