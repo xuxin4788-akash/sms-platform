@@ -6412,6 +6412,13 @@ function quotaBannerHTML(channel, selectedCount) {
     var remaining = info.limit > 0 ? (info.limit - info.used) : null;
     var after = (remaining === null) ? null : (remaining - n);
     var label = channel === 'sms' ? 'SMS' : 'Correos';
+    if (channel === 'sms' && info.country_limit) {
+        const detail = 'SMS ' + escapeHtml(info.country.toUpperCase()) + ': ' + info.country_used + '/' + info.country_limit +
+            ' · Total: ' + info.total_used + '/' + (info.total_limit || 'sin límite');
+        return '<div class="alert ' + (after < 0 ? 'alert-error' : '') + '">' + detail +
+            ' · Disponibles: <strong>' + Math.max(0, remaining) + '</strong>' +
+            (after < 0 ? ' · La selección supera el límite.' : '') + '</div>';
+    }
     if (remaining === null) {
         return '<div class="alert" style="margin:0 0 16px;background:#F0FDF4;color:#15803D;border:1px solid #BBF7D0;">Hoy: <strong>' + info.used + '</strong> ' + label.toLowerCase() + ' enviados (sin limite diario).</div>';
     }

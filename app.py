@@ -686,6 +686,7 @@ def _sms_dispatch_schema(execute, columns):
         ('dispatch_at', 'TIMESTAMP'),
         ('submitted_at', 'TIMESTAMP'),
         ('quota_reserved_at', 'TIMESTAMP'),
+        ('quota_country', 'TEXT'),
         ('retry_history', "TEXT NOT NULL DEFAULT '[]'"),
     ):
         if name not in columns:
@@ -738,14 +739,14 @@ def _sms_attempt_view(execute, postgres):
                     WHEN status IN ('sent','delivered','failed')
                       OR (status='verifying' AND api_code=-2)
                     THEN billed_segments ELSE 0 END AS billed_segments,
-               COALESCE(quota_reserved_at,created_at) AS quota_at
+               COALESCE(quota_reserved_at,created_at) AS quota_at, quota_country
         FROM sms_records
         UNION ALL
         SELECT s.id, s.created_by, s.phone, s.contact_name, s.content, s.request_id, 'failed', '',
                CAST({field('api_code')} AS INTEGER), {field('api_msg')},
                CAST({field('api_config_id')} AS INTEGER), 0, NULL, NULL, NULL,
                {previous}, {previous}, {number}, s.billed_segments,
-               COALESCE({stamp(field('quota_reserved_at'))}, {previous})
+               COALESCE({stamp(field('quota_reserved_at'))}, {previous}), {field('quota_country')}
         FROM sms_records s {expand}
         WHERE s.retry_history <> '[]' AND CAST({field('api_code')} AS INTEGER)>0
     """)
@@ -4494,9 +4495,8 @@ def my_send_quota():
     sms_enforced = (role == 'team_member')
     mail_enforced = role not in ('admin', 'team_admin')
 
-    sms_limit = effective_daily_sms_limit(db, g.user) if sms_enforced else 0
+    sms = member_sms_quota(db, g.user) if sms_enforced else dict(used=count_today_sms(db, uid), limit=0)
     mail_limit = effective_daily_email_limit(db, g.user) if mail_enforced else 0
-    sms_used = count_today_sms(db, uid)
     mail_used = count_today_emails(db, uid)
 
     def _block(used, limit, enforced):
@@ -4509,7 +4509,7 @@ def my_send_quota():
 
     return jsonify({
         'role': role,
-        'sms': _block(sms_used, sms_limit, sms_enforced),
+        'sms': {**sms, **_block(sms['used'], sms['limit'], sms_enforced)},
         'email': _block(mail_used, mail_limit, mail_enforced),
     })
 
@@ -7492,6 +7492,45 @@ def count_today_sms(db, user_id):
     return int(row['cnt']) if row and row['cnt'] else 0
 
 
+def member_sms_quota(db, user):
+    """Keep the shared ceiling and the active route's ceiling independent."""
+    cc = business_policy.member(db, user)['sms_country']
+    cap = business_policy.load(db, user.get('team_creator_id')).get('sms_cap_' + cc, 0)
+    total_limit = effective_daily_sms_limit(db, user)
+    if not cap:
+        return dict(country=cc, used=count_today_sms(db, user['id']), limit=total_limit,
+                    scope='total')
+    rows = db.execute(
+        "SELECT quota_country, api_config_id, COUNT(*) AS n FROM sms_attempts "
+        "WHERE created_by=? AND " + _today_range_sql('quota_at', db) +
+        " AND status IN ('sent','pending','delivered','verifying','failed') "
+        "GROUP BY quota_country, api_config_id", (user['id'],)
+    ).fetchall()
+    total = local = 0
+    for row in rows:
+        total += row['n']
+        country = row['quota_country']
+        if not country:
+            # Pre-upgrade attempts have no snapshot. Unknown routes count
+            # against every active cap rather than opening extra capacity.
+            config = db.execute('SELECT country,name FROM sms_api_configs WHERE id=?',
+                                (row['api_config_id'],)).fetchone()
+            if config:
+                country = normalize_country(config['country'])
+                if not country:
+                    matches = [c for c in business_policy.COUNTRIES if _sms_row_matches_country(config, c)]
+                    if len(matches) == 1:
+                        country = matches[0]
+        if not country or country == cc:
+            local += row['n']
+    # Old clients use limit - used, so expose the binding pair at top level.
+    shared = total_limit > 0 and total_limit - total <= cap - local
+    return dict(country=cc, country_limit=cap, country_used=local,
+                total_limit=total_limit, total_used=total,
+                scope='total' if shared else 'country',
+                limit=total_limit if shared else cap, used=total if shared else local)
+
+
 def lock_user_row(db, user_id):
     """Serializa, para un MISMO usuario, la secuencia 'leer contador diario +
     insertar lotes'. En produccion (PostgreSQL, multiples workers de Gunicorn)
@@ -7915,7 +7954,7 @@ def send_sms():
     retry_targets = []
     if client_ref:
         past = db.execute(
-            "SELECT id, phone, status, content, billed_segments, api_code, api_msg, msgid, dr_state, sent_at, submitted_at, quota_reserved_at, api_config_id, retry_history FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id",
+            "SELECT id, phone, status, content, billed_segments, api_code, api_msg, msgid, dr_state, sent_at, submitted_at, quota_reserved_at, quota_country, api_config_id, retry_history FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id",
             (g.user['id'], client_ref)
         ).fetchall()
         if past:
@@ -7931,7 +7970,7 @@ def send_sms():
                 if (r['status'] == 'failed' and (r['api_code'] or 0) > 0
                         and not r['msgid'] and not r['dr_state']):
                     history = json.loads(r['retry_history'])
-                    history.append({k: r[k] for k in ('api_code', 'api_msg', 'api_config_id', 'sent_at', 'submitted_at', 'quota_reserved_at')})
+                    history.append({k: r[k] for k in ('api_code', 'api_msg', 'api_config_id', 'sent_at', 'submitted_at', 'quota_reserved_at', 'quota_country')})
                     retry_targets.append(dict(id=r['id'], phone=r['phone'], msg=r['content'],
                                               history=json.dumps(history, default=str)))
             if not retry_targets:
@@ -7941,15 +7980,14 @@ def send_sms():
     # Limite diario: solo aplica a miembros de equipo. Se toma el valor mas
     # estricto (el menor positivo) entre el limite del equipo y el global.
     # (Las filas reactivadas de un reintento vuelven a ocupar cupo diario.)
+    quota_country = None
     if g.user['role'] == 'team_member':
-        eff_limit = effective_daily_sms_limit(db, g.user)
-        if eff_limit > 0:
-            used = count_today_sms(db, g.user['id'])
-            if used + send_delta > eff_limit:
-                return jsonify({
-                    'error': 'Limite diario alcanzado: ya enviaste %s de %s SMS hoy. Este envio requiere %s numero(s).'
-                             % (used, eff_limit, send_delta)
-                }), 429
+        quota = member_sms_quota(db, g.user)
+        quota_country = quota['country']
+        if quota['limit'] and quota['used'] + send_delta > quota['limit']:
+            scope = quota_country.upper() if quota['scope'] == 'country' else 'total'
+            return jsonify(error='Limite diario alcanzado (%s): %s de %s SMS hoy. Este envio requiere %s numero(s).'
+                           % (scope, quota['used'], quota['limit'], send_delta)), 429
     api_configured = is_sms_api_configured(g.user['id'])
     sms_config = get_team_sms_config(g.user['id'])
     # El pais de la cuenta SIEMPRE sigue al Administrador de Equipo. Si el equipo
@@ -8077,9 +8115,9 @@ def send_sms():
         marks = ','.join('?' for _ in pending_records)
         db.execute(
             "UPDATE sms_records SET dispatch_state=?, dispatch_token=?, "
-            "quota_reserved_at=datetime('now'), dispatch_at=datetime('now') "
+            "quota_country=?, quota_reserved_at=datetime('now'), dispatch_at=datetime('now') "
             f"WHERE id IN ({marks})",
-            ('queued' if api_configured else 'simulation', token, *(r['id'] for r in pending_records)))
+            ('queued' if api_configured else 'simulation', token, quota_country, *(r['id'] for r in pending_records)))
     # COMMIT phase 1: pending records + short links become visible to other
     # transactions immediately; the daily-quota/user row lock is released.
     db.commit()

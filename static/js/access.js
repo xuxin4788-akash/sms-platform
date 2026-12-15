@@ -31,19 +31,25 @@ async function showPermModal(uid) {
                 '<tr><td>' + name + '</td>' + ['voice','sms'].map(ch => {
                     const list = cfg[ch+'_countries'] || [home];
                     return '<td>' + check(ch+'_'+cc, '', list.includes(cc), disabled(ch)) + '</td>';
-                }).join('') + '</tr>').join('');
+                }).join('') + '<td><input class="form-control" type="number" min="0" max="2147483647" required ' +
+                    'aria-label="SMS diarios por miembro · ' + name + '" name="sms_cap_' + cc + '" value="' +
+                    (cfg['sms_cap_'+cc] || 0) + '" ' + disabled('sms') + '></td></tr>').join('');
             const staged = !cfg.sms_countries && d.staged.length ?
                 '<p>Propuesta anterior sin activar: ' + d.staged.map(([k,v]) => (k === 'delegate_sms' ? 'SMS ' : 'Voz ') + escapeHtml(v)).join(', ') +
                 '. Marque los países que desea autorizar.</p>' : '';
             tab('Servicios', '<p>' + (cfg.sms_countries ? 'Delegación activa' : 'Se mantiene el país heredado') +
                 ' · ' + d.members + ' miembros activos. Los cambios limitan las rutas del equipo. No asignan teléfonos automáticamente.</p>' +
-                staged + '<table><thead><tr><th>País</th><th>Telefonía</th><th>SMS</th></tr></thead><tbody>' + grid +
-                '</tbody></table>' + check('cross','Permitir otros países', cfg.cross !== false, disabled('cross')) +
-                '<div class="perm-grid">' + number('sms_cap','Tope diario SMS por miembro','sms') + number('mail_cap','Tope diario de correos por miembro','mail') +
-                '</div><p>0 = sin tope adicional. Siempre se aplica el límite positivo más bajo.</p>', self || !d.active ? null : form => {
+                staged + '<div class="perm-scroll"><table><thead><tr><th>País</th><th>Telefonía</th><th>SMS</th><th>SMS diarios por miembro</th></tr></thead><tbody>' + grid +
+                '</tbody></table></div>' + check('cross','Permitir otros países', cfg.cross !== false, disabled('cross')) +
+                '<div class="perm-grid">' + number('sms_cap','SMS diarios por miembro · todos los países','sms') + number('mail_cap','Tope diario de correos por miembro','mail') +
+                '</div><p>0 = sin límite adicional. Cada país tiene su propio cupo según la ruta SMS. El tope total se comparte entre países. Día de Venezuela.</p>', self || !d.active ? null : form => {
                     const changes = {cross:form.elements.cross.checked};
                     for (const ch of ['sms','voice']) {
                         changes[ch+'_countries'] = Object.keys(d.countries).filter(cc => form.elements[ch+'_'+cc].checked);
+                    }
+                    for (const cc of Object.keys(d.countries)) {
+                        const key = 'sms_cap_' + cc;
+                        changes[key] = Number(form.elements[key].value);
                     }
                     for (const k of ['sms_cap','mail_cap']) changes[k] = Number(form.elements[k].value);
                     if (!confirm('Aplicar a ' + d.members + ' miembros activos. Las rutas no autorizadas quedarán bloqueadas.')) return false;
@@ -70,7 +76,8 @@ async function showPermModal(uid) {
                 route('voice','Telefonía',d.extensions) + route('sms','SMS',d.channels) +
                 check('mail','Correo',cfg.mail !== false,disabled('mail')) +
                 '<div class="perm-grid">' + number('sms_limit','Límite adicional de SMS','sms') + number('mail_limit','Límite adicional de correos','mail') +
-                '</div><p>0 = sin límite adicional. Límites efectivos actuales · SMS ' + (d.limits.sms || 'sin límite') +
+                '</div><p>0 = sin límite adicional. Límites diarios · SMS total ' + (d.limits.sms || 'sin límite') +
+                ' · SMS ' + escapeHtml((d.effective.sms_country || '').toUpperCase()) + ' ' + (d.country_cap || 'sin límite adicional') +
                 ' · Correos ' + (d.limits.mail || 'sin límite') + '</p>', !d.active || !team ? null : form => {
                     const changes = {};
                     for (const ch of ['voice','sms','mail']) {

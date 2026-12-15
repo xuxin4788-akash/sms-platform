@@ -159,7 +159,7 @@ def install(api):
                     AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
                 return jsonify(error='Equipo inactivo'), 409
             flags = set(MANAGEMENT) | {'cross'} if leader else {'sms','mail','voice'}
-            nums = {'sms_cap','mail_cap'} if leader else {'sms_limit','mail_limit','extension','channel_id'}
+            nums = {'sms_cap','mail_cap', *('sms_cap_' + cc for cc in COUNTRIES)} if leader else {'sms_limit','mail_limit','extension','channel_id'}
             extra = {'sms_countries','voice_countries'} if leader else {'sms_country','voice_country'}
             if set(patch) - flags - nums - extra:
                 return jsonify(error='Campo no autorizado'), 400
@@ -253,6 +253,7 @@ def install(api):
              extensions=extensions, pages=pages, menu=api._resolve_user_permissions(user),
              staged=grants(db,uid) if leader else [], personal=user['daily_limit'],
              effective=member(db,user) if user['role']=='team_member' else {},
+             country_cap=parent.get('sms_cap_' + member(db,user)['sms_country'], 0) if user['role']=='team_member' else 0,
              limits={k:fn(db,user) for k,fn in [('sms',api.effective_daily_sms_limit),
                            ('mail',api.effective_daily_email_limit)]} if user['role']=='team_member' else {})
 

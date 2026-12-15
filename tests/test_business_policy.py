@@ -86,6 +86,41 @@ class BusinessPermissions(base.PolicyTest):
             self.assertEqual(call.call_args.args[0],'+541100000000')
             self.assertEqual(call.call_args.kwargs['config']['country'],'ar')
             self.assertEqual(call.call_args.kwargs['forced_ext'],'990099')
+        # The first CO send predates enabling caps and must still count.
+        change(root,team,400,sms_cap_mx=-1)
+        change(root,team,400,sms_cap_cl=2)
+        change(leader,user,400,sms_cap_mx=99)
+        change(root,team,sms_cap=0,sms_cap_co=2,sms_cap_mx=1)
+        def quota_sms():
+            return member.get('/api/my/send-quota').json['sms']
+        self.assertEqual(quota_sms()['country_used'],1)
+        with a.app.app_context():
+            mx = a.get_team_sms_config(peer)['id']
+            db = a.get_db()
+            db.execute("INSERT INTO sms_records(created_by,phone,content,status,api_config_id) "
+                       "VALUES (?, '+521234567891', 'legacy', 'sent', ?)", (peer,mx))
+            db.commit()
+        self.assertEqual(login('peer').get('/api/my/send-quota').json['sms']['remaining'],0)
+        attempt = dict(phones=['+573111111112'],content='sample',client_ref='quota_retry')
+        with patch.object(a,'sms_api_send_single',return_value=dict(code=8,msg='refused')) as submit:
+            batch = dict(phones=['3111111112','3111111113'],content='batch')
+            self.assertEqual(member.post('/api/sms/send',json=batch).status_code,429)
+            self.assertEqual(member.post('/api/sms/send',json=attempt).status_code,200)
+            self.assertEqual(member.post('/api/sms/send',json=attempt).status_code,429)
+            self.assertEqual(submit.call_count,1)
+            change(leader,user,sms_country='mx',channel_id=mx)
+            self.assertEqual(quota_sms()['remaining'],1)
+            submit.return_value = dict(code=0,data={'msgid':'retry_ok'})
+            self.assertEqual(member.post('/api/sms/send',json=attempt).status_code,200)
+            self.assertEqual(quota_sms()['country_used'],1)
+            self.assertEqual(member.post('/api/sms/send',json=payload).status_code,429)
+            self.assertEqual(submit.call_count,2)
+        change(leader,user,sms_country='co',channel_id=channel)
+        self.assertEqual(quota_sms()['country_used'],2)
+        self.assertEqual(quota_sms()['total_used'],3)
+        change(root,team,sms_cap=3,sms_cap_co=5)
+        self.assertEqual(quota_sms()['remaining'],0)
+        self.assertEqual(member.post('/api/sms/send',json=payload).status_code,429)
         change(root,team,sms_countries=['mx'],voice_countries=['mx'])
         self.assertEqual(member.post('/api/sms/send',json=payload).status_code,403)
         self.assertEqual(member.post('/api/voice/call',json=payload).status_code,403)
