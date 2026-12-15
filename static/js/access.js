@@ -248,10 +248,29 @@ async function renderAgentReport(container) {
         label.append(check,title); form.querySelector('[data-columns] div').append(label);
     }
     start.value = end.value = todayLocalStr();
+    function matches(r) {
+        return (!team?.value || team.value===r.team) && (!country.value || country.value===r.country)
+            && r.name.toLowerCase().includes(query.value.trim().toLowerCase());
+    }
+    function rebuildPicker() {
+        if (!data) return;
+        const candidates=data.rows.filter(matches);
+        const list=picker.querySelector('div');
+        list.innerHTML='<button type="button">Todos</button> <button type="button">Ninguno</button>';
+        for (const r of candidates) {
+            const item=document.createElement('label'), check=document.createElement('input');
+            check.type='checkbox'; check.checked=!hidden.has(r.id);
+            check.onchange=()=>{ if(check.checked) hidden.delete(r.id); else hidden.add(r.id); draw(); };
+            item.append(check,r.name); list.append(item);
+        }
+        list.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>{
+            candidates.forEach(r=>i ? hidden.add(r.id) : hidden.delete(r.id));
+            list.querySelectorAll('input').forEach(c=>c.checked=!i); draw();
+        });
+    }
     function draw() {
         if (!data) return;
-        visible = data.rows.filter(r => !hidden.has(r.id) && (!team?.value || team.value===r.team) && (!country.value || country.value===r.country)
-            && r.name.toLowerCase().includes(query.value.trim().toLowerCase()));
+        visible = data.rows.filter(r => !hidden.has(r.id) && matches(r));
         visible.sort((a,b)=>sign*(typeof a[sort]==='number' && typeof b[sort]==='number' ?
             a[sort]-b[sort] : String(a[sort]??'').localeCompare(String(b[sort]??''),'es',{numeric:true})));
         excel.disabled = !visible.length || !visible.every(r=>r.export);
@@ -338,7 +357,7 @@ async function renderAgentReport(container) {
     }
     async function refresh() {
         const token=++sequence;
-        data=null; excel.disabled=true; form.querySelectorAll('details').forEach(d=>d.open=false); output.textContent='Consultando…';
+        data=null; picker.querySelector('div').replaceChildren(); excel.disabled=true; form.querySelectorAll('details').forEach(d=>d.open=false); output.textContent='Consultando…';
         const args=new URLSearchParams({kind:'overview',day:start.value,end:end.value});
         try {
             const next=await api('/api/agent/report?'+args);
@@ -359,24 +378,14 @@ async function renderAgentReport(container) {
                 team.value=current;
                 if (!team.value) team.value='';
             }
-            const list=picker.querySelector('div');
-            list.innerHTML='<button type="button">Todos</button> <button type="button">Ninguno</button>';
-            for (const r of data.rows) {
-                const item=document.createElement('label'), check=document.createElement('input');
-                check.type='checkbox'; check.checked=!hidden.has(r.id);
-                check.onchange=()=>{ if(check.checked) hidden.delete(r.id); else hidden.add(r.id); draw(); };
-                item.append(check,r.name); list.append(item);
-            }
-            list.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>{
-                hidden.clear(); if(i) data.rows.forEach(r=>hidden.add(r.id));
-                list.querySelectorAll('input').forEach(c=>c.checked=!i); draw();
-            });
+            rebuildPicker();
             draw();
         } catch(err) { if(token===sequence) output.textContent=err.message; }
     }
     form.onsubmit=e=>{e.preventDefault();refresh();};
-    country.onchange=query.oninput=draw;
-    if (team) team.onchange=draw;
+    function filterMembers() { rebuildPicker(); draw(); }
+    country.onchange=query.oninput=filterMembers;
+    if (team) team.onchange=filterMembers;
     form.querySelector('[data-reset]').onclick=()=>{
         hidden.clear(); if (team) team.value=''; query.value=country.value=''; start.value=end.value=todayLocalStr();refresh();
     };
@@ -411,16 +420,18 @@ function renderOperations(container, view = 'staff') {
     const route = (r,k) => (r[k] ? '' : 'Bloqueado · ') + text(r[k+'_country']?.toUpperCase() || 'Sin país');
     const cap = n => n || 'Sin tope';
     let sequence = 0;
-    async function load(page = 1) {
+    let applied;
+    async function load(page = 1, paging = false) {
         const request = ++sequence;
-        const args = new URLSearchParams({view, page, date_from:start.value, date_to:end.value, q:q.value});
+        if (!paging) applied = {view, date_from:start.value, date_to:end.value, q:q.value};
+        const args = new URLSearchParams({...applied, page});
         output.textContent = 'Consultando…';
         try {
             const data = await api('/api/admin/operations?' + args);
             if (request !== sequence || viewer !== state.user || !output.isConnected) return;
             let rows = data.rows, columns, note, cells;
             if (view === 'staff') {
-                const search = q.value.trim().toLowerCase();
+                const search = applied.q.trim().toLowerCase();
                 rows = rows.filter(r => (r.username+' '+r.team).toLowerCase().includes(search));
                 columns = ['','Equipo','Miembro','Telefonía','Extensión','SMS','Canal SMS','Tope país','Tope total','Correo','Límite adicional de correos',''];
                 note = 'Configuración actual · Límites diarios por miembro. Se aplican ambos topes de SMS.';
@@ -471,7 +482,7 @@ function renderOperations(container, view = 'staff') {
                     const button = document.createElement('button');
                     button.className = 'btn btn-secondary btn-sm';
                     button.textContent = label;
-                    button.onclick = () => load(page+offset);
+                    button.onclick = () => load(page+offset, true);
                     output.append(button);
                 }
             }

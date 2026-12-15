@@ -315,10 +315,7 @@ function formatMoney(value, unitPrice) {
 
 async function exportAllTeamsStats() {
     try {
-        var params = new URLSearchParams();
-        if (state.allTeams.dateFrom) params.set('date_from', state.allTeams.dateFrom);
-        if (state.allTeams.dateTo) params.set('date_to', state.allTeams.dateTo);
-        var qs = params.toString();
+        var qs = state.allTeams.appliedQuery || '';
         var response = await fetch('/api/admin/export-teams' + (qs ? '?' + qs : ''), { credentials: 'include' });
         if (!response.ok) {
             var data = await response.json().catch(function() { return {}; });
@@ -885,17 +882,26 @@ window.addEventListener('hashchange', function() {
 async function renderDashboard(container, opts) {
     opts = opts || {};
     container.innerHTML = loadingHtml();
+    const pendingView = container.firstElementChild;
     try {
         var isManager = state.user && (state.user.role === 'admin' || state.user.role === 'team_admin');
 
-        // Load account list once (managers only) for the account filter
-        if (isManager && state.dashboard.users === null) {
+        // Refresh on role or team changes, even after re-login in this tab.
+        if (isManager) {
             try {
                 var usersResp = await api('/api/users?page_size=1000');
+                if (!pendingView?.isConnected) return;
                 state.dashboard.users = (usersResp.users || []).filter(function(u) { return u.is_active; });
-            } catch (e) { state.dashboard.users = []; }
+            } catch (e) {
+                if (!pendingView.isConnected) return;
+                state.dashboard.users = [];
+            }
+            if (!state.dashboard.users.some(u => String(u.id) === String(state.dashboard.userId))) {
+                state.dashboard.userId = '';
+            }
         }
 
+        if (!isManager) state.dashboard.userId = '';
         var params = new URLSearchParams();
         if (state.dashboard.dateFrom) params.set('date_from', state.dashboard.dateFrom);
         if (state.dashboard.dateTo) params.set('date_to', state.dashboard.dateTo);
@@ -905,6 +911,7 @@ async function renderDashboard(container, opts) {
         if (opts.forceRefresh) params.set('refresh', '1');
         var qs = params.toString();
         var stats = await api('/api/sms/statistics' + (qs ? '?' + qs : ''));
+        if (!pendingView?.isConnected) return;
 
         var filtering = !!(state.dashboard.dateFrom || state.dashboard.dateTo || state.dashboard.userId);
 
@@ -1018,7 +1025,7 @@ async function renderDashboard(container, opts) {
             var dateLabel = d.date.substring(5);
             return '<div class="bar-wrapper"><div class="bar-value">' + d.count + '</div><div class="bar" style="height:' + Math.max(height, 4) + 'px;"></div><div class="bar-label">' + dateLabel + '</div></div>';
         }).join('');
-    } catch (err) {
+    } catch (err) { if (!pendingView?.isConnected) return;
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
     }
 }
@@ -1100,9 +1107,20 @@ function handleHourlyDate(value) {
     if (content) renderDashboard(content);
 }
 
+// Auto-applied date filters must remain editable when moving the range
+// beyond its previous boundary. Move the opposite end to the chosen day.
+function changeReportDay(range, start, value) {
+    range[start ? 'dateFrom' : 'dateTo'] = value;
+    if (range.dateFrom && range.dateTo && range.dateFrom > range.dateTo) {
+        range[start ? 'dateTo' : 'dateFrom'] = value;
+        return true;
+    }
+    return false;
+}
+
 function handleDashboardDate(which, value) {
-    if (which === 'from') state.dashboard.dateFrom = value;
-    else state.dashboard.dateTo = value;
+    changeReportDay(state.dashboard, which === 'from', value);
+    state.dashboard.hourlyDate = '';
     var content = document.getElementById('page-content');
     if (content) renderDashboard(content);
 }
@@ -1117,6 +1135,7 @@ function setDashboardToday() {
     var t = appTodayStr();
     state.dashboard.dateFrom = t;
     state.dashboard.dateTo = t;
+    state.dashboard.hourlyDate = t;
     var content = document.getElementById('page-content');
     if (content) renderDashboard(content);
 }
@@ -1125,6 +1144,7 @@ function resetDashboardFilters() {
     state.dashboard.dateFrom = '';
     state.dashboard.dateTo = '';
     state.dashboard.userId = '';
+    state.dashboard.hourlyDate = '';
     var content = document.getElementById('page-content');
     if (content) renderDashboard(content);
 }
@@ -1215,8 +1235,10 @@ function handleReportTz(value) {
 // ============================================================
 async function renderContacts(container) {
     container.innerHTML = loadingHtml();
+    const pendingView = container.firstElementChild;
     try {
         var groups = await api('/api/groups');
+        if (!pendingView?.isConnected) return;
         var params = new URLSearchParams({ page: state.contacts.page, per_page: state.contacts.perPage });
         if (state.contacts.search) params.set('search', state.contacts.search);
         if (state.contacts.groupId) params.set('group_id', state.contacts.groupId);
@@ -1227,6 +1249,7 @@ async function renderContacts(container) {
         if (state.contacts.callsMax !== '' && state.contacts.callsMax != null) params.set('calls_max', state.contacts.callsMax);
         params.set('sort', state.contacts.sort || 'calls_asc');
         var data = await api('/api/contacts?' + params.toString());
+        if (!pendingView?.isConnected) return;
         state.contacts.total = data.total;
         state.contacts.totalPages = data.total_pages;
 
@@ -1312,7 +1335,7 @@ async function renderContacts(container) {
             '</div><div class="table-container"><table><thead><tr><th>Nombre</th><th>Telefono</th><th>Correo</th><th>Grupo</th><th>Nota</th><th>Cuenta</th><th>Actividad</th><th>Monto</th><th>Observaciones</th><th>Link</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + renderPagination(data, 'contacts') + '</div>';
         container.innerHTML = initialHtml;
         applyMobileTableLabels(container);
-    } catch (err) {
+    } catch (err) { if (!pendingView?.isConnected) return;
         console.error('renderContacts error:', err);
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
     }
@@ -1370,7 +1393,7 @@ async function handleAddContact(event) {
 
 async function showEditContactModal(id, onDone) {
     try {
-        var contactData = await api('/api/contacts?per_page=1000&sort=newest');
+        var contactData = await api('/api/contacts?contact_id=' + encodeURIComponent(id));
         var groupsData = await api('/api/groups');
         var appsData = await api('/api/apps');
         var contact = contactData.contacts.find(function(c) { return c.id === id; });
@@ -1633,8 +1656,11 @@ async function deleteGroup(id) {
 // ============================================================
 async function renderTemplates(container) {
     container.innerHTML = loadingHtml();
+    const pendingView = container.firstElementChild;
     try {
-        var data = await api('/api/templates');
+        const search = state.templateSearch || '';
+        var data = await api('/api/templates?search=' + encodeURIComponent(search));
+        if (!pendingView?.isConnected) return;
         var rows = data.templates.length === 0
             ? '<tr><td colspan="5" class="text-center text-secondary" style="padding:32px;">No hay plantillas</td></tr>'
             : data.templates.map(function(t) {
@@ -1642,20 +1668,16 @@ async function renderTemplates(container) {
                 return '<tr><td><strong>' + escapeHtml(t.name) + '</strong></td><td><span class="badge badge-gray">' + escapeHtml(t.category) + '</span></td><td class="text-secondary text-sm" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(t.content) + '</td><td class="text-secondary text-sm">' + formatDate(t.updated_at) + '</td><td><button class="btn btn-ghost btn-sm btn-icon" onclick="showEditTemplateModal(' + t.id + ')" title="Editar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg></button><button class="btn btn-ghost btn-sm btn-icon" onclick="deleteTemplate(' + t.id + ')" title="Eliminar" style="color:var(--danger);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button></td></tr>';
             }).join('');
         container.innerHTML = '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Plantillas de SMS</h1><button class="btn btn-primary btn-sm" onclick="showAddTemplateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nueva Plantilla</button></div><div class="card"><div class="card-body" style="padding-bottom:0;"><div class="toolbar"><input type="text" class="search-input" placeholder="Buscar plantillas..." id="template-search" onkeyup="handleTemplateSearch(event)"></div></div><div class="table-container"><table><thead><tr><th>Nombre</th><th>Categoria</th><th>Contenido</th><th>Actualizado</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div></div><div class="mt-4 text-secondary text-sm"><strong>Variables disponibles:</strong> <code>{nombre}</code> - Nombre, <code>{telefono}</code> - Telefono, <code>{app_name}</code> - Nombre de APP, <code>{amount}</code> - Monto, <code>{discount}</code> - Descuento, <code>{payment_link}</code> - Link de pago</div>';
+        container.querySelector('#template-search').value = search;
         // Store templates for edit
         window._templates = data.templates;
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
+    } catch (err) { if (!pendingView?.isConnected) return; container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
 }
 
 function handleTemplateSearch(event) {
-    if (event.key === 'Enter') {
-        var search = event.target.value;
-        api('/api/templates?search=' + encodeURIComponent(search)).then(function(data) {
-            window._templates = data.templates;
-            // Re-render templates page
-            renderTemplates(document.getElementById('page-content'));
-        });
-    }
+    if (event.key !== 'Enter' && event.target.value !== '') return;
+    state.templateSearch = event.target.value.trim();
+    renderTemplates(document.getElementById('page-content'));
 }
 
 function showAddTemplateModal() {
@@ -1691,6 +1713,7 @@ async function deleteTemplate(id) {
 // ============================================================
 async function renderSendSMS(container) {
     state.sendPhones = [];
+    state.groupPhones = [];
     state.sendMode = 'manual';
     try {
         var results = await Promise.all([api('/api/groups'), api('/api/templates'), refreshMyQuota()]);
@@ -1739,6 +1762,7 @@ function switchSendMode(mode, btn) {
     document.getElementById('send-manual').style.display = mode === 'manual' ? 'block' : 'none';
     document.getElementById('send-contacts').style.display = mode === 'contacts' ? 'block' : 'none';
     document.getElementById('send-group').style.display = mode === 'group' ? 'block' : 'none';
+    refreshSmsQuotaUI();
 }
 
 let phoneCommitTimer = null;
@@ -1802,9 +1826,9 @@ function removePhone(index) {
 
 async function loadContactsForSelection() {
     try {
-        var data = await api('/api/contacts?per_page=1000&sort=newest');
         var list = document.getElementById('contacts-select-list');
-        if (list) {
+        var data = await api('/api/contacts?picker=sms');
+        if (list?.isConnected) {
             list.innerHTML = data.contacts.length === 0
                 ? '<div class="text-center text-secondary" style="padding:20px;">No hay contactos</div>'
                 : data.contacts.map(function(c) { return '<label class="contact-select-item"><input type="checkbox" value="' + escapeHtml(c.phone) + '" data-name="' + escapeHtml(c.name) + '" onchange="updateSelectedContacts()"><span><strong>' + escapeHtml(c.name) + '</strong> - ' + escapeHtml(c.phone) + '</span></label>'; }).join('');
@@ -1813,20 +1837,24 @@ async function loadContactsForSelection() {
 }
 
 function updateSelectedContacts() {
-    var checkboxes = document.querySelectorAll('#contacts-select-list input[type="checkbox"]:checked');
-    state.sendPhones = Array.from(checkboxes).map(function(cb) { return cb.value; });
     refreshSmsQuotaUI();
 }
 
+let groupRequest = 0;
 async function loadGroupContacts(groupId) {
     var preview = document.getElementById('group-contacts-preview');
-    if (!groupId) { preview.innerHTML = ''; state.sendPhones = []; refreshSmsQuotaUI(); return; }
+    const version = ++groupRequest;
+    state.groupPhones = [];
+    preview.textContent = '';
+    refreshSmsQuotaUI();
+    if (!groupId) return;
     try {
-        var data = await api('/api/contacts?group_id=' + groupId + '&per_page=1000&sort=newest');
-        state.sendPhones = data.contacts.map(function(c) { return c.phone; });
+        var data = await api('/api/contacts?picker=sms&group_id=' + encodeURIComponent(groupId));
+        if (!preview.isConnected || version !== groupRequest) return;
+        state.groupPhones = data.contacts.map(function(c) { return c.phone; });
         preview.innerHTML = '<span class="badge badge-blue">' + data.contacts.length + ' contactos seleccionados</span>';
         refreshSmsQuotaUI();
-    } catch (err) { preview.innerHTML = '<span class="text-secondary">' + escapeHtml(err.message) + '</span>'; }
+    } catch (err) { if (version !== groupRequest) return; preview.innerHTML = '<span class="text-secondary">' + escapeHtml(err.message) + '</span>'; }
 }
 
 function loadTemplateContent(templateId) {
@@ -1950,7 +1978,7 @@ function getSendPhones() {
     if (state.sendMode === 'contacts') {
         return Array.from(document.querySelectorAll('#contacts-select-list input[type="checkbox"]:checked')).map(function(cb) { return cb.value; });
     }
-    return state.sendPhones;
+    return state.groupPhones || [];
 }
 
 
@@ -2107,6 +2135,11 @@ async function handleSendSMS() {
         const data = await submitSms(phones, content, contactNames);
         showSmsSendToast(data, data.message);
         state.sendPhones = [];
+        state.groupPhones = [];
+        ++groupRequest;
+        document.getElementById('send-group-select').value = '';
+        document.getElementById('group-contacts-preview').textContent = '';
+        document.querySelectorAll('#contacts-select-list input:checked').forEach(cb => cb.checked = false);
         document.getElementById('send-content').value = '';
         document.getElementById('send-template').value = '';
         document.getElementById('send-preview').style.display = 'none';
@@ -2176,8 +2209,8 @@ function triggerRecordSearch() {
     }
 }
 function handleRecordStatusFilter(status) { state.records.status = status; state.records.page = 1; renderRecords(document.getElementById('page-content')); }
-function handleRecordDateFrom(date) { state.records.dateFrom = date; state.records.page = 1; renderRecords(document.getElementById('page-content')); }
-function handleRecordDateTo(date) { state.records.dateTo = date; state.records.page = 1; renderRecords(document.getElementById('page-content')); }
+function handleRecordDateFrom(date) { changeReportDay(state.records, true, date); state.records.page = 1; renderRecords(document.getElementById('page-content')); }
+function handleRecordDateTo(date) { changeReportDay(state.records, false, date); state.records.page = 1; renderRecords(document.getElementById('page-content')); }
 function setRecordsToday() { state.records.dateFrom = todayLocalStr(); state.records.dateTo = todayLocalStr(); state.records.page = 1; renderRecords(document.getElementById('page-content')); }
 function clearRecordsFilters() { state.records.status = ''; state.records.dateFrom = ''; state.records.dateTo = ''; state.records.search = ''; state.records.page = 1; renderRecords(document.getElementById('page-content')); }
 
@@ -2280,8 +2313,8 @@ async function renderContentSearch(container) {
 }
 
 function handleContentSearch(event) { if (event.key === 'Enter') { state.contentSearch.keyword = event.target.value; state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); } }
-function handleContentDateFrom(date) { state.contentSearch.dateFrom = date; state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); }
-function handleContentDateTo(date) { state.contentSearch.dateTo = date; state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); }
+function handleContentDateFrom(date) { changeReportDay(state.contentSearch, true, date); state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); }
+function handleContentDateTo(date) { changeReportDay(state.contentSearch, false, date); state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); }
 function handleContentTeam(team) { state.contentSearch.team = team; state.contentSearch.sender = ''; state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); }
 function handleContentSender(sender) { state.contentSearch.sender = sender; state.contentSearch.page = 1; renderContentSearch(document.getElementById('page-content')); }
 function clearContentSearch() { state.contentSearch = { keyword: '', dateFrom: '', dateTo: '', page: 1, perPage: 20, total: 0, totalPages: 0, team: '', sender: '' }; renderContentSearch(document.getElementById('page-content')); }
@@ -2338,6 +2371,7 @@ async function renderUsers(container, resetFilters = false) {
     if (!state.user || state.currentPage !== 'users') return;
     if (!['admin', 'team_admin'].includes(state.user.role)) { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3><p>Solo administradores pueden ver esta seccion.</p></div>'; return; }
     clearTimeout(_userSearchTimer);
+    delete container.dataset.usersQuery;
     const requestId = ++_userListRequest;
     const viewer = state.user;
     const isCurrent = () => requestId === _userListRequest && state.user === viewer && state.currentPage === 'users';
@@ -2371,6 +2405,7 @@ async function renderUsers(container, resetFilters = false) {
 
         var data = await api('/api/users' + (qs ? '?' + qs : ''));
         if (!isCurrent()) return;
+        container.dataset.usersQuery = qs;
         const actions = viewer.userActions = data.actions || {};
         function applyActions() {
             const visibility = {
@@ -2457,6 +2492,7 @@ async function renderUsers(container, resetFilters = false) {
 var _userListRequest = 0;
 var _userSearchTimer = null;
 function debounceRenderUsers() {
+    delete document.getElementById('page-content').dataset.usersQuery;
     clearTimeout(_userSearchTimer);
     ++_userListRequest;
     _userSearchTimer = setTimeout(function() { renderUsers(document.getElementById('page-content')); }, 300);
@@ -3180,7 +3216,9 @@ async function downloadResetPasswords() {
 
 async function exportUsers() {
     try {
-        var response = await fetch('/api/users/export', { credentials: 'include' });
+        const qs = document.getElementById('page-content').dataset.usersQuery;
+        if (qs == null) return;
+        var response = await fetch('/api/users/export?' + qs, { credentials: 'include' });
         if (!response.ok) {
             var data = await response.json().catch(function() { return {}; });
             throw new Error(data.error || 'Error al exportar');
@@ -3206,16 +3244,18 @@ async function exportUsers() {
 async function renderUserUsage(container) {
     if (!['admin', 'team_admin'].includes(state.user.role)) { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas...</p></div>';
+    const pendingView = container.firstElementChild;
     try {
         var params = new URLSearchParams();
         var dateFrom = state.userUsage.dateFrom || '';
         var dateTo = state.userUsage.dateTo || '';
-        if (dateFrom) params.set('date_from', dateFrom);
-        if (dateTo) params.set('date_to', dateTo);
+        params.set('date_from', dateFrom);
+        params.set('date_to', dateTo);
         var results = await Promise.all([
             api('/api/admin/user-usage?' + params.toString()),
             api('/api/admin/team-daily-stats?' + params.toString())
         ]);
+        if (!pendingView?.isConnected) return;
         var data = results[0];
         var dailyData = results[1];
         var s = data.summary;
@@ -3229,12 +3269,12 @@ async function renderUserUsage(container) {
 
         // Team summary panel
         var teamSummaryHtml = '';
-        if (dailyData.team_summary && dailyData.team_summary.length > 0) {
-            var teamRows = dailyData.team_summary.map(function(t) {
-                var rateClass = t.success_rate >= 90 ? 'badge-success' : t.success_rate >= 70 ? 'badge-warning' : 'badge-danger';
-                return '<tr><td><strong>' + escapeHtml(t.team_name) + '</strong><br><small class="text-secondary">' + escapeHtml(t.admin_name || '-') + '</small></td><td style="text-align:center;">' + t.member_count + '</td><td style="text-align:right;font-weight:600;">' + t.total_sms + '</td><td style="text-align:right;color:var(--success);">' + t.today_sms + '</td><td style="text-align:right;color:var(--danger);">' + t.failed_sms + '</td><td style="text-align:right;"><span class="badge ' + rateClass + '">' + t.success_rate + '%</span></td></tr>';
+        if (data.team_summary && data.team_summary.length > 0) {
+            var teamRows = data.team_summary.map(function(t) {
+                var rateClass = t.rate >= 90 ? 'badge-success' : t.rate >= 70 ? 'badge-warning' : 'badge-danger';
+                return '<tr><td><strong>' + escapeHtml(t.team_name) + '</strong><br><small class="text-secondary">' + escapeHtml(t.team_admin || '-') + '</small></td><td style="text-align:center;">' + t.member_count + '</td><td style="text-align:right;font-weight:600;">' + t.total + '</td><td style="text-align:right;color:var(--success);">' + t.sent + '</td><td style="text-align:right;color:var(--danger);">' + t.failed + '</td><td style="text-align:right;"><span class="badge ' + rateClass + '">' + t.rate + '%</span></td></tr>';
             }).join('');
-            teamSummaryHtml = '<div class="card mb-4"><div class="card-header"><h3>Resumen por Equipo</h3></div><div class="table-container"><table><thead><tr><th>Equipo</th><th style="text-align:center;">Miembros</th><th style="text-align:right;">Total SMS</th><th style="text-align:right;">Hoy</th><th style="text-align:right;">Fallidos</th><th style="text-align:right;">Exito</th></tr></thead><tbody>' + teamRows + '</tbody></table></div></div>';
+            teamSummaryHtml = '<div class="card mb-4"><div class="card-header"><h3>Resumen por Equipo</h3></div><div class="table-container"><table><thead><tr><th>Equipo</th><th style="text-align:center;">Miembros</th><th style="text-align:right;">Total SMS</th><th style="text-align:right;">Enviados</th><th style="text-align:right;">Fallidos</th><th style="text-align:right;">Exito</th></tr></thead><tbody>' + teamRows + '</tbody></table></div></div>';
         }
 
         var rows = data.users.map(function(u) {
@@ -3245,14 +3285,14 @@ async function renderUserUsage(container) {
         }).join('');
 
         // Build chart
-        var chartLabels = dailyData.labels || [];
-        var chartValues = dailyData.values || [];
+        var chartLabels = dailyData.daily_stats.map(r => r.day);
+        var chartValues = dailyData.daily_stats.map(r => r.total);
 
         container.innerHTML = '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Uso por Usuario</h1><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><input type="date" lang="es" id="usage-date-from" class="form-control" style="width:auto;padding:6px 10px;" value="' + dateFrom + '" onchange="handleUsageDateFrom(this.value)"><span class="text-secondary">a</span><input type="date" lang="es" id="usage-date-to" class="form-control" style="width:auto;padding:6px 10px;" value="' + dateTo + '" onchange="handleUsageDateTo(this.value)"><button class="btn btn-primary btn-sm" onclick="applyUsageFilter()">Filtrar</button><button class="btn btn-secondary btn-sm" onclick="setUsageToday()">Hoy</button><button class="btn btn-ghost btn-sm" onclick="clearUsageFilters()">Limpiar</button></div></div><div class="stats-grid" style="grid-template-columns:repeat(4,1fr);margin-bottom:20px;"><div class="stat-card"><div class="stat-value">' + s.total_users + '</div><div class="stat-label">Usuarios activos</div></div><div class="stat-card"><div class="stat-value">' + teamTotal + '</div><div class="stat-label">Total SMS</div></div><div class="stat-card"><div class="stat-value" style="color:var(--success);">' + teamToday + '</div><div class="stat-label">Hoy</div></div><div class="stat-card"><div class="stat-value">' + teamRate + '%</div><div class="stat-label">Tasa de exito</div></div></div>' + teamSummaryHtml + '<div class="card mb-4"><div class="card-header"><h3>Envios diarios</h3></div><div class="card-body" style="padding:16px;"><canvas id="dailyChart" height="100"></canvas></div></div><div class="card"><div class="table-container"><table><thead><tr><th>Usuario</th><th>Equipo</th><th>Rol</th><th style="text-align:right;">Total</th><th style="text-align:right;">Enviados</th><th style="text-align:right;">Fallidos</th><th style="text-align:right;">Pendientes</th><th style="text-align:right;">Exito</th><th>Ultima actividad</th></tr></thead><tbody>' + (rows || '<tr><td colspan="9" class="empty-state">Sin datos</td></tr>') + '</tbody></table></div></div>';
 
         // Draw chart
         if (chartLabels.length > 0) drawDailyChart(chartLabels, chartValues);
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
+    } catch (err) { if (!pendingView?.isConnected) return; container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
 }
 
 function handleUsageDateFrom(v) { state.userUsage.dateFrom = v; }
@@ -3271,6 +3311,7 @@ function clearUsageFilters() {
 
 async function renderMyAccount(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas...</p></div>';
+    const pendingView = container.firstElementChild;
     try {
         var params = new URLSearchParams();
         var { dateFrom, dateTo } = state.myAccount;
@@ -3278,6 +3319,7 @@ async function renderMyAccount(container) {
         if (dateTo) params.set('date_to', dateTo);
 
         var data = await api('/api/admin/unified-stats?' + params.toString());
+        if (!pendingView?.isConnected) return;
         var myAcct = data.my_account || {};
 
         function statCard(label, value, color) {
@@ -3307,11 +3349,12 @@ async function renderMyAccount(container) {
 
         container.innerHTML = html;
         if (window.MobileNative && MobileNative.getFloatingPlugin && MobileNative.getFloatingPlugin()) refreshBubbleToggle();
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
+    } catch (err) { if (!pendingView?.isConnected) return; container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
 }
 
 async function renderMyTeam(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas...</p></div>';
+    const pendingView = container.firstElementChild;
     try {
         var params = new URLSearchParams();
         var { dateFrom, dateTo, userId: filterUserId } = state.myTeam;
@@ -3320,6 +3363,7 @@ async function renderMyTeam(container) {
         if (filterUserId) params.set('user_id', filterUserId);
 
         var data = await api('/api/admin/unified-stats?' + params.toString());
+        if (!pendingView?.isConnected) return;
         var myTeam = data.my_team || {};
 
         function statCard(label, value, color) {
@@ -3434,7 +3478,7 @@ async function renderMyTeam(container) {
         }
 
         container.innerHTML = html;
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
+    } catch (err) { if (!pendingView?.isConnected) return; container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
 }
 
 function setMyTeamToday() {
@@ -3461,6 +3505,7 @@ function setMyTeamTab(tab) {
 
 async function renderAllTeams(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas...</p></div>';
+    const pendingView = container.firstElementChild;
     try {
         var params = new URLSearchParams();
         var dateFrom = state.allTeams.dateFrom || '';
@@ -3469,6 +3514,8 @@ async function renderAllTeams(container) {
         if (dateTo) params.set('date_to', dateTo);
 
         var data = await api('/api/admin/unified-stats?' + params.toString());
+        if (!pendingView?.isConnected) return;
+        state.allTeams.appliedQuery = params.toString();
         var allTeamsList = data.all_teams_list || [];
 
         function statCard(label, value, color) {
@@ -3497,7 +3544,7 @@ async function renderAllTeams(container) {
         }
 
         container.innerHTML = html;
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
+    } catch (err) { if (!pendingView?.isConnected) return; container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
 }
 
 function handleAllTeamsDateFrom(v) { state.allTeams.dateFrom = v; }
@@ -3588,9 +3635,9 @@ async function renderActivityFeed(container) {
             '      <option value="">Todos</option><option value="phone"' + (st.kind === 'phone' ? ' selected' : '') + '>Telefono</option>' +
             '      <option value="sms"' + (st.kind === 'sms' ? ' selected' : '') + '>SMS</option>' +
             '      <option value="email"' + (st.kind === 'email' ? ' selected' : '') + '>Correo</option></select>' +
-            '    <input type="date" lang="es" class="form-control" value="' + (st.dateFrom || '') + '" onchange="state.activity.dateFrom=this.value;state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
+            '    <input type="date" lang="es" class="form-control" value="' + (st.dateFrom || '') + '" onchange="changeReportDay(state.activity,true,this.value);state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
             '    <span class="text-secondary filter-sep">a</span>' +
-            '    <input type="date" lang="es" class="form-control" value="' + (st.dateTo || '') + '" onchange="state.activity.dateTo=this.value;state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
+            '    <input type="date" lang="es" class="form-control" value="' + (st.dateTo || '') + '" onchange="changeReportDay(state.activity,false,this.value);state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
             '    <select class="form-control" onchange="state.activity.team=this.value;state.activity.account=\'\';state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
             '      <option value="">Todos los equipos</option>' + teamOpts + '</select>' +
             '    <select class="form-control" onchange="state.activity.account=this.value;state.activity.page=1;renderActivityFeed(document.getElementById(\'page-content\'))">' +
@@ -4104,6 +4151,7 @@ async function renderWorkQuality(container) {
         return;
     }
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando control de calidad...</p></div>';
+    const pendingView = container.firstElementChild;
     try {
         if (!state.workQuality) state.workQuality = withToday({ staleDays: 7, team: '' });
         var params = new URLSearchParams();
@@ -4112,6 +4160,7 @@ async function renderWorkQuality(container) {
         params.set('stale_days', state.workQuality.staleDays || 7);
         if (state.workQuality.team) params.set('team', state.workQuality.team);
         var data = await api('/api/admin/work-quality?' + params.toString());
+        if (!pendingView?.isConnected) return;
         var accounts = data.accounts || [];
         var teams = data.teams || [];
         var summary = data.summary || {};
@@ -4120,7 +4169,7 @@ async function renderWorkQuality(container) {
             return '<div class="stat-card"><div class="stat-value" style="' + (color ? 'color:' + color : '') + '">' + value + '</div><div class="stat-label">' + label + '</div></div>';
         }
 
-        var teamOpts = '<option value="">Todos los equipos</option>' + teams.map(function(t) {
+        var teamOpts = '<option value="">Todos los equipos</option>' + (data.team_choices || teams).map(function(t) {
             return '<option value="' + t.team_id + '"' + (String(state.workQuality.team) === String(t.team_id) ? ' selected' : '') + '>' + escapeHtml(t.team_name) + '</option>';
         }).join('');
 
@@ -4198,7 +4247,7 @@ async function renderWorkQuality(container) {
 
         state.workQualityData = data;
         container.innerHTML = html;
-    } catch (err) {
+    } catch (err) { if (!pendingView?.isConnected) return;
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
     }
 }
@@ -4467,16 +4516,10 @@ async function voiceCdrExport() {
     var defaultHtml = btn ? btn.innerHTML : '';
     if (btn) { btn.disabled = true; btn.innerHTML = 'Exportando...'; }
     try {
-        var st = state.voiceCdr;
-        var qs = new URLSearchParams();
-        if (st.country) qs.set('country', st.country);
-        if (st.dateFrom) qs.set('date_from', st.dateFrom);
-        if (st.dateTo) qs.set('date_to', st.dateTo);
-        if (st.ext) qs.set('ext', st.ext.trim());
-        if (st.dest) qs.set('dest', st.dest.trim());
-        if (st.answered) qs.set('answered', st.answered);
-        if (st.direccion) qs.set('direccion', st.direccion);
-        if (st.metodo) qs.set('metodo', st.metodo);
+        const st = state.voiceCdr.applied;
+        if (!st) return;
+        const qs = new URLSearchParams(st.query);
+        for (const key of ['page','per_page','refresh']) qs.delete(key);
         qs.set('export', '1');
         await downloadCsvExport(voiceReportUrl('cdr', st, qs),
             'cdr_voice_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv');
@@ -4534,9 +4577,21 @@ var VOICE_CDR_HEADERS = [
 
 async function renderVoiceCdr(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando CDR...</p></div>';
+    const pendingView = container.firstElementChild;
     try {
         if (!state.voiceCdr) state.voiceCdr = withToday({ page: 1, perPage: 10, total: 0, ext: '', dest: '', answered: '', direccion: '', metodo: '', country: '' }, true);
-        var data = await api(voiceReportUrl('cdr', state.voiceCdr, voiceCdrExtUrl()));
+        const query = voiceCdrExtUrl();
+        const st = state.voiceCdr;
+        const applied = {query, dateFrom:st.dateFrom, dateTo:st.dateTo, ext:st.ext,
+                         teamId:st.teamId, accountId:st.accountId};
+        var data = await api(voiceReportUrl('cdr', applied, query));
+        if (!pendingView?.isConnected) return;
+        if (data.country) {
+            const resolved = new URLSearchParams(applied.query);
+            resolved.set('country', data.country);
+            applied.query = resolved.toString();
+        }
+        st.applied = applied;
         state.voiceCdr.forceRefresh = 0;
         state.voiceCdr.total = data.total || 0;
         state.voiceCdr.resolvedCountry = data.country || '';
@@ -4670,7 +4725,7 @@ async function renderVoiceCdr(container) {
             '</div></div></div></div>';
 
         container.innerHTML = filterHtml + voiceSourceNotice(data) + statsHtml + tableHtml;
-    } catch (err) {
+    } catch (err) { if (!pendingView?.isConnected) return;
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><button class="btn btn-secondary" onclick="resetVoiceReport(\'voiceCdr\')">返回默认国家和今天</button></div>';
     }
 }
@@ -4705,12 +4760,10 @@ async function voiceCdrStatsExport() {
     var defaultHtml = btn ? btn.innerHTML : '';
     if (btn) { btn.disabled = true; btn.innerHTML = 'Exportando...'; }
     try {
-        var st = state.voiceCdrStats;
-        var qs = new URLSearchParams();
-        if (st.country) qs.set('country', st.country);
-        if (st.dateFrom) qs.set('date_from', st.dateFrom);
-        if (st.dateTo) qs.set('date_to', st.dateTo);
-        if (st.ext) qs.set('ext', st.ext.trim());
+        const st = state.voiceCdrStats.applied;
+        if (!st) return;
+        const qs = new URLSearchParams(st.query);
+        for (const key of ['page','per_page','refresh']) qs.delete(key);
         qs.set('export', '1');
         await downloadCsvExport(voiceReportUrl('extension-stats', st, qs),
             'estadisticas_extensiones_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv');
@@ -4723,6 +4776,7 @@ async function voiceCdrStatsExport() {
 
 async function renderVoiceCdrStats(container) {
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas de extensiones...</p></div>';
+    const pendingView = container.firstElementChild;
     try {
         if (!state.voiceCdrStats) state.voiceCdrStats = withToday({ ext: '', country: '' });
         var params = new URLSearchParams();
@@ -4731,7 +4785,18 @@ async function renderVoiceCdrStats(container) {
         if (state.voiceCdrStats.dateTo) params.set('date_to', state.voiceCdrStats.dateTo);
         if (state.voiceCdrStats.ext) params.set('ext', state.voiceCdrStats.ext.trim());
         if (state.voiceCdrStats.forceRefresh) params.set('refresh', '1');
-        var data = await api(voiceReportUrl('extension-stats', state.voiceCdrStats, params));
+        const query = params.toString();
+        const st = state.voiceCdrStats;
+        const applied = {query, dateFrom:st.dateFrom, dateTo:st.dateTo, ext:st.ext,
+                         teamId:st.teamId, accountId:st.accountId};
+        var data = await api(voiceReportUrl('extension-stats', applied, query));
+        if (!pendingView?.isConnected) return;
+        if (data.country) {
+            const resolved = new URLSearchParams(applied.query);
+            resolved.set('country', data.country);
+            applied.query = resolved.toString();
+        }
+        st.applied = applied;
         state.voiceCdrStats.forceRefresh = 0;
         var rows = data.rows || [];
         // 记录后端实际生效的国家，供详情跳转携带（避免国家选择错误/串数据）
@@ -4836,7 +4901,7 @@ async function renderVoiceCdrStats(container) {
             '</tr></thead><tbody>' + tRows + '</tbody></table></div></div></div>';
 
         container.innerHTML = filterHtml + voiceSourceNotice(data) + statsHtml + chartHtml + tableHtml;
-    } catch (err) {
+    } catch (err) { if (!pendingView?.isConnected) return;
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><button class="btn btn-secondary" onclick="resetVoiceReport(\'voiceCdrStats\')">返回默认国家和今天</button></div>';
     }
 }
@@ -4849,8 +4914,10 @@ var _voiceMonitorTimer = null;
 async function renderVoiceMonitor(container) {
     if (_voiceMonitorTimer) { clearInterval(_voiceMonitorTimer); _voiceMonitorTimer = null; }
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando monitoreo...</p></div>';
+    const pendingView = container.firstElementChild;
     try {
         var data = await api('/api/voice/monitor');
+        if (!pendingView?.isConnected) return;
         var t = data.today || {};
         var stale = data.stale || [];
         var cb = data.callback || {};
@@ -4930,7 +4997,7 @@ async function renderVoiceMonitor(container) {
             if ((window.location.hash || '').indexOf('voice-monitor') === -1) { clearInterval(_voiceMonitorTimer); _voiceMonitorTimer = null; return; }
             renderVoiceMonitor(container);
         }, 20000);
-    } catch (err) {
+    } catch (err) { if (!pendingView?.isConnected) return;
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
     }
 }
@@ -4941,8 +5008,10 @@ async function renderVoiceMonitor(container) {
 async function renderTeamStats(container) {
     if (state.user.role !== 'admin') { container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>'; return; }
     container.innerHTML = loadingHtml();
+    const pendingView = container.firstElementChild;
     try {
         var data = await api('/api/admin/team-stats');
+        if (!pendingView?.isConnected) return;
         var s = data.summary;
         var teams = data.teams;
 
@@ -4990,7 +5059,7 @@ async function renderTeamStats(container) {
 
         // Draw chart - stacked area for all teams
         drawTeamStatsChart(teams);
-    } catch (err) {
+    } catch (err) { if (!pendingView?.isConnected) return;
         container.innerHTML = '<div class="empty-state"><h3>Error al cargar</h3><p>' + escapeHtml(err.message) + '</p></div>';
     }
 }
@@ -5547,9 +5616,11 @@ async function onQuickPhoneInput() {
     const results = document.getElementById('quick-contact-results');
     if (!input || !results) return;
     const q = input.value.trim();
-    if (q.length < 2) { results.innerHTML = ''; return; }
+    results.innerHTML = '';
+    if (q.length < 2) return;
     try {
         const data = await api(`/api/contacts?search=${encodeURIComponent(q)}&page=1&per_page=20`);
+        if (!input.isConnected || input.value.trim() !== q) return;
         const contacts = (data && data.contacts) || [];
         results.innerHTML = contacts.length
             ? contacts.map(c => `<li onclick="pickQuickContact('${c.phone}','${(c.name||'').replace(/'/g,"\\'")}')"><strong>${escapeHtml(c.name || '(Sin nombre)')}</strong><span class="muted">${escapeHtml(c.phone)}</span></li>`).join('')
@@ -5862,8 +5933,10 @@ function onQsPhoneInput() {
     const list = document.getElementById('quick-sms-contact-list');
     if (!input || !list) return;
     const q = input.value.trim();
-    if (q.length < 2) { list.style.display = 'none'; return; }
+    list.style.display = 'none';
+    if (q.length < 2) return;
     api(`/api/contacts?search=${encodeURIComponent(q)}&page=1&per_page=20`).then(data => {
+        if (!input.isConnected || input.value.trim() !== q) return;
         qsContacts = (data && data.contacts) || [];
         if (!qsContacts.length) { list.style.display = 'none'; return; }
         list.innerHTML = qsContacts.map((c, i) =>
@@ -7112,7 +7185,8 @@ async function loadEmailContactsForSelection() {
     if (!list) return;
     list.innerHTML = '<p class="text-secondary">Cargando contactos...</p>';
     try {
-        var data = await api('/api/contacts?per_page=1000&sort=newest');
+        var data = await api('/api/contacts?picker=email');
+        if (!list.isConnected) return;
         state.emailSend.contactList = (data.contacts || []).filter(function(c) { return c.email && c.email.trim(); });
         renderEmailContactList();
     } catch (e) {
@@ -7444,8 +7518,8 @@ function triggerEmailRecordSearch() {
     loadEmailRecords();
 }
 function handleEmailRecordStatus(v) { state.emailRecords.status = v; state.emailRecords.page = 1; loadEmailRecords(); }
-function handleEmailRecordDateFrom(v) { state.emailRecords.dateFrom = v; state.emailRecords.page = 1; loadEmailRecords(); }
-function handleEmailRecordDateTo(v) { state.emailRecords.dateTo = v; state.emailRecords.page = 1; loadEmailRecords(); }
+function handleEmailRecordDateFrom(v) { state.emailRecords.page = 1; if (changeReportDay(state.emailRecords, true, v)) navigateRefreshSafe(); else loadEmailRecords(); }
+function handleEmailRecordDateTo(v) { state.emailRecords.page = 1; if (changeReportDay(state.emailRecords, false, v)) navigateRefreshSafe(); else loadEmailRecords(); }
 function setEmailRecordsToday() { state.emailRecords.dateFrom = todayLocalStr(); state.emailRecords.dateTo = todayLocalStr(); state.emailRecords.page = 1; navigateRefreshSafe(); }
 function clearEmailRecordFilters() { state.emailRecords = { page: 1, search: '', status: '', dateFrom: '', dateTo: '', team: '', sender: '' }; navigateRefreshSafe(); }
 // Re-render current records page after a filter reset/today action
@@ -7460,14 +7534,16 @@ function navigateRefreshSafe() {
 // ============================================================
 // Email Replies (Inbox)
 // ============================================================
+let repliesSequence = 0;
 async function loadEmailReplies() {
+    const seq = ++repliesSequence;
     var st = state.emailReplies;
     var p = new URLSearchParams({ page: st.page || 1, per_page: 20 });
     if (st.search) p.set('search', st.search);
     if (st.unreadOnly) p.set('unread_only', '1');
     try {
         var data = await api('/api/email/replies?' + p.toString());
-        if (state.currentPage !== 'email-replies') return;
+        if (seq !== repliesSequence || state.currentPage !== 'email-replies') return;
         state.emailRepliesData = data;
         renderEmailReplies(document.getElementById('page-content'));
     } catch (e) { showToast(e.message, 'error'); }

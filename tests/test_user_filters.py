@@ -65,6 +65,16 @@ class UserFilters(unittest.TestCase):
                 role.select_option('team_member')
                 expect(names).to_have_text(['worker'])
                 expect(search).to_have_value('worker')
+                if username == 'leader':
+                    expect(page.locator('[onclick="exportUsers()"]')).not_to_be_visible()
+                    self.assertEqual(page.request.get(f'http://127.0.0.1:{server.server_port}/api/users/export?role=team_member').status, 403)
+                elif a.OPENPYXL_AVAILABLE:
+                    import openpyxl
+                    with page.expect_download() as event:
+                        page.locator('[onclick="exportUsers()"]').click()
+                    with event.value.path().open('rb') as stream:
+                        sheet = openpyxl.load_workbook(stream).active
+                        self.assertEqual([r[1] for r in list(sheet.values)[1:]], ['worker'])
                 search.fill('')
                 role.select_option('')
                 expect(names).to_have_count(initial)

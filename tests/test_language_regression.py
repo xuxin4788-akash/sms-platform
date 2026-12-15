@@ -23,6 +23,8 @@ class LanguageRegression(unittest.TestCase):
             db = a.get_db()
             password = a.hash_password('sample123')
             db.execute("UPDATE users SET password_hash=? WHERE role='admin'", (password,))
+            for title in ('needle-demo', 'unrelated-demo'):
+                db.execute("INSERT INTO templates(name,content) VALUES (?,?)", (title,title))
             for name in ('leader', 'other'):
                 db.execute("INSERT INTO users(username,password_hash,role,country) VALUES (?,?,'team_admin','mx')",
                            (name, password))
@@ -133,6 +135,21 @@ class LanguageRegression(unittest.TestCase):
                             self.assertEqual(state(), before)
                             self.assertEqual(page.url.split('#/')[-1], route)
 
+                if route == 'agent-report':
+                    search = page.locator('.agent-overview input[name=query]')
+                    members = page.locator('.agent-picker:not([data-columns]) input')
+                    search.fill('absent')
+                    expect(members).to_have_count(0)
+                    expect(page.locator('.agent-overview [data-export]')).to_be_disabled()
+                    search.fill('worker')
+                    expect(members).to_have_count(1)
+                if route == 'work-quality':
+                    teams = page.locator('#page-content select[onchange^="state.workQuality.team"]')
+                    count = teams.locator('option').count()
+                    teams.select_option(label='leader')
+                    expect(teams.locator('option')).to_have_count(count)
+                    teams.select_option(label='other')
+                    expect(teams.locator('option:checked')).to_have_text('other')
                 if route == 'activity':
                     team = page.locator('#page-content select[onchange^="state.activity.team"]')
                     account = page.locator('#page-content select[onchange^="state.activity.account"]')
@@ -186,6 +203,14 @@ class LanguageRegression(unittest.TestCase):
                 self.assertNotIn('sender=', export.get_attribute('data-csv'))
                 team.select_option(value='')
                 expect(choices).to_have_count(7)
+
+            page.evaluate('location.hash = "#/templates"')
+            search = page.locator('#template-search')
+            search.fill('needle-demo')
+            search.press('Enter')
+            expect(page.locator('#page-content tbody tr')).to_have_count(1)
+            expect(page.locator('#page-content tbody')).to_contain_text('needle-demo')
+            expect(search).to_have_value('needle-demo')
 
             # Names and message bodies may coincide with actual menu labels.
             page.evaluate("""() => document.querySelector('#page-content').insertAdjacentHTML(

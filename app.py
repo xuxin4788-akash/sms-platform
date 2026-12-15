@@ -116,8 +116,17 @@ def pagination_params(default_per_page=20, max_per_page=500):
 
 def date_range_params():
     """Stripped (date_from, date_to) query args ('' when absent)."""
-    return (request.args.get('date_from', '').strip(),
-            request.args.get('date_to', '').strip())
+    from flask import abort
+    start, end = (request.args.get(k, '').strip() for k in ('date_from', 'date_to'))
+    try:
+        for day in (start, end):
+            if day and (datetime.strptime(day, '%Y-%m-%d').date().isoformat() != day or day == '9999-12-31'):
+                raise ValueError
+        if start and end and start > end:
+            raise ValueError
+    except ValueError:
+        abort(app.make_response((jsonify(error='Rango de fechas inválido'), 400)))
+    return start, end
 
 
 def db_error(exc, db=None):
@@ -4744,15 +4753,28 @@ def list_teams():
     return jsonify({'teams': teams})
 
 
+def _directory_filter(current):
+    clauses = ["u.deleted_at IS NULL", "u.id != ?"]
+    params = [current['id']]
+    if current['role'] != 'admin':
+        clauses.extend(["u.team_creator_id = ?", "u.role NOT IN ('admin','team_admin')"])
+        params.append(current['id'])
+    role = request.args.get('role', '').strip()
+    search = request.args.get('search', '').strip()
+    if role:
+        clauses.append("u.role = ?")
+        params.append(role)
+    if search:
+        clauses.append("(u.username LIKE ? OR u.full_name LIKE ?)")
+        params.extend([f'%{search}%'] * 2)
+    return " WHERE " + " AND ".join(clauses) + " ORDER BY u.created_at DESC, u.id DESC", params
+
+
 @app.route('/api/users', methods=['GET'])
 @manager_required
 def list_users():
     db = get_db()
     current = g.user
-    role_filter = request.args.get('role', '').strip()
-    search = request.args.get('search', '').strip()
-
-    # Base query with team creator name and category
     base_select = """
         SELECT u.id, u.username, u.full_name, u.role, u.permissions, u.team_creator_id,
                u.is_active, u.created_at, u.updated_at,
@@ -4767,29 +4789,8 @@ def list_users():
         LEFT JOIN user_categories c ON u.category_id = c.id
     """
 
-    if current['role'] == 'admin':
-        where_clauses = ["u.deleted_at IS NULL", "u.id != ?"]
-        params = [current['id']]
-        if role_filter:
-            where_clauses.append("u.role = ?")
-            params.append(role_filter)
-        if search:
-            where_clauses.append("(u.username LIKE ? OR u.full_name LIKE ?)")
-            params.extend([f'%{search}%', f'%{search}%'])
-        where_sql = " WHERE " + " AND ".join(where_clauses) if where_clauses else ""
-        users = db.execute(base_select + where_sql + " ORDER BY u.created_at DESC", params).fetchall()
-    else:
-        # Only direct members, even if a legacy leader still has a parent.
-        where_clauses = ["u.deleted_at IS NULL", "u.team_creator_id = ?", "u.role NOT IN ('admin','team_admin')"]
-        params = [current['id']]
-        if role_filter:
-            where_clauses.append("u.role = ?")
-            params.append(role_filter)
-        if search:
-            where_clauses.append("(u.username LIKE ? OR u.full_name LIKE ?)")
-            params.extend([f'%{search}%', f'%{search}%'])
-        where_sql = " AND ".join(where_clauses)
-        users = db.execute(base_select + " WHERE " + where_sql + " ORDER BY u.created_at DESC", params).fetchall()
+    where, params = _directory_filter(current)
+    users = db.execute(base_select + where, params).fetchall()
 
     result = []
     for u in users:
@@ -5586,9 +5587,20 @@ def bulk_update_passwords():
     }), 200
 
 
-def _users_for_export(current_user):
+def _users_for_export(current_user, *, directory=False):
     """Return the list of users visible to the current user, with joined fields."""
     db = get_db()
+    if directory:
+        where, params = _directory_filter(current_user)
+        return db.execute("""
+            SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
+                   u.team_creator_id, u.last_login_ip, u.last_login_at, u.extnumber, u.country,
+                   c.username as creator_username, tc.api_config_id,
+                   sac.name as config_name, sac.country as config_country
+            FROM users u LEFT JOIN users c ON u.team_creator_id=c.id
+            LEFT JOIN team_config tc ON u.id=tc.team_admin_id
+            LEFT JOIN sms_api_configs sac ON tc.api_config_id=sac.id
+        """ + where, params).fetchall()
     if current_user['role'] == 'admin':
         rows = db.execute("""
             SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
@@ -5779,7 +5791,7 @@ def export_users():
     """
     from io import BytesIO
     from flask import send_file
-    rows = _users_for_export(g.user)
+    rows = _users_for_export(g.user, directory=True)
     wb = _build_users_workbook(
         rows,
         include_passwords=False,
@@ -6258,7 +6270,7 @@ def _contact_visible_where(alias: str = "c") -> tuple[str, list]:
     custom role    -> the team of the team_admin who created this user
     team_member    -> own contacts only
     """
-    return _scope_where(alias, session.get('user_id'), session.get('role'))
+    return _scope_where(alias, g.user['id'], g.user['role'])
 
 
 def _group_shared_owner(uid: int, role) -> int | None:
@@ -6763,6 +6775,25 @@ def list_contacts():
     search = request.args.get('search', '').strip()
     group_id = request.args.get('group_id', '', type=str)
     # Activity filters (on aggregated SMS / call counts).
+    if group_id and (not re.fullmatch(r'[1-9][0-9]{0,9}', group_id) or int(group_id)>2147483647):
+        return jsonify(error='Grupo inválido'), 400
+    for key in ('sms_min', 'sms_max', 'calls_min', 'calls_max'):
+        if request.args.get(key) and not re.fullmatch(r'[0-9]{1,10}', request.args[key]):
+            return jsonify(error='Filtro inválido'), 400
+    # Pickers need only the recipient fields. Avoid scanning six months of
+    # history for each page and avoid silently dropping recipients after #500.
+    if request.args.get('picker') in ('sms', 'email'):
+        if set(request.args) - {'picker', 'group_id'}:
+            return jsonify(error='Filtro inválido'), 400
+        where, params = _contact_scope_for_group('c', g.user['id'], g.user['role'], group_id)
+        if group_id:
+            where += ' AND c.group_id=?'
+            params.append(int(group_id))
+        if request.args['picker'] == 'email':
+            where += " AND TRIM(COALESCE(c.email,''))<>''"
+        rows = db.execute("SELECT c.id,c.name,c.phone,c.email FROM contacts c WHERE " +
+                          where + " ORDER BY c.created_at DESC,c.id DESC", params).fetchall()
+        return jsonify(contacts=[dict(row) for row in rows], total=len(rows))
     sms_min = request.args.get('sms_min', default=None, type=int)
     sms_max = request.args.get('sms_max', default=None, type=int)
     calls_min = request.args.get('calls_min', default=None, type=int)
@@ -6818,7 +6849,7 @@ def list_contacts():
     )
 
     where, scope_params = _contact_scope_for_group(
-        "c", session.get('user_id'), session.get('role'), group_id)
+        "c", g.user['id'], g.user['role'], group_id)
     query = ("SELECT c.*, cg.name as group_name, "
              "COALESCE(NULLIF(TRIM(u.full_name), ''), u.username) AS owner_name, "
              "COALESCE(sms_s.n,0) AS sms_count, COALESCE(voc_s.n,0) AS call_count, COALESCE(voc_s.t,0) AS talk_time, "
@@ -6832,10 +6863,18 @@ def list_contacts():
     # so rec_params must be bound first (once per subquery), then the contact-scope
     # params + group_id.
     params = list(rec_params) + list(rec_params) + list(rec_params) + list(scope_params)
+    if 'contact_id' in request.args:
+        cid = request.args.get('contact_id', type=int)
+        if not cid or not 0 < cid <= 2147483647:
+            return jsonify(error='Contacto inválido'), 400
+        query += " AND c.id=?"
+        count_query += " AND c.id=?"
+        params.append(cid)
     if search:
-        query += " AND (c.name LIKE ? OR c.phone LIKE ? OR c.notes LIKE ?)"
-        count_query += " AND (c.name LIKE ? OR c.phone LIKE ? OR c.notes LIKE ?)"
-        params.extend([f'%{search}%', f'%{search}%', f'%{search}%'])
+        condition = " AND (c.name LIKE ? OR c.phone LIKE ? OR c.notes LIKE ? OR c.email LIKE ?)"
+        query += condition
+        count_query += condition
+        params.extend([f'%{search}%'] * 4)
     if group_id:
         query += " AND c.group_id = ?"
         count_query += " AND c.group_id = ?"
@@ -6866,7 +6905,7 @@ def list_contacts():
         'sms_desc': "sms_count DESC, call_count DESC, c.created_at DESC",
         'newest': "c.created_at DESC",
     }.get(sort, "call_count ASC, sms_count ASC, c.created_at DESC")
-    query += f" ORDER BY {order} LIMIT ? OFFSET ?"
+    query += f" ORDER BY {order}, c.id DESC LIMIT ? OFFSET ?"
     params.extend([per_page, offset])
     contacts = db.execute(query, params).fetchall()
     last_call = _last_call_map(contacts)
@@ -7341,15 +7380,16 @@ def list_groups():
     # team_admin sees their own team, member/custom role sees only their own.
     # Note: the WHERE references cg.created_by (not created_by) because the
     # LEFT JOIN to contacts also exposes a `created_by` column -> ambiguity.
-    where, scope_params = _group_visible_where('cg', session.get('user_id'), session.get('role'))
+    where, scope_params = _group_visible_where('cg', g.user['id'], g.user['role'])
+    contact_where, contact_params = _contact_visible_where('c')
     groups = db.execute(
         "SELECT cg.*, COUNT(c.id) as contact_count "
         "FROM contact_groups cg "
-        "LEFT JOIN contacts c ON c.group_id = cg.id "
+        f"LEFT JOIN contacts c ON c.group_id = cg.id AND {contact_where} "
         "WHERE " + where + " "
         "GROUP BY cg.id "
-        "ORDER BY cg.created_at DESC",
-        scope_params
+        "ORDER BY cg.created_at DESC, cg.id DESC",
+        contact_params + scope_params
     ).fetchall()
     return jsonify({'groups': [dict(gr) for gr in groups]})
 
@@ -7427,7 +7467,7 @@ def list_templates():
     if category:
         query += " AND category = ?"
         params.append(category)
-    query += " ORDER BY updated_at DESC"
+    query += " ORDER BY updated_at DESC, id DESC"
     templates = db.execute(query, params).fetchall()
     return jsonify({'templates': [dict(t) for t in templates]})
 
@@ -8660,6 +8700,10 @@ def sms_statistics():
     # Account filter (role scoped; team members can only be themselves)
     account_filter = ''
     account_params = []
+    if user_id and (not re.fullmatch(r'[1-9][0-9]{0,9}', user_id) or int(user_id)>2147483647):
+        return jsonify(error='Usuario inválido'), 400
+    if user_id and g.user['role'] not in ('admin', 'team_admin') and user_id != str(g.user['id']):
+        return jsonify(error='Sin permiso para ver este usuario'), 403
     if g.user['role'] in ('admin', 'team_admin') and user_id:
         try:
             uid = int(user_id)
@@ -9251,8 +9295,7 @@ def get_user_usage():
 def get_unified_stats():
     """Get unified statistics with 3 panels: my account, my team, all teams"""
     db = get_db()
-    user_id = session['user_id']
-    role = session['role']
+    user_id, role = g.user['id'], g.user['role']
     date_from, date_to = date_range_params()
     filter_user_id = request.args.get('user_id', '')  # Account filter
 
@@ -9283,10 +9326,12 @@ def get_unified_stats():
     # Report scopes intentionally retain archived users for historical amounts.
     archived = {r['id'] for r in db.execute("SELECT id FROM users WHERE deleted_at IS NOT NULL").fetchall()}
     filter_uid = None
-    if filter_user_id and str(filter_user_id).isdigit():
-        cand = int(filter_user_id)
-        if cand in scope_ids:
-            filter_uid = cand
+    if filter_user_id:
+        if not re.fullmatch(r'[1-9][0-9]{0,9}', filter_user_id):
+            return jsonify(error='Usuario inválido'), 400
+        filter_uid = int(filter_user_id)
+        if filter_uid not in scope_ids:
+            return jsonify(error='Sin permiso para ver este usuario'), 403
 
     # 1. My Account stats (with optional account filter)
     account_user_id = filter_uid if filter_uid is not None else user_id
@@ -9350,7 +9395,9 @@ def get_unified_stats():
             team_name_default = f"Equipo de {oa['username']}" if oa else 'Mi Equipo'
 
         # Narrow to the selected account if a valid filter was applied.
-        if filter_uid is not None and filter_uid in team_ids:
+        if filter_uid is not None and filter_uid not in team_ids:
+            return jsonify(error='Usuario fuera del equipo'), 403
+        if filter_uid is not None:
             agg_ids = [filter_uid]
         else:
             agg_ids = team_ids
@@ -10096,19 +10143,14 @@ def admin_work_quality():
     db = get_db()
     is_pg = getattr(db, 'db_type', 'sqlite') == 'postgres'
 
-    def _norm_date(v):
-        m = re.match(r'^(\d{4})-(\d{2})-(\d{2})', (v or '').strip())
-        return m.group(0) if m else ''
-
-    date_from = _norm_date(request.args.get('date_from', ''))
-    date_to = _norm_date(request.args.get('date_to', ''))
+    date_from, date_to = date_range_params()
     today = (datetime.utcnow() - timedelta(hours=4)).date().isoformat()
     date_from = date_from or today
     date_to = date_to or today
     if date_from > date_to:
         date_from, date_to = date_to, date_from
 
-    stale_days = max(1, int(request.args.get('stale_days', 7) or 7))
+    stale_days = min(36500, max(1, request.args.get('stale_days', 7, type=int)))
     team_filter = request.args.get('team', '').strip()
     now = datetime.utcnow() - timedelta(hours=4)  # ahora en America/Caracas (naive), igual semantica que next_follow_up_at
     now_s = now.strftime('%Y-%m-%d %H:%M:%S')
@@ -10295,6 +10337,11 @@ def admin_work_quality():
             'risk': risk, 'overdue_list': overdue_list,
         })
 
+    id_to_user = {u['id']: u for u in users}
+    team_choices = []
+    for tid in sorted({a['team_id'] for a in accounts}):
+        owner = id_to_user.get(tid)
+        team_choices.append(dict(team_id=tid, team_name=(owner['full_name'] or owner['username']) if owner else f'Equipo {tid}'))
     if team_filter:
         try:
             tf_id = int(team_filter)
@@ -10304,7 +10351,6 @@ def admin_work_quality():
 
     # ---- team rollup ----
     team_ids = sorted({a['team_id'] for a in accounts})
-    id_to_user = {u['id']: u for u in users}
     teams = []
     for tid in team_ids:
         members = [a for a in accounts if a['team_id'] == tid]
@@ -10355,7 +10401,7 @@ def admin_work_quality():
     accounts.sort(key=lambda a: (a['risk'] != 'red', -a['overdue'], -a['stale_contacts']))
 
     return jsonify({
-        'teams': teams, 'accounts': accounts, 'summary': summary,
+        'team_choices': team_choices, 'teams': teams, 'accounts': accounts, 'summary': summary,
         'date_from': date_from, 'date_to': date_to, 'stale_days': stale_days,
     })
 
@@ -10500,12 +10546,10 @@ def export_teams_stats():
 @app.route('/api/admin/team-daily-stats', methods=['GET'])
 @login_required
 def get_team_daily_stats():
-    """Get daily SMS statistics for the team (last 30 days)"""
+    """Daily SMS statistics for the selected VE window, defaulting to 30 days."""
     from datetime import datetime, timedelta
     db = get_db()
-    user_id = session['user_id']
-    role = session['role']
-    user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    user_id, role = g.user['id'], g.user['role']
 
     if role == 'admin':
         date_filter = ""
@@ -10521,9 +10565,13 @@ def get_team_daily_stats():
             date_filter = " AND created_by = ?"
             params = (user_id,)
 
-    # Get last 30 days daily stats (Venezuela local day, UTC-4)
+    # No parameters retains the legacy rolling view. Explicit blanks request all dates.
+    date_from, date_to = date_range_params()
+    today = (datetime.utcnow() - timedelta(hours=4)).date()
+    if 'date_from' not in request.args and 'date_to' not in request.args:
+        date_from, date_to = (today - timedelta(days=29)).isoformat(), today.isoformat()
+    window, bounds = _date_range_sql('created_at', date_from, date_to)
     _u_day = tz_date_expr('created_at', -4)
-    _cutoff = (datetime.utcnow() - timedelta(hours=4) - timedelta(days=29)).strftime('%Y-%m-%d')
     rows = db.execute(f"""
         SELECT
             {_u_day} as day,
@@ -10531,10 +10579,10 @@ def get_team_daily_stats():
             SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END) as sent,
             SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) as failed
         FROM sms_attempts
-        WHERE {_u_day} >= ? {date_filter}
+        WHERE 1=1 {window} {date_filter}
         GROUP BY {_u_day}
         ORDER BY day ASC
-    """, [_cutoff] + list(params)).fetchall()
+    """, bounds + list(params)).fetchall()
 
     # Fill in missing days with zeros
     # PG returns `day` as a date object while SQLite returns a str; the lookup
@@ -10545,11 +10593,14 @@ def get_team_daily_stats():
     for row in rows:
         stats[str(row['day'])] = {'total': row['total'], 'sent': row['sent'], 'failed': row['failed']}
 
-    _base_ve = datetime.utcnow() - timedelta(hours=4)
-    _now_ve = _base_ve.strftime('%Y-%m-%d')
+    _now_ve = today.isoformat()
+    days = sorted(stats)
+    first = datetime.fromisoformat(date_from or (days[0] if days else date_to or _now_ve)).date()
+    last = datetime.fromisoformat(date_to or max(_now_ve, first.isoformat())).date()
+    if 0 <= (last-first).days <= 3660:
+        days = [(first + timedelta(days=i)).isoformat() for i in range((last-first).days + 1)]
     result = []
-    for i in range(29, -1, -1):
-        day = (_base_ve - timedelta(days=i)).strftime('%Y-%m-%d')
+    for day in days:
         result.append({
             'day': day,
             'total': stats.get(day, {}).get('total', 0),
@@ -13042,7 +13093,7 @@ def _filter_voice_accounts(rows):
         teams[tid] = row['team'] or '无所属团队'
         if team and team != tid:
             continue
-        accounts[uid] = row['account'] or ('绑定冲突' if uid == 'conflict' else '未匹配')
+        accounts[uid] = _voice_account_label(row)
         if not account or account == uid:
             selected.append(row)
     if hasattr(g,'agent_members'):
@@ -16997,8 +17048,7 @@ def email_replies_api():
     """List inbound replies with the same role scope as outbound records."""
     db = get_db()
     user = g.user
-    page = max(1, int(request.args.get('page', 1)))
-    per_page = min(200, max(1, int(request.args.get('per_page', 20))))
+    page, per_page, offset = pagination_params(20, 200)
     search = request.args.get('search', '').strip()
     unread_only = request.args.get('unread_only', request.args.get('unread', '')) == '1'
     where, params = _email_scope_where(user, 'x')
@@ -17012,19 +17062,20 @@ def email_replies_api():
     total = db.execute(
         f"SELECT COUNT(*) AS total FROM email_replies x WHERE {where}",
         params).fetchone()['total']
-    offset = (page - 1) * per_page
+    cwhere, cp = _scope_where('ct', user['id'], user['role'])
+    ewhere, ep = _email_scope_where(user, 'er')
     rows = db.execute(
-        "SELECT x.*, er.subject AS original_subject, er.sent_at AS original_sent_at, "
+        "SELECT x.*, ct.id AS visible_contact_id, er.id AS visible_original_id, er.subject AS original_subject, er.sent_at AS original_sent_at, "
         "er.created_at AS original_created_at, er.from_email AS original_from_email, "
         "er.app_name AS original_app_name, uu.username AS sent_by_username, "
         "ct.name AS contact_name, ct.phone AS contact_phone, ct.email AS contact_email, "
         "ct.app_name AS contact_app "
         "FROM email_replies x "
-        "LEFT JOIN email_records er ON er.id = x.original_record_id "
+        f"LEFT JOIN email_records er ON er.id = x.original_record_id AND {ewhere} "
         "LEFT JOIN users uu ON uu.id = er.created_by "
-        "LEFT JOIN contacts ct ON ct.id = x.contact_id "
+        f"LEFT JOIN contacts ct ON ct.id = x.contact_id AND {cwhere} "
         f"WHERE {where} ORDER BY x.id DESC LIMIT ? OFFSET ?",
-        params + [per_page, offset]).fetchall()
+        ep + cp + params + [per_page, offset]).fetchall()
     unread = db.execute(
         "SELECT COUNT(*) AS n FROM email_replies x WHERE " + where + " AND x.is_read = ?",
         params + [False]).fetchone()['n']
@@ -17032,6 +17083,9 @@ def email_replies_api():
     # linked (so every reply surfaces its contact without manual action). Prefer a
     # contact whose app matches the original outbound app, else the lowest id.
     rows = [dict(r) for r in rows]
+    for r in rows:
+        r['contact_id'] = r.pop('visible_contact_id')
+        r['original_record_id'] = r.pop('visible_original_id')
     missing_ids = [r['id'] for r in rows if not r['contact_id'] and r['sender_email']]
     resolved = {}
     if missing_ids:
@@ -17039,8 +17093,8 @@ def email_replies_api():
         if emails:
             ph = ','.join('?' * len(emails))
             cands = db.execute(
-                f"SELECT id, name, phone, email, app_name FROM contacts "
-                f"WHERE LOWER(email) IN ({ph})", emails).fetchall()
+                f"SELECT id, name, phone, email, app_name FROM contacts ct "
+                f"WHERE {cwhere} AND LOWER(TRIM(email)) IN ({ph}) ORDER BY id", cp + emails).fetchall()
             by_email = {}
             for c in cands:
                 by_email.setdefault((c['email'] or '').strip().lower(), []).append(c)
@@ -17215,9 +17269,10 @@ def email_reply_contact_panel(reply_id):
     if not cid and row.get('sender_email'):
         eml = row['sender_email'].strip().lower()
         if eml:
+            visible, params = _contact_visible_where('c')
             cands = db.execute(
-                "SELECT id, name, phone, email, app_name FROM contacts "
-                "WHERE LOWER(email)=? ORDER BY id", [eml]).fetchall()
+                "SELECT id, name, phone, email, app_name FROM contacts c "
+                f"WHERE {visible} AND LOWER(TRIM(email))=? ORDER BY id", params + [eml]).fetchall()
             pref = row.get('original_app') or (row.get('original_app_name') or '')
             if cands:
                 pick = cands[0]
