@@ -44,6 +44,7 @@ class FiveMemberScope(base.PolicyTest):
                     VALUES (?,'123','sample','sent','2026-12-15 05:00:00')""",(uid,))
                 db.execute("""INSERT INTO email_records(created_by,recipient_email,subject,body,status,created_at)
                     VALUES (?,'test@example.invalid','test','sample','sent','2026-12-15 05:00:00')""",(uid,))
+            bills[0].update(answertime='2026-12-15 13:00:01',billsec=33,recordfilename='sample')
             # Same employee ID under another historical team must not leak into current scope.
             owners['mx:old'] = [allowed[0],'member0',other,'groupB']
             for ext in ('old','unassigned'):
@@ -106,6 +107,26 @@ class FiveMemberScope(base.PolicyTest):
             self.assertTrue(all(r['sms']==r['mail']==1 for r in result.json['rows']))
             self.assertNotIn('cost',result.get_data(as_text=True).lower())
             self.assertEqual(viewer.get('/api/agent/report?kind=read_mail&member='+str(staff[0])).status_code,403)
+        if a.get_db_type() == 'postgres':
+            from scripts.audit_overview_scope import helpers, reconcile
+            from contextlib import redirect_stdout
+            from io import StringIO
+            ref = {r['id']:r for r in admin.get(overview).json['rows']}
+            self.assertEqual(ref[staff[0]]['long_calls'],1)
+            with a.app.app_context(), redirect_stdout(StringIO()):
+                db = a.get_db()
+                members = {r['id']:r for r in db.execute(
+                    "SELECT id,team_creator_id FROM users WHERE role='team_member'").fetchall()}
+                def verify():
+                    reconcile(helpers(db.conn),'2026-12-15',members,
+                              {team:staff,other:[foreign]},{team:'groupA',other:'groupB'},
+                              ref,self.assertTrue)
+                verify()
+                for key in ('segments','mail_ok','answered','seconds','unique_calls'):
+                    ref[staff[0]][key] += 1
+                    with self.assertRaisesRegex(AssertionError,'overview vs business records'):
+                        verify()
+                    ref[staff[0]][key] -= 1
         self.assertEqual(leader.get(overview+'&export=1&member='+str(foreign)).status_code,403)
         self.assertEqual(leader.get(overview+'&member='+str(foreign)).status_code,403)
         self.assertEqual(leader.get(overview+'&export=1').status_code,200)

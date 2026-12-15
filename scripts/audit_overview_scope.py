@@ -45,7 +45,128 @@ def helpers(db_conn):
     return env
 
 
-def check(conn, *, simulate_teams=False):
+def reconcile(api, day, members, own, teams, reference, require):
+    """Compare overview rows with the underlying records, independently of dashboard SQL."""
+    import infinity_archive
+    from collections import Counter, defaultdict
+
+    db = api['get_db']()
+    lo, hi = api['ve_day_utc_bounds'](day, day)
+    print('Record reconciliation VE', day, 'UTC [', lo, ',', hi, ')')
+    fields = ('sms sms_ok sms_failed segments unique_sms mail mail_ok mail_failed '
+              'calls answered missed seconds connected_seconds long_calls recordings '
+              'unique_calls rate average').split()
+    records = {uid: Counter(dict.fromkeys(fields, 0)) for uid in members}
+    for key, table in [('sms', 'sms_attempts'), ('mail', 'email_records')]:
+        extra = ',sum(billed_segments) AS segments' if key == 'sms' else ''
+        groups = db.execute(f"""SELECT created_by,status,count(*) AS n {extra}
+            FROM {table} WHERE created_at>=? AND created_at<? GROUP BY created_by,status""",
+            (lo, hi)).fetchall()
+        included, excluded = Counter(), Counter()
+        for item in groups:
+            uid, status, n = item['created_by'], item['status'], item['n']
+            if uid not in records:
+                excluded['unassigned' if uid is None else 'outside roster'] += n
+                continue
+            row = records[uid]
+            row[key] += n
+            if key == 'sms':
+                row['segments'] += item['segments'] or 0
+            if status == 'sent' or (key == 'sms' and status == 'delivered'):
+                row[key+'_ok'] += n
+            elif status == 'failed':
+                row[key+'_failed'] += n
+            included[status] += n
+        print(table, 'in scope', sum(included.values()), 'status', dict(included), 'excluded', dict(excluded))
+        if not included:
+            print('NOTICE', key, 'zero records in scope; no positive activity tested')
+    for item in db.execute("""SELECT created_by,count(*) AS n FROM (
+            SELECT DISTINCT created_by,phone FROM sms_attempts
+            WHERE created_at>=? AND created_at<? AND phone<>'') p GROUP BY created_by""", (lo,hi)).fetchall():
+        if item['created_by'] in records:
+            records[item['created_by']]['unique_sms'] = item['n']
+
+    def ve(value):
+        return (datetime.fromisoformat(str(value))-timedelta(hours=4)).isoformat(' ', timespec='seconds')
+
+    extensions, destinations, times = defaultdict(set), defaultdict(set), defaultdict(list)
+    raw_mismatch = 0
+    for cfg in api['_real_infin8linx_rows']():
+        cc, src = cfg['country'], infinity_archive.source(cfg)
+        point = db.execute("""SELECT first_start, through_utc FROM infinity_progress
+            WHERE source=? AND country=?""", (src,cc)).fetchone()
+        if not point or str(point['through_utc']) <= str(point['first_start']):
+            print('NOTICE', cc, 'no archive coverage')
+            continue
+        begin = max(datetime.fromisoformat(lo), datetime.fromisoformat(str(point['first_start'])))
+        end = min(datetime.fromisoformat(hi), datetime.fromisoformat(str(point['through_utc'])))
+        if begin >= end:
+            print('NOTICE', cc, 'no coverage for this day')
+            continue
+        counts = Counter()
+        calls = db.execute("""SELECT account_id,account_name,team_id,team_name,binding,
+            extension,started_at,answered,seconds,raw_json::jsonb->>'billsec' AS duration,
+            raw_json::jsonb->>'answertime' AS answer,raw_json::jsonb->>'recordfilename' AS audio,
+            md5(nullif(raw_json::jsonb->>'destnumber','')) AS dest
+            FROM infinity_cdr WHERE source=? AND country=? AND started_at>=? AND started_at<?""",
+            (src,cc,infinity_archive.stamp(begin),infinity_archive.stamp(end)))
+        while (call := calls.fetchone()) is not None:
+            uid = call['account_id']
+            if call['binding'] != 'matched':
+                counts['not matched'] += 1
+                continue
+            if uid not in members:
+                counts['outside roster'] += 1
+                continue
+            if call['team_id'] != members[uid]['team_creator_id']:
+                counts['different team'] += 1
+                continue
+            if not all((call[k] or '').strip() for k in ('account_name','team_name')):
+                counts['missing name'] += 1
+                continue
+            counts['included'] += 1
+            row = records[uid]
+            answered = bool((call['answer'] or '').strip())
+            duration = int(call['duration'] or 0)
+            raw_mismatch += int((answered,duration) != (call['answered'],call['seconds']))
+            row['calls'] += 1
+            row['seconds'] += duration
+            row['answered' if answered else 'missed'] += 1
+            if answered:
+                row['connected_seconds'] += duration
+                row['long_calls'] += int(duration > 30)
+            row['recordings'] += bool((call['audio'] or '').strip())
+            if call['dest']:
+                destinations[uid].add((cc,call['dest']))
+            extensions[uid].add(call['extension'])
+            times[uid].append(ve(call['started_at']))
+        print('Infinity', cc, 'VE [', ve(begin), ',', ve(end), ')', dict(counts))
+        if sum(counts.values()) > 50000:
+            print('NOTICE country exceeds single CDR report row limit')
+
+    print('Raw CDR differences', raw_mismatch)
+    require(raw_mismatch == 0, 'CDR answer/duration mismatch')
+    diffs = Counter()
+    for uid, row in records.items():
+        row['unique_calls'] = len(destinations[uid])
+        row['rate'] = round(100*row['answered']/row['calls'],2) if row['calls'] else 0
+        row['average'] = round(row['connected_seconds']/row['answered']) if row['answered'] else 0
+        expected = dict(row, extensions=', '.join(sorted(extensions[uid])),
+                        first=min(times[uid],default=''), last=max(times[uid],default=''))
+        bad = [k for k,v in expected.items() if reference.get(uid,{}).get(k) != v]
+        if bad:
+            diffs.update(bad)
+            print('Mismatch employee id', uid, 'fields', ','.join(bad))
+    print('Employees checked', len(records), 'field differences', dict(diffs))
+    require(not diffs, 'overview vs business records')
+    for tid, ids in own.items():
+        print(teams[tid], {k:sum(records[i][k] for i in ids) for k in fields
+                           if k not in ('rate','average','unique_sms','unique_calls')})
+    if not any(r['calls'] for r in records.values()):
+        print('NOTICE no in-scope calls; no positive voice activity tested')
+
+
+def check(conn, *, simulate_teams=False, compare=False, date=None):
     api = helpers(conn)
     db = api['get_db']()
     snap = db.execute("""SELECT CURRENT_TIMESTAMP AT TIME ZONE 'America/Caracas' AS ve,
@@ -54,7 +175,8 @@ def check(conn, *, simulate_teams=False):
     print('VE', snap['ve'], 'read_only', snap['ro'], 'mail_paused', snap['paused'])
     if snap['ro'] != 'on' or not snap['paused']:
         raise RuntimeError('STOP: check read-only mode and mail status')
-    day = snap['ve'].date().isoformat()
+    day = date or snap['ve'].date().isoformat()
+    print('Report VE day', day)
     users = db.execute("""SELECT id,username,role,team_creator_id,permissions
         FROM users WHERE is_active=1 AND deleted_at IS NULL ORDER BY id""").fetchall()
     teams = {u['id']: u['username'] for u in users if u['role'] == 'team_admin'}
@@ -144,7 +266,7 @@ def check(conn, *, simulate_teams=False):
         if role == 'admin':
             reference = {r['id']: metrics(r) for r in rows}
             continue
-        if role == 'team_admin':
+        if role == 'team_admin' or (compare and role == 'data_agent'):
             mismatches = sum(metrics(r) != reference.get(r['id']) for r in rows)
             print('  activity differences vs admin', mismatches)
             require(not mismatches, name, 'activity mismatch')
@@ -165,6 +287,8 @@ def check(conn, *, simulate_teams=False):
         require(simulated + allowed_teams == len(leaders), 'incomplete team checks')
     if not allowed_teams and not simulated:
         print('NOTICE No authorized team admin. Positive team scope untested.')
+    if compare and not errors:
+        reconcile(api, day, members, own, teams, reference, require)
     if errors:
         raise SystemExit('Review failed checks')
     print('Scope checks OK for tested accounts')
@@ -174,6 +298,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--simulate-teams', action='store_true',
                         help='Also compare ungranted team scopes in memory, without changing permissions')
+    parser.add_argument('--reconcile', action='store_true')
+    parser.add_argument('--day', type=lambda s: datetime.strptime(s, '%Y-%m-%d').date().isoformat())
     args = parser.parse_args()
     try:
         conn = psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5)
@@ -184,7 +310,7 @@ if __name__ == '__main__':
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = '30s'")
             cur.execute("SET LOCAL lock_timeout = '3s'")
-        check(conn, simulate_teams=args.simulate_teams)
+        check(conn, simulate_teams=args.simulate_teams, compare=args.reconcile, date=args.day)
     except psycopg2.Error as exc:
         raise SystemExit('Database check failed, SQLSTATE ' + str(exc.pgcode)) from None
     finally:
