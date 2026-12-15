@@ -74,6 +74,43 @@ class UserFilters(unittest.TestCase):
                     expect(page.locator('#page-content section')).to_contain_text('Página 1')
                     page.locator('#ops-back').click()
                     expect(names).to_have_count(initial)
+                    page.click('[data-page="role-permissions"]')
+                    expect(page.locator('.role-grid input:enabled')).to_have_count(30)
+                    page.reload(wait_until='domcontentloaded')
+                    expect(page.locator('.role-grid input:enabled')).to_have_count(30)
+                    # Simulate a previous page resolving after leaving it.
+                    page.evaluate("""() => {
+                        navigateTo('settlement');
+                        window.previousView = document.querySelector('#page-content');
+                        navigateTo('role-permissions');
+                    }""")
+                    expect(page.locator('.role-grid input:enabled')).to_have_count(30)
+                    page.evaluate("previousView.innerHTML = 'late response'")
+                    page.locator('.role-switch button').nth(1).click()
+                    page.locator('.role-grid input').first.click()
+                    expect(page.locator('#role-save')).to_be_enabled()
+                    page.locator('#role-reset').click()
+                    expect(page.locator('.role-grid input:enabled')).to_have_count(30)
+                    page.click('[data-page="settlement"]')
+                    detail = page.locator('[data-estimate-lines]')
+                    expect(detail).to_be_visible()
+                    detail.locator('select').first.select_option('MX')
+                    detail.locator('select').nth(1).select_option(label=next(
+                        t for t in detail.locator('select').nth(1).locator('option').all_text_contents()
+                        if t.startswith('leader (')))
+                    expect(detail.locator('tbody tr')).to_have_count(1)
+                    detail.locator('select').last.select_option(index=1)
+                    with page.expect_download() as result:
+                        detail.get_by_text('Exportar CSV').click()
+                    import csv
+                    with result.value.path().open(encoding='utf-8-sig') as file:
+                        table = list(csv.reader(file))
+                    self.assertEqual(len(table),3)
+                    self.assertEqual(table[1][3],'MX')
+                    self.assertIn('leader',table[1][5])
+                    self.assertEqual(table[1][-1],table[2][-1])
+                    detail.get_by_text('Limpiar filtros').click()
+                    expect(detail.locator('tbody tr')).to_have_count(6)
                 else:
                     expect(page.get_by_text('Control operativo',exact=True)).to_have_count(0)
                     expect(page.get_by_text('Creacion Masiva', exact=True)).not_to_be_visible()

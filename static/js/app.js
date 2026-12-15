@@ -682,7 +682,9 @@ function showMainApp() {
         closeSidebar();
         return navigateTo('agent-report');
     }
-    navigateTo(state.currentPage || 'dashboard');
+    const requested = window.location.hash.slice(2);
+    const known = Array.from(document.querySelectorAll('.sidebar-nav [data-page]')).some(el=>el.dataset.page===requested);
+    navigateTo(known ? requested : 'dashboard');
     syncSystemBubble();
 }
 
@@ -751,6 +753,10 @@ function renderAccessDenied(content) {
 function navigateTo(page) {
     clearTimeout(_userSearchTimer);
     ++_userListRequest;
+    // A late response from a previous route may only update its detached view.
+    const previous = document.getElementById('page-content');
+    const content = previous.cloneNode(false);
+    previous.replaceWith(content);
     if (state.user && state.user.role === 'data_agent') {
         return renderAgentReport(document.getElementById('page-content'));
     }
@@ -759,7 +765,6 @@ function navigateTo(page) {
         el.classList.toggle('active', el.dataset.page === page);
     });
     closeSidebar();
-    var content = document.getElementById('page-content');
     switch (page) {
         case 'dashboard': renderDashboard(content); break;
         case 'contacts': renderContacts(content); break;
@@ -1122,7 +1127,7 @@ async function runDrSync(backfill) {
     } finally {
         if (btn) { btn.disabled = false; btn.textContent = label; }
         var content = document.getElementById('page-content');
-        if (content) renderDashboard(content, { forceRefresh: true });
+        if (content && state.currentPage === 'dashboard') renderDashboard(content, { forceRefresh: true });
     }
 }
 
@@ -1164,7 +1169,7 @@ async function runRebillHistory() {
             ' registros ajustados (' + (batchDelta <= 0 ? batchDelta : '+' + batchDelta) +
             ' segmentos). Paneles actualizados.', 'success');
         var dashContent = document.getElementById('page-content');
-        if (dashContent) await renderDashboard(dashContent, { forceRefresh: true });
+        if (dashContent && state.currentPage === 'dashboard') await renderDashboard(dashContent, { forceRefresh: true });
     } catch (e) {
         showToast('Error al recalcular facturacion: ' + e.message, 'error');
     } finally {
@@ -3744,7 +3749,154 @@ function infinityBasisHtml(routes, from, to, preview) {
         }).join('')+'</div></div>';
 }
 
+// Keep one snapshot for filtering and export. Money is in micro-USD times 60
+// so per-second rates (including Colombia) round only after aggregation.
+function estimateUnits(usd) {
+    const [whole, fraction=''] = String(usd).split('.');
+    return BigInt(whole + fraction.padEnd(6,'0'));
+}
+function estimateText(units) {
+    const micros = (units + 30n) / 60n;
+    return String(micros / 1000000n)+'.'+String(micros % 1000000n).padStart(6,'0');
+}
+function settlementLines(data) {
+    const teams = new Map(data.teams.map(t => [t.team_id,t.team_username]));
+    const lines = new Map();
+    function line(country,team,account,teamLabel,accountLabel) {
+        const key = JSON.stringify([country,team,account]);
+        if (!lines.has(key)) lines.set(key,{country,team,account,teamLabel,accountLabel,ext:new Set(),
+            sms:0n,mail:0n,legacy:0n,voice:0n,calls:0,connected:0,seconds:0,rated:0});
+        return lines.get(key);
+    }
+    for (const a of data.accounts) {
+        const t = teams.has(a.team_id) ? String(a.team_id) : 'outside';
+        const r = line((a.country || '').trim().toUpperCase() || 'Sin país',t,String(a.user_id),
+            teams.get(a.team_id) || 'Sin equipo de liquidación',a.username);
+        r.sms = estimateUnits(a.sms_cost)*60n;
+        r.mail = estimateUnits(a.mail_cost)*60n;
+        r.legacy = estimateUnits(a.legacy_cost)*60n;
+    }
+    if (data.pool.sms_total) line('Sin país','pool','pool','Sin asignar','Sin asignar').sms = estimateUnits(data.pool.sms_cost)*60n;
+    let balanced = true;
+    for (const route of data.infinity_basis) {
+        if (!route.usd_per_minute) continue;
+        const rate = estimateUnits(route.usd_per_minute);
+        for (const g of route.groups) {
+            const matched = g.state === 'matched';
+            const items = matched ? g.staff : [g];
+            let groupVoice = 0n;
+            for (const e of items) {
+                const r = line(route.country.toUpperCase(),matched ? String(g.owner_id) : 'pool',
+                    matched ? String(e.account_id) : 'pool',matched ? g.owner_name : 'Sin asignar',
+                    matched ? e.names.join(' / ') : 'Sin asignar');
+                for (const ext of e.extensions || []) r.ext.add(ext);
+                r.calls += e.calls;
+                r.connected += e.connected;
+                r.seconds += e.seconds;
+                r.rated += e.rated_seconds;
+                const cost = rate*BigInt(e.rated_seconds);
+                r.voice += cost;
+                groupVoice += cost;
+                if (estimateText(cost) !== e.estimate_usd) balanced = false;
+            }
+            if (estimateText(groupVoice) !== g.estimate_usd ||
+                ['calls','connected','seconds','rated_seconds'].some(k => items.reduce((n,e)=>n+e[k],0)!==g[k])) balanced = false;
+        }
+    }
+    const rows = [...lines.values()];
+    const totals = sumSettlement(rows);
+    const preview = data.infinity_preview;
+    if (preview?.combined) {
+        if (estimateText(totals.voice)!==preview.total.estimate_usd ||
+            estimateText(totals.sms+totals.mail+totals.legacy+totals.voice)!==preview.combined.total.combined) balanced=false;
+        for (const t of data.teams) {
+            const part = sumSettlement(rows.filter(r=>r.team===String(t.team_id)));
+            if (part.sms!==estimateUnits(t.sms_cost)*60n || part.mail!==estimateUnits(t.mail_cost)*60n ||
+                part.legacy!==estimateUnits(t.legacy_cost)*60n) balanced=false;
+        }
+        for (const t of [...preview.teams, ...(preview.pending ? [preview.pending] : [])]) {
+            const part = sumSettlement(rows.filter(r=>r.team===String(t.owner_id ?? 'pool')));
+            if (estimateText(part.voice)!==t.estimate_usd || part.calls!==t.calls || part.rated!==t.rated_seconds) balanced=false;
+        }
+    }
+    return {rows,balanced};
+}
+function sumSettlement(rows) {
+    const totals = {sms:0n,mail:0n,legacy:0n,voice:0n,calls:0,connected:0,seconds:0,rated:0};
+    for (const r of rows) for (const k of Object.keys(totals)) totals[k]+=r[k];
+    return totals;
+}
+function estimateCsv(rows) {
+    const quote = value => {
+        const text = String(value);
+        return '"' + (/^[\s\u0000-\u001f]*[=+@-]/.test(text) ? "'" : '') + text.replace(/"/g,'""') + '"';
+    };
+    return '\uFEFF'+rows.map(row=>row.map(quote).join(',')).join('\r\n');
+}
+function renderSettlementLines(el,data) {
+    const {rows,balanced} = settlementLines(data);
+    const preview = data.infinity_preview;
+    const missing = (preview?.incomplete || []).join(', ').toUpperCase();
+    const coverage = !preview?.total ? 'Sin datos de voz con tarifa' :
+        (missing ? 'Cobertura parcial · '+missing : 'Cobertura del periodo')+
+        (preview.total.excluded ? ' · Sin tarifa por dirección '+preview.total.excluded : '');
+    const headers = ['País','Equipo','Cuenta','Extensiones','Llamadas','Conectadas','Segundos','Seg. facturables','SMS','Correo','Telefonía anterior','Infinity','Total USD'];
+    const label = (name,id) => /^\d+$/.test(id) ? name+' (#'+id+')' : name;
+    const values = r => [r.calls,r.connected,r.seconds,r.rated,...[r.sms,r.mail,r.legacy].map(estimateText),
+        ...(preview?.total ? [estimateText(r.voice),estimateText(r.sms+r.mail+r.legacy+r.voice)] : ['—','—'])];
+    el.innerHTML = '<div class="card-header"><h3>Detalle de la simulación · USD</h3></div><div class="card-body">'+
+        '<p class="text-secondary">País de la cuenta para SMS, correo y telefonía anterior. Para Infinity se usa el país de la llamada y el equipo al llamar. Los filtros solo afectan este detalle y su CSV.</p>'+
+        '<p class="text-secondary">'+escapeHtml(coverage)+'</p>'+
+        (preview?.total ? (balanced ? '<p>Importes conciliados · Empleados, equipos y plataforma</p>' :
+            '<p class="alert alert-warning">Diferencia en la simulación. Revisa los importes antes de exportar.</p>') : '')+
+        '<div class="filter-row filter-row-multi mb-4"><select aria-label="País"></select><select aria-label="Equipo"></select><select aria-label="Cuenta"></select>'+
+        '<button class="btn btn-secondary btn-sm">Limpiar filtros</button><button class="btn btn-primary btn-sm">Exportar CSV</button></div>'+
+        '<div class="table-container" style="max-height:440px;overflow:auto"><table style="white-space:nowrap"><thead style="position:sticky;top:0;background:white"></thead><tbody></tbody><tfoot style="position:sticky;bottom:0;background:white"></tfoot></table></div></div>';
+    const [country,team,employee] = el.querySelectorAll('select');
+    for (const select of [country,team,employee]) {
+        select.className='form-control';
+        select.style.maxWidth='100%';
+    }
+    const [clear,download] = el.querySelectorAll('button');
+    function options(select,title,list,key) {
+        const entries = new Map(list.map(r=>[r[key],key==='country' ? r.country : label(r[key+'Label'],r[key])]));
+        select.replaceChildren(new Option(title,''),...[...entries].sort((a,b)=>a[1].localeCompare(b[1])).map(([v,t])=>new Option(t,v)));
+    }
+    const tableRow = (cells,tag='td') => '<tr>'+cells.map(c=>'<'+tag+'>'+escapeHtml(String(c))+'</'+tag+'>').join('')+'</tr>';
+    el.querySelector('thead').innerHTML=tableRow(headers,'th');
+    options(country,'Todos los países',rows,'country');
+    function draw(resetTeam=false,resetEmployee=false) {
+        let selected = rows.filter(r=>!country.value || r.country===country.value);
+        if (resetTeam) options(team,'Todos los equipos',selected,'team');
+        selected = selected.filter(r=>!team.value || r.team===team.value);
+        if (resetEmployee) options(employee,'Todas las cuentas',selected,'account');
+        selected = selected.filter(r=>!employee.value || r.account===employee.value);
+        const body = selected.map(r=>[r.country,label(r.teamLabel,r.team),label(r.accountLabel,r.account),[...r.ext].join(' / '),...values(r)]);
+        const total = ['Total filtrado','','','',...values(sumSettlement(selected))];
+        el.querySelector('tbody').innerHTML=body.map(c=>tableRow(c)).join('');
+        el.querySelector('tfoot').innerHTML=tableRow(total,'th');
+        download.disabled=!balanced || !body.length;
+        download.onclick=()=>{
+            const matrix = [['Desde VE','Hasta VE','Simulación',...headers],
+                ...[...body,total].map(r=>[data.date_from,data.date_to,coverage,...r])];
+            const url=URL.createObjectURL(new Blob([estimateCsv(matrix)],{type:'text/csv;charset=utf-8'}));
+            const a=document.createElement('a');
+            a.href=url;
+            a.download='simulacion-'+(data.date_from || 'inicio')+'-'+(data.date_to || 'fin')+'.csv';
+            a.click();
+            setTimeout(()=>URL.revokeObjectURL(url),1000);
+        };
+    }
+    country.onchange=()=>draw(true,true);
+    team.onchange=()=>draw(false,true);
+    employee.onchange=()=>draw();
+    clear.onclick=()=>{country.value=''; draw(true,true);};
+    draw(true,true);
+}
+
+let settlementRequest = 0;
 async function renderSettlement(container) {
+    const requestId = ++settlementRequest;
     container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando liquidacion...</p></div>';
     try {
         var params = new URLSearchParams();
@@ -3752,6 +3904,7 @@ async function renderSettlement(container) {
         if (state.settlement.dateFrom) params.set('date_from', state.settlement.dateFrom);
         if (state.settlement.dateTo) params.set('date_to', state.settlement.dateTo);
         var data = await api('/api/admin/settlement?' + params.toString());
+        if (requestId !== settlementRequest || !container.isConnected) return;
         var accounts = data.accounts || [];
         var teams = data.teams || [];
         var actions = data.actions || [];
@@ -3810,6 +3963,7 @@ async function renderSettlement(container) {
                 ['sms_cost','voice_cost','legacy_cost','mail_cost','total_cost'].map(k=>'<td>'+formatCost(r[k])+'</td>').join('') +
                 '</tr>').join('') + '</tbody></table></div></div>';
 
+        html += '<section class="card mb-4" data-estimate-lines></section>';
         html += infinityBasisHtml(data.infinity_basis, data.date_from, data.date_to, data.infinity_preview);
 
         // ---- By team ----
@@ -3866,6 +4020,7 @@ async function renderSettlement(container) {
             (actionRows || '<tr><td colspan="6" style="text-align:center;">Sin datos</td></tr>') + '</tbody></table></div></div></div>';
 
         container.innerHTML = html;
+        renderSettlementLines(container.querySelector('[data-estimate-lines]'),data);
         container.querySelectorAll('[data-voice-check]').forEach(button => {
             button.onclick = async () => {
                 const status = button.nextElementSibling;
@@ -3878,7 +4033,9 @@ async function renderSettlement(container) {
                 finally { button.disabled = false; }
             };
         });
-    } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
+    } catch (err) {
+        if (requestId === settlementRequest) container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
+    }
 }
 
 function pctFmt(v) {
@@ -4993,6 +5150,7 @@ async function renderRolePermissions(container, selectedRole) {
     try {
         const data = await api('/api/role-permissions');
         const roles = data.roles;
+        if (!container.isConnected) return;
         roleMenuCatalog = Array.from(document.querySelectorAll('.sidebar-nav [data-page]'), el =>
             ({id: el.dataset.page, label: el.querySelector('span')?.textContent || el.dataset.page}));
         const heading = role => escapeHtml(role.role_label || role.role);
@@ -5111,7 +5269,7 @@ async function createRole(e) {
         await api('/api/role-permissions', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({role: role, label: label, menu: permissions}) });
         CUSTOM_ROLES_CACHE = null;
         hideModal(); showToast('Rol creado', 'success');
-        renderRolePermissions(document.getElementById('page-content'), role);
+        if (state.currentPage === 'role-permissions') renderRolePermissions(document.getElementById('page-content'), role);
     } catch (err) { showToast('Error: ' + err.message, 'error'); }
 }
 
@@ -5121,7 +5279,7 @@ async function deleteRole(role) {
         await api('/api/role-permissions/' + role, { method: 'DELETE' });
         CUSTOM_ROLES_CACHE = null;
         showToast('Rol eliminado', 'success');
-        renderRolePermissions(document.getElementById('page-content'));
+        if (state.currentPage === 'role-permissions') renderRolePermissions(document.getElementById('page-content'));
     } catch (err) { showToast(err.message, 'error'); }
 }
 
@@ -7276,6 +7434,7 @@ async function loadEmailReplies() {
     if (st.unreadOnly) p.set('unread_only', '1');
     try {
         var data = await api('/api/email/replies?' + p.toString());
+        if (state.currentPage !== 'email-replies') return;
         state.emailRepliesData = data;
         renderEmailReplies(document.getElementById('page-content'));
     } catch (e) { showToast(e.message, 'error'); }
