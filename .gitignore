@@ -60,3 +60,4 @@ static/keystore.properties.txt
 # download artifacts (served by nginx, not committed)
 nginx/downloads/*
 !nginx/downloads/.gitkeep
+.env.rotate-*
