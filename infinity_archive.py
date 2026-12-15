@@ -357,3 +357,99 @@ def combined_preview(preview, summary, teams, outside, pool, *, team_only=False)
     delta = Decimal(total['combined']) - sum(Decimal(r['combined']) for r in rows)
     return dict(rows=rows, total=total, rounding_delta=format(delta, '.6f'),
                 excluded_local_voice=format(Decimal(str(summary['voice_cost'])), '.2f'))
+
+
+def audit_day(api, day):
+    """Reconcile one VE day on the runtime DB without starting workers or writing data."""
+    db = api.get_db()
+    db.rollback()
+    try:
+        db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        db.execute("SET LOCAL statement_timeout='90s'")
+        if db.execute('SHOW transaction_read_only').fetchone()['transaction_read_only'] != 'on':
+            raise RuntimeError('Read-only transaction required')
+        if db.execute('SELECT bool_or(is_active) AS active FROM email_config').fetchone()['active'] is not False:
+            raise RuntimeError('Cannot verify mail pause')
+        with api.app.test_request_context('/?date_from='+day+'&date_to='+day):
+            data = api._settlement_report().get_json()
+        print('VE',day,'READ ONLY, mail paused. Posted totals USD',data['summary']['total_cost'],
+              'breakdown deltas',data['review']['deltas'])
+        lo,hi = api.ve_day_utc_bounds(day,day)
+        configs = api._real_infin8linx_rows()
+        errors = 0
+        weighted = Decimal(0)
+        agents = {}
+        for agent in db.execute("SELECT id FROM users WHERE role='data_agent' AND is_active=1 AND deleted_at IS NULL").fetchall():
+            for member in api.access_policy.voice_members(db,agent['id']).values():
+                agents[(agent['id'],member['team_id'],member['id'])] = 0
+        for cfg, route in zip(configs,data['infinity_basis'],strict=True):
+            cc = route['country']
+            print(cc,route['status'],'through VE',route.get('until'))
+            # Compare immutable owner snapshots and raw per-call pricing with the application.
+            rows = db.execute("""SELECT c.*, (SELECT COALESCE(bindings::jsonb -> (c.country||':'||c.extension), '"unassigned"'::jsonb)
+                    FROM infinity_bindings WHERE observed_at<=c.started_at
+                    ORDER BY observed_at DESC LIMIT 1) AS evidence
+                FROM infinity_cdr c JOIN infinity_progress p ON p.source=c.source
+                WHERE c.source=? AND c.country=? AND c.started_at>=? AND c.started_at<?
+                AND c.started_at>=p.first_start AND c.started_at<p.through_utc""",
+                (source(cfg),cc,lo,hi)).fetchall()
+            totals = defaultdict(lambda:[0,0,0,0])
+            mismatches = 0
+            rate = {'mx':'0.05','ar':'0.18','pe':'0.009','co':'0.01'}.get(cc)
+            if not rate:
+                print('No rate',cc,len(rows))
+                errors += 1
+                continue
+            for r in rows:
+                raw = json.loads(r['raw_json'])
+                seconds = int(raw.get('billsec') or 0)
+                answered = int(bool(str(raw.get('answertime') or '').strip()))
+                owner = [r[k] for k in ('account_id','account_name','team_id','team_name')]
+                expected = r['evidence']
+                if r['binding']=='matched':
+                    ok = all(owner) and expected == owner
+                else:
+                    ok = all(x is None for x in owner) and (expected or 'unknown') == r['binding']
+                mismatches += int(not ok or seconds!=r['seconds'] or answered!=r['answered'])
+                rated = seconds if answered and (cc!='co' or str(raw.get('direction')).strip()=='2') else 0
+                if cc=='mx':
+                    rated = ((rated+59)//60)*60
+                key = (r['binding'],r['team_id'],r['account_id'])
+                for i,n in enumerate((1,answered,seconds,rated)):
+                    totals[key][i] += n
+            app_totals = defaultdict(lambda:[0,0,0,0])
+            for group in route['groups']:
+                for staff in group['staff'] or [group]:
+                    key = (group['state'],group['owner_id'],staff.get('account_id'))
+                    for i,k in enumerate(('calls','connected','seconds','rated_seconds')):
+                        app_totals[key][i] += staff[k]
+            rated_sum = sum(v[3] for v in totals.values())
+            weighted += Decimal(rate)*rated_sum
+            amount = _preview_usd(rate,rated_sum)
+            errors += mismatches + int(totals!=app_totals or (bool(rows) and amount!=route['estimate_usd']))
+            print(cc,'calls',len(rows),'rated seconds',rated_sum,'USD',amount,'raw/owner mismatches',mismatches,
+                  'employee totals match',totals==app_totals)
+            for key,v in sorted(totals.items(),key=lambda x:str(x[0])):
+                print(cc,'binding/team/employee',key,'calls/answered/seconds/rated',v,'USD',_preview_usd(rate,v[3]))
+            for agent,team,employee in agents:
+                agents[agent,team,employee] += totals.get(('matched',team,employee),[0])[0]
+        for key,n in agents.items():
+            print('Agent/team/employee IDs',key,'visible calls across routes',n)
+        combined = data['infinity_preview']['combined']
+        if combined:
+            for line in combined['rows']+[combined['total']]:
+                print(line['label'],'SMS/mail/legacy',line['sms_cost'],line['mail_cost'],line['legacy_cost'],
+                      'Infinity',line['infinity'],'combined USD',line['combined'])
+                errors += int(sum(Decimal(line[k]) for k in ('sms_cost','mail_cost','legacy_cost','infinity'))
+                              !=Decimal(line['combined']))
+            errors += int(combined['total']['infinity'] != _usd_from_weighted_seconds(weighted))
+            delta = Decimal(combined['total']['combined']) - sum(Decimal(r['combined']) for r in combined['rows'])
+            errors += int(delta != Decimal(combined['rounding_delta']) or
+                          abs(delta) > Decimal('0.000001') * (len(combined['rows'])+1)/2)
+            print('Combined rounding delta',combined['rounding_delta'],'excluded local voice',combined['excluded_local_voice'])
+        else:
+            print('No priced calls. Combined estimate unavailable.')
+        print('Incomplete routes',data['infinity_preview']['incomplete'],'review errors',errors)
+        return int(bool(errors or not data['review']['balanced']))
+    finally:
+        db.rollback()

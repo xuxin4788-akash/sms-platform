@@ -42,6 +42,7 @@ class ArchiveTest(base.PolicyTest):
                             answertime='2026-12-14 12:00:03' if i==2 else '')
             rows = [row(i) for i in (0,2,3,4)]
             rows[0].pop('uuid')
+            rows[1]['recordfilename']='audio-private'
             now = start+timedelta(minutes=15)
             def run(bills,total=4):
                 with patch.object(a,'_infinity_walk_records',return_value=(bills,'',dict(total=total))) as get:
@@ -153,6 +154,65 @@ class ArchiveTest(base.PolicyTest):
         self.assertEqual(team_client.get(team_url).status_code,403)
         grant(cost=True)
         self.assertEqual(team_client.get(team_url).status_code,403)
+        with a.app.app_context():
+            db = a.get_db()
+            agent = add('analyst','',team)
+            db.execute("UPDATE users SET role='data_agent' WHERE id=?",(agent,))
+            def allow(cap):
+                db.execute("INSERT INTO access_grants VALUES (?,?,?,?)",(agent,team,cap,str(worker)))
+            allow('read_voice')
+            db.commit()
+        viewer = a.app.test_client()
+        with viewer.session_transaction() as sess:
+            sess.update(user_id=agent,session_token='test')
+        self.assertTrue(viewer.get('/api/auth/me').json['user']['agent_voice'])
+        path = '/api/agent/voice/'
+        qs = '?country=mx&date_from=2026-12-14&date_to=2026-12-14'
+        with patch.object(a,'_infinity_walk_records',side_effect=AssertionError('no fallback')):
+            self.assertEqual(viewer.get(path+'cdr'+qs.replace('12-14','12-13')).status_code,502)
+            for report in ('cdr','extension-stats','extension-summary'):
+                url = path+report+qs
+                res = viewer.get(url)
+                self.assertEqual(res.status_code,200,res.data)
+                self.assertTrue(res.cache_control.no_store)
+                records = res.json['records' if report=='cdr' else 'rows']
+                self.assertEqual([r['account_id'] for r in records],[worker])
+                self.assertEqual(res.json['accounts'],{str(worker):'alice'})
+                self.assertNotIn(b'bob',res.data)
+                self.assertNotIn(b'audio-private',res.data)
+                if report=='cdr':
+                    self.assertEqual(records[0]['grabacion'],'')
+                else:
+                    self.assertEqual(records[0]['total'],1)
+                for param in ('account_id='+str(bob),'team_id=999','export=1'):
+                    self.assertEqual(viewer.get(url+'&'+param).status_code,403)
+        with a.app.app_context():
+            db = a.get_db()
+            allow('read_audio')
+            allow('read_export')
+            db.commit()
+        key = viewer.get(path+'cdr'+qs).json['records'][0]['grabacion']
+        self.assertEqual(len(key),64)
+        with patch.object(a,'infin8linx_get_record_url',return_value=('safe',None)) as get:
+            recording = path+'cdr-recording?country=mx&record='
+            self.assertEqual(viewer.get(recording+'audio-private').status_code,404)
+            self.assertEqual(viewer.get(recording+key).json['url'],'safe')
+            self.assertEqual(get.call_args.args[1],'audio-private')
+        csv = viewer.get(path+'cdr'+qs+'&export=1')
+        self.assertEqual(csv.mimetype,'text/csv')
+        self.assertIn(b'alice',csv.data)
+        self.assertNotIn(b'bob',csv.data)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("DELETE FROM access_grants WHERE subject_id=?",(agent,))
+            db.commit()
+        self.assertEqual(viewer.get(path+'cdr'+qs).status_code,403)
+        self.assertEqual(viewer.get(recording+key).status_code,403)
+        if a.get_db_type() == 'postgres':
+            with a.app.app_context():
+                a.get_db().execute("INSERT INTO email_config(is_active,unit_price) VALUES(FALSE,0)")
+                a.get_db().commit()
+                self.assertEqual(archive.audit_day(a,'2026-12-14'),0)
         # Same extension passes from Alice to Bob, then becomes disputed.
         # Public routes may aggregate the calls but must never expose either owner.
         with patch.object(a,'_infinity_walk_records',side_effect=AssertionError('unexpected live fetch')):

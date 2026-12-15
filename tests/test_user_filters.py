@@ -182,6 +182,25 @@ class UserFilters(unittest.TestCase):
             page.get_by_text('Ver detalle').click()
             expect(page.locator('#page-content tbody')).to_contain_text('worker@example.com')
             expect(page.locator('#page-content tbody')).to_contain_text('<b>body</b>')
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute("INSERT INTO voice_configs(name,country) VALUES('test','mx') ON CONFLICT(country) DO NOTHING")
+                db.execute('''UPDATE voice_configs SET provider='infin8linx',api_domain='test.invalid',
+                    voice_appid='demo',voice_accesskey='demo',is_active=1 WHERE country='mx' ''')
+                src = a.infinity_archive.source(a.get_voice_config('mx'))
+                day = a.infinity_archive.utcnow() - a.timedelta(hours=4)
+                lo,hi = a.ve_day_utc_bounds(day.date().isoformat(),day.date().isoformat())
+                db.execute("INSERT INTO infinity_progress VALUES (?,'mx',?,?)",(src,lo,hi))
+                db.execute('''INSERT INTO infinity_cdr
+                    SELECT ?,'test','mx',?,'700',0,0,'{"extnumber":"700"}','matched',
+                           id,username,team_creator_id,'leader' FROM users WHERE username='worker' ''',
+                    (src,a.infinity_archive.stamp(a.infinity_archive.utcnow())))
+                db.commit()
+            for route in ('voice-cdr','voice-cdr-stats','extension-stats'):
+                page.click('[data-page="'+route+'"]')
+                expect(page.locator('#page-content tbody')).to_contain_text('worker')
+                expect(page.locator('#page-content tbody')).to_contain_text('700')
+                expect(page.locator('#page-content')).not_to_contain_text('导出 CSV')
             browser.close()
 
 

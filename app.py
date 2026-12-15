@@ -3142,7 +3142,7 @@ def login_required(f):
             session.clear()
             return jsonify({'error': 'Sesion invalidada. Se ha iniciado sesion en otro dispositivo.'}), 401
         session['role'] = user['role']
-        if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report'):
+        if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice'):
             return jsonify(error='Acceso de solo lectura restringido'), 403
         g.user = user
         denial = business_policy.guard(get_db(), user)
@@ -4366,6 +4366,7 @@ def get_me():
         return jsonify(user=dict(id=g.user['id'], username=g.user['username'],
                             full_name=g.user['full_name'], role='data_agent',
                             role_label='Data Agent', permissions=['agent-report'], permsConfigured=True,
+                            agent_voice=bool(access_policy.voice_members(get_db(), g.user['id'])),
                             sidebar=_role_menu('data_agent')))
     db = get_db()
     # Permissions resolution: per-user overrides (assigned by an admin via the
@@ -12851,7 +12852,10 @@ def _voice_cdr_csv(filename, headers, rows, meta=None):
     writer = _csv.writer(buf)
     writer.writerow(headers)
     for r in rows:
-        writer.writerow([('' if v is None else str(v)) for v in r])
+        cells = ['' if v is None else str(v) for v in r]
+        if getattr(g,'agent_members',None):
+            cells = ["'"+v if v.lstrip().startswith(('=','+','-','@')) else v for v in cells]
+        writer.writerow(cells)
     resp = _FlaskResponse(buf.getvalue(), mimetype='text/csv; charset=utf-8')
     meta = meta or {}
     if meta.get('partial'):
@@ -13079,6 +13083,47 @@ def admin_voice_report():
     return response
 
 
+@app.get('/api/agent/voice/<report>')
+@login_required
+def agent_voice(report):
+    if g.user['role'] != 'data_agent':
+        return jsonify(error='Acceso denegado'), 403
+    members = access_policy.voice_members(get_db(), g.user['id'])
+    team = g.user['team_creator_id']
+    member = request.args.get('account_id','').strip()
+    if (not members or request.args.get('team_id','').strip() not in ('',str(team))
+            or (member and member not in members)):
+        return jsonify(error='Sin autorización'), 403
+    selected = [members[member]] if member else list(members.values())
+    g.agent_members = members
+    g.agent_csv = (business_policy.allowed(business_policy.load(get_db(),team),'export')
+                   and all(m['csv'] for m in selected))
+    if 'export' in request.args and not g.agent_csv:
+        return jsonify(error='Exportación no autorizada'), 403
+    if report == 'cdr-recording':
+        cfg, error, code = _voice_cdr_require_infinity(request.args.get('country'))
+        if error is not None:
+            return error, code
+        row = get_db().execute("""SELECT raw_json,account_id FROM infinity_cdr
+            WHERE source=? AND country=? AND call_key=? AND team_id=? AND binding='matched'
+              AND TRIM(COALESCE(account_name,''))<>'' AND TRIM(COALESCE(team_name,''))<>''""",
+            (infinity_archive.source(cfg),cfg['country'],request.args.get('record',''),team)).fetchone()
+        if not row or not members.get(str(row['account_id']),{}).get('audio'):
+            return jsonify(error='Grabación no disponible'), 404
+        record = json.loads(row['raw_json']).get('recordfilename')
+        if not record or not _infinity_ready(cfg):
+            return jsonify(error='Grabación no disponible'), 404
+        url, err = infin8linx_get_record_url(cfg, record)
+        if err or not url:
+            return jsonify(error='Proveedor no disponible'), 502
+        return jsonify(url=url)
+    handler = {'cdr':voice_cdr_export,'extension-stats':voice_extension_stats,
+               'extension-summary':voice_extension_summary}.get(report)
+    if not handler:
+        return jsonify(error='Informe no disponible'), 404
+    return handler(include_accounts=True)
+
+
 def _voice_report_bills(cfg, lo, hi, ext, include_accounts):
     """One source per query. Never combine live and archived rows or trust provider labels."""
     db = get_db()
@@ -13100,8 +13145,13 @@ def _voice_report_bills(cfg, lo, hi, ext, include_accounts):
             return [], '尚未同步到所选时间，归档截止 %s（委内瑞拉时间）' % _utc_to_ve(until), {}
         if start >= first:
             args = [src, cfg['country'], infinity_archive.stamp(start), infinity_archive.stamp(min(end,until))]
-            sql = """SELECT started_at,raw_json,binding,account_id,account_name,team_id,team_name
+            sql = """SELECT call_key,started_at,raw_json,binding,account_id,account_name,team_id,team_name
                      FROM infinity_cdr WHERE source=? AND country=? AND started_at>=? AND started_at<?"""
+            members = getattr(g,'agent_members',None)
+            if members is not None:
+                sql += """ AND binding='matched' AND team_id=? AND TRIM(COALESCE(account_name,''))<>''
+                       AND TRIM(COALESCE(team_name,''))<>'' AND account_id IN (SELECT m.id """ + access_policy.AGENT_SCOPE + " AND a.capability='read_voice')"
+                args.extend([g.user['team_creator_id'],g.user['id']])
             if ext:
                 sql += ' AND extension=?'
                 args.append(_normalize_extnumber(ext).lower())
@@ -13112,9 +13162,19 @@ def _voice_report_bills(cfg, lo, hi, ext, include_accounts):
             def archived():
                 for r in records:
                     owner = (r['binding'],r['account_id'],r['account_name'],r['team_id'],r['team_name'])
-                    yield json.loads(r['raw_json']), _utc_to_ve(r['started_at']), owner if include_accounts else ()
+                    bill = json.loads(r['raw_json'])
+                    if members is not None:
+                        rights = members.get(str(r['account_id']))
+                        if not rights:
+                            continue
+                        bill['recordfilename'] = (r['call_key'] if rights['audio'] and bill.get('recordfilename')
+                                                  and 'export' not in request.args else '')
+                        bill['customuuid'] = ''
+                    yield bill, _utc_to_ve(r['started_at']), owner if include_accounts else ()
             return archived(), None, dict(total=len(records),fetched=len(records),source='archive',
                                          until=_utc_to_ve(until),partial=end>until)
+    if hasattr(g,'agent_members'):
+        return [], 'Sin archivo de Infinity para el período seleccionado', {}
     # For dates entirely before collection began, keep GetBill available without guessing owners.
     w_start,w_end = _voice_cdr_window(lo, hi)
     bills,err,meta = _infinity_walk_records(cfg,w_start,w_end,extnumber=ext,
@@ -13148,6 +13208,11 @@ def _filter_voice_accounts(rows, country):
         accounts[uid] = row['account'] or ('绑定冲突' if uid == 'conflict' else '未匹配')
         if not account or account == uid:
             selected.append(row)
+    if hasattr(g,'agent_members'):
+        for uid, info in g.agent_members.items():
+            teams.setdefault(str(info['team_id']),info['team'])
+            accounts.setdefault(uid,info['username'])
+        return selected, dict(teams=teams, accounts=accounts, can_export=g.agent_csv)
     return selected, {'teams': teams, 'accounts': accounts}
 
 
@@ -17500,6 +17565,9 @@ access_policy.install(app, get_db, manager_required, login_required, lock_user_r
 # breaking login with a 500.
 with app.app_context():
     db_mode = os.environ.get('SMS_DB_MODE', 'legacy')
+    audit_voice = __name__ == '__main__' and sys.argv[1:2] == ['audit-infinity']
+    if audit_voice and db_mode != 'runtime':
+        raise RuntimeError('Audit requires runtime mode')
     if db_mode == 'runtime':
         if get_db_type() != 'postgres':
             raise RuntimeError('Runtime mode requires PostgreSQL')
@@ -17524,6 +17592,10 @@ with app.app_context():
             sys.exit(0)  # One-off maintenance process. Never start background workers.
     else:
         raise RuntimeError('Unknown SMS_DB_MODE')
+
+    if audit_voice:
+        day = (datetime.utcnow()-timedelta(hours=4)).date() if len(sys.argv)==2 else datetime.fromisoformat(sys.argv[2]).date()
+        sys.exit(infinity_archive.audit_day(sys.modules[__name__],day.isoformat()))
 
     # One-shot systemd job. Never start the other delivery/retention workers.
     if __name__ == '__main__' and sys.argv[1:] == ['sync-infinity']:

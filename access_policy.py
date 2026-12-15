@@ -82,6 +82,26 @@ REPORTS = {
 }
 
 
+AGENT_SCOPE = """ FROM access_grants a
+            JOIN users d ON d.id=a.subject_id AND d.team_creator_id=a.team_id
+            JOIN users t ON t.id=a.team_id
+            JOIN users m ON m.team_creator_id=t.id AND CAST(m.id AS TEXT)=a.resource
+            WHERE d.id=? AND d.role='data_agent' AND d.is_active=1 AND d.deleted_at IS NULL
+            AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
+            AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
+
+
+def voice_members(db, uid):
+    """Live per-member voice grants, including independent audio/export capabilities."""
+    rows = db.execute("""SELECT m.id,m.username,t.id AS team_id,t.username AS team,
+        EXISTS (SELECT 1 FROM access_grants x WHERE x.subject_id=d.id AND x.team_id=t.id
+                AND x.resource=a.resource AND x.capability='read_audio') AS audio,
+        EXISTS (SELECT 1 FROM access_grants x WHERE x.subject_id=d.id AND x.team_id=t.id
+                AND x.resource=a.resource AND x.capability='read_export') AS csv"""
+        + AGENT_SCOPE + " AND a.capability='read_voice'", (uid,)).fetchall()
+    return {str(r['id']):dict(r) for r in rows}
+
+
 def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record):
     import business_policy as policy
     @app.route('/api/access/<int:uid>', methods=['GET', 'PUT'])
@@ -167,7 +187,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
 
     @app.after_request
     def private_access_response(response):
-        if request.endpoint in ('agent_report', 'access_settings','account_policy'):
+        if request.endpoint in ('agent_report', 'agent_voice', 'access_settings','account_policy'):
             response.headers['Cache-Control'] = 'private, no-store'
         return response
 
@@ -178,13 +198,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             return jsonify(error='Acceso denegado'), 403
         db = get_db()
         # Re-check both ends of every grant, even after a transfer or suspension.
-        scope = """ FROM access_grants a
-            JOIN users d ON d.id=a.subject_id AND d.team_creator_id=a.team_id
-            JOIN users t ON t.id=a.team_id
-            JOIN users m ON m.team_creator_id=t.id AND CAST(m.id AS TEXT)=a.resource
-            WHERE d.id=? AND d.role='data_agent' AND d.is_active=1 AND d.deleted_at IS NULL
-            AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
-            AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
+        scope = AGENT_SCOPE
         uid = g.user['id']
         today = (datetime.now(timezone.utc) - timedelta(hours=4)).date().isoformat()
         rights = grants(db,uid)

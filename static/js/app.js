@@ -677,7 +677,7 @@ function showMainApp() {
                      'records', 'email', 'email-records', 'email-replies', 'my-account'];
         }
     }
-    applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement);
+    applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement, state.user.agent_voice);
     if (role === 'data_agent') {
         closeSidebar();
         return navigateTo(window.location.hash.slice(2) || 'agent-report');
@@ -759,7 +759,8 @@ function navigateTo(page) {
     previous.replaceWith(content);
     if (state.user && state.user.role === 'data_agent') {
         closeSidebar();
-        return renderAgentReport(content, page);
+        if (!state.user.agent_voice || !['voice-cdr','voice-cdr-stats','extension-stats'].includes(page))
+            return renderAgentReport(content, page);
     }
     state.currentPage = page;
     document.querySelectorAll('.nav-item').forEach(function(el) {
@@ -4296,13 +4297,17 @@ function voiceAdminView() {
     return state.user && state.user.role === 'admin';
 }
 
+function voiceAccountView() {
+    return voiceAdminView() || state.user?.role === 'data_agent';
+}
+
 function voiceReportUrl(route, st, params) {
     var qs = new URLSearchParams(params);
-    if (voiceAdminView()) {
+    if (voiceAccountView()) {
         if (st.teamId) qs.set('team_id', st.teamId);
         if (st.accountId) qs.set('account_id', st.accountId);
     }
-    return (voiceAdminView() ? '/api/admin/voice/' : '/api/voice/') + route + '?' + qs.toString();
+    return (state.user?.role === 'data_agent' ? '/api/agent/voice/' : voiceAdminView() ? '/api/admin/voice/' : '/api/voice/') + route + '?' + qs.toString();
 }
 
 function resetVoiceAccounts(st) {
@@ -4320,6 +4325,8 @@ function changeVoiceAccount(key, field, value) {
 }
 
 function voiceSourceNotice(data) {
+    if (state.user?.role === 'data_agent') return '<div class="alert alert-info">Solo agentes asignados · Infinity · ' +
+        escapeHtml(data.through_ve || '') + ' VE · 仅显示已授权且通话时归属明确的话单 · <a href="#/agent-report">Actividad autorizada</a></div>';
     if (data.report_source === 'historical') return '<div class="alert alert-warning">归档开始前的 GetBill 数据，无历史绑定快照。</div>';
     if (data.report_source !== 'archive') return '';
     return '<div class="alert alert-' + (data.partial ? 'warning' : 'info') + '">Infinity 归档 · 已同步至 ' +
@@ -4342,7 +4349,7 @@ function resetVoiceReport(key) {
 }
 
 function voiceAccountFilters(data, key) {
-    if (!voiceAdminView()) return '';
+    if (!voiceAccountView()) return '';
     function select(field, label, choices) {
         var selected = state[key][field] || '';
         var options = Object.entries(choices || {}).sort(function(a, b) {
@@ -4363,7 +4370,7 @@ function voiceAccountFilters(data, key) {
 }
 
 function voiceAccountCells(row) {
-    if (!voiceAdminView()) return '';
+    if (!voiceAccountView()) return '';
     return '<td>' + escapeHtml(row.team || '—') + '</td><td>' +
         escapeHtml(row.account || (row.binding === 'conflict' ? '绑定冲突' : row.binding === 'unknown' ? '无历史快照' : '未匹配')) + '</td>';
 }
@@ -4452,7 +4459,7 @@ async function voiceCdrRecordingUrl(record, country) {
     var qs = new URLSearchParams();
     if (country) qs.set('country', country);
     qs.set('record', record);
-    var d = await api('/api/voice/cdr-recording?' + qs.toString());
+    var d = await api((state.user?.role === 'data_agent' ? '/api/agent/voice/' : '/api/voice/') + 'cdr-recording?' + qs.toString());
     return d.url || '';
 }
 
@@ -4548,7 +4555,7 @@ async function renderVoiceCdr(container) {
             '<button class="btn btn-secondary btn-sm" onclick="setCdrToday();resetVoiceAccounts(state.voiceCdr);state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Hoy</button>' +
             '<button class="btn btn-ghost btn-sm" onclick="setCdrToday();resetVoiceAccounts(state.voiceCdr);state.voiceCdr.ext=\'\';state.voiceCdr.dest=\'\';state.voiceCdr.answered=\'\';state.voiceCdr.direccion=\'\';state.voiceCdr.metodo=\'\';state.voiceCdr.page=1;renderVoiceCdr(document.getElementById(\'page-content\'))">Limpiar</button>' +
             '<button class="btn btn-ghost btn-sm" title="Refrescar" onclick="state.voiceCdr.forceRefresh=1;renderVoiceCdr(document.getElementById(\'page-content\'))">刷新</button>' +
-            '<button class="btn btn-primary btn-sm" id="voice-cdr-export-btn" onclick="voiceCdrExport()">导出 CSV</button>' +
+            (data.can_export === false ? '' : '<button class="btn btn-primary btn-sm" id="voice-cdr-export-btn" onclick="voiceCdrExport()">导出 CSV</button>') +
             '</div></div>';
 
         function sc(label, value, color) {
@@ -4564,7 +4571,7 @@ async function renderVoiceCdr(container) {
 
         var loggedIn = !!(state.user && state.user.id);
         var rows = records.length === 0
-            ? '<tr><td colspan="' + (voiceAdminView() ? 13 : 11) + '" class="text-center text-secondary" style="padding:32px;">该时间范围 / 筛选条件下无呼叫记录</td></tr>'
+            ? '<tr><td colspan="' + (voiceAccountView() ? 13 : 11) + '" class="text-center text-secondary" style="padding:32px;">该时间范围 / 筛选条件下无呼叫记录</td></tr>'
             : records.map(function (r) {
                 var dir = VOICE_CDR_DIR_LABEL[String(r.direccion)] || r.direccion || '-';
                 var method = VOICE_CDR_METHOD_LABEL[String(r.metodo)] || r.metodo || '-';
@@ -4619,7 +4626,7 @@ async function renderVoiceCdr(container) {
             ? '<div class="alert alert-warning" style="margin:0 0 12px;font-size:13px;">数据已截断：运营商共 <strong>' + (data.provider_total || 0) + '</strong> 条，仅拉取展示前 <strong>' + (data.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，以保证统计与运营商后台一致。</div>'
             : '';
         var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">呼叫记录（' + (data.total || 0) + ' 条）</h3></div><div class="card-body">' + truncWarn + '<div class="table-container" style="overflow-x:auto;"><table style="min-width:1180px;font-size:12.5px;"><thead><tr>' +
-            (voiceAdminView() ? VOICE_CDR_HEADERS.slice(0, 3).concat(VOICE_ACCOUNT_HEADERS, VOICE_CDR_HEADERS.slice(3)) : VOICE_CDR_HEADERS).map(function (h) { return '<th>' + h + '</th>'; }).join('') +
+            (voiceAccountView() ? VOICE_CDR_HEADERS.slice(0, 3).concat(VOICE_ACCOUNT_HEADERS, VOICE_CDR_HEADERS.slice(3)) : VOICE_CDR_HEADERS).map(function (h) { return '<th>' + h + '</th>'; }).join('') +
             '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
             '<div class="pagination" style="padding:12px 4px 0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">' +
             '<span class="text-secondary text-sm">' + data.total + ' 条 · 第 ' + data.page + ' / ' + totalPages + ' 页</span>' +
@@ -4767,11 +4774,11 @@ async function renderVoiceCdrStats(container) {
             '<button class="btn btn-secondary btn-sm" onclick="state.voiceCdrStats.dateFrom=todayLocalStr();state.voiceCdrStats.dateTo=todayLocalStr();resetVoiceAccounts(state.voiceCdrStats);state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Hoy</button>' +
             '<button class="btn btn-ghost btn-sm" onclick="state.voiceCdrStats.dateFrom=state.voiceCdrStats.dateTo=todayLocalStr();resetVoiceAccounts(state.voiceCdrStats);state.voiceCdrStats.ext=\'\';renderVoiceCdrStats(document.getElementById(\'page-content\'))">Limpiar</button>' +
             '<button class="btn btn-ghost btn-sm" title="Refrescar" onclick="state.voiceCdrStats.forceRefresh=1;renderVoiceCdrStats(document.getElementById(\'page-content\'))">刷新</button>' +
-            '<button class="btn btn-primary btn-sm" id="voice-cdr-stats-export-btn" onclick="voiceCdrStatsExport()">导出 CSV</button>' +
+            (data.can_export === false ? '' : '<button class="btn btn-primary btn-sm" id="voice-cdr-stats-export-btn" onclick="voiceCdrStatsExport()">导出 CSV</button>') +
             '</div></div>';
 
         var tRows = rows.length === 0
-            ? '<tr><td colspan="' + (voiceAdminView() ? 11 : 9) + '" class="text-center text-secondary" style="padding:32px;">该时间范围 / 分机下无话单数据</td></tr>'
+            ? '<tr><td colspan="' + (voiceAccountView() ? 11 : 9) + '" class="text-center text-secondary" style="padding:32px;">该时间范围 / 分机下无话单数据</td></tr>'
             : rows.map(function (r, i) {
                 var rateColor = r.tasa >= 80 ? '#059669' : (r.tasa >= 50 ? '#D97706' : '#DC2626');
                 // 详情 = 调到呼叫记录页，并预填该行日期 + 分机
@@ -4792,7 +4799,7 @@ async function renderVoiceCdrStats(container) {
             ? '<div class="alert alert-warning" style="margin:0 0 12px;font-size:13px;">数据已截断：运营商共 <strong>' + (data.provider_total || 0) + '</strong> 条话单，仅拉取前 <strong>' + (data.fetched || 0) + '</strong> 条（单次上限 ' + 50000 + '）。请缩小时间范围后重试，否则统计可能与运营商后台不一致。</div>'
             : '';
         var tableHtml = '<div class="card"><div class="card-header card-header-wrap"><h3 style="margin:0;">通话统计（按日期和分机汇总）</h3><span class="badge header-badge" style="background:var(--primary);color:#fff;">' + rows.length + ' 行</span></div><div class="card-body">' + truncWarn + '<div class="table-container"><table><thead><tr>' +
-            '<th>No</th><th>日期</th><th>分机号码</th>' + (voiceAdminView() ? '<th>所属团队</th><th>员工账户</th>' : '') + '<th style="text-align:right;">呼叫总数</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th><th style="text-align:right;">接通率</th><th style="text-align:right;">通话总时长</th><th style="text-align:center;">操作</th>' +
+            '<th>No</th><th>日期</th><th>分机号码</th>' + (voiceAccountView() ? '<th>所属团队</th><th>员工账户</th>' : '') + '<th style="text-align:right;">呼叫总数</th><th style="text-align:right;">已接通</th><th style="text-align:right;">未接通</th><th style="text-align:right;">接通率</th><th style="text-align:right;">通话总时长</th><th style="text-align:center;">操作</th>' +
             '</tr></thead><tbody>' + tRows + '</tbody></table></div></div></div>';
 
         container.innerHTML = filterHtml + voiceSourceNotice(data) + statsHtml + chartHtml + tableHtml;
@@ -5132,7 +5139,7 @@ async function updateTeamApiConfig(teamAdminId, apiConfigId) {
 
 function menuRestriction(role, id) {
     if (role === 'admin') return '';
-    if (role === 'data_agent') return ['records','email-records'].includes(id) ? 'Según asignación' : 'Solo informe';
+    if (role === 'data_agent') return ['records','email-records','voice-cdr','voice-cdr-stats','extension-stats'].includes(id) ? 'Según asignación' : 'Solo informe';
     if (role === 'team_admin' && id === 'settlement') return 'Requiere permiso';
     if (['settlement','work-quality','activity','role-permissions','api-config','extensions',
          'team-api-select','email-pricing','all-teams'].includes(id)) return 'Solo admin';
@@ -5141,12 +5148,13 @@ function menuRestriction(role, id) {
     return '';
 }
 
-function applyRoleSidebar(role, menu, perms, teamSettlement=false) {
+function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=false) {
     document.querySelectorAll('.sidebar-nav [data-page]').forEach(el => {
         const id = el.dataset.page;
-        const granted = id==='settlement' && role==='team_admin' && teamSettlement;
+        const granted = (id==='settlement' && role==='team_admin' && teamSettlement) ||
+            (role==='data_agent' && agentVoice && ['voice-cdr','voice-cdr-stats','extension-stats'].includes(id));
         const visible = Array.isArray(menu) ? menu.includes(id) : role === 'admin' ||
-            (role !== 'data_agent' && (granted || perms.includes(id) || ['voice-cdr','voice-cdr-stats','voice-monitor'].includes(id)));
+            granted || (role !== 'data_agent' && (perms.includes(id) || ['voice-cdr','voice-cdr-stats','voice-monitor'].includes(id)));
         el.style.display = visible ? 'flex' : 'none';
         const reason = granted ? '' : menuRestriction(role,id);
         if (reason) {
@@ -5210,7 +5218,7 @@ async function renderRolePermissions(container, selectedRole) {
             find('.role-center h2').textContent = r.role_label;
             find('.role-help').textContent = r.role === 'admin'
                 ? 'Ocultar páginas conserva el acceso de administrador. Para volver, usa #/role-permissions.'
-                : r.role === 'data_agent' ? 'SMS y correo se consultan según las asignaciones de Datos. Los demás enlaces quedan bloqueados.'
+                : r.role === 'data_agent' ? 'SMS, correo y voz se consultan según las asignaciones de Datos. Los demás enlaces quedan bloqueados.'
                 : 'Los enlaces restringidos se muestran bloqueados. Cada usuario conserva su ámbito de datos.';
             remove.hidden = r.role === 'data_agent' || r.is_builtin;
             const groups = find('.role-groups');
@@ -6467,7 +6475,7 @@ function renderExtensionStats(content) {
         '<p style="color:var(--text-secondary);margin-bottom:4px;">Actividad por extension segun el CDR real de Infinity（今日，hora Venezuela）. 口径：通话数 = GetBill 原始话单，接通 = answertime 非空，通话时长 = Σ billsec。</p>' +
         '<p style="color:var(--text-secondary);margin-bottom:16px;font-size:12px;">注：Infinity 后台的注册状态/分机密码/注册节点为运营商私有字段（API 不可得），本视图以话单活跃度近似（今日有呼叫=活跃）。</p>' +
         '<div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;">' +
-            '<a class="btn btn-outline btn-sm" href="#/extensions">Volver a cuentas de extension (分机账号)</a>' +
+            (state.user?.role === 'data_agent' ? '' : '<a class="btn btn-outline btn-sm" href="#/extensions">Volver a cuentas de extension (分机账号)</a>') +
         '</div>' +
         '<div class="card" style="padding:0;overflow:hidden;">' +
             '<div style="display:flex;gap:4px;padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap;">' +
@@ -6506,7 +6514,7 @@ function loadExtensionSummary() {
 function renderExtensionSummaryBody(d) {
     var body = document.getElementById('extension-summary-body');
     if (!body) return;
-    var showAccounts = voiceAdminView();
+    var showAccounts = voiceAccountView();
     var rows = (d.rows || []).map(function(r, i) {
         var rateColor = r.tasa >= 60 ? '#059669' : '#D97706';
         return '<tr>' +
