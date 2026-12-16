@@ -51,7 +51,7 @@ class LanguageRegression(unittest.TestCase):
                 (src,a.infinity_archive.stamp(a.infinity_archive.utcnow())))
             leader_id = db.execute("SELECT id FROM users WHERE username='leader'").fetchone()['id']
             db.execute('INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)',
-                       (leader_id,leader_id,'{"sms_cap_mx":100}'))
+                       (leader_id,leader_id,'{"sms_countries":["mx"],"sms_cap_mx":100}'))
             db.commit()
         server = make_server('127.0.0.1', 0, a.app, threaded=True)
         self.addCleanup(server.server_close)

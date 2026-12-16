@@ -113,12 +113,12 @@ class TimezoneAuditTest(unittest.TestCase):
             self.fail(f"UTC-date vs VE-date quota bug still present at line {line}")
 
     def test_sms_quota_counts_delivered(self):
-        """P0-02: `delivered` (DR received), `verifying` (outcome unknown,
-        P0-03) AND `failed` (explicit carrier refusal — a REAL submission that
-        must consume the cap so re-sending refused batches cannot accumulate
-        billing forever, Round-6 acceptance) must all keep consuming the daily
-        quota; count_today_sms filters must include them (pending already was)."""
-        self.assertIn("status IN ('sent','pending','delivered','verifying','failed')", _SRC)
+        """Both caps consume the view's frozen decision. Legacy DRs keep quota."""
+        with open(os.path.join(os.path.dirname(APP_PATH),'sms_billing.py')) as f:
+            billing = f.read()
+        self.assertIn("status IN ('sent','pending','delivered','verifying','failed')", billing)
+        self.assertIn("status='pending' OR chargeable=1", billing)
+        self.assertGreaterEqual(_SRC.count("AND quota_used=1"),2)
         self.assertIn("_sms_status_from_code", _SRC)
 
     def test_email_send_locks_before_counter(self):

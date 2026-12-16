@@ -1,5 +1,5 @@
 """Private per-attempt pricing. Public SMS projections never contain rates."""
-COLUMNS = (('billing_country','TEXT'), ('billing_micros','BIGINT'), ('billing_parts','INTEGER'))
+COLUMNS = (('billing_country','TEXT'), ('billing_micros','BIGINT'), ('billing_parts','INTEGER'), ('chargeable','INTEGER'))
 
 
 def _attempt_history_sql(postgres):
@@ -25,19 +25,7 @@ def install_views(execute, postgres):
 
 
 def attempt_view(execute, postgres, priced=False):
-    """Read-only projection over all history. A retry atomically moves the
-    previous refusal to retry_history; it must stay in its original period.
-    Current queued/uncertain rows remain visible even when not billable.
-
-    Billing CASE (P0 behavior fix): a submission is only billable when the
-    provider actually received the request — `sent` / `delivered` / `failed`
-    (explicitly accepted / delivered / refused) or `verifying` with a
-    TIMEOUT (-2, the request left our network but no response arrived).
-    Connection failures (-3), unexpected exceptions (-4), unanswered receipts
-    (0/NULL, no msgid) and pending rows are unproven and NOT billed, even if
-    a legacy `submitted_at` was written for them (that column no longer
-    drives billing — it only feeds the display timestamps).
-    """
+    """Only a new reservation opts in. NULL, including old JSON, preserves legacy rules."""
     name = 'sms_billed_attempts' if priced else 'sms_attempts'
     if postgres:
         create = "CREATE OR REPLACE VIEW"
@@ -55,25 +43,33 @@ def attempt_view(execute, postgres, priced=False):
     live = ', billing_country, billing_micros' if priced else ''
     archived = f", {field('billing_country')}, CAST({field('billing_micros')} AS BIGINT)" if priced else ''
     historical_parts = f"COALESCE(CAST({field('billing_parts')} AS INTEGER),s.billed_segments)" if priced else 's.billed_segments'
+    # NULL marks legacy attempts. New snapshots freeze classification independently
+    # of later delivery receipts and of any future changes to provider error codes.
+    quota = """CASE WHEN chargeable IS NULL AND
+                       status IN ('sent','pending','delivered','verifying','failed') THEN 1
+                   WHEN status='pending' OR chargeable=1 THEN 1 ELSE 0 END"""
+    charge_retry = f"COALESCE(CAST({field('chargeable')} AS INTEGER),1)=1"
     execute(f"""
         {create} {name} AS
         SELECT id, created_by, phone, contact_name, content, request_id, status, msgid,
                api_code, api_msg, api_config_id, dr_state, dr_checked_at, delivered_at, scheduled_at,
                COALESCE(submitted_at,sent_at,created_at) AS created_at,
                COALESCE(submitted_at,sent_at) AS sent_at, 0 AS retry_index,
-               CASE WHEN LOWER(COALESCE(api_msg,'')) LIKE '%simulado%'
+               CASE WHEN chargeable IS NOT NULL THEN
+                         CASE WHEN chargeable=1 AND status<>'pending' THEN {parts} ELSE 0 END
+                    WHEN LOWER(COALESCE(api_msg,'')) LIKE '%simulado%'
                          OR (api_code=-1 AND api_msg='API SMS no configurada') THEN 0
                     WHEN status IN ('sent','delivered','failed')
                       OR (status='verifying' AND api_code=-2)
                     THEN {parts} ELSE 0 END AS billed_segments,
-               COALESCE(quota_reserved_at,created_at) AS quota_at, quota_country{live}
+               COALESCE(quota_reserved_at,created_at) AS quota_at, quota_country{live}, {quota} AS quota_used
         FROM sms_records
         UNION ALL
         SELECT s.id, s.created_by, s.phone, s.contact_name, s.content, s.request_id, 'failed', '',
                CAST({field('api_code')} AS INTEGER), {field('api_msg')},
                CAST({field('api_config_id')} AS INTEGER), 0, NULL, NULL, NULL,
-               {previous}, {previous}, {number}, {historical_parts},
-               COALESCE({stamp(field('quota_reserved_at'))}, {previous}), {field('quota_country')}{archived}
+               {previous}, {previous}, {number}, CASE WHEN {charge_retry} THEN {historical_parts} ELSE 0 END,
+               COALESCE({stamp(field('quota_reserved_at'))}, {previous}), {field('quota_country')}{archived}, CASE WHEN {charge_retry} THEN 1 ELSE 0 END
         {retry_from}
     """)
 

@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS extension_secrets (
     extension_id INTEGER PRIMARY KEY REFERENCES extensions(id) ON DELETE CASCADE,
     ciphertext TEXT NOT NULL);
 GRANT SELECT, INSERT, UPDATE ON extension_secrets TO sms_runtime;
+CREATE TABLE IF NOT EXISTS sms_channel_guard (
+    channel_id INTEGER PRIMARY KEY, blocked_until TIMESTAMP NOT NULL, code INTEGER NOT NULL);
+GRANT SELECT, INSERT, UPDATE ON sms_channel_guard TO sms_runtime;
 CREATE TABLE IF NOT EXISTS sms_carrier_audit (
     record_id BIGINT NOT NULL, token TEXT NOT NULL, channel_id INTEGER NOT NULL,
     country TEXT NOT NULL, reserved_at TIMESTAMP NOT NULL, rate_micros BIGINT NOT NULL,

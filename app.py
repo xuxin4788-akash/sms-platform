@@ -685,6 +685,7 @@ def close_db(exception):
             db.close()
 
 def _sms_dispatch_schema(execute, columns):
+    execute(sms_audit.GUARD)
     execute(sms_audit.SCHEMA)
     execute(sms_audit.INDEX)
     # Historical pending rows carry no proof that submission never started.
@@ -3902,6 +3903,27 @@ def is_sms_api_configured(user_id=None):
         return False
     return sms_audit.ready(config)
 
+def _sms_provider_result(resp):
+    # Reserve negative codes for local transport outcomes. A JSON "-2" from
+    # an error page must not be confused with our own response timeout.
+    status = getattr(resp, 'status_code', 200)
+    if isinstance(status, int) and not 200 <= status < 300:
+        return {'code': -4, 'msg': 'HTTP %s' % status, 'not_submitted': True}
+    data = resp.json()
+    if not isinstance(data, dict) or _sms_code(data.get('code')) < 0:
+        return {'code': -4, 'msg': 'Respuesta inválida / 接口返回异常', 'not_submitted': True}
+    return data
+
+
+def _sms_connection_error(exc):
+    # requests may wrap a timeout while reading the response body in
+    # ConnectionError, after headers have already arrived.
+    from urllib3.exceptions import ReadTimeoutError
+    if exc.args and isinstance(exc.args[0], ReadTimeoutError):
+        return {'code': -2, 'msg': 'Tiempo de espera agotado', 'data': None}
+    return {'code': -3, 'msg': 'Error de conexion con el proveedor', 'data': None, 'not_submitted': True}
+
+
 def sms_api_send_single(phone, content, config=None):
     """Send a single SMS via the API.
     GET /sms/send?spid=xx&pwd=xx&das=xx&timestamp=xx&sm=xx
@@ -3935,22 +3957,18 @@ def sms_api_send_single(phone, content, config=None):
 
     try:
         resp = http_requests.get(url, timeout=15)
-        result = resp.json()
-        return result
+        return _sms_provider_result(resp)
     except http_requests.exceptions.ConnectTimeout:
         # ConnectTimeout also inherits Timeout. No connection was established.
         return {'code': -3, 'msg': 'Tiempo de conexion agotado', 'data': None, 'not_submitted': True}
     except http_requests.exceptions.Timeout:
         # Waiting for a response after submitting is billable.
         return {'code': -2, 'msg': 'Tiempo de espera agotado', 'data': None}
-    except http_requests.exceptions.ConnectionError:
-        # No network request reached the carrier (bad domain / refused host):
-        # nothing was submitted -> caller must NOT persist submitted_at and the
-        # billing view must NOT charge this row (api_code=-3 -> unproven).
-        return {'code': -3, 'msg': 'Error de conexion con el proveedor', 'data': None, 'not_submitted': True}
-    except Exception as e:
+    except http_requests.exceptions.ConnectionError as exc:
+        return _sms_connection_error(exc)
+    except Exception:
         # Unexpected error: submission cannot be proven either way -> never bill.
-        return {'code': -4, 'msg': f'Error: {str(e)}', 'data': None, 'not_submitted': True}
+        return {'code': -4, 'msg': 'Respuesta inválida / 接口返回异常', 'data': None, 'not_submitted': True}
 
 def sms_api_send_batch(phone_content_pairs, config=None):
     """Send multiple SMS via the API (max 200 per request).
@@ -3988,20 +4006,18 @@ def sms_api_send_batch(phone_content_pairs, config=None):
 
     try:
         resp = http_requests.post(url, data=payload, timeout=30)
-        result = resp.json()
-        return result
+        return _sms_provider_result(resp)
     except http_requests.exceptions.ConnectTimeout:
         # ConnectTimeout also inherits Timeout. No connection was established.
         return {'code': -3, 'msg': 'Tiempo de conexion agotado', 'data': None, 'not_submitted': True}
     except http_requests.exceptions.Timeout:
         # Waiting for a response after submitting is billable.
         return {'code': -2, 'msg': 'Tiempo de espera agotado', 'data': None}
-    except http_requests.exceptions.ConnectionError:
-        # No network request reached the carrier -> nothing submitted -> never bill.
-        return {'code': -3, 'msg': 'Error de conexion con el proveedor', 'data': None, 'not_submitted': True}
-    except Exception as e:
+    except http_requests.exceptions.ConnectionError as exc:
+        return _sms_connection_error(exc)
+    except Exception:
         # Unexpected error: submission cannot be proven either way -> never bill.
-        return {'code': -4, 'msg': f'Error: {str(e)}', 'data': None, 'not_submitted': True}
+        return {'code': -4, 'msg': 'Respuesta inválida / 接口返回异常', 'data': None, 'not_submitted': True}
 
 def sms_api_query_status(msgids, config=None):
     """Query SMS delivery status.
@@ -7548,27 +7564,11 @@ def effective_daily_sms_limit(db, user):
 
 
 def count_today_sms(db, user_id):
-    """SMS contabilizados hoy para un usuario (enviados + pendientes + entregados
-    + verificando + rechazados).
-
-    quota_at incluye reservas y rechazos archivados en UTC naive. El
-    cupo diario se computa contra el dia calendario de Venezuela (UTC-4), usando
-    un intervalo UTC semiabierto [VE hoy 00:00, VE mañana 00:00) convertido a
-    UTC (04:00 -> 28:00) — NUNCA `date(created_at)=VE hoy`, que compara la fecha
-    UTC con la fecha local y rompe el conteo entre 20:00-23:59 VE. Incluye
-    'delivered' y 'verifying': la entrega posterior NO libera el cupo ya consumido
-    (evita que los acuses de la operadora reseteen el limite diario), y un envio
-    con resultado desconocido (timeout) tampoco libera el cupo hasta que se
-    confirme el desenlace. Incluye 'failed': un rechazo explicito de la operadora
-    es una SUMA REAL enviada — cada intento de envio (aceptado, pendiente,
-    entregado o rechazado) consume cupo, impidiendo que un usuario acumule
-    facturacion reenviando lotes rechazados sin agotar su limite diario."""
-    # The view includes the current reservation plus each archived refusal.
-    # Retrying reuses the base row but never erases its earlier quota usage.
+    """Shared VE daily count, including in-flight reservations."""
     row = db.execute(
         "SELECT COUNT(*) as cnt FROM sms_attempts "
         "WHERE created_by=? AND " + _today_range_sql('quota_at', db) +
-        " AND status IN ('sent','pending','delivered','verifying','failed')",
+        " AND quota_used=1",
         (user_id,)
     ).fetchone()
     return int(row['cnt']) if row and row['cnt'] else 0
@@ -7586,7 +7586,7 @@ def member_sms_quota(db, user):
     rows = db.execute(
         "SELECT quota_country, api_config_id, COUNT(*) AS n FROM sms_attempts "
         "WHERE created_by=? AND " + _today_range_sql('quota_at', db) +
-        " AND status IN ('sent','pending','delivered','verifying','failed') "
+        " AND quota_used=1 "
         "GROUP BY quota_country, api_config_id", (user['id'],)
     ).fetchall()
     total = local = 0
@@ -7765,7 +7765,7 @@ def _sms_status_from_code(code=None, msgid='', api_msg='', per_item=None, per_it
       sent      - operator explicitly accepted with a message id (msgid)
       verifying - outcome unknown: timeout/connection/exception, accepted
                   without a msgid, or the operator omitted the result for this
-                  number. Occupies quota and is NEVER re-sent automatically.
+                  number. Is NEVER re-sent automatically.
       failed    - operator explicitly refused (business code). per_item_missing
                   forces the batch branch to treat an absent per-number result
                   as 'verifying' instead of falling into the top-level (code
@@ -7814,8 +7814,11 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
         if status == 'failed' and source == 'request':
             api_msg = SMS_STATUS_CODES.get(api_code, api_msg)
         changed = db.execute(
-            "UPDATE sms_records SET status=?, msgid=?, api_code=?, api_msg=?, dispatch_state='done', sent_at=datetime('now') WHERE id=? AND status='pending' AND dispatch_token=?",
-            (status, msgid, api_code, api_msg, rid, tokens[rid])
+            "UPDATE sms_records SET status=?, msgid=?, api_code=?, api_msg=?, dispatch_state=?, "
+            "chargeable=CASE WHEN chargeable IS NULL AND ?<>'blocked' THEN NULL ELSE ? END, "
+            "sent_at=datetime('now') WHERE id=? AND status='pending' AND dispatch_token=?",
+            (status, msgid, api_code, api_msg, 'blocked' if source=='blocked' else 'done',
+             source, int(sms_audit.chargeable(status,api_code,source)), rid, tokens[rid])
         )
         if changed.rowcount:
             sms_audit.finish(db,rid,tokens[rid],status,api_code,source,parts)
@@ -7837,11 +7840,18 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
             records.extend({'phone': r['phone'], 'status': 'pending'} for r in batch)
             return False
         db.commit()
+        # Recheck between chunks and on recovery. Do not fabricate a provider rejection.
+        if sms_audit.blocked(db, sms_config.get('id')):
+            for p in batch:
+                _upd(p['id'], 'failed', '', None, sms_audit.PAUSE, 'blocked')
+                records.append({'phone':p['phone'], 'status':'failed', 'msgid':''})
+            errors.append(sms_audit.PAUSE)
+            db.commit()
+            return False
         return True
 
     def record_submission(batch):
-        # Only after provider I/O, never on queue creation or claim. Persist
-        # separately so a failed result update cannot erase the charge.
+        # This timestamp fixes the attempt day, not the charge decision.
         ids = [r['id'] for r in batch]
         marks = ','.join('?' for _ in ids)
         db.execute(
@@ -7863,17 +7873,22 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
         res = res if isinstance(res, dict) else {}
         code = _sms_code(res.get('code'))
         mid = ''
+        source = 'single'
         if isinstance(res.get('data'), dict):
             mid = _sms_mid(res['data'].get('msgid'))
             if code == 0 and _sms_code(res['data'].get('state', 0)) != 0:
-                code = -1
-        elif res.get('data'):
+                code = max(-1, _sms_code(res['data']['state']))
+                source = 'item'
+        elif res.get('data') and code == 0:
             code = -1
         st, mid2, dmsg = _sms_status_from_code(code, mid, str(res.get('msg') or ''))
         if st == 'failed':
-            dmsg = SMS_STATUS_CODES.get(code,dmsg)
+            dmsg = (sms_audit.ITEM if source=='item' else SMS_STATUS_CODES).get(code,dmsg)
         parts = res['data'].get('parts') if isinstance(res.get('data'),dict) else None
-        _upd(p['id'], st, mid2, code, dmsg, 'single', parts)
+        if (source != 'item' or code in sms_audit.ITEM_ERRORS) and sms_audit.trip(db, sms_config.get('id'), code):
+            dmsg += ' ' + sms_audit.PAUSE
+            errors.append(sms_audit.PAUSE)
+        _upd(p['id'], st, mid2, code, dmsg, source, parts)
         db.commit()
         records.append({'phone': p['phone'], 'status': st, 'msgid': mid2})
         if st == 'failed':
@@ -7893,6 +7908,8 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
             res = res if isinstance(res, dict) else {}
             code = _sms_code(res.get('code'))
             api_msg = str(res.get('msg') or '')
+            if sms_audit.trip(db, sms_config.get('id'), code):
+                errors.append(sms_audit.PAUSE)
             if code == 0 and isinstance(res.get('data'), list) and res['data']:
                 result_map = {}
                 aliases = {}
@@ -7909,15 +7926,20 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
                         key = next(iter(aliases[das_val]))
                         # Multiple results for one recipient are ambiguous.
                         result_map[key] = item if key not in result_map else None
+                # A whole chunk with one route failure should stop subsequent chunks.
+                states = {_sms_code((result_map.get(p['phone']) or {}).get('state')) for p in pbatch}
+                if len(states)==1 and next(iter(states)) in sms_audit.ITEM_ERRORS:
+                    if sms_audit.trip(db, sms_config.get('id'), next(iter(states))):
+                        errors.append(sms_audit.PAUSE)
                 for p in pbatch:
                     item = result_map.get(p['phone'])
                     st, mid2, dmsg = _sms_status_from_code(None, '', api_msg, per_item=item, per_item_missing=item is None)
-                    rcode = _sms_code(item.get('state')) if item else None
+                    rcode = max(-1, _sms_code(item.get('state'))) if item else None
                     _upd(p['id'], st, mid2, rcode, dmsg, 'item', item.get('parts') if item else None)
                     records.append({'phone': p['phone'], 'status': st, 'msgid': mid2})
                     if st == 'failed':
                         errors.append("%s: %s" % (p['phone'], dmsg))
-            elif code <= 0 or res.get('data'):
+            elif code <= 0 or (res.get('data') and code not in SMS_STATUS_CODES):
                 # Whole batch outcome unknown (timeout/connection/exception) or an
                 # accepted but empty answer: never default to success / failure.
                 dmsg = api_msg or ('Tiempo de espera; verifique con el operador' if code in SMS_UNKNOWN_CODES else 'Respuesta del operador sin detalle; verifique')
@@ -8225,7 +8247,7 @@ def send_sms():
     retry_targets = []
     if client_ref:
         past = db.execute(
-            "SELECT id, phone, status, content, billed_segments, api_code, api_msg, msgid, dr_state, sent_at, submitted_at, quota_reserved_at, quota_country, api_config_id, billing_country, billing_micros, billing_parts, retry_history FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id",
+            "SELECT id, phone, status, content, billed_segments, api_code, api_msg, msgid, dr_state, sent_at, submitted_at, quota_reserved_at, quota_country, api_config_id, billing_country, billing_micros, billing_parts, chargeable, dispatch_state, retry_history FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id",
             (g.user['id'], client_ref)
         ).fetchall()
         if past:
@@ -8238,17 +8260,21 @@ def send_sms():
                 return jsonify({'message': 'Este envio ya esta en proceso o en verificacion; revisalo en Registros SMS antes de reintentar.', 'records': [], 'errors': [], 'idempotent': True, 'verifying': True}), 200
             # A delivery failure after acceptance is never a submission refusal.
             for r in past:
-                if (r['status'] == 'failed' and (r['api_code'] or 0) > 0
+                if (r['status'] == 'failed' and (
+                        (r['api_code'] or 0) > 0 or r['dispatch_state']=='blocked')
                         and not r['msgid'] and not r['dr_state']):
                     history = json.loads(r['retry_history'])
-                    history.append({k: r[k] for k in ('api_code', 'api_msg', 'api_config_id', 'sent_at', 'submitted_at', 'quota_reserved_at', 'quota_country',
-                                                          'billing_micros', 'billing_country', 'billing_parts')})
+                    if r['dispatch_state'] != 'blocked':
+                        history.append({k: r[k] for k in ('api_code', 'api_msg', 'api_config_id', 'sent_at', 'submitted_at', 'quota_reserved_at', 'quota_country',
+                                                          'billing_micros', 'billing_country', 'billing_parts', 'chargeable')})
                     retry_targets.append(dict(id=r['id'], phone=r['phone'], msg=r['content'],
                                               bill_segments=r['billed_segments'],
                                               history=json.dumps(history, default=str)))
             if not retry_targets:
                 db.rollback()
                 return jsonify({'message': 'Este envio ya fue completado (solicitud repetida).', 'records': [], 'errors': [], 'idempotent': True}), 200
+    if sms_audit.blocked(db, (sms_config or {}).get('id')):
+        return jsonify(error=sms_audit.PAUSE), 503
     send_delta = len(retry_targets) if retry_targets else len(phones)
     # Check the team service caps under the account lock, including retries.
     quota_country = None
@@ -8342,7 +8368,7 @@ def send_sms():
             row['token'] = token
         marks = ','.join('?' for _ in pending_records)
         db.execute(
-            "UPDATE sms_records SET dispatch_state=?, dispatch_token=?, billing_country=?, billing_micros=?, billing_parts=billed_segments, "
+            "UPDATE sms_records SET chargeable=0, dispatch_state=?, dispatch_token=?, billing_country=?, billing_micros=?, billing_parts=billed_segments, "
             "quota_country=?, quota_reserved_at=datetime('now'), dispatch_at=datetime('now') "
             f"WHERE id IN ({marks})",
             ('queued', token, dial_country, rate, quota_country, *(r['id'] for r in pending_records)))
@@ -8355,7 +8381,7 @@ def send_sms():
     # ============ PHASE 2 (provider): send + UPDATE records to sent/failed ============
     # Every batch/record is COMMITted right after the provider result so a later
     # failure never loses already-persisted rows; rows whose outcome stays
-    # unknown become 'verifying' (quota stays occupied, never auto-resent).
+    # unknown become 'verifying' (never auto-resent).
     records = []
     errors = []
     try:
@@ -8388,6 +8414,8 @@ def send_sms():
         result_msg += f', {verifying_count} en verificacion'
     if failed_count > 0:
         result_msg += f', {failed_count} fallido(s)'
+    if sms_audit.PAUSE in errors:
+        result_msg += '. ' + sms_audit.PAUSE
     if retry_targets:
         result_msg = 'Reintento: ' + result_msg
 
@@ -10084,8 +10112,7 @@ def _settlement_report(team_scope=None, *, can_export=False):
     cruzando los 3 canales (SMS segmentado, voz, correo) y cargos historicos junto a
     estadisticas de acciones por cuenta. El equipo se determina en el servidor.
 
-    Coste SMS = segmentos facturables x precio del pais de la cuenta
-      (cada intento real por destinatario, incluso rechazos y tiempos de espera).
+    Coste SMS = intentos facturables por tarifa de ruta y saldo histórico por cuenta.
     Coste voz  = SUM(voice_records.price) para llamadas 'completed'.
     Coste mail = correos 'sent' x precio global de correo.
     """
@@ -17683,8 +17710,10 @@ with app.app_context():
         """).fetchone()
         if not role:
             raise RuntimeError('Invalid runtime database privileges')
-        db.execute('SELECT quota_country FROM sms_attempts LIMIT 0')
-        db.execute('SELECT billing_country,billing_micros FROM sms_billed_attempts LIMIT 0')
+        db.execute('SELECT quota_country,quota_used FROM sms_attempts LIMIT 0')
+        db.execute('SELECT billing_country,billing_micros,quota_used FROM sms_billed_attempts LIMIT 0')
+        db.execute('SELECT chargeable FROM sms_records LIMIT 0')
+        db.execute('SELECT blocked_until FROM sms_channel_guard LIMIT 0')
         db.execute('SELECT extension_id,ciphertext FROM extension_secrets LIMIT 0')
         db.execute('SELECT local_parts,carrier_parts FROM sms_carrier_audit LIMIT 0')
         db.execute('SELECT uid FROM business_access LIMIT 0')

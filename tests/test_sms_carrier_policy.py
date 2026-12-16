@@ -80,6 +80,11 @@ class CarrierPolicy(base.PolicyTest):
             retry=dict(sms,client_ref='new')
             single.return_value=dict(code=101,msg='error')
             self.assertIn('必填',str(member.post(sender,json=retry).json['errors']))
+            with a.app.app_context():
+                db=a.get_db()
+                self.assertTrue(sms_audit.blocked(db,mx))
+                db.execute("UPDATE sms_channel_guard SET blocked_until='2000-01-01'")
+                db.commit()
             single.return_value=dict(code=0,data=dict(msgid='new',parts='2'))
             self.assertEqual(member.post(sender,json=retry).status_code,200)
             self.assertTrue(member.post(sender,json=retry).json['idempotent'])
@@ -101,7 +106,7 @@ class CarrierPolicy(base.PolicyTest):
         self.assertEqual(root.get(report+'?from=2000-01-01&to=2000-01-01').json['rows'],[])
         with a.app.app_context():
             db=a.get_db()
-            self.assertEqual(a.sms_segments_for_scope("request_id=?",['new'],db),2)
+            self.assertEqual(a.sms_segments_for_scope("request_id=?",['new'],db),1)
             self.assertEqual(db.execute("SELECT billed_segments FROM sms_records WHERE request_id='new'").fetchone()['billed_segments'],1)
             for i in range(101):
                 db.execute("""INSERT INTO sms_records(created_by,phone,content,status,msgid,api_config_id)

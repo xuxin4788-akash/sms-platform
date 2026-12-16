@@ -50,6 +50,11 @@ class RouteBilling(base.PolicyTest):
             self.assertEqual(member.post(path,json=payload).status_code,200)
             with a.app.app_context():
                 db = a.get_db()
+                self.assertEqual(a.count_today_sms(db,uid),1)
+                self.assertTrue(a.sms_audit.blocked(db,pe))
+                self.assertFalse(a.sms_audit.blocked(db,pe+1))
+                self.assertEqual(member.post(path,json=payload).status_code,503)
+                db.execute("UPDATE sms_channel_guard SET blocked_until='2000-01-01'")
                 db.execute("INSERT INTO sms_billing_prices(country,unit_price) VALUES('PE',0.02)")
                 db.commit()
             self.assertEqual(root.post(path,json=dict(payload,review=preview['review'])).status_code,409)
@@ -64,21 +69,21 @@ class RouteBilling(base.PolicyTest):
             rows = db.execute("""SELECT billing_country,billing_micros,billed_segments FROM sms_billed_attempts
                                WHERE created_by=? ORDER BY id,retry_index DESC""",(uid,)).fetchall()
             self.assertEqual([(r['billing_country'],r['billing_micros'],r['billed_segments']) for r in rows],
-                             [(None,None,2),('pe',10000,1),('pe',20000,1)])
-            self.assertEqual(a.sms_cost_for_scope('created_by=?',[uid],db),0.04)
+                             [(None,None,2),('pe',10000,0),('pe',20000,1)])
+            self.assertEqual(a.sms_cost_for_scope('created_by=?',[uid],db),0.03)
             self.assertNotIn('billing_micros',dict(db.execute('SELECT * FROM sms_attempts LIMIT 1').fetchone()))
         stats = root.get('/api/admin/unified-stats?refresh=1&user_id='+str(uid)).json
-        self.assertEqual(stats['my_account']['total_cost'],0.04)
-        self.assertEqual(stats['my_account']['unit_price'],0.0095)
-        self.assertEqual(stats['my_account']['failed_cost'],0.01)
-        self.assertEqual(leader.get('/api/admin/unified-stats?refresh=1').json['my_team']['total_cost'],0.04)
+        self.assertEqual(stats['my_account']['total_cost'],0.03)
+        self.assertEqual(stats['my_account']['unit_price'],0.009333)
+        self.assertEqual(stats['my_account']['failed_cost'],0.0)
+        self.assertEqual(leader.get('/api/admin/unified-stats?refresh=1').json['my_team']['total_cost'],0.03)
         for client,url in [(leader,'/api/team/settlement'),(root,'/api/admin/settlement')]:
-            self.assertEqual(client.get(url).json['summary']['sms_cost'],0.04)
+            self.assertEqual(client.get(url).json['summary']['sms_cost'],0.03)
         import io
         import openpyxl
         sheet = openpyxl.load_workbook(io.BytesIO(root.get('/api/admin/export-teams').data)).active
         line = next(r for r in sheet.values if r[1]=='manager')
-        self.assertEqual((line[4],line[7],line[10],line[11],line[12]),(4,0.04,0.03,0.01,0.0095))
+        self.assertEqual((line[4],line[7],line[10],line[11],line[12]),(3,0.03,0.03,0.0,0.009333))
         with a.app.app_context():
             db = a.get_db()
             db.execute("UPDATE sms_api_configs SET country='',name='Mexico'")

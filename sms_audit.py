@@ -1,5 +1,5 @@
 """Infinity submission telemetry. Never used to determine quotas or settlement."""
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS sms_carrier_audit (
@@ -79,3 +79,45 @@ def report(db, lo, hi):
         GROUP BY channel_id,country ORDER BY channel_id,country""",(lo,hi)).fetchall()
     return dict(channels=channels,clock_delta=round(drift,3),
                 rows=[{k:str(r[k]) if k=='country' else int(r[k]) for k in r.keys()} for r in rows])
+
+
+# One shared guard per channel across workers. No credentials or customer data.
+GUARD = """CREATE TABLE IF NOT EXISTS sms_channel_guard (
+    channel_id INTEGER PRIMARY KEY, blocked_until TIMESTAMP NOT NULL, code INTEGER NOT NULL
+)"""
+PAUSE = 'Canal SMS en pausa por error de API. Revise la configuración / 接口异常，通道暂缓提交，请管理员检查配置'
+
+
+def blocked(db, channel):
+    return bool(channel and db.execute(
+        "SELECT 1 FROM sms_channel_guard WHERE channel_id=? AND blocked_until>datetime('now')",
+        (channel,)).fetchone())
+
+
+# Provider request codes and per-recipient states have distinct namespaces.
+# E.g. 106 means bad configuration at request level but a template rejection per item.
+REQUEST_ERRORS = frozenset((101, 102, 103, 104, 105, 106, 109, 110, 120))
+ITEM_ERRORS = REQUEST_ERRORS - {106}
+
+
+def chargeable(status, code, source):
+    if status == 'sent':
+        return code == 0
+    if status == 'verifying':
+        return code == -2 and source != 'item'
+    errors = ITEM_ERRORS if source == 'item' else REQUEST_ERRORS
+    return status == 'failed' and bool(code and code > 0 and code not in errors)
+
+
+def trip(db, channel, code):
+    # Request-level failures only. A bad recipient must not disable the route.
+    if not channel or (code not in REQUEST_ERRORS and code not in (-3, -4)):
+        return False
+    seconds = 300 if code in (102,103,104,106,110) else 30
+    until = datetime.utcnow() + timedelta(seconds=seconds)
+    db.execute("""INSERT INTO sms_channel_guard(channel_id,blocked_until,code)
+        VALUES(?,?,?) ON CONFLICT(channel_id) DO UPDATE
+        SET blocked_until=excluded.blocked_until,code=excluded.code
+        WHERE sms_channel_guard.blocked_until<excluded.blocked_until""",
+        (channel, str(until), code))
+    return True

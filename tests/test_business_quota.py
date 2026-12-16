@@ -943,11 +943,11 @@ def test_p0_partial_batch_retry_does_not_resend_accepted():
             pass
 
 
-def test_p0_timeout_maps_verifying_and_quota_kept():
-    """P0-03: operator timeout / connection loss -> every row lands 'verifying'
-    (NOT failed), the daily quota stays occupied, and a retry with the same
+def test_connection_error_releases_quota_without_resend():
+    """P0-03: connection loss -> every row lands 'verifying'
+    (NOT failed), the daily reservation is released, and a retry with the same
     client_ref is refused as in-flight (no automatic re-submit)."""
-    print('[P0-r4] timeout: verifying status + quota kept + no auto-resend')
+    print('[P0-r4] connection error: verifying status + quota released + no auto-resend')
     db = A.get_db()
     _round4_cleanup()
     admin = db.execute("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").fetchone()['id']
@@ -979,7 +979,7 @@ def test_p0_timeout_maps_verifying_and_quota_kept():
               'statuses=%r' % statuses)
         check('unknown-ish api_code persisted (timeout code)', codes and all(c in A.SMS_UNKNOWN_CODES for c in codes),
               'codes=%r' % codes)
-        check('quota still occupied (verifying counts)', used >= 2, 'used=%r' % used)
+        check('connection error releases both reservations', used == 0, 'used=%r' % used)
         check('retry not auto-re-sent (provider called once, verifying gate)',
               calls['n'] == 1 and b2.get('verifying') is True and b2.get('idempotent') is True,
               'calls=%r b2=%r' % (calls, b2))
@@ -1271,7 +1271,7 @@ def test_dispatch_guards():
                   A.count_today_sms(db, uid) == before + 1 and str(retried['created_at']).startswith('2001')
                   and json.loads(retried['retry_history'])[0]['api_code'] == 8, '')
             single.return_value = {'code': 'oops'}
-            check('malformed single response retains quota', post('broken').json['records'][0]['status'] == 'verifying', '')
+            check('malformed single response stays unconfirmed', post('broken').json['records'][0]['status'] == 'verifying', '')
             invalid = [None, {'das': A.phone_to_das(phone), 'state': 'oops'}]
             with patch.object(A, 'sms_api_send_batch', return_value={'code': 0, 'data': invalid}):
                 res = post('batch', [phone, '+521234567891'])
@@ -1459,7 +1459,7 @@ def main():
             test_auto_clear_locked_not_marked_done()
             # Round-4 acceptance suite
             test_p0_partial_batch_retry_does_not_resend_accepted()
-            test_p0_timeout_maps_verifying_and_quota_kept()
+            test_connection_error_releases_quota_without_resend()
             test_p1_batch_missing_number_is_verifying()
             test_p1_stats_exclude_pending_and_verifying()
             test_p0_same_ref_payload_change_rejected()
