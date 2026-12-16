@@ -804,7 +804,7 @@ async function refreshManagerMenu() {
              before.permissions.includes('agent-report') !== user.permissions.includes('agent-report')) ||
             user.blocked_pages?.includes(state.currentPage)) navigateTo(state.currentPage);
         if (state.currentPage === 'users') {
-            const field = document.querySelector('#add-user-country, #bulk-country, #bulk-import-country');
+            const field = document.querySelector('#add-user-country, #bulk-country');
             if (field?.getClientRects().length && !field.disabled && await refreshAgentPools() && field.isConnected && !field.disabled)
                 field.dispatchEvent(new Event('change'));
         }
@@ -2616,7 +2616,7 @@ async function renderUsers(container, resetFilters = false) {
             btn.textContent = smsText('Asignar extensiones pendientes','一键补分配分机');
             btn.onclick = () => refillPhones(container);
             const visibility = {
-                showBulkCreateModal: actions.create, showBulkImportModal: actions.create,
+                showBulkCreateModal: actions.create,
                 showBulkPasswordModal: actions.manage !== false && actions.export !== false, bulkDeleteUsers: actions.manage,
                 exportUsers: actions.export,
                 showAddUserModal: actions.create !== false || actions.create_data !== false
@@ -2670,7 +2670,7 @@ async function renderUsers(container, resetFilters = false) {
         }
 
         var userCols = (myRole === 'admin' || myRole === 'team_admin') ? 11 : 10;
-        container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkImportModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg> Importar Excel</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-secondary btn-sm" id="refill-phones"></button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Archivar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th><th>Extension</th><th>Pais</th>' + (userCols === 11 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
+        container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-secondary btn-sm" id="refill-phones"></button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Archivar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th><th>Extension</th><th>Pais</th>' + (userCols === 11 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
         applyActions();
         window._users = data.users;
         if (myRole === 'admin') {
@@ -3129,13 +3129,13 @@ async function showBulkCreateModal() {
         file.dispatchEvent(new Event('change'));
     });
     file.form.addEventListener('reset', () => { remove.style.display = 'none'; });
-    bindBatchCountry('bulk');
+    bindBatchCountry();
 }
 
-function bindBatchCountry(prefix) {
+function bindBatchCountry() {
     if (state.user.role !== 'team_admin') return;
-    const select = document.getElementById(prefix+'-country');
-    const ext = document.getElementById(prefix+'-assign-ext');
+    const select = document.getElementById('bulk-country');
+    const ext = document.getElementById('bulk-assign-ext');
     const text = document.getElementById('bulk-users-text');
     const file = document.getElementById('bulk-import-file');
     let rows = [], generation = 0, error = '';
@@ -3218,7 +3218,7 @@ function parseBulkUsersText(text, defaultPassword, defaultCountry) {
 async function handleBulkCreate(event) {
     event.preventDefault();
     var form = event.target;
-    if (document.getElementById('bulk-import-file').files.length) return handleBulkImport(event,'bulk');
+    if (document.getElementById('bulk-import-file').files.length) return handleBulkImport(event);
     var text = document.getElementById('bulk-users-text').value;
     var defaultPassword = document.getElementById('bulk-default-pwd').value.trim();
     var defaultCountry = document.getElementById('bulk-country') ? document.getElementById('bulk-country').value : '';
@@ -3299,57 +3299,19 @@ async function handleBulkCreate(event) {
     }
 }
 
-async function showBulkImportModal() {
-    if (state.user.role === 'team_admin' && !await refreshAgentPools()) return;
-    var myRole = state.user.role;
-    if (myRole !== 'admin' && myRole !== 'team_admin') { showToast('Permisos insuficientes', 'error'); return; }
-
-
-    showModal('Importar Usuarios desde Excel',
-        '<form data-batch onsubmit="handleBulkImport(event)" enctype="multipart/form-data">' + batchHint() +
-            '<div class="form-group">' +
-                '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">' +
-                    '<label style="margin:0;">Archivo Excel (.xlsx) *</label>' +
-                    '<a href="/api/users/template?v=ar1" download="plantilla_usuarios.xlsx" style="font-size:12px;font-weight:500;color:var(--primary);text-decoration:none;display:inline-flex;align-items:center;gap:4px;">' +
-                        '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>' +
-                        'Descargar plantilla' +
-                    '</a>' +
-                '</div>' +
-                (myRole === 'team_admin' ? '<small>'+smsText('Al seleccionar el archivo, se envía al servidor para revisar los países sin crear cuentas.', '选择文件后会上传到本系统预检国家，不会创建账户。')+'</small>' : '') +
-                '<input type="file" name="users_file" id="bulk-import-file" accept=".xlsx" required style="padding:8px;border:1px solid var(--border);border-radius:8px;width:100%;">' +
-                '<small class="text-secondary">Columnas esperadas: <strong>usuario</strong> (obligatorio), <strong>contrasena</strong> (opcional), <strong>nombre_completo</strong> (opcional), <strong>pais</strong> (opcional, según la lista). La primera fila se usa como encabezado. Maximo 500 usuarios. Las extensiones no se leen del archivo: se asignan automaticamente marcando la opcion inferior segun el pais del agente.</small>' +
-            '</div>' +
-            '<div class="form-group"><label>' + (myRole === 'admin' ? 'Pais por defecto * (obligatorio para administradores)' : 'Pais por defecto (cuando la fila no trae pais)') + '</label>' +
-                '<select id="bulk-import-country" style="max-width:280px;">' + agentOptions(myRole === 'admin') + '</select>' +
-                '<small class="text-secondary">'+smsText('El país de la fila tiene prioridad.','每行填写的国家优先。')+'</small>' +
-            '</div>' +
-            '<div class="form-group"><label>Contrasena por defecto (opcional)</label>' +
-                '<input type="password" autocomplete="new-password" name="default_password" id="bulk-import-default-pwd" minlength="6" placeholder="Se usa cuando la fila no trae contrasena">' +
-            '</div>' +
-            '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="bulk-import-assign-ext" style="width:16px;height:16px;accent-color:var(--primary);"><span>'+smsText('Asignar extensión automáticamente a las cuentas autorizadas','为有话机权限的账户自动分配分机')+'</span></label><small class="text-secondary">'+smsText('Solo se usan extensiones del país de cada fila.','仅从每行对应国家的分机池分配。')+'</small></div>' +
-            '<div id="bulk-import-result" style="display:none;margin-bottom:12px;"></div>' +
-            '<div class="modal-footer" style="padding:16px 0 0;">' +
-                '<button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button>' +
-                '<button type="submit" class="btn btn-primary" id="bulk-import-submit">Importar</button>' +
-            '</div>' +
-        '</form>'
-    );
-    bindBatchCountry('bulk-import');
-}
-
-async function handleBulkImport(event, prefix = 'bulk-import') {
+async function handleBulkImport(event) {
     event.preventDefault();
     var fileInput = document.getElementById('bulk-import-file');
     if (!fileInput.files || !fileInput.files.length) { showToast('Selecciona un archivo Excel', 'error'); return; }
     var formData = new FormData();
     formData.append('file', fileInput.files[0]);
-    var defaultPwd = document.getElementById(prefix+'-default-pwd').value.trim();
+    var defaultPwd = document.getElementById('bulk-default-pwd').value.trim();
     if (defaultPwd) formData.append('default_password', defaultPwd);
-    var apiConfig = document.getElementById(prefix+'-api-config');
+    var apiConfig = document.getElementById('bulk-api-config');
     if (apiConfig && apiConfig.value) formData.append('api_config_id', apiConfig.value);
-    var assignExt = document.getElementById(prefix+'-assign-ext');
+    var assignExt = document.getElementById('bulk-assign-ext');
     if (assignExt && assignExt.checked) formData.append('assign_extensions', state.user.role === 'team_admin' ? 'eligible' : 'true');
-    var importCountry = document.getElementById(prefix+'-country');
+    var importCountry = document.getElementById('bulk-country');
     // Al importar Administradores de Equipo el pais es obligatorio (default o por fila).
     if (state.user.role === 'admin' && (!importCountry || !importCountry.value)) {
         showToast('Selecciona un pais por defecto para los Administradores de Equipo (o indiquelo por fila)', 'error');
@@ -3357,8 +3319,8 @@ async function handleBulkImport(event, prefix = 'bulk-import') {
     }
     if (importCountry && importCountry.value) formData.append('country', importCountry.value);
 
-    var resultEl = document.getElementById(prefix+'-result');
-    var submitBtn = document.getElementById(prefix === 'bulk' ? 'bulk-create-submit' : 'bulk-import-submit');
+    var resultEl = document.getElementById('bulk-result');
+    var submitBtn = document.getElementById('bulk-create-submit');
     if (submitBtn.disabled) return;
     const label = submitBtn.textContent;
     fileInput.disabled = true;

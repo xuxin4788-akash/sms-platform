@@ -49,6 +49,9 @@ class BatchBrowser(unittest.TestCase):
                 return row
 
             page.click('[onclick="showBulkCreateModal()"]')
+            self.assertEqual(page.locator('[onclick="showBulkImportModal()"]').count(),0)
+            page.wait_for_selector('#modal-body #bulk-import-file:visible')
+            self.assertEqual(page.locator('#modal-body #bulk-import-file').count(),1)
             page.select_option('#bulk-country','mx')
             page.fill('#bulk-users-text','sample-team')
             row = download('#bulk-create-submit')
@@ -66,15 +69,15 @@ class BatchBrowser(unittest.TestCase):
             self.assertEqual(new[:2],row[:2])
             self.assertNotEqual(new[-1],row[-1])
             page.evaluate('hideModal()')
-            page.click('[onclick="showBulkImportModal()"]')
-            page.select_option('#bulk-import-country','mx')
+            page.click('[onclick="showBulkCreateModal()"]')
+            page.select_option('#bulk-country','mx')
             buf = BytesIO()
             wb = Workbook()
             wb.active.append(['usuario','nombre'])
             wb.active.append(['team-import','demo'])
             wb.save(buf)
             page.set_input_files('#bulk-import-file',dict(name='users.xlsx',mimeType='application/octet-stream',buffer=buf.getvalue()))
-            self.assertEqual(download('#bulk-import-submit')[1],'team-import')
+            self.assertEqual(download('#bulk-create-submit')[1],'team-import')
             page.evaluate('hideModal()')
             with a.app.app_context():
                 db = a.get_db()
