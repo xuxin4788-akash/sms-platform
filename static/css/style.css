@@ -2045,3 +2045,23 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 .sms-check-list td { padding:8px; }
 .sms-check-list input,.sms-check-list select { min-width:155px; max-width:260px; border:1px solid #d3daea; padding:7px; border-radius:6px; }
 .sms-check footer { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+
+.contact-app-picker { position: relative; }
+.contact-app-picker [hidden] { display: none; }
+#contact-app-options {
+    position: absolute;
+    inset: calc(100% + 4px) 0 auto;
+    z-index: 5;
+    max-height: min(220px, 32vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-input);
+    background: var(--surface);
+    box-shadow: 0 6px 18px rgba(15, 23, 42, .12);
+}
+#contact-app-options > div { padding: 11px 14px; overflow-wrap: anywhere; }
+#contact-app-options [role=option] { cursor: pointer; }
+#contact-app-options [role=option]:hover,
+#contact-app-options [aria-selected=true] { background: var(--light-blue); color: var(--primary); }
+#contact-app-options [role=status] { color: var(--text-secondary); }

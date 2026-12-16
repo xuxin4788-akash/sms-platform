@@ -1,0 +1,83 @@
+"""Real employee session, disposable contacts and APP mappings."""
+import shutil
+import threading
+import unittest
+
+from werkzeug.serving import make_server
+
+try:
+    from playwright.sync_api import sync_playwright, expect
+except ImportError:
+    sync_playwright = None
+
+
+@unittest.skipUnless(sync_playwright and shutil.which('chromium'), 'requires Chromium and Playwright')
+class ContactAppBrowser(unittest.TestCase):
+    def test_employee_search(self):
+        import voice_test_util as fixture
+        a = fixture.setup_db()
+        self.addCleanup(fixture.teardown_db)
+        with a.app.app_context():
+            db = a.get_db()
+            for name in ('one','two'):
+                db.execute("INSERT INTO users(username,password_hash,role,country) VALUES (?,?,'team_admin','mx')",
+                           (name,'unused'))
+            db.execute("""INSERT INTO users(username,password_hash,role,country,team_creator_id)
+                SELECT 'worker',?,'team_member','mx',id FROM users WHERE username='one'""",
+                       (a.hash_password('sample123'),))
+            apps = [('Crédito "Uno"','one'),('Crédito Extra','two'),('Crédito VIP',None)]
+            for name, team in apps + [('Demo %03d' % i,'one') for i in range(120)]:
+                db.execute("""INSERT INTO email_app_senders(app_name,team_creator_id)
+                            VALUES (?,(SELECT id FROM users WHERE username=?))""",(name,team))
+            db.commit()
+        server = make_server('127.0.0.1',0,a.app,threaded=True)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+            page = browser.new_page(has_touch=True)
+            page.set_default_timeout(5000)
+            page.route('https://**/*',lambda route: route.abort())
+            page.goto(f'http://127.0.0.1:{server.server_port}/',wait_until='domcontentloaded')
+            page.fill('#login-username','worker')
+            page.fill('#login-password','sample123')
+            page.press('#login-password','Enter')
+            page.click('[data-page="contacts"]')
+            page.click('[onclick="showAddContactModal()"]')
+            form = page.locator('#modal-body form')
+            search = form.locator('#contact-app-search')
+            options = form.locator('[role=option]')
+            search.click()
+            expect(options).to_have_count(123)
+            search.fill('DiTO')
+            expect(options).to_have_text(['Crédito "Uno"','Crédito VIP'])
+            search.fill('Extra')
+            expect(form.locator('[role=status]')).to_contain_text('Sin coincidencias')
+            self.assertFalse(search.evaluate('el=>el.validity.valid'))
+            search.fill('creDito')
+            search.press('ArrowDown')
+            search.press('Enter')
+            expect(search).to_have_value('Crédito VIP')
+            form.locator('[name=name]').fill('Sample')
+            form.locator('[name=phone]').fill('+525512345678')
+            with page.expect_response(lambda r:r.request.method=='POST' and r.url.endswith('/api/contacts')) as result:
+                form.locator('[type=submit]').click()
+            self.assertTrue(result.value.ok,result.value.text())
+            with a.app.app_context():
+                row = a.get_db().execute("SELECT id,app_name FROM contacts WHERE name='Sample'").fetchone()
+                self.assertEqual(row['app_name'],'Crédito VIP')
+            page.locator('.topbar .language-picker').select_option('zh')
+            page.evaluate('id=>showEditContactModal(id)',row['id'])
+            expect(search).to_have_value('Crédito VIP')
+            search.fill('unknown')
+            expect(form.locator('[role=status]')).to_contain_text('未找到')
+            search.press('Escape')
+            expect(search).to_have_value('Crédito VIP')
+            search.fill('uno')
+            options.first.tap()
+            expect(search).to_have_value('Crédito "Uno"')
+            expect(form.locator('[name=app_name]')).to_have_value('Crédito "Uno"')
+            search.fill('')
+            expect(form.locator('[name=app_name]')).to_have_value('')
+            browser.close()

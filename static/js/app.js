@@ -1492,14 +1492,114 @@ function resetContactFilters() {
     renderContacts(document.getElementById('page-content'));
 }
 
+// Keep a separate submitted APP field, including a legacy
+// selection on edit. Search text never becomes a new APP name.
+function bindContactAppSearch(apps, current = '') {
+    const field = document.querySelector('#modal-body input[name="app_name"]');
+    const group = field.closest('.form-group');
+    group.classList.add('contact-app-picker');
+    group.querySelector('label').htmlFor = 'contact-app-search';
+    field.insertAdjacentHTML('beforebegin',
+        '<input type="search" id="contact-app-search" role="combobox" autocomplete="off" spellcheck="false" ' +
+        'aria-autocomplete="list" aria-controls="contact-app-options" aria-expanded="false">' +
+        '<div id="contact-app-options" role="listbox" aria-label="APP" translate="no" hidden></div>');
+    const input = group.querySelector('#contact-app-search');
+    const list = group.querySelector('[role=listbox]');
+    const normalize = s => s.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+    const names = [...(apps || [])];
+    const existing = names.find(name => name.toLowerCase() === current.toLowerCase());
+    if (current && !existing) names.unshift(current);
+    field.value = existing || current;
+    const options = ['', ...names].map(value => ({
+        value, key: normalize(value), label: value || smsText('Sin APP','无应用')
+    }));
+    input.value = field.value;
+    input.placeholder = smsText('Buscar APP por nombre…','输入应用名称搜索…');
+    let matches = [], index = -1;
+    function close() {
+        list.hidden = true;
+        input.setAttribute('aria-expanded','false');
+        input.removeAttribute('aria-activedescendant');
+    }
+    function highlight(i) {
+        list.children[index]?.setAttribute('aria-selected','false');
+        index = i;
+        const row = list.children[i];
+        if (row && matches[i]) {
+            row.setAttribute('aria-selected','true');
+            input.setAttribute('aria-activedescendant',row.id);
+            if (row.offsetTop < list.scrollTop) list.scrollTop = row.offsetTop;
+            else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight)
+                list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
+        } else input.removeAttribute('aria-activedescendant');
+    }
+    function open(query) {
+        const key = normalize(query);
+        matches = options.filter(o => !key || (o.value && o.key.includes(key)));
+        list.replaceChildren();
+        for (const [i,opt] of matches.entries()) {
+            const row = document.createElement('div');
+            row.id = 'contact-app-option-' + i;
+            row.setAttribute('role','option');
+            row.textContent = opt.label;
+            row.onclick = () => choose(i);
+            list.append(row);
+        }
+        if (!matches.length) {
+            const empty = document.createElement('div');
+            empty.setAttribute('role','status');
+            empty.textContent = smsText('Sin coincidencias','未找到匹配的应用');
+            list.append(empty);
+        }
+        list.hidden = false;
+        list.scrollTop = 0;
+        input.setAttribute('aria-expanded','true');
+        const exact = matches.findIndex(o => o.value === field.value);
+        highlight(exact >= 0 ? exact : matches.length ? 0 : -1);
+    }
+    function choose(i) {
+        if (!matches[i]) return;
+        input.value = field.value = matches[i].value;
+        input.setCustomValidity('');
+        close();
+    }
+    input.onfocus = () => { input.select(); open(''); };
+    input.onclick = () => { if (list.hidden) open(input.validity.valid ? '' : input.value); };
+    input.oninput = () => {
+        const text = input.value.trim().toLowerCase();
+        const exact = options.find(o => o.value.toLowerCase() === text);
+        input.setCustomValidity(exact ? '' : smsText('Seleccione una APP de la lista','请从列表选择应用'));
+        if (exact) field.value = exact.value;
+        open(input.value);
+    };
+    list.onmousedown = event => event.preventDefault();
+    input.onblur = close;
+    input.onkeydown = event => {
+        if (event.isComposing) return;
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            input.value = field.value;
+            input.setCustomValidity('');
+            close();
+        } else if (event.key === 'Enter' && !list.hidden) {
+            event.preventDefault();
+            choose(index);
+        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            if (list.hidden) open(input.validity.valid ? '' : input.value);
+            else if (matches.length) highlight((index + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length);
+        }
+    };
+}
+
 function showAddContactModal() {
     Promise.all([api('/api/groups').catch(function(){ return {groups: []}; }), api('/api/apps').catch(function(){ return {apps: []}; })]).then(function(results) {
         var data = results[0] || {groups: []}; var appsData = results[1] || {};
         var groups = data.groups || [];
         var opts = groups.map(function(g) { return '<option value="' + g.id + '">' + escapeHtml(g.name) + '</option>'; }).join('');
-        var appOpts = (appsData.apps || []).map(function(a) { return '<option value="' + escapeHtml(a) + '">' + escapeHtml(a) + '</option>'; }).join('');
         var remarkOpts = '<option value="">Sin nota</option><option value="No contactable">No contactable</option><option value="Promesa de pago">Promesa de pago</option><option value="Dispuesto a pagar sin fondos">Dispuesto a pagar sin fondos</option><option value="No dispuesto a pagar">No dispuesto a pagar</option>';
-        showModal('Nuevo Contacto', '<form id="add-contact-form" onsubmit="handleAddContact(event)"><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Nombre *</label><input type="text" name="name" required></div><div class="form-group"><label>Telefono *</label><input type="text" name="phone" required placeholder="+34 600 000 000"></div></div><div class="form-group"><label>Correo electronico</label><input type="email" name="email" placeholder="cliente@correo.com"></div><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Grupo</label><select name="group_id"><option value="">Sin grupo</option>' + opts + '</select></div><div class="form-group"><label>Nota</label><select name="remark">' + remarkOpts + '</select></div></div><div class="form-group"><label>APP</label><select name="app_name"><option value="">Sin APP</option>' + appOpts + '</select></div><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Monto</label><input type="number" name="amount" step="0.01" min="0" placeholder="0.00"></div><div class="form-group"><label>Monto de descuento</label><input type="number" name="discount_amount" step="0.01" min="0" placeholder="0.00"></div></div><div class="form-group"><label>Link de pago</label><input type="text" name="payment_link" placeholder="Ej: liga.com/pago"></div><div class="form-group"><label>Observaciones</label><textarea name="notes" rows="3"></textarea></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Guardar</button></div></form>');
+        showModal('Nuevo Contacto', '<form id="add-contact-form" onsubmit="handleAddContact(event)"><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Nombre *</label><input type="text" name="name" required></div><div class="form-group"><label>Telefono *</label><input type="text" name="phone" required placeholder="+34 600 000 000"></div></div><div class="form-group"><label>Correo electronico</label><input type="email" name="email" placeholder="cliente@correo.com"></div><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Grupo</label><select name="group_id"><option value="">Sin grupo</option>' + opts + '</select></div><div class="form-group"><label>Nota</label><select name="remark">' + remarkOpts + '</select></div></div><div class="form-group"><label>APP</label><input type="hidden" name="app_name"></div><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Monto</label><input type="number" name="amount" step="0.01" min="0" placeholder="0.00"></div><div class="form-group"><label>Monto de descuento</label><input type="number" name="discount_amount" step="0.01" min="0" placeholder="0.00"></div></div><div class="form-group"><label>Link de pago</label><input type="text" name="payment_link" placeholder="Ej: liga.com/pago"></div><div class="form-group"><label>Observaciones</label><textarea name="notes" rows="3"></textarea></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Guardar</button></div></form>');
+        bindContactAppSearch(appsData.apps);
     }).catch(function(err) {
         // Never let a lookup failure (groups/apps) block the contact form.
         showToast('No se pudo cargar grupos/APP: ' + (err && err.message ? err.message : 'error'), 'error');
@@ -1524,16 +1624,6 @@ async function showEditContactModal(id, onDone) {
         if (!contact) return showToast('Contacto no encontrado', 'error');
         var groupOpts = groupsData.groups.map(function(g) { return '<option value="' + g.id + '"' + (contact.group_id == g.id ? ' selected' : '') + '>' + escapeHtml(g.name) + '</option>'; }).join('');
         var remarkOpts = ['No contactable', 'Promesa de pago', 'Dispuesto a pagar sin fondos', 'No dispuesto a pagar'].map(function(r) { return '<option value="' + r + '"' + (contact.remark === r ? ' selected' : '') + '>' + r + '</option>'; }).join('');
-        var appNames = (appsData.apps || []).map(function(a) { return String(a); });
-        var currentApp = contact.app_name || '';
-        var hasCurrent = appNames.some(function(a) { return a.toLowerCase() === currentApp.toLowerCase(); });
-        var currentOpt = (currentApp && !hasCurrent)
-            ? '<option value="' + escapeHtml(currentApp) + '" selected>' + escapeHtml(currentApp) + '</option>'
-            : '';
-        var appOpts = (currentApp && !hasCurrent ? currentOpt : '') + appNames.map(function(a) {
-            var sel = (a.toLowerCase() === currentApp.toLowerCase()) ? ' selected' : '';
-            return '<option value="' + escapeHtml(a) + '"' + sel + '>' + escapeHtml(a) + '</option>';
-        }).join('');
         state.contactEditorDone = onDone || null;
         var fuVal = toEsDateInput(contact.next_follow_up_at);
         var fuPromiseBlock =
@@ -1543,7 +1633,8 @@ async function showEditContactModal(id, onDone) {
             '<input type="text" name="next_follow_up_at" value="' + escapeHtml(fuVal) + '" placeholder="DD/MM/AAAA" title="Fecha (tiempo opcional) en formato espanol: DD/MM/AAAA o DD/MM/AAAA HH:MM. Dejar vacio para quitar la promesa.">' +
             '<input type="text" name="follow_up_note" value="' + escapeHtml(contact.follow_up_note || '') + '" placeholder="Nota de la promesa (opcional)" maxlength="500">' +
             '</div><div style="font-size:12px;color:#B45309;margin-top:6px;">Solo fecha (ej. 01/10/2026) o fecha y hora (ej. 01/10/2026 15:30); la hora es opcional.</div></div>';
-        showModal('Editar Contacto', '<form onsubmit="handleEditContact(event, ' + id + ')"><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Nombre *</label><input type="text" name="name" value="' + escapeHtml(contact.name) + '" required></div><div class="form-group"><label>Telefono *</label><input type="text" name="phone" value="' + escapeHtml(contact.phone) + '" required></div></div><div class="form-group"><label>Correo electronico</label><input type="email" name="email" value="' + escapeHtml(contact.email || '') + '" placeholder="cliente@correo.com"></div><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Grupo</label><select name="group_id"><option value="">Sin grupo</option>' + groupOpts + '</select></div><div class="form-group"><label>Nota</label><select name="remark"><option value="">Sin nota</option>' + remarkOpts + '</select></div></div><div class="form-group"><label>APP</label><select name="app_name"><option value="">Sin APP</option>' + appOpts + '</select></div><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Monto</label><input type="number" name="amount" step="0.01" min="0" value="' + escapeHtml(contact.amount != null ? String(Number(contact.amount)) : '') + '"></div><div class="form-group"><label>Monto de descuento</label><input type="number" name="discount_amount" step="0.01" min="0" value="' + escapeHtml(contact.discount_amount != null ? String(Number(contact.discount_amount)) : '') + '"></div></div><div class="form-group"><label>Link de pago</label><input type="text" name="payment_link" value="' + escapeHtml(contact.payment_link || '') + '" placeholder="Ej: liga.com/pago"></div>' + fuPromiseBlock + '<div class="form-group" style="margin-top:12px;"><label>Observaciones</label><textarea name="notes" rows="3">' + escapeHtml(contact.notes || '') + '</textarea></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Actualizar</button></div></form>');
+        showModal('Editar Contacto', '<form onsubmit="handleEditContact(event, ' + id + ')"><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Nombre *</label><input type="text" name="name" value="' + escapeHtml(contact.name) + '" required></div><div class="form-group"><label>Telefono *</label><input type="text" name="phone" value="' + escapeHtml(contact.phone) + '" required></div></div><div class="form-group"><label>Correo electronico</label><input type="email" name="email" value="' + escapeHtml(contact.email || '') + '" placeholder="cliente@correo.com"></div><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Grupo</label><select name="group_id"><option value="">Sin grupo</option>' + groupOpts + '</select></div><div class="form-group"><label>Nota</label><select name="remark"><option value="">Sin nota</option>' + remarkOpts + '</select></div></div><div class="form-group"><label>APP</label><input type="hidden" name="app_name"></div><div class="form-row" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;"><div class="form-group"><label>Monto</label><input type="number" name="amount" step="0.01" min="0" value="' + escapeHtml(contact.amount != null ? String(Number(contact.amount)) : '') + '"></div><div class="form-group"><label>Monto de descuento</label><input type="number" name="discount_amount" step="0.01" min="0" value="' + escapeHtml(contact.discount_amount != null ? String(Number(contact.discount_amount)) : '') + '"></div></div><div class="form-group"><label>Link de pago</label><input type="text" name="payment_link" value="' + escapeHtml(contact.payment_link || '') + '" placeholder="Ej: liga.com/pago"></div>' + fuPromiseBlock + '<div class="form-group" style="margin-top:12px;"><label>Observaciones</label><textarea name="notes" rows="3">' + escapeHtml(contact.notes || '') + '</textarea></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Actualizar</button></div></form>');
+        bindContactAppSearch(appsData.apps, contact.app_name || '');
     } catch (err) { showToast(err.message, 'error'); }
 }
 
