@@ -1133,7 +1133,7 @@ def test_submission_billing():
     """Use real APIs with a stub carrier and a fixed unit price on both DBs."""
     from unittest.mock import patch
     with A.app.app_context(), patch.object(A, 'is_sms_api_configured', return_value=True), \
-            patch.object(A, 'get_team_sms_config', return_value={'id': 1}), \
+            patch.object(A, 'get_team_sms_config', return_value={'id': 1,'domain':'test.invalid','spid':'test','api_pwd':'test'}), \
             patch.object(A, 'get_sms_unit_price', return_value=0.25), \
             patch.object(A, 'get_country_sms_unit_price', return_value=0.25), \
             patch.object(A, 'sms_api_send_single') as single, patch.object(A, 'sms_api_send_batch') as batch:
@@ -1160,7 +1160,8 @@ def test_submission_billing():
         timed = dict(phones=[a], content='sms', client_ref='timeout-billing')
         assert client.post('/api/sms/send', json=timed).status_code == 200
         assert client.post('/api/sms/send', json=timed).json['verifying']
-        A.apply_delivery_reports(db, [dict(msgid='first', state=2)])
+        A.apply_delivery_reports(db, [dict(msgid='first', state=2)], 1,
+                {'first': db.execute("SELECT id FROM sms_records WHERE msgid='first'").fetchone()['id']})
         db.commit()
         check('idempotency and delivery reports add no charge',
               batch.call_count == 1 and single.call_count == 2 and
@@ -1230,7 +1231,7 @@ def test_dispatch_guards():
             return db.execute('SELECT * FROM sms_records WHERE request_id=?', (ref,)).fetchone()
 
         with patch.object(A, 'is_sms_api_configured', return_value=True), \
-                patch.object(A, 'get_team_sms_config', return_value={'id': 1}), \
+                patch.object(A, 'get_team_sms_config', return_value={'id': 1,'domain':'test.invalid','spid':'test','api_pwd':'test'}), \
                 patch.object(A, 'sms_api_send_single', return_value={'code': 0, 'data': {'msgid': 'accepted'}}) as single:
             execute = A.DBWrapper.execute
 
@@ -1253,7 +1254,8 @@ def test_dispatch_guards():
             check('timeouts only verifying, never rejected', recon['verifying'] == 2 and recon['rejected'] == 0, str(recon))
             single.return_value = {'code': 0, 'data': {'msgid': 'receipt'}}
             assert post('receipt').status_code == 200
-            A.apply_delivery_reports(db, [dict(msgid='receipt', state=2)])
+            A.apply_delivery_reports(db, [dict(msgid='receipt', state=2)], 1,
+                {'receipt': db.execute("SELECT id FROM sms_records WHERE msgid='receipt'").fetchone()['id']})
             db.commit()
             check('failed delivery does not trigger resubmission', post('receipt').json.get('idempotent')
                   and single.call_count == 3 and row('receipt')['msgid'] == 'receipt', '')

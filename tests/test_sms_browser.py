@@ -53,5 +53,13 @@ class SmsBrowser(unittest.TestCase):
             dialog.locator('[data-action=review]').click()
             dialog.locator('[data-action=send]').click()
             self.assertEqual(page.evaluate('window.result')['numbers'],['+525512345678','+525512345679'])
+            page.evaluate('''()=>renderUnifiedConfig(document.getElementById('page-content'))''')
+            panel=page.locator('#sms-audit')
+            panel.locator('.badge').first.wait_for()
+            self.assertIn('test.invalid',page.locator('input[name="domain"]').first.input_value())
+            self.assertNotIn('test.invalid',panel.inner_text())
+            with page.expect_response('**/api/config/sms/reconciliation?*') as event:
+                panel.locator('button').click()
+            self.assertTrue(event.value.ok)
             self.assertFalse(errors)
             browser.close()

@@ -24,6 +24,14 @@ GRANT USAGE ON SCHEMA public TO sms_runtime;
 SET LOCAL search_path=public;
 -- Freeze the rate once for old sends. No rewrite or UPDATE of email history.
 SET LOCAL lock_timeout='5s';
+CREATE TABLE IF NOT EXISTS sms_carrier_audit (
+    record_id BIGINT NOT NULL, token TEXT NOT NULL, channel_id INTEGER NOT NULL,
+    country TEXT NOT NULL, reserved_at TIMESTAMP NOT NULL, rate_micros BIGINT NOT NULL,
+    local_parts INTEGER NOT NULL, carrier_parts INTEGER, outcome TEXT NOT NULL DEFAULT 'pending',
+    code INTEGER, source TEXT, PRIMARY KEY(record_id,token)
+);
+CREATE INDEX IF NOT EXISTS sms_carrier_time ON sms_carrier_audit(reserved_at,channel_id);
+GRANT SELECT, INSERT, UPDATE ON sms_carrier_audit TO sms_runtime;
 ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_format TEXT NOT NULL DEFAULT '00';
 ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DEFAULT '';
 ALTER TABLE email_records ADD COLUMN IF NOT EXISTS billed_micros BIGINT;

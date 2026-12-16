@@ -26,7 +26,11 @@ if 'DATABASE_URL' in os.environ:
     del os.environ['DATABASE_URL']
 os.environ.setdefault('COZE_PROJECT_ENV', 'DEV')
 
-import app as A  # noqa: E402
+# Tests drive queues explicitly. Import-time workers must not race the temporary
+# schemas or contact providers while another test swaps the connection pool.
+from unittest.mock import patch
+with patch("threading.Thread.start"):
+    import app as A  # noqa: E402
 
 _TMP_DIR = None
 _TMP_DB = None

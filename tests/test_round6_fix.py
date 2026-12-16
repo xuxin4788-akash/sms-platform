@@ -101,7 +101,7 @@ def test_p0_unsubmitted_never_billed():
 
         def send(ref, single_ret):
             with patch.object(A, 'is_sms_api_configured', return_value=True), \
-                    patch.object(A, 'get_team_sms_config', return_value={'id': 1}), \
+                    patch.object(A, 'get_team_sms_config', return_value={'id': 1,'domain':'test.invalid','spid':'test','api_pwd':'test'}), \
                     patch.object(A, 'sms_api_send_single', return_value=single_ret) as mock:
                 resp = client.post('/api/sms/send', json={
                     'phones': ['+521234567001'], 'content': 'hola {nombre}'.replace(' {nombre}', ''),
@@ -230,7 +230,7 @@ def test_p1_recovery_skips_deactivated_user():
         # deactivate the account
         db.execute("UPDATE users SET is_active=0 WHERE id=?", (uid,))
         db.commit()
-        with patch.object(A, 'get_team_sms_config', return_value={'id': 1}), \
+        with patch.object(A, 'get_team_sms_config', return_value={'id': 1,'domain':'test.invalid','spid':'test','api_pwd':'test'}), \
                 patch.object(A, 'is_sms_api_configured', return_value=True), \
                 patch.object(A, 'sms_api_send_single') as single_mock, \
                 patch.object(A, 'sms_api_send_batch') as batch_mock:

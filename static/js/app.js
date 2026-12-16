@@ -1992,6 +1992,7 @@ function smsIssuesCsv(rows, labels) {
 async function reviewSms(phones, content, ids, previewOnly=false) {
     const tr = smsText;
     const labels = {
+        empty:tr('Mensaje vacío después de sustituir variables','模板替换后内容为空'),
         length:tr('Longitud incorrecta','长度错误'), format:tr('Formato incorrecto','格式错误'),
         country:tr('Otro país','国家不匹配'), mobile:tr('Revise el móvil','请核对手机格式'),
         route:tr('Sin ruta','无授权线路'), duplicate:tr('Duplicado','重复号码'),
@@ -5588,6 +5589,7 @@ async function renderConfig(container) {
 
         var initialHtml =
             '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Configuraciones API SMS</h1><button class="btn btn-primary btn-sm" onclick="showAddApiConfig()">+ Nueva Configuracion</button></div>' +
+            '<section class="card mb-4" id="sms-audit"></section>' +
             configs.map(_smsConfigCardHtml).join('') +
             '<div class="card mb-4"><div class="card-body"><div style="padding:12px;background:#EFF6FF;border-radius:8px;font-size:13px;color:#1E293B;"><strong>Nota de facturacion:</strong> Se cobra cada intento por destinatario, incluso rechazos, tiempos de espera y reintentos. Se usa el texto enviado tras normalizar y acortar enlaces. <strong>CJK o acentos conservados, 70 caracteres por SMS</strong> (partes largas de 67) e <strong>texto latino sin acentos, 160 por SMS</strong> (partes largas de 153); un texto mezclado se tarifica como espanol/chino. El editor convierte automaticamente los acentos a caracteres ASCII para la transmision, pero la tarifa sigue la regla por idioma.</div></div></div>';
 
@@ -5603,6 +5605,7 @@ async function renderConfig(container) {
 
         html += '<div class="card"><div class="card-header"><h2>Registros de Actividad</h2></div><div class="table-container"><table><thead><tr><th>Fecha</th><th>Accion</th><th>Detalles</th><th>Estado</th></tr></thead><tbody>' + logRows + '</tbody></table></div></div>';
         container.innerHTML = html;
+        mountSmsAudit(container);
     } catch (err) { container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>'; }
 }
 
@@ -5615,7 +5618,11 @@ async function handleSaveApiConfig(event, configId) {
 }
 
 async function testApiConfig(configId) {
-    try { var data = await api('/api/config/sms/test', { method: 'POST', body: { config_id: configId } }); showToast(data.message, 'success'); }
+    try { var data = await api('/api/config/sms/test', { method: 'POST', body: { config_id: configId } });
+        const delta=data.clock_delta;
+        const clock=delta==null?smsText('Sin hora HTTP','未返回 HTTP 时间'):smsText('Diferencia estimada','估算时差')+' '+delta+' s';
+        const warn=delta!=null && Math.abs(delta)>10;
+        showToast(data.message+' · '+clock+(warn?smsText(' · Revise NTP',' · 请检查 NTP'):''),warn?'warning':'success'); }
     catch (err) { showToast(err.message, 'error'); }
 }
 
@@ -6233,6 +6240,84 @@ function toEsDateInput(v) {
 // Unified API Config page (Configuracion de APIs)
 // SMS + Voz merged per country, Correo (SMTP) separate.
 // ============================================================
+function mountSmsAudit(container) {
+    const host = container.querySelector('#sms-audit');
+    if (!host || state.user.role !== 'admin') return;
+    const tr = smsText, today = todayLocalStr();
+    host.innerHTML = '<div class="card-header"><h3>'+tr('SMS · Canales y conciliación','短信 · 通道与段数对账')+'</h3></div>'+
+        '<div class="card-body"><form class="flex gap-2" style="flex-wrap:wrap;align-items:center">'+
+        '<label>'+tr('Desde','从')+' <input type="date" name="start" required value="'+today+'"></label>'+
+        '<label>'+tr('Hasta','至')+' <input type="date" name="end" required value="'+today+'"></label>'+
+        '<button class="btn btn-secondary btn-sm">'+tr('Consultar','查询')+'</button></form>'+
+        '<p class="text-secondary mt-2">'+tr(
+            'Hora de Venezuela · Solo SMS nuevos. Se comparan envíos aceptados con partes válidas. Diferencia USD = (proveedor − plataforma) × tarifa al enviar. No modifica la liquidación.',
+            '按委内瑞拉日期，仅统计升级后新建的短信。只比较已受理且返回有效段数的提交。参考差额 =（供应商段数 − 平台段数）× 提交时平台单价，不调整正式结算。')+
+        '</p><div class="mt-3" data-result aria-live="polite"></div></div>';
+    const form=host.querySelector('form'), output=host.querySelector('[data-result]');
+    let sequence=0;
+    async function load() {
+        const current=++sequence;
+        output.textContent=tr('Consultando…','正在查询…');
+        try {
+            const params=new URLSearchParams({from:form.elements.start.value,to:form.elements.end.value});
+            const report=await api('/api/config/sms/reconciliation?'+params);
+            if (!host.isConnected || current!==sequence) return;
+            output.replaceChildren();
+            const badges=document.createElement('div');
+            badges.className='flex gap-2';
+            badges.style.flexWrap='wrap';
+            for (const ch of report.channels) {
+                const badge=document.createElement('span');
+                badge.className='badge '+(ch.ready?'badge-green':'badge-yellow');
+                badge.textContent='#'+ch.id+' '+ch.name+' · '+(!ch.active?tr('Inactivo','停用'):
+                    ch.ready?tr('Configurado','配置齐全'):tr('Configuración incompleta','配置不完整'));
+                badges.append(badge);
+            }
+            const clock=document.createElement('p');
+            clock.className='mt-2';
+            clock.textContent=tr('Diferencia aplicación/BD','应用与数据库时差')+' '+report.clock_delta+
+                ' s · '+tr('El estado local no comprueba la conexión. El botón Probar consulta el reloj HTTP del proveedor.',
+                '本地检查不验证连通性。点击通道测试可核对供应商 HTTP 时钟。');
+            if (Math.abs(report.clock_delta)>10) clock.className='alert alert-warning';
+            output.append(badges,clock);
+            if (!report.rows.length) {
+                const note=document.createElement('p');
+                note.textContent=tr('Sin envíos nuevos en este periodo.','所选日期内暂无新短信。');
+                output.append(note);
+                return;
+            }
+            const columns=[
+                ['channel_id','Canal','通道'],['country','País','国家'],['attempts','Intentos','提交任务'],
+                ['rejected','Rechazados','拒绝'],['uncertain','Pendientes / sin confirmar','待处理或待核实'],
+                ['missing','Sin partes','缺少有效段数'],['comparable','Comparables','可比提交'],
+                ['platform','Partes locales','平台段数'],['carrier','Partes proveedor','供应商段数'],
+                ['mismatches','Diferencias','不一致条数'],['delta_micros','Diferencia USD','参考差额 USD'],
+                ['clock_errors','Código 102','时间验证错误 102']];
+            const wrap=document.createElement('div');
+            wrap.className='table-container mt-3';
+            const table=document.createElement('table'), header=table.createTHead().insertRow();
+            for(const [,es,zh] of columns) {
+                const th=document.createElement('th');
+                th.textContent=tr(es,zh);
+                header.append(th);
+            }
+            const body=table.createTBody();
+            for(const row of report.rows) {
+                const line=body.insertRow();
+                for(const [key] of columns) {
+                    const cell=line.insertCell();
+                    cell.textContent=key==='delta_micros'?(row.comparable?(row[key]/1e6).toFixed(6):'—'):row[key];
+                    if (row[key] && ['mismatches','clock_errors','missing'].includes(key)) cell.style.color='#b54708';
+                }
+            }
+            wrap.append(table);
+            output.append(wrap);
+        } catch(e) { if (current===sequence) output.textContent=e.message; }
+    }
+    form.onsubmit=e=>{e.preventDefault();load();};
+    load();
+}
+
 function smsFormatFields(c) {
     const opts={'00':'00 + CC + N',e164:'+CC + N',digits:'CC + N',local:'N',custom:smsText('Prefijo','前缀')+' + CC + N'};
     return '<div class="form-group"><label>'+smsText('Formato del proveedor SMS','短信供应商号码格式')+'</label><select name="sms_format">'+
@@ -6242,8 +6327,8 @@ function smsFormatFields(c) {
         '</label><input name="sms_prefix" maxlength="12" pattern="[0-9]*" value="'+escapeHtml(c.sms_prefix||'')+'"></div>';
 }
 function _smsConfigCardHtml(c) {
-    var isCfg = c.domain && c.spid && c.api_pwd;
-    return '<div class="card mb-3"><div class="card-header" style="display:flex;align-items:center;gap:10px;"><h3 translate="no" style="margin:0;">' + escapeHtml(c.name) + ' <span class="badge ' + (c.country === 'MX' ? 'badge-green' : 'badge-blue') + '">' + escapeHtml(c.country) + '</span></h3><span class="badge ' + (c.is_active ? 'badge-green' : 'badge-gray') + '" style="margin-left:auto;">' + (c.is_active ? 'Activa' : 'Inactiva') + '</span></div><div class="card-body"><form onsubmit="handleSaveApiConfig(event, ' + c.id + ')"><div class="form-grid"><div class="form-group"><label>Dominio del Servidor</label><input type="text" name="domain" value="' + escapeHtml(c.domain || '') + '" placeholder="api.infin8linx.com"></div><div class="form-group"><label>Cuenta de Interfaz (SPID)</label><input type="text" name="spid" value="' + escapeHtml(c.spid || '') + '" placeholder="Su cuenta de interfaz"></div><div class="form-group"><label>Contrasena API</label><input type="password" name="api_pwd" value="' + escapeHtml(c.api_pwd || '') + '" placeholder="Contrasena de la API"></div><div class="form-group"><label>Nombre del Remitente</label><input type="text" name="sender_name" value="' + escapeHtml(c.sender_name || '') + '" placeholder="MiEmpresa"></div>' + smsFormatFields(c) + '<div class="form-group"><label>Costo por SMS (' + escapeHtml(c.country || 'pais') + ')</label><input type="number" name="unit_price" value="' + (c.unit_price != null ? c.unit_price : 0) + '" min="0" step="0.0001" placeholder="0.0000"></div></div><div class="flex gap-2 mt-3"><button type="submit" class="btn btn-primary">Guardar</button><button type="button" class="btn btn-secondary" onclick="testApiConfig(' + c.id + ')">Probar</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteApiConfig(' + c.id + ')">Eliminar</button></div></form>' + (isCfg ? '<div class="mt-3"><span class="badge badge-green">API Configurada</span></div>' : '<div class="mt-3"><span class="badge badge-yellow">API No Configurada - Modo Simulacion</span></div>') + '</div></div>';
+    var isCfg = c.ready;
+    return '<div class="card mb-3"><div class="card-header" style="display:flex;align-items:center;gap:10px;"><h3 translate="no" style="margin:0;">' + escapeHtml(c.name) + ' <span class="badge ' + (c.country === 'MX' ? 'badge-green' : 'badge-blue') + '">' + escapeHtml(c.country) + '</span></h3><span class="badge ' + (c.is_active ? 'badge-green' : 'badge-gray') + '" style="margin-left:auto;">' + (c.is_active ? 'Activa' : 'Inactiva') + '</span></div><div class="card-body"><form onsubmit="handleSaveApiConfig(event, ' + c.id + ')"><div class="form-grid"><div class="form-group"><label>Dominio del Servidor</label><input type="text" name="domain" value="' + escapeHtml(c.domain || '') + '" placeholder="api.infin8linx.com"></div><div class="form-group"><label>Cuenta de Interfaz (SPID)</label><input type="text" name="spid" value="' + escapeHtml(c.spid || '') + '" placeholder="Su cuenta de interfaz"></div><div class="form-group"><label>Contrasena API</label><input type="password" name="api_pwd" value="' + escapeHtml(c.api_pwd || '') + '" placeholder="Contrasena de la API"></div><div class="form-group"><label>Nombre del Remitente</label><input type="text" name="sender_name" value="' + escapeHtml(c.sender_name || '') + '" placeholder="MiEmpresa"></div>' + smsFormatFields(c) + '<div class="form-group"><label>Costo por SMS (' + escapeHtml(c.country || 'pais') + ')</label><input type="number" name="unit_price" value="' + (c.unit_price != null ? c.unit_price : 0) + '" min="0" step="0.0001" placeholder="0.0000"></div></div><div class="flex gap-2 mt-3"><button type="submit" class="btn btn-primary">Guardar</button><button type="button" class="btn btn-secondary" onclick="testApiConfig(' + c.id + ')">Probar</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteApiConfig(' + c.id + ')">Eliminar</button></div></form>' + (isCfg ? '<div class="mt-3"><span class="badge badge-green">API Configurada</span></div>' : '<div class="mt-3"><span class="badge badge-yellow">' + smsText('Envío bloqueado: configuración incompleta','配置不完整，已拦截发送') + '</span></div>') + '</div></div>';
 }
 
 // Two provider callback URLs per country (final CDR + realtime status), each
@@ -6424,9 +6509,11 @@ async function renderUnifiedConfig(container) {
         container.innerHTML =
             '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">Configuracion de APIs</h1></div>' +
             '<div class="alert alert-info mb-4"><div class="card-body" style="padding:12px;">SMS y Voz se configuran juntos aqui, agrupados por <strong>País</strong> (Mexico/Colombia/Peru). Cada pais usa sus propias credenciales e infiere el proveedor: con URL+AppID+AccessKey se activa <strong>Infinity</strong>; si faltan, las llamadas quedan deshabilitadas. El Correo (SMTP) se configura aparte, abajo.</div></div>' +
+            '<section class="card mb-4" id="sms-audit"></section>' +
             countryBlocks +
             '<div id="unified-email-body"></div>';
 
+        mountSmsAudit(container);
         renderEmailConfig(document.getElementById('unified-email-body'));
     } catch (e) {
         container.innerHTML = '<div class="empty-state"><p>' + escapeHtml(e.message) + '</p></div>';

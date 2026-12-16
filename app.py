@@ -3,6 +3,7 @@ import re
 import sqlite3
 import hashlib
 import sms_numbers
+import sms_audit
 import secrets
 import string
 import csv
@@ -681,6 +682,8 @@ def close_db(exception):
             db.close()
 
 def _sms_dispatch_schema(execute, columns):
+    execute(sms_audit.SCHEMA)
+    execute(sms_audit.INDEX)
     # Historical pending rows carry no proof that submission never started.
     for name, definition in (
         ('dispatch_state', "TEXT NOT NULL DEFAULT 'legacy'"),
@@ -3267,24 +3270,7 @@ def has_page_permission(user, page):
 # ============================================================
 
 # Status code mapping from API docs
-SMS_STATUS_CODES = {
-    0: 'Exito',
-    10: 'Parametros requeridos faltantes',
-    11: 'Parametros invalidos',
-    12: 'Cuenta/contrasena incorrectos',
-    13: 'Saldo insuficiente',
-    14: 'IP no en lista blanca',
-    15: 'Limite de frecuencia excedido',
-    16: 'Problema con el contenido',
-    17: 'Error de codificacion',
-    18: 'Problema con la firma',
-    19: 'Error de plantilla',
-    20: 'SMS no encontrado',
-    21: 'Error del sistema',
-    22: 'Numero invalido',
-    23: 'Contenido sensible',
-    24: 'Numero en lista negra',
-}
+SMS_STATUS_CODES = sms_audit.REQUEST
 
 # Delivery report (DR) state returned by /sms/state
 SMS_DR_STATE_NAMES = {0: 'En proceso', 1: 'Entregado', 2: 'Fallido'}
@@ -3324,6 +3310,7 @@ def get_sms_api_config(config_id=None):
     except (ValueError, TypeError):
         uprice = 0.0
     return {
+        'is_active': bool(config['is_active']),
         'id': config['id'],
         'name': config['name'] or '',
         'country': config['country'] or '',
@@ -4088,7 +4075,7 @@ def is_sms_api_configured(user_id=None):
         config = get_sms_api_config()
     if not config:
         return False
-    return bool(config['domain'] and config['spid'] and config['api_pwd'])
+    return sms_audit.ready(config)
 
 def sms_api_send_single(phone, content, config=None):
     """Send a single SMS via the API.
@@ -4249,8 +4236,20 @@ def sms_api_check_charset(content, config=None):
     }
 
     try:
+        started = time.time()
         resp = http_requests.get(url, params=params, timeout=15)
+        finished = time.time()
         result = resp.json()
+        if not isinstance(result,dict):
+            return {'code':-4,'msg':'Respuesta inválida'}
+        result['clock_delta'] = None
+        try:
+            from email.utils import parsedate_to_datetime
+            stamp = parsedate_to_datetime(resp.headers['Date'])
+            if stamp.tzinfo is not None:
+                result['clock_delta'] = round(stamp.timestamp()-(started+finished)/2,2)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            pass
         return result
     except http_requests.exceptions.Timeout:
         return {'code': -2, 'msg': 'Tiempo de espera agotado', 'data': None}
@@ -7723,7 +7722,7 @@ def _sms_status_from_code(code=None, msgid='', api_msg='', per_item=None, per_it
         if mid:
             return 'sent', mid, ''
         return 'verifying', '', 'Aceptado sin numero de mensaje; verifique con el operador'
-    return 'failed', '', SMS_STATUS_CODES.get(state, 'Rechazado por el operador')
+    return 'failed', '', sms_audit.ITEM.get(state, f'Rechazado / 供应商拒绝 ({state})')
 
 
 def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
@@ -7739,11 +7738,17 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
     records = []
     errors = []
 
-    def _upd(rid, status, msgid, api_code, api_msg):
-        db.execute(
-            "UPDATE sms_records SET status=?, msgid=?, api_code=?, api_msg=?, dispatch_state='done', sent_at=datetime('now') WHERE id=? AND status='pending'",
-            (status, msgid, api_code, api_msg, rid)
+    tokens = {r['id']:r['token'] for r in pending_rows}
+
+    def _upd(rid, status, msgid, api_code, api_msg, source='request', parts=None):
+        if status == 'failed' and source == 'request':
+            api_msg = SMS_STATUS_CODES.get(api_code, api_msg)
+        changed = db.execute(
+            "UPDATE sms_records SET status=?, msgid=?, api_code=?, api_msg=?, dispatch_state='done', sent_at=datetime('now') WHERE id=? AND status='pending' AND dispatch_token=?",
+            (status, msgid, api_code, api_msg, rid, tokens[rid])
         )
+        if changed.rowcount:
+            sms_audit.finish(db,rid,tokens[rid],status,api_code,source,parts)
 
     if not pending_rows:
         return records, errors
@@ -7795,7 +7800,10 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
         elif res.get('data'):
             code = -1
         st, mid2, dmsg = _sms_status_from_code(code, mid, str(res.get('msg') or ''))
-        _upd(p['id'], st, mid2, code, dmsg)
+        if st == 'failed':
+            dmsg = SMS_STATUS_CODES.get(code,dmsg)
+        parts = res['data'].get('parts') if isinstance(res.get('data'),dict) else None
+        _upd(p['id'], st, mid2, code, dmsg, 'single', parts)
         db.commit()
         records.append({'phone': p['phone'], 'status': st, 'msgid': mid2})
         if st == 'failed':
@@ -7835,7 +7843,7 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
                     item = result_map.get(p['phone'])
                     st, mid2, dmsg = _sms_status_from_code(None, '', api_msg, per_item=item, per_item_missing=item is None)
                     rcode = _sms_code(item.get('state')) if item else None
-                    _upd(p['id'], st, mid2, rcode, dmsg)
+                    _upd(p['id'], st, mid2, rcode, dmsg, 'item', item.get('parts') if item else None)
                     records.append({'phone': p['phone'], 'status': st, 'msgid': mid2})
                     if st == 'failed':
                         errors.append("%s: %s" % (p['phone'], dmsg))
@@ -7856,12 +7864,7 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
             db.commit()
         return records, errors
 
-    # Simulation mode (provider not configured) - only used for FRESH sends.
-    for p in pending_rows:
-        _upd(p['id'], 'sent', '', 0, 'API no configurada - envio simulado')
-        records.append({'phone': p['phone'], 'status': 'sent', 'simulated': True})
-    db.commit()
-    return records, errors
+    raise RuntimeError('SMS provider missing')
 
 
 # ============================================================
@@ -7902,7 +7905,7 @@ def _sms_pending_recovery_once():
                     allowed = sms_numbers.address(r['phone'],route) == r['phone']
                 except ValueError:
                     allowed = False
-            if allowed and r['dispatch_state'] == 'queued' and r['current_day']:
+            if allowed and (r['content'] or '').strip() and r['dispatch_state'] == 'queued' and r['current_day']:
                 queued.append(dict(id=r['id'], phone=r['phone'], msg=r['content'], token=token))
                 continue
             processed += db.execute(
@@ -8015,6 +8018,9 @@ def _sms_review(db, data, rows, names, cache, content, country, config):
                 continue
             n = row['number']
             msg = build_sms_message(content, n, names, cache, shorten_db=db, shorten_commit=False)
+            if not msg.strip():
+                row['error'] = 'empty'
+                continue
             row['segments'] = sms_billing_segments_short(msg)
             if data.get('preview'):
                 row['message'] = msg
@@ -8025,7 +8031,7 @@ def _sms_review(db, data, rows, names, cache, content, country, config):
     key = app.secret_key
     digest = hmac.new(key.encode() if isinstance(key,str) else key, fingerprint.encode(), hashlib.sha256).hexdigest()
     if not data.get('preview'):
-        if data.get('review') != digest:
+        if any(r.get('error') for r in rows) or data.get('review') != digest:
             return jsonify(error='Cambió la selección o la ruta. Revise el envío.'), 409
         return None
     remaining = None
@@ -8054,7 +8060,7 @@ def _sms_review(db, data, rows, names, cache, content, country, config):
                   after=None if remaining is None else max(0,remaining-required), review=digest, required=required,
                   export_allowed=g.user['role']=='admin' or business_policy.allowed(business_policy.load(db,
                       g.user['id'] if g.user['role']=='team_admin' else g.user.get('team_creator_id')), 'export'),
-                  ready=bool(config and all(config.get(k) for k in ('domain','spid','api_pwd'))))
+                  ready=sms_audit.ready(config))
     if g.user['role']=='admin' or business_policy.settlement_rights(db,g.user)[0]:
         result['estimated_cost'] = round(total*get_sms_unit_price_for(g.user['id'],db), 6)
     response = jsonify(result)
@@ -8170,7 +8176,7 @@ def send_sms():
             scope = quota_country.upper() if quota['scope'] == 'country' else 'total'
             return jsonify(error='Limite diario alcanzado (%s): %s de %s SMS hoy. Este envio requiere %s numero(s).'
                            % (scope, quota['used'], quota['limit'], send_delta)), 429
-    api_configured = is_sms_api_configured(g.user['id'])
+    api_configured = sms_audit.ready(sms_config)
     # El pais de la cuenta SIEMPRE sigue al Administrador de Equipo. Si el equipo
     # no tiene pais asignado, o ese pais no tiene configuracion SMS, no se cae en
     # simulacion ni en la config global: se rechaza con 404.
@@ -8195,19 +8201,8 @@ def send_sms():
             return jsonify({
                 'error': 'No hay configuracion SMS para el pais (%s) de este equipo. Contacta al Administrador del Sistema.' % country.upper()
             }), 404
-    if retry_targets and not api_configured:
-        return jsonify({
-            'error': 'No hay proveedor SMS configurado; no se puede reenviar el lote. Verifica en Registros SMS.'
-        }), 503
-    # P0-2: channels exist but none is active — an admin must NOT silently fall
-    # back to simulation (fake "success" while the channel is disabled). Only a
-    # truly fresh install with ZERO channel rows keeps the sim/test path.
     if not api_configured:
-        has_any_config = db.execute("SELECT 1 FROM sms_api_configs LIMIT 1").fetchone()
-        if has_any_config:
-            return jsonify({
-                'error': 'El canal de SMS esta desactivado. Activa una configuracion SMS para poder enviar.'
-            }), 503
+        return jsonify(error='Canal SMS incompleto o desactivado / 短信通道配置不完整或已停用'), 503
     api_config_id = sms_config.get('id') if sms_config else None
 
     # ============ PHASE 1 (transaction): lock + short links + pending records -> COMMIT ============
@@ -8273,21 +8268,9 @@ def send_sms():
                 (phone, name, msg, api_config_id, phone_bill_segments.get(phone, 1), client_ref, g.user['id'])
             )
             pending_records.append({'id': cur.lastrowid, 'phone': phone, 'name': name, 'msg': msg, 'bill_segments': phone_bill_segments.get(phone, 1)})
-    else:
-        # API not configured - simulate sending (for testing). Still two-phase so
-        # the short links committed at the same point as the records.
-        for p in phones:
-            phone = (p or '').strip()
-            if not phone:
-                continue
-            name = contact_names.get(phone, '')
-            msg = build_sms_message(content, phone, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
-            bill_segments = sms_billing_segments_short(msg)
-            cur = db.execute(
-                "INSERT INTO sms_records (phone, contact_name, content, status, msgid, api_code, api_msg, api_config_id, billed_segments, request_id, created_by, created_at) VALUES (?, ?, ?, 'pending', '', NULL, '', ?, ?, ?, ?, datetime('now'))",
-                (phone, name, msg, api_config_id, bill_segments, client_ref, g.user['id'])
-            )
-            pending_records.append({'id': cur.lastrowid, 'phone': phone, 'name': name, 'msg': msg, 'bill_segments': bill_segments})
+    if any(not p['msg'].strip() for p in pending_records):
+        db.rollback()
+        return jsonify(error='Mensaje vacío tras sustituir variables / 模板替换后内容为空'), 400
 
     if 'review' in data:
         predicted = {r['number']: r['segments'] for r in rows}
@@ -8303,7 +8286,9 @@ def send_sms():
             "UPDATE sms_records SET dispatch_state=?, dispatch_token=?, "
             "quota_country=?, quota_reserved_at=datetime('now'), dispatch_at=datetime('now') "
             f"WHERE id IN ({marks})",
-            ('queued' if api_configured else 'simulation', token, quota_country, *(r['id'] for r in pending_records)))
+            ('queued', token, quota_country, *(r['id'] for r in pending_records)))
+        sms_audit.reserve(db, pending_records, dial_country,
+                          get_sms_unit_price_for(g.user['id'],db), bool(retry_targets))
     # COMMIT phase 1: pending records + short links become visible to other
     # transactions immediately; the daily-quota/user row lock is released.
     db.commit()
@@ -8346,8 +8331,7 @@ def send_sms():
         result_msg += f', {failed_count} fallido(s)'
     if retry_targets:
         result_msg = 'Reintento: ' + result_msg
-    if not api_configured:
-        result_msg += ' (modo simulacion - API no configurada)'
+
 
     return jsonify({'message': result_msg, 'records': records, 'errors': errors[:10]})
 
@@ -9192,11 +9176,29 @@ def get_sms_configs():
             'api_pwd': c['api_pwd'] or '',
             'sender_name': c['sender_name'] or '',
             'sms_format': c['sms_format'], 'sms_prefix': c['sms_prefix'],
+            'ready': sms_audit.ready(dict(c)),
             'unit_price': float(c['unit_price']) if 'unit_price' in c.keys() and c['unit_price'] is not None else 0.0,
             'is_active': bool(c['is_active']),
             'updated_at': c['updated_at']
         })
     return jsonify({'configs': config_list})
+
+@app.route('/api/config/sms/reconciliation')
+@admin_required
+def sms_carrier_report():
+    today = (datetime.utcnow() - timedelta(hours=4)).date().isoformat()
+    start = request.args.get('from',today)
+    end = request.args.get('to',today)
+    try:
+        lo, hi = ve_day_utc_bounds(start,end)
+        if not lo or not hi or lo >= hi:
+            raise ValueError()
+    except (ValueError,OverflowError):
+        return jsonify(error='Fechas no válidas / 日期无效'),400
+    response = jsonify(**sms_audit.report(get_db(),lo,hi), from_day=start,to_day=end)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
+
 
 @app.route('/api/config/sms', methods=['POST'])
 @admin_required
@@ -9273,12 +9275,12 @@ def test_sms_config():
     config_id = data.get('config_id')
     db = get_db()
     config = get_sms_api_config(config_id)
-    if not config or not (config.get('domain') and config.get('spid') and config.get('api_pwd')):
+    if not sms_audit.ready(config):
         return jsonify({'error': 'Configure el Dominio, SPID y Contrasena API primero'}), 400
 
     # Test connection by calling charset check with a simple text
     result = sms_api_check_charset("Test", config)
-    api_code = result.get('code', -1)
+    api_code = _sms_code(result.get('code'))
 
     if api_code == 0:
         charset_info = result.get('data', {})
@@ -9289,6 +9291,7 @@ def test_sms_config():
                 'result': 'success'
             }), 'success')
         return jsonify({
+            'clock_delta':result.get('clock_delta'),
             'message': f'Conexion exitosa. Codificacion detectada: {charset_info.get("charset", "N/A")}. '
                        f'Longitud por SMS: {charset_info.get("single", "N/A")} caracteres.'
         })
@@ -11070,45 +11073,29 @@ def get_send_logs():
 @app.route('/api/sms/query-status', methods=['POST'])
 @login_required
 def query_sms_status_endpoint():
-    """Query delivery status for sent messages."""
-    data = request.get_json()
-    record_ids = data.get('record_ids', [])
-    if not record_ids:
-        return jsonify({'error': 'IDs de registros son requeridos'}), 400
-
+    data = request.get_json(silent=True)
+    ids = data.get('record_ids') if isinstance(data,dict) else None
+    if not isinstance(ids,list) or not 1 <= len(ids) <= 500 or any(
+            not re.fullmatch(r'[1-9][0-9]{0,9}',str(i)) or int(i)>2147483647 for i in ids):
+        return jsonify(error='Seleccione entre 1 y 500 registros'),400
+    ids = sorted(set(map(int,ids)))
     db = get_db()
-    if not is_sms_api_configured():
-        return jsonify({'error': 'API SMS no configurada'}), 400
+    scope,params = _scope_where('r',g.user['id'],g.user['role'])
+    records = db.execute(f"""SELECT r.id,r.api_config_id,r.msgid,r.status
+        FROM sms_records r WHERE ({scope}) AND r.id IN ({','.join('?' for _ in ids)})""",
+        [*params,*ids]).fetchall()
+    if len(records)!=len(ids):
+        return jsonify(error='Acceso denegado'),403
+    if any(not r['api_config_id'] or not r['msgid'] for r in records):
+        return jsonify(error='Falta canal o ID de mensaje / 缺少原通道或消息 ID'),409
+    pending = [r for r in records if r['status']=='sent']
+    summary = dict(checked=0,delivered=0,failed=0,channels=0,errors=[])
+    updates = _poll_sms_receipts(db,pending,summary,manual=True)
+    changed = summary['delivered'] + summary['failed']
+    if summary['errors'] and not updates:
+        return jsonify(error='; '.join(summary['errors'])),502
+    return jsonify(message=f'{changed} estado(s) actualizado(s)',updates=updates,**summary)
 
-    # Get msgids from records
-    placeholders = ','.join(['?'] * len(record_ids))
-    records = db.execute(
-        f"SELECT id, msgid, phone FROM sms_records WHERE id IN ({placeholders}) AND msgid != ''",
-        record_ids
-    ).fetchall()
-
-    if not records:
-        return jsonify({'error': 'No se encontraron mensajes con ID de API'}), 404
-
-    msgids = [r['msgid'] for r in records]
-    result = sms_api_query_status(msgids)
-    api_code = result.get('code', -1)
-
-    if api_code == 0 and result.get('data'):
-        # Apply provider delivery reports: 1 = delivered, 2 = failed,
-        # anything else = still submitted (keep 'sent').
-        updated = apply_delivery_reports(db, result['data'])
-        db.commit()
-        return jsonify({'message': f'{updated} estado(s) actualizado(s)',
-                        'updates': [
-                            {'msgid': it.get('msgid', ''),
-                             'state': it.get('state', 0),
-                             'state_name': SMS_DR_STATE_NAMES.get(it.get('state', 0), 'En proceso')}
-                            for it in result['data']
-                        ]})
-    else:
-        error_msg = SMS_STATUS_CODES.get(api_code, result.get('msg', 'Error'))
-        return jsonify({'error': f'Error al consultar estado (codigo {api_code}): {error_msg}'}), 400
 
 @app.route('/api/sms/check-charset', methods=['POST'])
 @login_required
@@ -11119,7 +11106,13 @@ def check_sms_charset():
     if not content:
         return jsonify({'error': 'Contenido es requerido'}), 400
 
-    if not is_sms_api_configured():
+    content = normalize_sms_text(content).strip()
+    if not content:
+        return jsonify(error='Contenido vacío / 内容为空'), 400
+    config = get_team_sms_config(g.user['id'])
+    if g.user['role'] != 'admin' and not business_policy.channel_enabled(get_db(),g.user,'sms'):
+        return jsonify(error='Canal no autorizado'),403
+    if not sms_audit.ready(config):
         # Estimate on the normalized text, as in the actual send path.
         normalized = normalize_sms_text(content)
         billing_class = sms_billing_class(normalized)
@@ -11142,8 +11135,8 @@ def check_sms_charset():
             'api_configured': False
         })
 
-    result = sms_api_check_charset(content)
-    api_code = result.get('code', -1)
+    result = sms_api_check_charset(content,config)
+    api_code = _sms_code(result.get('code'))
     if api_code == 0:
         data = result.get('data', {})
         normalized = normalize_sms_text(content)
@@ -11583,49 +11576,65 @@ DR_BATCH_LIMIT = 100
 DR_LOCK_ID = 82347110
 
 
-def apply_delivery_reports(db, items):
-    """Apply provider /sms/state rows to sms_records.
-
-    state 1 -> delivered (set delivered_at), state 2 -> failed,
-    0/other -> keep 'sent' (still in flight). Always stamps dr_checked_at
-    and dr_state. Returns number of rows whose status changed.
-    """
-    changed = 0
-    now = datetime.utcnow().isoformat(sep=' ', timespec='seconds')
-    # Sort deterministically so concurrent updaters would lock rows in the
-    # same order (the scheduler already holds a cross-worker advisory lock;
-    # this is defense in depth against deadlocks).
-    items = sorted(items or [], key=lambda it: str(it.get('msgid', '') or ''))
+def apply_delivery_reports(db, items, channel_id, requested):
+    """Accept only unambiguous replies for the exact original dispatch scope."""
+    replies = {}
     for item in items:
-        msgid = str(item.get('msgid', '') or '').strip()
-        if not msgid:
+        if not isinstance(item, dict):
             continue
-        state = item.get('state', 0)
-        try:
-            state = int(state)
-        except (TypeError, ValueError):
-            state = 0
-        if state == 1:
-            new_status, delivered_clause = 'delivered', "delivered_at=datetime('now'),"
-        elif state == 2:
-            new_status, delivered_clause = 'failed', ''
-        else:
-            new_status, delivered_clause = 'sent', ''
-        cur = db.execute(
-            f"UPDATE sms_records SET {delivered_clause} status=?, dr_state=?, dr_checked_at=? "
-            "WHERE msgid=? AND status<>?",
-            (new_status, state, now, msgid, new_status)
-        )
-        if cur.rowcount:
-            changed += cur.rowcount
-        else:
-            # Still record the check time for in-flight messages so the
-            # backoff window advances even when state stays 0.
-            db.execute(
-                "UPDATE sms_records SET dr_state=?, dr_checked_at=? WHERE msgid=? AND status='sent'",
-                (state, now, msgid)
-            )
-    return changed
+        mid = _sms_mid(item.get('msgid'))
+        if mid and mid in requested:
+            replies[mid] = _sms_code(item.get('state')) if mid not in replies else None
+    updates = []
+    for mid,state in sorted(replies.items()):
+        if state not in (0,1,2):
+            continue
+        status = ('sent','delivered','failed')[state]
+        stamp = "delivered_at=datetime('now')," if state==1 else ''
+        changed = db.execute(f"""UPDATE sms_records SET {stamp} status=?,dr_state=?,dr_checked_at=datetime('now')
+            WHERE id=? AND api_config_id=? AND msgid=? AND status='sent'""",
+            (status,state,requested[mid],channel_id,mid))
+        if changed.rowcount:
+            updates.append(dict(msgid=mid,state=state,state_name=SMS_DR_STATE_NAMES[state]))
+    return updates
+
+
+def _poll_sms_receipts(db, records, summary, manual=False):
+    groups = {}
+    for row in records:
+        by_id = groups.setdefault(row['api_config_id'],{})
+        mid = row['msgid']
+        by_id[mid] = row['id'] if mid not in by_id else None
+    updates = []
+    for channel, ids in groups.items():
+        cfg = get_sms_api_config(channel) if channel else None
+        if not sms_audit.ready(cfg):
+            summary['errors'].append('Sin canal original / 缺少原通道配置')
+            continue
+        mids = [mid for mid,rid in ids.items() if rid and mid and ',' not in mid]
+        if len(mids)!=len(ids):
+            summary['errors'].append('ID ambiguo / 消息 ID 存在歧义')
+        for i in range(0,len(mids),100):
+            chunk = mids[i:i+100]
+            try:
+                result = sms_api_query_status(chunk,cfg)
+            except Exception:
+                result = {}
+            code = _sms_code(result.get('code')) if isinstance(result,dict) else -1
+            if code!=0 or not isinstance(result.get('data'),list) or not result['data']:
+                summary['errors'].append(SMS_STATUS_CODES.get(code,f'Error de consulta ({code})'))
+                continue
+            applied = apply_delivery_reports(db,result['data'],channel,{mid:ids[mid] for mid in chunk})
+            db.commit()
+            summary['checked'] += len(applied)
+            summary['delivered'] += sum(u['state']==1 for u in applied)
+            summary['failed'] += sum(u['state']==2 for u in applied)
+            summary['channels'] += 1
+            if manual:
+                updates.extend(applied)
+            else:
+                time.sleep(0.4)
+    return updates
 
 
 def _sms_dr_sync_impl(triggered_by='scheduler', backfill=False, max_records=None):
@@ -11654,7 +11663,7 @@ def _sms_dr_sync_impl(triggered_by='scheduler', backfill=False, max_records=None
             rows = db.execute(
                 """
                 SELECT id, msgid, api_config_id FROM sms_records
-                WHERE status='sent' AND coalesce(msgid,'')<>''
+                WHERE api_config_id IS NOT NULL AND status='sent' AND coalesce(msgid,'')<>''
                 ORDER BY sent_at DESC LIMIT ?
                 """,
                 (limit,)
@@ -11663,7 +11672,7 @@ def _sms_dr_sync_impl(triggered_by='scheduler', backfill=False, max_records=None
             rows = db.execute(
                 """
                 SELECT id, msgid, api_config_id FROM sms_records
-                WHERE status='sent' AND coalesce(msgid,'')<>''
+                WHERE api_config_id IS NOT NULL AND status='sent' AND coalesce(msgid,'')<>''
                   AND sent_at >= ?
                 ORDER BY sent_at DESC LIMIT ?
                 """,
@@ -11674,50 +11683,7 @@ def _sms_dr_sync_impl(triggered_by='scheduler', backfill=False, max_records=None
             return summary
         summary['pending'] = len(rows)
 
-        # Group by channel; records without a stored channel fall back to
-        # the team/global default config.
-        groups = {}
-        for r in rows:
-            groups.setdefault(r['api_config_id'], []).append(r)
-
-        for config_id, recs in groups.items():
-            config = get_sms_api_config(config_id) if config_id else None
-            if not config:
-                config = get_sms_api_config(None)
-            if not config or not config.get('domain'):
-                summary['errors'].append('no_config')
-                continue
-            # Query in chunks of 100 (provider /sms/state single-call cap).
-            for i in range(0, len(recs), 100):
-                chunk = recs[i:i + 100]
-                msgids = [c['msgid'] for c in chunk]
-                try:
-                    result = sms_api_query_status(msgids, config)
-                except Exception as exc:  # network/provider hiccup
-                    summary['errors'].append(str(exc)[:120])
-                    continue
-                if result.get('code') == 0 and result.get('data'):
-                    before_del = db.execute(
-                        "SELECT count(*) c FROM sms_records WHERE status='delivered'"
-                    ).fetchone()['c']
-                    before_fail = db.execute(
-                        "SELECT count(*) c FROM sms_records WHERE status='failed'"
-                    ).fetchone()['c']
-                    apply_delivery_reports(db, result['data'])
-                    db.commit()
-                    after_del = db.execute(
-                        "SELECT count(*) c FROM sms_records WHERE status='delivered'"
-                    ).fetchone()['c']
-                    after_fail = db.execute(
-                        "SELECT count(*) c FROM sms_records WHERE status='failed'"
-                    ).fetchone()['c']
-                    summary['checked'] += len(result['data'])
-                    summary['delivered'] += max(0, after_del - before_del)
-                    summary['failed'] += max(0, after_fail - before_fail)
-                    summary['channels'] += 1
-                else:
-                    summary['errors'].append(str(result.get('code', 'err')))
-                time.sleep(0.4)  # be gentle with the provider
+        _poll_sms_receipts(db,rows,summary)
     except Exception as exc:
         summary['errors'].append(str(exc)[:160])
         app.logger.warning('[sms-dr] sync error: %s', exc)
@@ -17597,6 +17563,7 @@ with app.app_context():
         if not role:
             raise RuntimeError('Invalid runtime database privileges')
         db.execute('SELECT quota_country FROM sms_attempts LIMIT 0')
+        db.execute('SELECT local_parts,carrier_parts FROM sms_carrier_audit LIMIT 0')
         db.execute('SELECT uid FROM business_access LIMIT 0')
         db.execute('SELECT billed_micros FROM email_records LIMIT 0')
         _mail_baseline(db)
