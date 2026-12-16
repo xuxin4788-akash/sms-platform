@@ -940,6 +940,7 @@ window.panelLabels = {
   "Números SMS únicos": "去重短信号码",
   "Primera llamada": "首次通话",
   "Última llamada": "最后通话",
+  "APP no disponible para esta cuenta": "当前账户不可选择此应用",
   "Sin coincidencias": "无匹配结果",
   "No hay miembros asignados.": "尚未分配员工。",
   "Inicio": "开始",

@@ -7054,6 +7054,34 @@ def list_contacts():
         'total_pages': (total + per_page - 1) // per_page
     })
 
+def _contact_apps(db):
+    """Use the same team and public names for selection, templates and writes."""
+    own_team_id = _sender_scope(g.user)[0]
+    clause, params = _sender_team_clause(own_team_id)
+    # ORDER BY must use the GROUP BY expression (the alias k): ordering by the
+    # bare aggregated column app_name raises a strict-PostgreSQL error ("column
+    # must appear in GROUP BY or be used in an aggregate"), which made /api/apps
+    # 500 on PG and silently left the contact editor with only "Sin APP".
+    rows = db.execute(
+        "SELECT LOWER(TRIM(app_name)) AS k, MAX(app_name) AS app_name FROM email_app_senders "
+        "WHERE app_name <> '' AND " + clause + " GROUP BY LOWER(TRIM(app_name)) ORDER BY k",
+        params
+    ).fetchall()
+    names = (row['app_name'].strip() for row in rows)
+    return {name.lower(): name for name in names if name}
+
+
+def _contact_app_name(raw, allowed):
+    if raw is None:
+        return ''
+    if not isinstance(raw, str):
+        return None
+    name = raw.strip()
+    if not name:
+        return ''
+    return allowed.get(name.lower()) if len(name) <= 255 else None
+
+
 @app.route('/api/contacts', methods=['POST'])
 @login_required
 def create_contact():
@@ -7062,7 +7090,9 @@ def create_contact():
     phone = _contact_phone((data.get('phone') or '').strip(), _sms_dial_country(g.user))
     notes = (data.get('notes') or '').strip()
     remark = (data.get('remark') or '').strip()
-    app_name = (data.get('app_name') or '').strip()[:255]
+    app_name = _contact_app_name(data.get('app_name'), _contact_apps(get_db()))
+    if app_name is None:
+        return jsonify(error='APP no disponible para esta cuenta'), 403
     amount = _parse_money(data.get('amount'))
     discount_amount = _parse_money(data.get('discount_amount'))
     payment_link = (data.get('payment_link') or '').strip()
@@ -7183,7 +7213,12 @@ def update_contact(contact_id):
             group_id = int(group_id)
         except (TypeError, ValueError):
             group_id = None
-    app_name = (str(data.get('app_name', contact['app_name'] or '') or '')).strip()[:255]
+    # An unchanged legacy value belongs only to this contact. Never write it back.
+    old_app = contact['app_name'] or ''
+    keep_app = 'app_name' not in data or data['app_name'] in (old_app, old_app.strip())
+    app_name = None if keep_app else _contact_app_name(data['app_name'], _contact_apps(db))
+    if not keep_app and app_name is None:
+        return jsonify(error='APP no disponible para esta cuenta'), 403
     amount = _parse_money(data.get('amount', contact['amount']))
     discount_amount = _parse_money(data.get('discount_amount', contact['discount_amount']))
     payment_link = (str(data.get('payment_link', contact['payment_link'] or '') or '')).strip()
@@ -7196,8 +7231,8 @@ def update_contact(contact_id):
         raw_fu = contact['next_follow_up_at'] if 'next_follow_up_at' in ckeys else None
         next_follow_up_at = raw_fu.strftime('%Y-%m-%d %H:%M:%S') if hasattr(raw_fu, 'strftime') else raw_fu
     db.execute(
-        "UPDATE contacts SET name=?, phone=?, notes=?, remark=?, group_id=?, app_name=?, amount=?, discount_amount=?, payment_link=?, email=?, next_follow_up_at=?, follow_up_note=? WHERE id=?",
-        (name, phone, notes, remark, group_id, app_name, amount, discount_amount, payment_link, email,
+        "UPDATE contacts SET name=?, phone=?, notes=?, remark=?, group_id=?, app_name=CASE WHEN ? THEN app_name ELSE ? END, amount=?, discount_amount=?, payment_link=?, email=?, next_follow_up_at=?, follow_up_note=? WHERE id=?",
+        (name, phone, notes, remark, group_id, keep_app, app_name, amount, discount_amount, payment_link, email,
          next_follow_up_at, follow_up_note, contact_id)
     )
     db.commit()
@@ -7322,12 +7357,7 @@ def download_contact_template_xlsx():
     # app_name dropdown from configured apps (visible scope), hidden _APPS sheet so
     # it follows app additions/removals and is not limited to Excel's 255-char
     # inline-formula cap.
-    own_team_id = _sender_scope(g.user)[0]
-    clause, params = _sender_team_clause(own_team_id)
-    rows = db.execute(
-        "SELECT app_name FROM email_app_senders WHERE app_name <> '' AND "
-        + clause + " ORDER BY LOWER(app_name)", params).fetchall()
-    apps = [r['app_name'] for r in rows if r['app_name']]
+    apps = list(_contact_apps(db).values())
     app_formula = _write_list_sheet('_APPS', apps)
     if app_formula:
         dv_app = DataValidation(
@@ -7411,12 +7441,7 @@ def import_contacts():
         # Legal APP names for data validation: the app_name column must match one
         # of the configured (visible) APP->sender mappings, mirroring the /api/apps
         # dropdown and the Excel template data-validation list.
-        own_team_id = _sender_scope(g.user)[0]
-        _clause, _params = _sender_team_clause(own_team_id)
-        _app_rows = db.execute(
-            "SELECT LOWER(TRIM(app_name)) AS k FROM email_app_senders "
-            "WHERE app_name <> '' AND " + _clause, _params).fetchall()
-        legal_apps = {r['k'] for r in _app_rows}
+        legal_apps = _contact_apps(db)
         # Group name -> id map for per-row `group` assignment (groups are global).
         # Mirrors the group dropdown list in the Excel template.
         _grp_rows = db.execute("SELECT id, name FROM contact_groups").fetchall()
@@ -7428,7 +7453,7 @@ def import_contacts():
             phone = _contact_phone((row.get('phone') or row.get('telefono') or row.get('tel') or '').strip(), dial_country)
             notes = (row.get('notes') or row.get('notas') or row.get('observaciones') or '').strip()
             remark = (row.get('remark') or row.get('nota') or '').strip()
-            app_name = (row.get('app_name') or row.get('app') or '').strip()[:255]
+            app_name = _contact_app_name(row.get('app_name') or row.get('app'), legal_apps)
             group_name = (row.get('group') or row.get('grupo') or '').strip()
             amount = _parse_money(row.get('amount') or row.get('monto'))
             discount_amount = _parse_money(row.get('discount_amount') or row.get('descuento'))
@@ -7445,8 +7470,8 @@ def import_contacts():
             if not name or not phone:
                 errors.append(f"Fila {i}: nombre y telefono son requeridos")
                 continue
-            if app_name and legal_apps and app_name.lower() not in legal_apps:
-                errors.append(f"Fila {i}: APP '{app_name}' no es valida (use una APP configurada en Direcciones de envio por APP)")
+            if app_name is None:
+                errors.append(f"Fila {i}: APP no disponible para esta cuenta")
                 continue
             db.execute(
                 "INSERT INTO contacts (name, phone, notes, remark, group_id, app_name, amount, discount_amount, payment_link, email, created_by) "
@@ -7470,20 +7495,8 @@ def list_apps():
     the contact editor and CSV/Excel templates. Scope mirrors the APP->sender
     mappings: admin sees all apps; team_admin/member sees the apps of their own
     team plus the global (NULL team) system apps."""
-    db = get_db()
-    own_team_id = _sender_scope(g.user)[0]
-    clause, params = _sender_team_clause(own_team_id)
-    # ORDER BY must use the GROUP BY expression (the alias k): ordering by the
-    # bare aggregated column app_name raises a strict-PostgreSQL error ("column
-    # must appear in GROUP BY or be used in an aggregate"), which made /api/apps
-    # 500 on PG and silently left the contact editor with only "Sin APP".
-    rows = db.execute(
-        "SELECT LOWER(TRIM(app_name)) AS k, MAX(app_name) AS app_name FROM email_app_senders "
-        "WHERE app_name <> '' AND " + clause + " GROUP BY LOWER(TRIM(app_name)) ORDER BY k",
-        params
-    ).fetchall()
-    apps = [r['app_name'] for r in rows]
-    return jsonify({'apps': apps})
+    return jsonify(apps=list(_contact_apps(get_db()).values()))
+
 
 
 # ============================================================

@@ -1508,7 +1508,14 @@ function bindContactAppSearch(apps, current = '') {
     const normalize = s => s.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
     const names = [...(apps || [])];
     const existing = names.find(name => name.toLowerCase() === current.toLowerCase());
-    if (current && !existing) names.unshift(current);
+    // Legacy names may be retained on this contact, never offered as choices.
+    if (current && !existing) {
+        const note = document.createElement('small');
+        note.textContent = smsText('APP anterior fuera de la lista. Puede conservarla, cambiarla o quitarla.',
+            '原应用已不在可选列表中，可保留、更换或清除。');
+        group.append(note);
+        field.addEventListener('change', () => { note.hidden = field.value !== current; });
+    }
     field.value = existing || current;
     const options = ['', ...names].map(value => ({
         value, key: normalize(value), label: value || smsText('Sin APP','无应用')
@@ -1560,6 +1567,7 @@ function bindContactAppSearch(apps, current = '') {
     function choose(i) {
         if (!matches[i]) return;
         input.value = field.value = matches[i].value;
+        field.dispatchEvent(new Event('change'));
         input.setCustomValidity('');
         close();
     }
@@ -1569,7 +1577,10 @@ function bindContactAppSearch(apps, current = '') {
         const text = input.value.trim().toLowerCase();
         const exact = options.find(o => o.value.toLowerCase() === text);
         input.setCustomValidity(exact ? '' : smsText('Seleccione una APP de la lista','请从列表选择应用'));
-        if (exact) field.value = exact.value;
+        if (exact) {
+            field.value = exact.value;
+            field.dispatchEvent(new Event('change'));
+        }
         open(input.value);
     };
     list.onmousedown = event => event.preventDefault();

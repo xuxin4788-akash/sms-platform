@@ -80,4 +80,22 @@ class ContactAppBrowser(unittest.TestCase):
             expect(form.locator('[name=app_name]')).to_have_value('Crédito "Uno"')
             search.fill('')
             expect(form.locator('[name=app_name]')).to_have_value('')
+            # The old APP is no longer selectable after its scope changes.
+            page.evaluate('hideModal()')
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute("""UPDATE email_app_senders SET team_creator_id=(SELECT id FROM users WHERE username='two')
+                              WHERE app_name='Crédito VIP'""")
+                db.commit()
+            page.evaluate('id=>showEditContactModal(id)',row['id'])
+            expect(search).to_have_value('Crédito VIP')
+            search.fill('VIP')
+            expect(options).to_have_count(0)
+            search.press('Escape')
+            with page.expect_response(lambda r:r.request.method=='PUT' and '/api/contacts/' in r.url) as edited:
+                form.locator('[type=submit]').click()
+            self.assertTrue(edited.value.ok,edited.value.text())
+            with a.app.app_context():
+                saved = a.get_db().execute('SELECT app_name FROM contacts WHERE id=?',(row['id'],)).fetchone()
+                self.assertEqual(saved['app_name'],'Crédito VIP')
             browser.close()
