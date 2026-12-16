@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS infinity_progress (
 GRANT SELECT, INSERT ON infinity_cdr, infinity_bindings TO sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON infinity_progress TO sms_runtime;
 GRANT SELECT ON sms_attempts TO sms_runtime;
+GRANT SELECT ON sms_billed_attempts TO sms_runtime;
 GRANT SELECT, INSERT ON access_history, send_logs, explicit_menu TO sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON users, email_config, email_fixed_template, email_records,
     email_replies, email_jobs, system_settings, sms_config, short_links, team_config,

@@ -4,6 +4,7 @@ import sqlite3
 import hashlib
 import sms_numbers
 import sms_audit
+import sms_billing
 import extension_keys
 import secrets
 import string
@@ -695,6 +696,7 @@ def _sms_dispatch_schema(execute, columns):
         ('quota_reserved_at', 'TIMESTAMP'),
         ('quota_country', 'TEXT'),
         ('retry_history', "TEXT NOT NULL DEFAULT '[]'"),
+        *sms_billing.COLUMNS,
     ):
         if name not in columns:
             execute(f"ALTER TABLE sms_records ADD COLUMN {name} {definition}")
@@ -703,79 +705,15 @@ def _sms_dispatch_schema(execute, columns):
     execute("CREATE INDEX IF NOT EXISTS idx_sms_pending ON sms_records(COALESCE(dispatch_at,created_at)) WHERE status='pending'")
 
 
-def _attempt_history_sql(postgres):
-    if postgres:
-        expand = "CROSS JOIN LATERAL jsonb_array_elements(s.retry_history::jsonb) WITH ORDINALITY h(item,n)"
-        number = "h.n"
-        field = lambda k: f"(h.item->>'{k}')"
-        stamp = lambda t: f"CAST(NULLIF({t}, '') AS timestamp)"
-    else:
-        expand = "CROSS JOIN json_each(s.retry_history) h"
-        number = "h.key+1"
-        field = lambda k: f"json_extract(h.value, '$.{k}')"
-        stamp = lambda t: f"NULLIF({t}, '')"
-    previous = f"COALESCE({stamp(field('submitted_at'))},{stamp(field('sent_at'))},s.created_at)"
-    retry_from = f"""FROM sms_records s {expand}
-        WHERE s.retry_history <> '[]' AND CAST({field('api_code')} AS INTEGER)>0"""
-    return previous, number, field, stamp, retry_from
-
-
 def _sms_report_source():
     """Filterable subset of sms_attempts. Retrieve full billing fields only after paging."""
-    previous, number, _, _, retry_from = _attempt_history_sql(True)
+    previous, number, _, _, retry_from = sms_billing._attempt_history_sql(True)
     return f"""(SELECT id,created_by,phone,contact_name,content,status,
                  COALESCE(submitted_at,sent_at,created_at) AS created_at,0::bigint AS retry_index
                  FROM sms_records
                  UNION ALL
                  SELECT s.id,s.created_by,s.phone,s.contact_name,s.content,'failed',
                         {previous},{number} {retry_from})"""
-
-
-def _sms_attempt_view(execute, postgres):
-    """Read-only projection over all history. A retry atomically moves the
-    previous refusal to retry_history; it must stay in its original period.
-    Current queued/uncertain rows remain visible even when not billable.
-
-    Billing CASE (P0 behavior fix): a submission is only billable when the
-    provider actually received the request — `sent` / `delivered` / `failed`
-    (explicitly accepted / delivered / refused) or `verifying` with a
-    TIMEOUT (-2, the request left our network but no response arrived).
-    Connection failures (-3), unexpected exceptions (-4), unanswered receipts
-    (0/NULL, no msgid) and pending rows are unproven and NOT billed, even if
-    a legacy `submitted_at` was written for them (that column no longer
-    drives billing — it only feeds the display timestamps).
-    """
-    if postgres:
-        create = "CREATE OR REPLACE VIEW"
-    else:
-        # SQLite cannot ALTER a view; DROP+recreate so every deploy re-applies
-        # the CURRENT billing CASE instead of keeping a stale definition.
-        execute("DROP VIEW IF EXISTS sms_attempts")
-        create = "CREATE VIEW"
-    previous, number, field, stamp, retry_from = _attempt_history_sql(postgres)
-    execute("CREATE INDEX IF NOT EXISTS idx_sms_retries ON sms_records(id) WHERE retry_history <> '[]'")
-    execute("CREATE INDEX IF NOT EXISTS idx_sms_attempt_time ON sms_records(COALESCE(submitted_at,sent_at,created_at))")
-    execute(f"""
-        {create} sms_attempts AS
-        SELECT id, created_by, phone, contact_name, content, request_id, status, msgid,
-               api_code, api_msg, api_config_id, dr_state, dr_checked_at, delivered_at, scheduled_at,
-               COALESCE(submitted_at,sent_at,created_at) AS created_at,
-               COALESCE(submitted_at,sent_at) AS sent_at, 0 AS retry_index,
-               CASE WHEN LOWER(COALESCE(api_msg,'')) LIKE '%simulado%'
-                         OR (api_code=-1 AND api_msg='API SMS no configurada') THEN 0
-                    WHEN status IN ('sent','delivered','failed')
-                      OR (status='verifying' AND api_code=-2)
-                    THEN billed_segments ELSE 0 END AS billed_segments,
-               COALESCE(quota_reserved_at,created_at) AS quota_at, quota_country
-        FROM sms_records
-        UNION ALL
-        SELECT s.id, s.created_by, s.phone, s.contact_name, s.content, s.request_id, 'failed', '',
-               CAST({field('api_code')} AS INTEGER), {field('api_msg')},
-               CAST({field('api_config_id')} AS INTEGER), 0, NULL, NULL, NULL,
-               {previous}, {previous}, {number}, s.billed_segments,
-               COALESCE({stamp(field('quota_reserved_at'))}, {previous}), {field('quota_country')}
-        {retry_from}
-    """)
 
 
 def _init_mail_billing(db):
@@ -1418,7 +1356,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
             cur.execute("ALTER TABLE sms_records ADD COLUMN api_code INTEGER DEFAULT 0")
         if not pg_column_exists('sms_records', 'api_msg'):
             cur.execute("ALTER TABLE sms_records ADD COLUMN api_msg TEXT DEFAULT ''")
-        _sms_attempt_view(cur.execute, True)
+        sms_billing.install_views(cur.execute, True)
 
         # voice_config migrations (infin8linx provider fields).
         # Each entry is (column, base SQL type). The DEFAULT is appended below
@@ -2469,7 +2407,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
         except Exception as e:
             print(f"Migration billed_segments error: {e}")
 
-        _sms_attempt_view(db.execute, False)
+        sms_billing.install_views(db.execute, False)
         db.commit()
 
         # Migration: email queue (job linkage + attempts) and queue/suppression tables.
@@ -2980,21 +2918,14 @@ def _unassigned_sms_price(db):
 
 
 def sms_cost_for_scope(where, params, db=None):
-    """Coste de los SMS de un conjunto segun la tarifa comercial: se factura por
-    SEGMENTO (long SMS cuenta como varios SMS), aplicando el precio del pais de
-    cada cuenta. Suma por cuenta: segmentos * precio unitario."""
-    own = db is None
-    if own:
-        db = get_db()
-    seg_by_uid = sms_segments_for_scope(where, params, db=db, group=True)
-    total = 0.0
-    for uid, segs in seg_by_uid.items():
-        try:
-            price = get_sms_unit_price_for(uid, db=db) if uid else _unassigned_sms_price(db)
-        except Exception:
-            price = get_sms_unit_price(db=db)
-        total += int(segs) * float(price)
-    return round(total, 2)
+    db = db or get_db()
+    rows = db.execute(f"""SELECT created_by, {sms_billing.aggregates(False)}
+        FROM sms_billed_attempts WHERE ({where})
+        AND LOWER(COALESCE(api_msg,'')) NOT LIKE '%simulado%' GROUP BY created_by""", params).fetchall()
+    price = _make_sms_price_resolver(db)
+    return round(sum(sms_billing.amounts(r, price(r['created_by']) if r['created_by']
+                     else _unassigned_sms_price(db), False)['total'] for r in rows), 2)
+
 
 def sms_segment_breakdown_grouped(user_ids, date_filter_sql, date_params, db=None):
     """Return {uid: {'total':n,'sent':n,'failed':n}} billable segments per user."""
@@ -3009,13 +2940,14 @@ def sms_segment_breakdown_grouped(user_ids, date_filter_sql, date_params, db=Non
         f"SELECT created_by, "
         f"COALESCE(SUM(billed_segments),0) AS total, "
         f"COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN billed_segments ELSE 0 END),0) AS sent, "
-        f"COALESCE(SUM(CASE WHEN status='failed' THEN billed_segments ELSE 0 END),0) AS failed "
-        f"FROM sms_attempts WHERE created_by IN ({ph}) {date_filter_sql} "
+        f"COALESCE(SUM(CASE WHEN status='failed' THEN billed_segments ELSE 0 END),0) AS failed, {sms_billing.aggregates()} "
+        f"FROM sms_billed_attempts WHERE created_by IN ({ph}) {date_filter_sql} "
         f"AND LOWER(COALESCE(api_msg,'')) NOT LIKE '%simulado%' GROUP BY created_by",
         list(user_ids) + list(date_params)
     ).fetchall()
     for r in rows:
         result[r['created_by']] = {
+            **{k: int(v) for k,v in dict(r).items() if k.startswith(('fixed_', 'legacy_'))},
             'total': int(r['total'] or 0),
             'sent': int(r['sent'] or 0),
             'failed': int(r['failed'] or 0),
@@ -8146,7 +8078,16 @@ def _sms_selection(db, data, country):
     return rows, confirmed, cache
 
 
-def _sms_review(db, data, rows, names, cache, content, country, config):
+def _route_micros(db, country, config):
+    if not config or not country:
+        return 0
+    row = db.execute("SELECT unit_price FROM sms_billing_prices WHERE UPPER(country)=UPPER(?) "
+                     "AND is_active=1 ORDER BY id LIMIT 1", (country,)).fetchone()
+    rate = float((row['unit_price'] if row else config.get('unit_price')) or 0)
+    return round((rate if rate > 0 else get_sms_unit_price(db)) * 1_000_000)
+
+
+def _sms_review(db, data, rows, names, cache, content, country, config, rate):
     import hmac
     g.sms_dry_run = True
     try:
@@ -8165,7 +8106,7 @@ def _sms_review(db, data, rows, names, cache, content, country, config):
             wire.append((n,row['contact_id'],msg))
     finally:
         g.sms_dry_run = False
-    fingerprint = json.dumps([g.user['id'], country, config, wire], sort_keys=True, default=str)
+    fingerprint = json.dumps([g.user['id'], country, config, rate, wire], sort_keys=True, default=str)
     key = app.secret_key
     digest = hmac.new(key.encode() if isinstance(key,str) else key, fingerprint.encode(), hashlib.sha256).hexdigest()
     if not data.get('preview'):
@@ -8200,7 +8141,7 @@ def _sms_review(db, data, rows, names, cache, content, country, config):
                       g.user['id'] if g.user['role']=='team_admin' else g.user.get('team_creator_id')), 'export'),
                   ready=sms_audit.ready(config))
     if g.user['role']=='admin' or business_policy.settlement_rights(db,g.user)[0]:
-        result['estimated_cost'] = round(total*get_sms_unit_price_for(g.user['id'],db), 6)
+        result['estimated_cost'] = total * rate / 1_000_000
     response = jsonify(result)
     response.headers['Cache-Control'] = 'private, no-store'
     return response
@@ -8249,7 +8190,7 @@ def send_sms():
         return jsonify(error='Referencia inválida'), 400
     if not data.get('preview') and g.user['role']!='admin' and not sms_audit.ready(sms_config):
         return jsonify(error='Canal SMS no disponible / 短信通道未配置或已停用'), 503
-    if sms_config and sms_config.get('country') and not _sms_row_matches_country(sms_config, dial_country):
+    if sms_config and (sms_config.get('country') or sms_config.get('name')) and not _sms_row_matches_country(sms_config, dial_country):
         return jsonify(error='País del canal incompatible'), 409
     if sms_config:
         sms_config = dict(sms_config, country=dial_country)
@@ -8261,13 +8202,14 @@ def send_sms():
         rows, contact_names, contact_cache = _sms_selection(db, data, dial_country)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
+    rate = _route_micros(db, dial_country, sms_config)
     if data.get('preview'):
-        return _sms_review(db, data, rows, contact_names, contact_cache, content, dial_country, sms_config)
+        return _sms_review(db, data, rows, contact_names, contact_cache, content, dial_country, sms_config, rate)
     if any('error' in row for row in rows):
         return jsonify(error='Revise números, país, duplicados y contactos', issues=rows), 400
     phones = [r['number'] for r in rows]
     if 'review' in data:
-        invalid = _sms_review(db, data, rows, contact_names, contact_cache, content, dial_country, sms_config)
+        invalid = _sms_review(db, data, rows, contact_names, contact_cache, content, dial_country, sms_config, rate)
         if invalid:
             return invalid
     # ---- Idempotency gate (client_ref -> sms_records.request_id) ----
@@ -8283,7 +8225,7 @@ def send_sms():
     retry_targets = []
     if client_ref:
         past = db.execute(
-            "SELECT id, phone, status, content, billed_segments, api_code, api_msg, msgid, dr_state, sent_at, submitted_at, quota_reserved_at, quota_country, api_config_id, retry_history FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id",
+            "SELECT id, phone, status, content, billed_segments, api_code, api_msg, msgid, dr_state, sent_at, submitted_at, quota_reserved_at, quota_country, api_config_id, billing_country, billing_micros, billing_parts, retry_history FROM sms_records WHERE created_by=? AND request_id=? ORDER BY id",
             (g.user['id'], client_ref)
         ).fetchall()
         if past:
@@ -8299,7 +8241,8 @@ def send_sms():
                 if (r['status'] == 'failed' and (r['api_code'] or 0) > 0
                         and not r['msgid'] and not r['dr_state']):
                     history = json.loads(r['retry_history'])
-                    history.append({k: r[k] for k in ('api_code', 'api_msg', 'api_config_id', 'sent_at', 'submitted_at', 'quota_reserved_at', 'quota_country')})
+                    history.append({k: r[k] for k in ('api_code', 'api_msg', 'api_config_id', 'sent_at', 'submitted_at', 'quota_reserved_at', 'quota_country',
+                                                          'billing_micros', 'billing_country', 'billing_parts')})
                     retry_targets.append(dict(id=r['id'], phone=r['phone'], msg=r['content'],
                                               bill_segments=r['billed_segments'],
                                               history=json.dumps(history, default=str)))
@@ -8399,12 +8342,12 @@ def send_sms():
             row['token'] = token
         marks = ','.join('?' for _ in pending_records)
         db.execute(
-            "UPDATE sms_records SET dispatch_state=?, dispatch_token=?, "
+            "UPDATE sms_records SET dispatch_state=?, dispatch_token=?, billing_country=?, billing_micros=?, billing_parts=billed_segments, "
             "quota_country=?, quota_reserved_at=datetime('now'), dispatch_at=datetime('now') "
             f"WHERE id IN ({marks})",
-            ('queued', token, quota_country, *(r['id'] for r in pending_records)))
+            ('queued', token, dial_country, rate, quota_country, *(r['id'] for r in pending_records)))
         sms_audit.reserve(db, pending_records, dial_country,
-                          get_sms_unit_price_for(g.user['id'],db), bool(retry_targets))
+                          rate / 1_000_000, bool(retry_targets))
     # COMMIT phase 1: pending records + short links become visible to other
     # transactions immediately; the daily-quota/user row lock is released.
     db.commit()
@@ -9495,7 +9438,7 @@ def get_user_usage():
 
     rows = db.execute(query, params).fetchall()
     # Billable segments per user (commercial language rule), respecting the same
-    # date window, so cost is charged per segment and historical data re-rates.
+    # date window, so cost is charged per segment and only unsnapshotted attempts use account pricing.
     _uu_seg_scope = {}
     _uu_ids = [r['user_id'] for r in rows]
     if _uu_ids:
@@ -9507,6 +9450,7 @@ def get_user_usage():
         rate = round((sent / total * 100), 1) if total > 0 else 0
         u_price = _price_for(row['user_id'])
         _seg = _uu_seg_scope.get(row['user_id'], {'total': 0, 'sent': 0, 'failed': 0})
+        amount = sms_billing.amounts(_seg, u_price)['total']
         # Team affiliation
         team_affiliation = '-'
         if row['role'] == 'team_member' and row['team_creator_id']:
@@ -9529,8 +9473,8 @@ def get_user_usage():
             'billed_segments': _seg['total'],
             'sent_segments': _seg['sent'],
             'failed_segments': _seg['failed'],
-            'unit_price': u_price,
-            'total_cost': round(_seg['total'] * u_price, 2),
+            'unit_price': sms_billing.unit(amount, _seg['total'], u_price),
+            'total_cost': round(amount, 2),
             'success_rate': rate,
             'last_activity': row['last_activity'] or ''
         })
@@ -9659,6 +9603,7 @@ def get_unified_stats():
 
     my_account_price = _price_for(account_user_id)
     _acct_seg = sms_segment_breakdown_grouped([account_user_id], date_filter, date_params, db=db).get(account_user_id, {'total': 0, 'sent': 0, 'failed': 0})
+    acct_amount = sms_billing.amounts(_acct_seg, my_account_price)
     my_account_data = {
         'total': my_account['total'] if my_account else 0,
         'sent': my_account['sent'] if my_account else 0,
@@ -9667,8 +9612,8 @@ def get_unified_stats():
         'billed_segments': _acct_seg['total'],
         'sent_segments': _acct_seg['sent'],
         'failed_segments': _acct_seg['failed'],
-        'unit_price': my_account_price,
-        'total_cost': round(_acct_seg['total'] * my_account_price, 2),
+        'unit_price': sms_billing.unit(acct_amount['total'], _acct_seg['total'], my_account_price),
+        **{k+'_cost': round(v, 2) for k,v in acct_amount.items()},
         'rate': round((my_account['sent'] / my_account['total'] * 100), 1) if my_account and my_account['total'] > 0 else 0
     }
 
@@ -9728,8 +9673,8 @@ def get_unified_stats():
                    SUM(CASE WHEN status IN ('pending','scheduled') THEN 1 ELSE 0 END) AS pending,
                    SUM(CASE WHEN {real} THEN billed_segments ELSE 0 END) AS seg_total,
                    SUM(CASE WHEN status IN ('sent','delivered') AND {real} THEN billed_segments ELSE 0 END) AS seg_sent,
-                   SUM(CASE WHEN status='failed' AND {real} THEN billed_segments ELSE 0 END) AS seg_failed
-            FROM sms_attempts WHERE {sms_scope} {date_filter} GROUP BY created_by
+                   SUM(CASE WHEN status='failed' AND {real} THEN billed_segments ELSE 0 END) AS seg_failed, {sms_billing.aggregates()}
+            FROM sms_billed_attempts WHERE {sms_scope} {date_filter} GROUP BY created_by
         """, sms_args + date_params).fetchall()}
         member_rows = []
         for u in db.execute(f"""
@@ -9803,6 +9748,7 @@ def get_unified_stats():
             m_total = m['total'] or 0
             m_sent = m['sent'] or 0
             m_price = _price_for(m['id'])
+            amounts = sms_billing.amounts(m, m_price)
             m_seg = {k: int(m['seg_'+k] or 0) for k in ('total','sent','failed')}
             v = voice_by_uid.get(m['id'])
             m_calls = (v['calls'] if v else 0) or 0
@@ -9823,9 +9769,10 @@ def get_unified_stats():
                 'sent_segments': m_seg['sent'],
                 'failed_segments': m_seg['failed'],
                 'today': m_total,
-                'unit_price': m_price,
+                'unit_price': sms_billing.unit(amounts['total'], m_seg['total'], m_price),
                 'rate': round((m_sent / m_total * 100), 1) if m_total > 0 else 0,
-                'cost': round(m_seg['total'] * m_price, 2),
+                'cost': round(amounts['total'], 2), 'amount': amounts['total'],
+                'sent_cost': amounts['sent'], 'failed_cost': amounts['failed'],
                 'calls': m_calls,
                 'answered': m_answered,
                 'talk_time': int(m_talk or 0),
@@ -9834,6 +9781,7 @@ def get_unified_stats():
 
         # Team billed segments (sum of each account's segments) for the card.
         team_billed = sum(mm['billed_segments'] for mm in members)
+        team_amount = sum(mm.pop('amount') for mm in members)
 
         # Team card cost = sum of each account's per-country cost (scope+period).
         team_cost = round(sum(mm['cost'] for mm in members), 2)
@@ -9855,7 +9803,7 @@ def get_unified_stats():
             'calls': team_calls,
             'answered': team_answered,
             'talk_time': int(team_talk or 0),
-            'unit_price': _price_for(account_user_id),
+            'unit_price': sms_billing.unit(team_amount, team_billed, my_account_price),
             'rate': round((team_stats['sent'] / team_stats['total'] * 100), 1) if team_stats['total'] > 0 else 0
         }
     # 3. All Teams stats (admin only).
@@ -9896,7 +9844,7 @@ def get_unified_stats():
             t_total = t_sent = t_failed = 0
             _seg_total = _seg_sent = _seg_failed = 0
             t_today = t_email_sent = t_email_micros = 0
-            t_cost = s_cost = f_cost = 0.0
+            t_cost = s_cost = f_cost = raw_cost = 0.0
             for uid in (user_ids or []):
                 a = sms_by_uid.get(uid, _zero)
                 p = _price_for(uid)
@@ -9910,15 +9858,17 @@ def get_unified_stats():
                 n, micros = email_by_uid.get(uid, (0, 0))
                 t_email_sent += n
                 t_email_micros += micros
-                t_cost += round(a['seg_total'] * p, 2)
-                s_cost += a['seg_sent'] * p
-                f_cost += a['seg_failed'] * p
+                amounts = sms_billing.amounts(a, p)
+                raw_cost += amounts['total']
+                t_cost += round(amounts['total'], 2)
+                s_cost += amounts['sent']
+                f_cost += amounts['failed']
             t_cost, s_cost, f_cost = round(t_cost, 2), round(s_cost, 2), round(f_cost, 2)
             t_rate = round((t_sent / t_total * 100), 1) if t_total > 0 else 0
             # Precio unitario medio ponderado del equipo (costo / segmentos). Solo
             # tiene sentido cuando hay segmentos facturados; la columna COSTO es
             # igual a 'precio x SMS Fact.' cuando todas las cuentas comparten pais.
-            t_unit_price = round(t_cost / _seg_total, 4) if _seg_total else 0
+            t_unit_price = sms_billing.unit(raw_cost, _seg_total, 0)
             t_email_cost = t_email_micros / 1000000
 
             return {
@@ -9987,8 +9937,8 @@ def get_unified_stats():
                 COALESCE(COUNT(r.id), 0) AS total,
                 COALESCE(SUM(r.billed_segments), 0) AS segments,
                 COALESCE(SUM(CASE WHEN r.status IN ('sent','delivered') THEN r.billed_segments ELSE 0 END), 0) AS seg_sent,
-                COALESCE(SUM(CASE WHEN r.status='failed' THEN r.billed_segments ELSE 0 END), 0) AS seg_failed
-            FROM sms_attempts r
+                COALESCE(SUM(CASE WHEN r.status='failed' THEN r.billed_segments ELSE 0 END), 0) AS seg_failed, {sms_billing.aggregates()}
+            FROM sms_billed_attempts r
             WHERE r.created_by IS NULL
               AND COALESCE(r.api_msg,'') NOT LIKE '%simulado%'
               {date_filter_r}
@@ -10007,7 +9957,9 @@ def get_unified_stats():
         ua_today = int(ua_today_row['c'] or 0) if ua_today_row else 0
         ua_rate = round((ua_sent / ua_total * 100), 1) if ua_total else 0
         ua_price = _unassigned_sms_price(db)
-        ua_cost = round(ua_seg_total * ua_price, 2)
+        ua_amount = sms_billing.amounts(ua_row, ua_price)
+        ua_cost = round(ua_amount['total'], 2)
+        ua_price = sms_billing.unit(ua_amount['total'], ua_seg_total, ua_price)
         unassigned_row = {
             'unit_role': 'unassigned',
             'team_name': 'Sin asignar',
@@ -10026,11 +9978,11 @@ def get_unified_stats():
             'rate': ua_rate,
             'unit_price': round(ua_price, 4),
             'total_cost': ua_cost,
-            'sent_cost': round(ua_seg_sent * ua_price, 2),
-            'failed_cost': round(ua_seg_failed * ua_price, 2),
+            'sent_cost': round(ua_amount['sent'], 2),
+            'failed_cost': round(ua_amount['failed'], 2),
             'cost_total': ua_cost,
-            'cost_sent': round(ua_seg_sent * ua_price, 2),
-            'cost_failed': round(ua_seg_failed * ua_price, 2),
+            'cost_sent': round(ua_amount['sent'], 2),
+            'cost_failed': round(ua_amount['failed'], 2),
             'email_sent': 0,
             'email_cost': 0.0,
             'email_unit_price': 0.0,
@@ -10078,19 +10030,13 @@ def get_unified_stats():
     # Precio global por defecto (usado solo cuando un pais no tiene precio propio).
     unit_price = get_sms_unit_price(db)
 
-    # Costes a nivel de cuenta personal (se factura por segmento, no por fila).
-    my_acct_price = my_account_data.get('unit_price', get_sms_unit_price_for(account_user_id, db=db))
-    my_account_data['total_cost'] = round(my_account_data.get('billed_segments', 0) * my_acct_price, 2)
-    my_account_data['sent_cost'] = round(my_account_data.get('sent_segments', 0) * my_acct_price, 2)
-    my_account_data['failed_cost'] = round(my_account_data.get('failed_segments', 0) * my_acct_price, 2)
-
     # Costes del equipo: suma de los costos por pais de cada cuenta (ya calculados).
     if my_team_data:
         team_members = my_team_data.get('members') or []
         if team_members:
             my_team_data['total_cost'] = round(sum(mm.get('cost', 0) for mm in team_members), 2)
-            my_team_data['sent_cost'] = round(sum(mm.get('sent_segments', 0) * mm.get('unit_price', 0) for mm in team_members), 2)
-            my_team_data['failed_cost'] = round(sum(mm.get('failed_segments', 0) * mm.get('unit_price', 0) for mm in team_members), 2)
+            my_team_data['sent_cost'] = round(sum(mm.pop('sent_cost') for mm in team_members), 2)
+            my_team_data['failed_cost'] = round(sum(mm.pop('failed_cost') for mm in team_members), 2)
 
     # Cost fields are computed inside _build_unit_row for all_teams_list and
     # all_teams_data already includes the summed total_cost. Nothing extra to do.
@@ -10209,17 +10155,18 @@ def _settlement_report(team_scope=None, *, can_export=False):
                COUNT(*) AS total,
                COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END),0) AS sent,
                COALESCE(SUM(billed_segments),0) AS segments,
-               COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN billed_segments ELSE 0 END),0) AS segments_sent
-        FROM sms_attempts sr
+               COALESCE(SUM(CASE WHEN status IN ('sent','delivered') THEN billed_segments ELSE 0 END),0) AS segments_sent, {sms_billing.aggregates(False)}
+        FROM sms_billed_attempts sr
         WHERE sr.billed_segments>0 {sc} AND COALESCE(sr.api_msg,'') NOT LIKE '%simulado%'
         GROUP BY created_by
     """, sp).fetchall()
     unassigned = {'sms_total': 0, 'sms_segments': 0, 'sms_segments_sent': 0, 'sms_cost': 0.0}
+    zero_price_segments = 0
     for r in sms_rows:
         if r['created_by'] is None:
             unassigned.update(sms_total=int(r['total']), sms_segments=int(r['segments']),
                               sms_segments_sent=int(r['segments_sent']),
-                              sms_cost=round(int(r['segments']) * _unassigned_sms_price(db), 2))
+                              sms_cost=round(sms_billing.amounts(r, _unassigned_sms_price(db), False)['total'], 2))
             continue
         a = acc.get(r['created_by'])
         if not a:
@@ -10228,7 +10175,10 @@ def _settlement_report(team_scope=None, *, can_export=False):
         a['sms_sent'] = int(r['sent'] or 0)
         a['sms_segments'] = int(r['segments'] or 0)
         a['sms_segments_sent'] = int(r['segments_sent'] or 0)
-        a['sms_cost'] = round(a['sms_segments'] * price_for(r['created_by']), 2)
+        legacy_price = price_for(r['created_by'])
+        if not legacy_price:
+            zero_price_segments += int(r['legacy_total'])
+        a['sms_cost'] = round(sms_billing.amounts(r, legacy_price, False)['total'], 2)
 
     # ---- Voice by account (sum price on completed) ----
     vc, vp = _date_cond('vr')
@@ -10401,8 +10351,7 @@ def _settlement_report(team_scope=None, *, can_export=False):
                   mail_unit=mail_unit, mail_paused=email_paused(get_email_config()),
                   unowned_mail_sent=sum(r['sent'] for r in mail_rows if r['created_by'] not in acc),
                   unowned_calls=sum(r['completed'] for r in voice_rows if r['created_by'] not in acc),
-                  zero_price_segments=sum(a['sms_segments'] for a in acc.values()
-                                          if a['sms_segments'] and not price_for(a['user_id'])))
+                  zero_price_segments=zero_price_segments)
     basis = infinity_archive.settlement_basis(sys.modules[__name__], db, lo, hi)
     preview = infinity_archive.preview_totals(basis)
     preview['combined'] = infinity_archive.combined_preview(preview, summary, teams, outside, pool)
@@ -10786,10 +10735,11 @@ def export_teams_stats():
         segments = sms_segment_breakdown_grouped(
             unit_ids, date_filter_r.replace('r.created_at', 'created_at'), date_params, db=db)
         _seg_total = sum(r['total'] for r in segments.values())
-        seg_cost = round(sum(round(r['total'] * price_for(uid), 2) for uid, r in segments.items()), 2)
-        seg_sent_cost = round(sum(r['sent'] * price_for(uid) for uid, r in segments.items()), 2)
-        seg_failed_cost = round(sum(r['failed'] * price_for(uid) for uid, r in segments.items()), 2)
-        unit_price = round(seg_cost / _seg_total, 6) if _seg_total else 0
+        amounts = [sms_billing.amounts(r, price_for(uid)) for uid, r in segments.items()]
+        seg_cost = round(sum(round(r['total'], 2) for r in amounts), 2)
+        seg_sent_cost = round(sum(r['sent'] for r in amounts), 2)
+        seg_failed_cost = round(sum(r['failed'] for r in amounts), 2)
+        unit_price = sms_billing.unit(sum(r['total'] for r in amounts), _seg_total, 0)
         ph = ','.join('?' * len(unit_ids))
         # Correos enviados (solo status='sent') y su costo (precio global).
         email_where_date = date_filter_r.replace('r.created_at', 'er.created_at')
@@ -11907,7 +11857,7 @@ def recompute_billed_segments_batch(max_records=50000, last_id=0):
     ph = '%s' if is_pg else '?'
     try:
         cur.execute(
-            f"SELECT id, content, COALESCE(billed_segments,1) AS old_seg "
+            f"SELECT id, content, COALESCE(billed_segments,1) AS old_seg, billing_parts "
             f"FROM sms_records WHERE id > {ph} ORDER BY id ASC LIMIT {ph}",
             (last_id, int(max_records))
         )
@@ -11925,7 +11875,7 @@ def recompute_billed_segments_batch(max_records=50000, last_id=0):
         max_id = last_id
         for r in rows:
             rid, content, old_seg = r[0], r[1] or '', r[2] or 1
-            new_seg = sms_billing_segments(content)
+            new_seg = r[3] if r[3] is not None else sms_billing_segments(content)
             max_id = rid
             old_total += old_seg * attempts.get(rid, 0)
             new_total += new_seg * attempts.get(rid, 0)
@@ -11934,9 +11884,9 @@ def recompute_billed_segments_batch(max_records=50000, last_id=0):
                 changed += 1
         if changes:
             cur.executemany(
-                "UPDATE sms_records SET billed_segments=%s WHERE id=%s"
+                "UPDATE sms_records SET billed_segments=COALESCE(billing_parts,%s) WHERE id=%s"
                 if is_pg else
-                "UPDATE sms_records SET billed_segments=? WHERE id=?",
+                "UPDATE sms_records SET billed_segments=COALESCE(billing_parts,?) WHERE id=?",
                 changes
             )
         conn.commit()
@@ -17734,6 +17684,7 @@ with app.app_context():
         if not role:
             raise RuntimeError('Invalid runtime database privileges')
         db.execute('SELECT quota_country FROM sms_attempts LIMIT 0')
+        db.execute('SELECT billing_country,billing_micros FROM sms_billed_attempts LIMIT 0')
         db.execute('SELECT extension_id,ciphertext FROM extension_secrets LIMIT 0')
         db.execute('SELECT local_parts,carrier_parts FROM sms_carrier_audit LIMIT 0')
         db.execute('SELECT uid FROM business_access LIMIT 0')

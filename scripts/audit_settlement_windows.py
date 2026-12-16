@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import psycopg2
 from flask import Flask, g, jsonify, request
 
+import sms_billing
 import infinity_archive
 from scripts.audit_overview_scope import helpers
 
@@ -42,7 +43,7 @@ def load_api(conn):
             nodes.append(node)
             names.remove(key)
     check(not names,'application version')
-    env.update(app=Flask('window-audit'),g=g,jsonify=jsonify,request=request,
+    env.update(sms_billing=sms_billing,app=Flask('window-audit'),g=g,jsonify=jsonify,request=request,
                infinity_archive=infinity_archive,timezone=timezone,VE_TZ=ZoneInfo('America/Caracas'),
                __name__='audit',sys=SimpleNamespace(modules={}))
     exec(compile(ast.Module(nodes,[]),'app.py','exec'),env)

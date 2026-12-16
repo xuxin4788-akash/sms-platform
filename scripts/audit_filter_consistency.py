@@ -2,6 +2,7 @@
 import ast
 import argparse
 import infinity_archive
+import sms_billing
 import csv
 import io
 import os
@@ -20,7 +21,7 @@ def load(conn):
     env = helpers(conn)
     wanted = set("""_record_scope_ids _scope_where _team_user_ids records_filters_api
         date_range_params pagination_params _row_with_dates has_page_permission
-        _attempt_history_sql _sms_report_source _pg_sms_page _record_query _record_list _export_records _export_filename _utc_to_ve
+        _sms_report_source _pg_sms_page _record_query _record_list _export_records _export_filename _utc_to_ve
         activity_feed _activity_csv _activity_cap """.split())
     nodes = []
     for node in ast.parse(Path('app.py').read_bytes()).body:
@@ -32,7 +33,7 @@ def load(conn):
         raise SystemExit('Version mismatch')
     app = Flask('audit')
     app.config['DATABASE_URL'] = 'snapshot-only'
-    env.update(app=app, infinity_archive=infinity_archive, get_db_type=lambda: 'postgres', g=g, jsonify=jsonify,
+    env.update(app=app, sms_billing=sms_billing, infinity_archive=infinity_archive, get_db_type=lambda: 'postgres', g=g, jsonify=jsonify,
                request=request, timezone=timezone, VE_TZ=ZoneInfo('America/Caracas'),
                SMS_EXPORT_MAX_ROWS=int(os.getenv('SMS_EXPORT_MAX_ROWS') or 100000))
     exec(compile(ast.Module(nodes, []), 'app.py', 'exec'), env)

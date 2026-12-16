@@ -54,7 +54,7 @@ def _cleanup():
     db = A.get_db()
     db.execute("DELETE FROM sms_records")
     db.execute("DELETE FROM sms_api_configs WHERE spid LIKE 'r6-%'")
-    db.execute("DELETE FROM business_access WHERE uid IN (SELECT id FROM users WHERE username='r6_ta')")
+    db.execute("DELETE FROM business_access WHERE uid IN (SELECT id FROM users WHERE username IN ('r6_ta','r6_tm'))")
     db.execute("DELETE FROM users WHERE username IN ('r6_ta','r6_tm')")
     db.execute("DELETE FROM team_config WHERE team_admin_id NOT IN (SELECT id FROM users)")
     db.execute("DELETE FROM system_settings WHERE key=?", (A.BILLING_RULE_VERSION_KEY,))
@@ -159,7 +159,7 @@ def test_p0_disabled_channel_rejects():
     with A.app.app_context():
         db = A.get_db()
         _cleanup()
-        _seed_member('MX')
+        team, uid, _ = _seed_member('MX')
         # Remove the empty active MX/CO defaults from this isolated schema.
         # Otherwise the 503 might be from an incomplete config instead.
         db.execute("DELETE FROM sms_api_configs")
@@ -167,6 +167,11 @@ def test_p0_disabled_channel_rejects():
         db.execute(
             "INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name, is_active, unit_price) "
             "VALUES ('r6-off','MX','provider.invalid','r6-off','x','X',FALSE,0.3)")
+        channel = db.execute("SELECT id FROM sms_api_configs").fetchone()['id']
+        db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                   (team,team,'{"sms_cap":2,"sms_countries":["mx"]}'))
+        db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                   (uid,team,'{"channel_id":%d}' % channel))
         db.commit()
         client, ok = _login('r6_tm', 'pw')
         assert ok, 'member login failed'
@@ -176,7 +181,7 @@ def test_p0_disabled_channel_rejects():
                 'phones': ['+521234567002'], 'content': 'hola', 'contact_names': {}})
         body = resp.get_json() or {}
         check('disabled channel: 503 canal desactivado',
-              resp.status_code == 503 and 'desactivado' in body.get('error', ''),
+              resp.status_code == 503 and 'Canal SMS no disponible' in body.get('error', ''),
               'code=%s body=%r' % (resp.status_code, body))
         check('disabled channel: carrier never invoked',
               single_mock.call_count == 0 and batch_mock.call_count == 0,
@@ -315,10 +320,13 @@ def test_retry_cap_and_transport():
         _cleanup()
         team, uid, password = _seed_member()
         db.execute("DELETE FROM sms_api_configs")
-        db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
-                   (team,team,'{"sms_cap":2}'))
         db.execute("INSERT INTO sms_api_configs (name,country,domain,spid,api_pwd,sender_name,is_active) "
                    "VALUES ('r6-live','MX','provider.invalid','r6-live','x','X',TRUE)")
+        channel = db.execute("SELECT id FROM sms_api_configs").fetchone()['id']
+        db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                   (team,team,'{"sms_cap":2,"sms_countries":["mx"]}'))
+        db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                   (uid,team,'{"channel_id":%d}' % channel))
         db.commit()
         client, ok = _login('r6_tm', password)
         assert ok
@@ -333,7 +341,7 @@ def test_retry_cap_and_transport():
               quota['used'] == 2 and quota['remaining'] == 0 and
               A.sms_segments_for_scope('created_by=?', [uid], db) == 2, str(quota))
         db.rollback()
-        db.execute("UPDATE business_access SET settings=? WHERE uid=?", ('{"sms_cap":20}',team))
+        db.execute("UPDATE business_access SET settings=? WHERE uid=?", ('{"sms_cap":20,"sms_countries":["mx"]}',team))
         db.commit()
         for method, phones in [('get', payload['phones']), ('post', payload['phones'] + ['+521234567102'])]:
             for exc, code, parts in [(A.http_requests.exceptions.ConnectTimeout, -3, 0),
@@ -408,7 +416,7 @@ def _run_pg_section():
             db = A.get_db()
             db.execute("INSERT INTO users (username, password_hash, full_name, role) "
                        "VALUES ('admin',?, 'Admin','admin') "
-                       "ON CONFLICT (username) DO NOTHING", (A.hash_password('admin123'),))
+                       "ON CONFLICT DO NOTHING", (A.hash_password('admin123'),))
             db.commit()
         test_p0_unsubmitted_never_billed()
         test_p0_disabled_channel_rejects()

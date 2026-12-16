@@ -11,7 +11,7 @@ echo "检查服务器提交 $head"
 db=$(docker compose ps -q db)
 [[ $(docker inspect -f '{{.State.Health.Status}}' "$db") == healthy ]] || fail "数据库未就绪"
 [[ -z $(docker port "$db") ]] || fail "数据库存在对外端口"
-for file in app.py report_refresh.py extension_keys.py sms_numbers.py sms_audit.py infinity_archive.py business_policy.py access_policy.py templates/index.html static/js/{app,contact-entry,access,mobile,labels,language}.js static/css/style.css static/css/language.css; do
+for file in app.py report_refresh.py extension_keys.py sms_numbers.py sms_audit.py sms_billing.py infinity_archive.py business_policy.py access_policy.py templates/index.html static/js/{app,contact-entry,access,mobile,labels,language}.js static/css/style.css static/css/language.css; do
     ref=$(git show "$head:$file" | sha256sum | cut -d' ' -f1)
     [[ $(sha256sum "$file" | cut -d' ' -f1) == "$ref" ]] || fail "工作区 $file"
     service=app
@@ -41,6 +41,7 @@ with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as conn:
         print("分机密钥及已保存密码解密检查通过")
         cur.execute("SELECT carrier_parts,local_parts FROM sms_carrier_audit LIMIT 0")
         cur.execute('SELECT quota_country,billed_segments FROM sms_attempts LIMIT 0')
+        cur.execute("SELECT billing_country,billing_micros FROM sms_billed_attempts LIMIT 0")
         cur.execute('SELECT subject_id,team_id,capability,resource FROM access_grants LIMIT 0')
         cur.execute('SELECT uid,settings FROM business_access LIMIT 0')
         cur.execute('SELECT call_key,account_id,team_id FROM infinity_cdr LIMIT 0')

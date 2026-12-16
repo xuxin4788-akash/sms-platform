@@ -38,6 +38,10 @@ class SettlementWindows(base.PolicyTest):
                 db.execute("""INSERT INTO infinity_cdr VALUES
                     (?,?,'mx',?,'700',1,61,'{}','matched',?,'u',?,'leader')""",
                     (src,str(i),a.infinity_archive.stamp(ts),uid,team))
+            db.execute('DELETE FROM sms_api_configs')
+            for cc in ('mx','pe','ar','co'):
+                db.execute("INSERT INTO sms_api_configs(name,country) VALUES (?,?)",(cc,cc))
+            channels = {r['country']:r['id'] for r in db.execute('SELECT id,country FROM sms_api_configs').fetchall()}
             for i,cc in enumerate(('mx','mx','pe','ar','co')):
                 db.execute("""INSERT INTO sms_records(phone,content,status,created_by,created_at,quota_country,billed_segments)
                               VALUES('123','text','sent',?,?,?,1)""",
@@ -47,7 +51,7 @@ class SettlementWindows(base.PolicyTest):
             with patch.object(a,'datetime',wraps=a.datetime) as clock:
                 clock.utcnow.return_value=boundary
                 for cc,cap in [('mx',2),('pe',3),('ar',4),('co',1)]:
-                    db.execute('UPDATE business_access SET settings=? WHERE uid=?',(json.dumps({'sms_country':cc}),uid))
+                    db.execute('UPDATE business_access SET settings=? WHERE uid=?',(json.dumps({'sms_country':cc,'channel_id':channels[cc]}),uid))
                     q = a.member_sms_quota(db,user)
                     self.assertEqual((q['country_limit'],q['country_used'],q['total_used']),(cap,1,4))
                     self.assertEqual(q['limit']-q['used'],min(1,cap-1))

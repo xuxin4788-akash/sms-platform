@@ -59,8 +59,9 @@
 - 顶层 KPI 与对账面板**使用同一组数字**（历史曾出现"成功率口径不一"问题，现已统一）。
 
 ### 1.4 计费口径（分 national x billed_segments）
-- **单价解析优先级** `get_sms_unit_price_for(uid)`：国家价（`sms_billing_prices`，按账号生效国家）→ 否则 `sms_api_configs.unit_price` → 否则全局默认 `sms_unit_price`。
-- **计费量** = 对每个号码的每次实际提交，按最终下发文本的分片数累加。单价按账号当前生效国家解析。例：一个两段短信被拒后实际重发一次，计 4 段。送达回执、重复点击被拦截、模拟、未提交的排队任务均不产生额外费用。
+- 新版提交和重试按本次实际通道国家取启用的国家单价，未配置时取该通道单价，无正价时沿用全局默认价。本轮 MX 为 0.004 USD/段，PE 为 0.010 USD/段。预览与提交校验同一价格，价格变化需重新预览。
+- 预占事务将通道、国家、整数微美元单价及最终文本段数写入 api_config_id、billing_country、billing_micros、billing_parts。重试将旧快照随旧尝试归档。sms_billed_attempts 供费用计算使用，普通 sms_attempts 不暴露价格。无快照的旧尝试沿用按账户国家解析价格的旧规则，不回填。汇总时先合并同账户的旧价费用与逐次快照金额，再按原规则舍入。混合单价仅作展示。供应商报告段数不用于正式账单。
+- **计费量** = 对每个号码的每次实际提交，按最终下发文本的分片数累加。例：一个两段短信被拒后实际重发一次，计 4 段。送达回执、重复点击被拦截、模拟、未提交的排队任务均不产生额外费用。
 - **计费依据**：`sms_attempts` 只读视图对全部历史及新数据即时重算。**只有运营商实际收到请求的提交才计费**：`status IN ('sent','delivered','failed')`（明确受理/送达/拒绝），或 `status='verifying' AND api_code=-2`（**响应超时**：已提交后等待响应超时，含 ReadTimeout）。**建立连接超时（ConnectTimeout，-3）、连接失败（-3）、意外异常（-4）、运营商漏回号码（0/NULL 无 msgid）、pending 排队中一律不计费**，计入 `unproven`——即便历史行被写入过 `submitted_at` 也不计费（该列仅供展示时间戳，不再驱动计费）。对账 `billable_attempts` 表示计费次数，`submitted` 仍表示受理数。`-3/-4` 返回路径由 `not_submitted` 标记，`record_submission` 不再写入 `submitted_at`，与视图口径双保险。每日发送限额计算不变（见 §9，`failed` 计当天已用）。
 - **历史重发**：每次重试原子地把上一次明确拒绝归档到 `retry_history`。视图按原提交时间展开，缺失时依次用发送时间、原创建时间。无法恢复的旧重试不推算。视图中 `id` 沿用原记录，`retry_index` 为 0 表示当前记录，正值为归档顺序。历史原表不复制，不会重复发送或扣费。
 - **停用通道/停用账号**：`sms_api_configs.is_active=0` 的通道对发送路径不可见（`get_sms_config_for_country` 只返回启用行；存在停用行时发送返回 503 "canal desactivado"，超管也不会静默降级到 simulation）。`users.is_active=0` 的账号无法登录发送，后台 pending 恢复线程也跳过其整组记录，不调用运营商。

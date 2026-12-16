@@ -184,8 +184,9 @@ class BusinessPermissions(base.PolicyTest):
             db = a.get_db()
             self.assertEqual(before, 0.04)
             self.assertEqual(a.sms_segments_for_scope('created_by=?', [user], db=db), 5)
-            self.assertEqual(a.sms_cost_for_scope('created_by=?', [user], db=db), 0.20)
-            self.assertEqual(a.sms_cost_for_scope("created_by=? AND request_id IN ('quota_retry','mx_task')", [user], db=db), 0.08)
+            # Two CO submissions at .08, one MX at .04 and two legacy segments at .04.
+            self.assertEqual(a.sms_cost_for_scope('created_by=?', [user], db=db), 0.28)
+            self.assertEqual(a.sms_cost_for_scope("created_by=? AND request_id IN ('quota_retry','mx_task')", [user], db=db), 0.12)
             self.assertEqual(db.execute("SELECT team_creator_id FROM users WHERE id=?", (user,)).fetchone()['team_creator_id'], team)
         if a.get_db_type() == 'postgres':
             import io
