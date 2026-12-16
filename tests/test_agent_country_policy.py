@@ -1,0 +1,78 @@
+"""New team members may select a delegated country without changing the team."""
+import json
+from io import BytesIO
+from openpyxl import Workbook
+import test_access_policy as base
+
+
+class AgentCountry(base.PolicyTest):
+    def check_policy(self, a):
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE users SET session_token='test' WHERE role='admin'")
+            admin = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+            db.execute("""INSERT INTO users(username,password_hash,role,country,session_token)
+                        VALUES ('leader','unused','team_admin','mx','test')""")
+            team = db.execute("SELECT id FROM users WHERE username='leader'").fetchone()['id']
+            policy = dict(sms_countries=['mx','pe'], voice_countries=['mx'], sms_cap_pe=100, sms_cap_mx=200)
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                       (team,team,json.dumps(policy)))
+            db.execute("""INSERT INTO sms_api_configs(name,country,domain,spid,api_pwd,is_active)
+                        VALUES ('Peru','PE','test.invalid','fake','pass',TRUE)""")
+            db.commit()
+
+        def client(uid):
+            c = a.app.test_client()
+            with c.session_transaction() as s:
+                s.update(user_id=uid,session_token='test')
+            return c
+
+        leader, root = client(team), client(admin)
+        url = '/api/users'
+        choices = leader.get(url).json['agent_countries'][str(team)]
+        self.assertEqual(set(choices['routes']),{'mx','pe'})
+        self.assertEqual(choices['routes']['pe'],dict(sms=True,voice=False))
+        for cc, status in [('xx',400),('ar',403),('co',403)]:
+            self.assertEqual(leader.post(url,json=dict(username='bad',country=cc)).status_code,status)
+        self.assertEqual(leader.post(url,json=dict(username='bad',country='pe',assign_extension=True)).status_code,403)
+        def ok(result):
+            self.assertIn(result.status_code,(200,201),result.json.get('error'))
+        ok(leader.post(url,json=dict(username='direct',country='PE')))
+        ok(root.post(url,json=dict(username='system',country='pe',team_creator_id=team)))
+        ok(leader.post(url+'/bulk',json=dict(country='pe',users=[
+            dict(username='batch'),dict(username='home',country='mx'),dict(username='bad',country='wrong')])))
+        xlsx = Workbook()
+        xlsx.active.append(['usuario','pais'])
+        xlsx.active.append(['sheet','Perú'])
+        xlsx.active.append(['chinese','秘鲁'])
+        xlsx.active.append(['invalid','other'])
+        file = BytesIO()
+        xlsx.save(file)
+        file.seek(0)
+        ok(leader.post(url+'/bulk-import',data=dict(file=(file,'agents.xlsx'),country='mx')))
+        rows = {u['username']:u for u in leader.get(url).json['users']}
+        self.assertFalse({'bad','invalid'} & rows.keys())
+        self.assertEqual(rows['home']['country'],'mx')
+        ok(leader.put(url+'/'+str(rows['direct']['id']),json=dict(full_name='Updated',country='mx')))
+        with a.app.app_context():
+            db = a.get_db()
+            for name in ('direct','system','batch','sheet','chinese'):
+                user = dict(db.execute("SELECT * FROM users WHERE username=?", (name,)).fetchone())
+                self.assertEqual(user['country'],'pe')
+                self.assertEqual(a.get_team_sms_config(user['id'])['name'],'Peru')
+                self.assertEqual(a.member_sms_quota(db,user)['limit'],100)
+                self.assertFalse(a.business_policy.member(db,user)['voice'])
+            self.assertEqual(a.business_policy.load(db,team),policy)
+            db.execute("INSERT INTO extensions(country,extnumber) VALUES ('pe','770991')")
+            db.execute("UPDATE business_access SET settings=? WHERE uid=?",
+                       (json.dumps(dict(policy,voice_countries=['pe'])),team))
+            db.commit()
+        ok(leader.post(url,json=dict(username='with-phone',country='pe',assign_extension=True)))
+        with a.app.app_context():
+            db = a.get_db()
+            owner = db.execute("SELECT id,assigned_to FROM extensions WHERE extnumber='770991'").fetchone()
+            settings = a.business_policy.load(db,owner['assigned_to'])
+            self.assertEqual((settings['extension'],settings['voice_country']),(owner['id'],'pe'))
+            db.execute("UPDATE business_access SET settings=? WHERE uid=?",(json.dumps(dict(policy,cross=False)),team))
+            db.commit()
+        self.assertEqual(leader.post(url,json=dict(username='denied',country='pe')).status_code,403)

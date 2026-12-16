@@ -57,7 +57,7 @@ def member(db, user):
     personal = load(db, user['id'])
     result = dict(personal)
     for channel in ('sms', 'voice'):
-        cc = personal.get(channel + '_country', home)
+        cc = personal.get(channel + '_country', personal.get('agent_country', home))
         result[channel + '_country'] = cc
         result[channel] = (allowed(personal, channel) and
                            (channel + '_countries' not in policy or cc in countries(policy, channel, home)))
@@ -132,7 +132,11 @@ def guard(db, user):
             assign = str(body.get('assign_extensions', '')).lower() in ('true','1','yes','on')
         if assign or body.get('release_extension'):
             checks.append('voice')
-        if assign:
+        # Explicit countries are checked against the locked team per row at creation.
+        rows = body.get('users') if endpoint == 'bulk_create_users' else None
+        per_row = isinstance(rows,list) and any(isinstance(u,dict) and u.get('country') for u in rows)
+        inherited = not body.get('country') and not per_row and endpoint != 'bulk_import_users'
+        if assign and (endpoint == 'update_user' or inherited):
             home = (user.get('country') or '').lower()
             if not home_allowed(settings, 'voice', home):
                 return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403
@@ -188,7 +192,7 @@ def staff_routes(api, db):
         home = api.normalize_country(r['country'])
         item = {k:r[k] for k in ('id','username','team','extnumber','is_active')}
         for ch in ('sms','voice'):
-            code = own.get(ch+'_country', home)
+            code = own.get(ch+'_country', own.get('agent_country', home))
             item[ch+'_country'] = code
             item[ch] = allowed(own,ch) and (ch+'_countries' not in parent or code in countries(parent,ch,home))
         key = (item['sms_country'],own.get('channel_id'))
@@ -444,7 +448,7 @@ def install(api):
                         return jsonify(error='Active el canal antes de cambiar la ruta'), 400
                     if not allowed(updated,ch):
                         continue
-                    code = updated.get(ch+'_country',home)
+                    code = updated.get(ch+'_country',updated.get('agent_country',home))
                     if code not in countries(parent,ch,home):
                         return jsonify(error='País fuera de la delegación del equipo'), 403
                     if ch == 'sms':

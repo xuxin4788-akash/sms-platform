@@ -2501,6 +2501,7 @@ async function renderUsers(container, resetFilters = false) {
         if (!isCurrent()) return;
         container.dataset.usersQuery = qs;
         const actions = viewer.userActions = data.actions || {};
+        viewer.agentCountries = data.agent_countries || {};
         function applyActions() {
             const visibility = {
                 showBulkCreateModal: actions.create, showBulkImportModal: actions.create,
@@ -2608,20 +2609,8 @@ async function showAddUserModal() {
     var infoText = myRole === 'admin'
         ? 'Se creara un Administrador de Equipo, un Miembro de Equipo o un rol personalizado (todas las cuentas son gestionadas por el sistema).'
         : 'Data Agent comienza sin acceso. Use Permisos → Datos para asignar informes si tiene autorización.';
-    // La configuracion de API ya no se asigna manualmente: todas las cuentas
-    // siguen el pais del Administrador de Equipo automaticamente.
-    var apiConfigHtml = '<div class="form-group"><label>Configuracion API</label><p class="text-secondary" style="margin:4px 0 0;"><strong>Automatica por pais.</strong> Las cuentas usan la configuracion SMS y voz del pais del Administrador de Equipo que las gestiona. Si ese pais no esta configurado, esa funcionalidad devolvera error 404.</p></div>';
-    // Pais del agente. Por defecto sigue al del administrador que crea la
-    // cuenta (es decir, al del equipo); el miembro solo se sobreescribe si
-    // pertenece a otro pais. El backend hereda este default igualmente.
-    var defaultAgentCountry = (state.user && state.user.country) ? normalizeCountryInput(state.user.country) : '';
-    var agentCountryOptions = '';
-    ['', 'mx', 'co', 'pe', 'ar'].forEach(function(cc) {
-        var label = cc === '' ? 'Sin pais especifico' : ({mx: 'Mexico', co: 'Colombia', pe: 'Peru', ar: 'Argentina'})[cc];
-        var sel = (cc === defaultAgentCountry) ? ' selected' : '';
-        agentCountryOptions += '<option value="' + cc + '"' + sel + '>' + label + '</option>';
-    });
-    var countryFieldHtml = '<div class="form-group" id="add-country-group"><label id="add-country-label">Pais del agente</label><select name="country" id="add-user-country">' + agentCountryOptions + '</select><span id="add-country-inherit" style="display:none;"></span><small class="text-secondary" id="add-country-hint">Por defecto sigue el pais de tu equipo. Define de que pool de extensiones se asigna (Mexico/Colombia/Peru/Argentina).</small></div>';
+    const countryFieldHtml = '<div class="form-group" id="add-country-group"><label for="add-user-country" id="add-country-label"></label><select name="country" id="add-user-country" onchange="updateAgentExtension()"></select><small class="text-secondary" id="add-country-hint"></small></div>';
+
     var extFieldHtml = '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" name="assign_extension" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar una extension/telefono automaticamente</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais seleccionado. No se permite escribir el numero manualmente; si no hay extensiones libres, pida al administrador del sistema que agregue mas.</small></div>';
     var categoryHtml = await categoryFieldHtml(null);
     // Equipo assignment only for system admin creating member/custom-role accounts.
@@ -2629,19 +2618,11 @@ async function showAddUserModal() {
     if (myRole === 'admin') {
         equipoHtml = await equipoSelectHtml('');
     }
-    showModal('Nuevo Usuario', '<form onsubmit="handleAddUser(event)"><div class="form-group"><label>Nombre de usuario *</label><input type="text" name="username" required></div><div class="form-group"><label>Nombre completo</label><input type="text" name="full_name"></div><div class="form-group"><label>Contrasena *</label><input type="password" name="password" required minlength="6"><small class="text-secondary">Minimo 6 caracteres</small></div><div class="form-group"><label>Rol</label><select name="role" id="add-user-role" onchange="toggleApiConfig()">' + roleOptions + '</select><small class="text-secondary">' + infoText + '</small></div>' + apiConfigHtml + equipoHtml + countryFieldHtml + categoryHtml + extFieldHtml + '<div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Crear</button></div></form>');
+    showModal('Nuevo Usuario', '<form onsubmit="handleAddUser(event)"><div class="form-group"><label>Nombre de usuario *</label><input type="text" name="username" required></div><div class="form-group"><label>Nombre completo</label><input type="text" name="full_name"></div><div class="form-group"><label>Contrasena *</label><input type="password" name="password" required minlength="6"><small class="text-secondary">Minimo 6 caracteres</small></div><div class="form-group"><label>Rol</label><select name="role" id="add-user-role" onchange="toggleApiConfig()">' + roleOptions + '</select><small class="text-secondary">' + infoText + '</small></div>' + equipoHtml + countryFieldHtml + categoryHtml + extFieldHtml + '<div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Crear</button></div></form>');
     toggleApiConfig();
-    // Pais heredado: para member/custom la fuente del lider es el usuario actual
-    // (team_admin crea a su miembro) o el equipo seleccionado (admin).
-    var initialInherit = null;
-    if (myRole === 'team_admin') {
-        initialInherit = { leaderId: state.user.id, leaderCountry: state.user.country || '' };
-    }
-    updateInheritCountry(initialInherit);
-    var addEqSel = document.querySelector('#modal-container select[name="team_creator_id"]');
-    if (addEqSel) {
-        addEqSel.onchange = function() { updateInheritCountry(initialInherit); };
-    }
+    const team = document.getElementById('user-equipo-select');
+    if (team) team.onchange = toggleApiConfig;
+
 }
 
 // Cache de categorias para los formularios de usuario (solo admin las asigna).
@@ -2676,80 +2657,54 @@ function leaderCountryOf(leaderId) {
     var found = (window._users || []).find(function(u) { return String(u.id) === String(leaderId); });
     return found ? (found.country || '') : '';
 }
-function updateInheritCountry(initial) {
-    var roleVal = (document.getElementById('add-user-role'))
-        ? document.getElementById('add-user-role').value : (initial && initial.roleForced) ? initial.roleForced : '';
-    if (roleVal === 'team_admin') return;
-    // Miembro / rol personalizado: el pais lo hereda SIEMPRE del Administrador
-    // de Equipo asignado (team_creator_id), no se elige manualmente.
-    var leaderId = null;
-    var eqSel = document.querySelector('select[name="team_creator_id"]');
-    if (eqSel && eqSel.value) leaderId = eqSel.value;
-    if (!leaderId && initial && initial.leaderId) leaderId = initial.leaderId;
-    var leaderCountry = leaderCountryOf(leaderId) || (initial && initial.leaderCountry) || '';
-    var inheritEl = document.getElementById('add-country-inherit');
-    var selEl = document.getElementById('add-user-country');
-    var hintEl = document.getElementById('add-country-hint');
-    if (inheritEl) {
-        if (leaderId && leaderCountry) {
-            inheritEl.style.display = 'block';
-            inheritEl.innerHTML = '<strong>' + escapeHtml(countryName(leaderCountry)) + '</strong> <span class="text-secondary">(heredado del Administrador de Equipo)</span>';
-        } else if (initial && initial.leaderCountry) {
-            inheritEl.style.display = 'block';
-            inheritEl.innerHTML = '<strong>' + escapeHtml(countryName(initial.leaderCountry)) + '</strong> <span class="text-secondary">(heredado del Administrador de Equipo)</span>';
-        } else {
-            inheritEl.style.display = 'block';
-            inheritEl.innerHTML = '<span class="text-secondary">Se hereda del Administrador de Equipo que gestiona esta cuenta.</span>';
-        }
-    }
-    if (selEl) selEl.style.display = 'none';
-    if (hintEl) hintEl.innerHTML = 'El pais de esta cuenta se hereda automaticamente del Administrador de Equipo asignado y no se puede elegir manualmente. Determina que pool de extensiones y configuracion SMS/voz se usa.';
+function agentCountries() {
+    const id = state.user.role === 'admin' ? document.getElementById('user-equipo-select')?.value : state.user.id;
+    return state.user.agentCountries?.[id];
 }
+
+function agentOptions(admin) {
+    const labels = {mx:smsText('México','墨西哥'),pe:smsText('Perú','秘鲁'),
+        co:smsText('Colombia','哥伦比亚'),ar:smsText('Argentina','阿根廷')};
+    const team = agentCountries();
+    const codes = admin ? Object.keys(labels) : Object.keys(team?.routes || {});
+    const first = admin ? smsText('Seleccione país','请选择国家') :
+        (labels[team?.home] ? smsText('Equipo · ','随团队 · ')+labels[team.home] : smsText('Heredar del equipo','随团队'));
+    return '<option value="">'+first+'</option>'+codes.filter(cc=>labels[cc]).map(cc=>
+        '<option value="'+cc+'">'+labels[cc]+'</option>').join('');
+}
+
+function updateAgentExtension() {
+    const role = document.getElementById('add-user-role');
+    const select = document.getElementById('add-user-country');
+    const ext = role.form.elements.assign_extension;
+    const team = agentCountries();
+    const flags = team?.routes[select.value || team.home];
+    ext.disabled = role.value === 'data_agent' || (!select.value && state.user.userActions?.auto_voice === false) ||
+        (role.value === 'team_member' && flags?.voice === false);
+    if (ext.disabled) ext.checked = false;
+    if (role.value === 'team_member') {
+        document.getElementById('add-country-hint').textContent = !team ?
+            smsText('Seleccione un equipo para elegir país.','请先选择团队，再选择国家。') :
+            smsText('Se aplican los permisos y límites del equipo.','按团队授权和国家额度执行。') +
+            (select.value && select.value !== team.home && flags ?
+                (flags.sms ? ' SMS' : '') + (flags.voice ? smsText(' · Telefonía',' · 电话') : '') : '');
+    }
+}
+
 function toggleApiConfig() {
-    var roleSelect = document.getElementById('add-user-role');
-    if (!roleSelect) return;
-    var isTeamAdmin = (roleSelect.value === 'team_admin');
-    const ext = roleSelect.form.elements.assign_extension;
-    if (ext) {
-        ext.disabled = roleSelect.value === 'data_agent' || state.user.userActions?.auto_voice === false;
-        if (ext.disabled) ext.checked = false;
-    }
-    // Pais: obligatorio para el Administrador de Equipo (todas las cuentas del
-    // equipo siguen su pais para la API SMS/voz); opcional/heredado para miembros.
-    var countrySelect = document.getElementById('add-user-country');
-    var countryLabel = document.getElementById('add-country-label');
-    var countryHint = document.getElementById('add-country-hint');
-    var inheritEl = document.getElementById('add-country-inherit');
-    if (countrySelect) {
-        countrySelect.required = isTeamAdmin;
-        if (isTeamAdmin) {
-            if (!countrySelect.value) {
-                // Insert a mandatory placeholder so the user must choose.
-                var ph = document.createElement('option');
-                ph.value = ''; ph.textContent = 'Seleccionar pais...'; ph.disabled = true; ph.selected = true;
-                countrySelect.insertBefore(ph, countrySelect.firstChild);
-            } else if (countrySelect.options[0] && countrySelect.options[0].textContent === 'Sin pais especifico') {
-                // keep normal flow
-            }
-        }
-        // Ocultar el select para miembros/roles personalizados: pais heredado.
-        if (!isTeamAdmin) {
-            countrySelect.style.display = 'none';
-            if (inheritEl) inheritEl.style.display = 'block';
-        } else {
-            countrySelect.style.display = '';
-            if (inheritEl) inheritEl.style.display = 'none';
-        }
-        if (countryLabel) countryLabel.textContent = isTeamAdmin ? 'Pais del administrador *' : 'Pais del agente (heredado)';
-        if (countryHint) countryHint.textContent = isTeamAdmin
-            ? 'Obligatorio. Todas las cuentas de este equipo usan la configuracion SMS y voz de este pais. Sin configuracion para ese pais, la funcion devuelve error 404.'
-            : 'El pais de esta cuenta se hereda automaticamente del Administrador de Equipo que la gestiona y no se puede elegir manualmente.';
-    }
-    // Equipo field: only meaningful for member/custom-role accounts, never for team_admin.
-    var equipoGroup = document.getElementById('equipo-field-group');
-    if (equipoGroup) {
-        equipoGroup.style.display = isTeamAdmin ? 'none' : '';
-    }
+    const role = document.getElementById('add-user-role').value;
+    const admin = role === 'team_admin', member = role === 'team_member';
+    const group = document.getElementById('equipo-field-group');
+    if (group) group.style.display = admin ? 'none' : '';
+    const select = document.getElementById('add-user-country');
+    document.getElementById('add-country-group').style.display = admin || member ? '' : 'none';
+    document.getElementById('add-country-label').textContent = admin ?
+        smsText('País del administrador *','管理员国家 *') : smsText('País del agente','员工国家');
+    select.innerHTML = agentOptions(admin);
+    select.required = admin;
+    select.disabled = !admin && (!member || !agentCountries());
+    document.getElementById('add-country-hint').textContent = '';
+    updateAgentExtension();
 }
 
 async function handleAddUser(event) {
@@ -2770,8 +2725,8 @@ async function showEditUserModal(id) {
     var u = (window._users || []).find(function(usr) { return usr.id === id; });
     if (!u) return;
     var extHtml;
-    if (u.assigned_voice_country) {
-        extHtml = '<div class="form-group"><label>Telefonía · ' + escapeHtml(u.assigned_voice_country.toUpperCase()) +
+    if (u.assigned_voice_country || (u.role === 'team_member' && u.team_creator_country && u.country !== u.team_creator_country)) {
+        extHtml = '<div class="form-group"><label>Telefonía · ' + escapeHtml((u.assigned_voice_country || u.country || '').toUpperCase()) +
             '</label><span class="badge badge-blue">' + escapeHtml(u.extnumber || '') +
             '</span> <small>Para cambiar o liberar esta extensión, abre Permisos → Servicios.</small></div>';
     } else if (u.extnumber) {
@@ -2793,14 +2748,10 @@ async function showEditUserModal(id) {
         // El Administrador de Equigo DEBE tener pais: todas las cuentas del equipo
         // siguen su pais para la API SMS/voz. Si aun no tiene, se exige elegir.
         var placeholder = currentCountry ? '' : '<option value="" selected disabled>Seleccionar pais...</option>';
-        countryHtml = '<div class="form-group"><label>Pais del administrador *</label><select name="country" required>' + placeholder + countryOpts(currentCountry) + '</select><small class="text-secondary">Obligatorio. Todas las cuentas de este equipo usan la configuracion SMS y voz de este pais. Si ese pais no esta configurado, esa funcion devuelve error 404.</small></div>';
+        countryHtml = '<div class="form-group"><label>Pais del administrador *</label><select name="country" required>' + placeholder + countryOpts(currentCountry) + '</select><small class="text-secondary">'+smsText('País predeterminado del equipo.','团队默认国家。')+'</small></div>';
     } else {
-        // Miembro de Equipo / rol personalizado: el pais se hereda SIEMPRE del
-        // Administrador de Equipo. No se elige manualmente (la API SMS/voz sigue
-        // al lider). Se muestra de forma informativa y se mantiene el valor como
-        // hidden para que el backend recalcule la herencia.
         var inheritLabel = currentCountry ? countryName(currentCountry) : 'Se hereda del Administrador de Equipo';
-        countryHtml = '<div class="form-group"><label>Pais del agente (heredado)</label><div><input type="hidden" name="country" id="edit-user-country-hidden" value="' + escapeHtml(u.country || '') + '"><strong id="edit-user-country-inherit">' + escapeHtml(inheritLabel) + '</strong> <span class="text-secondary">(heredado del Administrador de Equipo)</span></div><small class="text-secondary">El pais de esta cuenta se hereda automaticamente del Administrador de Equipo que la gestiona y no se puede elegir manualmente. Determina el pool de extensiones y la configuracion SMS/voz usada.</small></div>';
+        countryHtml = '<div class="form-group"><label>'+smsText('País','国家')+'</label><input type="hidden" name="country" id="edit-user-country-hidden" value="'+escapeHtml(u.country || '')+'"><strong id="edit-user-country-inherit">'+escapeHtml(inheritLabel)+'</strong></div>';
     }
     var categoryHtml = await categoryFieldHtml(u.category_id);
     // Equipo assignment for system admin (member/custom-role accounts only).
@@ -2946,9 +2897,7 @@ async function showBulkCreateModal() {
     var myRole = state.user.role;
     if (myRole !== 'admin' && myRole !== 'team_admin') { showToast('Permisos insuficientes', 'error'); return; }
 
-    // API config is now automatic by country (led by each team admin's pais);
-    // no manual assignment is needed here.
-    var apiConfigHtml = '<div class="form-group"><label>Configuracion API</label><p class="text-secondary" style="margin:4px 0 0;"><strong>Automatica por pais.</strong> Cada cuenta usa la configuracion SMS y voz del pais del Administrador de Equipo. Si un pais no esta configurado, esa funcionalidad devolvera error 404.</p></div>';
+
 
     var defaultPwdMsg = myRole === 'admin'
         ? 'Se crearan Administradores de Equipo.'
@@ -2960,14 +2909,12 @@ async function showBulkCreateModal() {
                 '<a href="/api/users/template" download="plantilla_usuarios.xlsx" class="btn btn-secondary" style="font-size:13px;padding:6px 12px;">⬇ Descargar plantilla Excel</a>' +
             '</div>' +
             '<div class="form-group"><label>' + (myRole === 'admin' ? 'Pais por defecto * (obligatorio para administradores)' : 'Pais por defecto (para asignar extensiones)') + '</label>' +
-                '<select id="bulk-country" style="max-width:280px;">' + (myRole === 'admin' ? '<option value="">-- Seleccione pais --</option>' : '<option value="">Sin pais especifico</option>') + '<option value="mx">Mexico</option><option value="co">Colombia</option><option value="pe">Peru</option><option value="ar">Argentina</option></select>' +
-                (myRole === 'admin'
-                    ? '<small class="text-secondary">Obligatorio: cada Administrador de Equipo debe tener pais (puede indicarse por linea, 4a columna mx/co/pe). Todas las cuentas del equipo usan la configuracion SMS y voz de ese pais; si el pais no esta configurado, esa funcion devuelve error 404.</small>'
-                    : '<small class="text-secondary">Cada nuevo usuario se asocia a este pais para tomar una extension del pool correspondiente. Puede indicar el pais por linea como 4a columna (mx/co/pe), que tiene prioridad.</small>') +
+                '<select id="bulk-country" style="max-width:280px;">' + agentOptions(myRole === 'admin') + '</select>' +
+                '<small class="text-secondary">'+smsText('El país de la fila tiene prioridad.','每行填写的国家优先。')+'</small>' +
             '</div>' +
             '<div class="form-group"><label>Lista de usuarios *</label>' +
-                '<textarea name="users_text" id="bulk-users-text" rows="10" style="width:100%;font-family:monospace;font-size:13px;" placeholder="usuario,contrasena,nombre_completo,pais&#10;jperez,,Juan Perez,mx&#10;mlopez,,Maria Lopez,co&#10;garcia,,," required></textarea>' +
-                '<small class="text-secondary">Formato: <strong>usuario,contrasena,nombre_completo,pais</strong> (una linea por usuario). Solo el <strong>usuario es obligatorio</strong>; contrasena, nombre y pais son opcionales. El pais acepta mx/co/pe. Las <strong>extensiones no se indican aqui</strong>: se asignan automaticamente marcando la opcion inferior. ' +
+                '<textarea name="users_text" id="bulk-users-text" rows="10" style="width:100%;font-family:monospace;font-size:13px;" placeholder="usuario,contrasena,nombre_completo,pais&#10;jperez,,Juan Perez,mx&#10;mlopez,,Maria Lopez,pe&#10;garcia,,," required></textarea>' +
+                '<small class="text-secondary">Formato: <strong>usuario,contrasena,nombre_completo,pais</strong> (una linea por usuario). Solo el <strong>usuario es obligatorio</strong>; contrasena, nombre y pais son opcionales. Use un país de la lista. Las <strong>extensiones no se indican aqui</strong>: se asignan automaticamente marcando la opcion inferior. ' +
                 '<br>Descargue la plantilla Excel o pegue datos desde Excel/CSV (use coma como separador).</small>' +
             '</div>' +
             '<div class="form-group"><label>Contrasena por defecto (opcional)</label>' +
@@ -2975,7 +2922,6 @@ async function showBulkCreateModal() {
                 '<small class="text-secondary">Si falta la contraseña de una cuenta, se asignara esta contrasena.</small>' +
             '</div>' +
             '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="bulk-assign-ext" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar automaticamente una extension/telefono a cada usuario</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais para cada usuario nuevo. Si no hay suficientes extensiones, las filas restantes se marcan como error para que el administrador agregue mas.</small></div>' +
-            apiConfigHtml +
             '<div style="background:var(--light-blue);padding:10px 12px;border-radius:8px;font-size:13px;color:var(--text-secondary);margin-bottom:12px;">' + defaultPwdMsg + ' Maximo 500 usuarios por carga.</div>' +
             '<div id="bulk-result" style="display:none;margin-bottom:12px;"></div>' +
             '<div class="modal-footer" style="padding:16px 0 0;">' +
@@ -2984,16 +2930,28 @@ async function showBulkCreateModal() {
             '</div>' +
         '</form>'
     );
-    if (state.user.userActions?.auto_voice === false) document.getElementById('bulk-assign-ext').disabled = true;
+    bindBatchCountry('bulk');
+}
+
+function bindBatchCountry(prefix) {
+    if (state.user.role !== 'team_admin') return;
+    const select = document.getElementById(prefix+'-country');
+    const ext = document.getElementById(prefix+'-assign-ext');
+    select.onchange = () => {
+        ext.disabled = select.value ? !agentCountries()?.routes[select.value]?.voice :
+            state.user.userActions?.auto_voice === false;
+        if (ext.disabled) ext.checked = false;
+    };
+    select.onchange();
 }
 
 function normalizeCountryInput(val) {
     if (!val) return '';
     var v = String(val).trim().toLowerCase();
     if (!v) return '';
-    if (['mx', 'mexico', 'méxico', 'mex', '52', '+52'].indexOf(v) >= 0) return 'mx';
+    if (['mx', 'mexico', 'méxico', 'mex', '52', '+52', '墨西哥'].indexOf(v) >= 0) return 'mx';
     if (['co', 'colombia', 'col', '57', '+57'].indexOf(v) >= 0) return 'co';
-    if (['pe', 'peru', 'perú', 'per', '51', '+51'].indexOf(v) >= 0) return 'pe';
+    if (['pe', 'peru', 'perú', 'per', '51', '+51', '秘鲁'].indexOf(v) >= 0) return 'pe';
     if (['ar', 'argentina', '54', '+54'].indexOf(v) >= 0) return 'ar';
     return '';
 }
@@ -3013,7 +2971,7 @@ function parseBulkUsersText(text, defaultPassword, defaultCountry) {
         // The 3rd field is the full name; the 4th (optional) is the country.
         // Extensions are never read from text (auto-allocated by the system).
         var full_name = parts[2] || '';
-        var lineCountry = normalizeCountryInput(parts[3]) || country;
+        var lineCountry = parts[3] ? (normalizeCountryInput(parts[3]) || parts[3]) : country;
         if (!username) {
             errors.push({ line: idx + 1, error: 'Usuario vacio' });
             return;
@@ -3110,8 +3068,7 @@ async function handleBulkCreate(event) {
 async function showBulkImportModal() {
     var myRole = state.user.role;
     if (myRole !== 'admin' && myRole !== 'team_admin') { showToast('Permisos insuficientes', 'error'); return; }
-    // API config follows each team admin's pais automatically; no manual field.
-    var apiConfigHtml = '<div class="form-group"><label>Configuracion API</label><p class="text-secondary" style="margin:4px 0 0;"><strong>Automatica por pais.</strong> Cada cuenta usa la configuracion SMS y voz del pais del Administrador de Equipo. Si un pais no esta configurado, esa funcionalidad devolvera error 404.</p></div>';
+
 
     showModal('Importar Usuarios desde Excel',
         '<form data-batch onsubmit="handleBulkImport(event)" enctype="multipart/form-data">' + batchHint() +
@@ -3124,19 +3081,16 @@ async function showBulkImportModal() {
                     '</a>' +
                 '</div>' +
                 '<input type="file" name="users_file" id="bulk-import-file" accept=".xlsx" required style="padding:8px;border:1px solid var(--border);border-radius:8px;width:100%;">' +
-                '<small class="text-secondary">Columnas esperadas: <strong>usuario</strong> (obligatorio), <strong>contrasena</strong> (opcional), <strong>nombre_completo</strong> (opcional), <strong>pais</strong> (opcional: mx/co/pe). La primera fila se usa como encabezado. Maximo 500 usuarios. Las extensiones no se leen del archivo: se asignan automaticamente marcando la opcion inferior segun el pais del agente.</small>' +
+                '<small class="text-secondary">Columnas esperadas: <strong>usuario</strong> (obligatorio), <strong>contrasena</strong> (opcional), <strong>nombre_completo</strong> (opcional), <strong>pais</strong> (opcional, según la lista). La primera fila se usa como encabezado. Maximo 500 usuarios. Las extensiones no se leen del archivo: se asignan automaticamente marcando la opcion inferior segun el pais del agente.</small>' +
             '</div>' +
             '<div class="form-group"><label>' + (myRole === 'admin' ? 'Pais por defecto * (obligatorio para administradores)' : 'Pais por defecto (cuando la fila no trae pais)') + '</label>' +
-                '<select id="bulk-import-country" style="max-width:280px;">' + (myRole === 'admin' ? '<option value="">-- Seleccione pais --</option>' : '<option value="">Sin pais especifico</option>') + '<option value="mx">Mexico</option><option value="co">Colombia</option><option value="pe">Peru</option><option value="ar">Argentina</option></select>' +
-                (myRole === 'admin'
-                    ? '<small class="text-secondary">Obligatorio: cada Administrador de Equipo debe tener pais (la fila puede traer pais, que tiene prioridad). Todas las cuentas siguen ese pais para SMS/voz; si no esta configurado, esa funcion devuelve 404.</small>'
-                    : '<small class="text-secondary">Define de que pool de extensiones se asigna cuando la fila no trae pais.</small>') +
+                '<select id="bulk-import-country" style="max-width:280px;">' + agentOptions(myRole === 'admin') + '</select>' +
+                '<small class="text-secondary">'+smsText('El país de la fila tiene prioridad.','每行填写的国家优先。')+'</small>' +
             '</div>' +
             '<div class="form-group"><label>Contrasena por defecto (opcional)</label>' +
                 '<input type="password" autocomplete="new-password" name="default_password" id="bulk-import-default-pwd" minlength="6" placeholder="Se usa cuando la fila no trae contrasena">' +
             '</div>' +
             '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="bulk-import-assign-ext" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar automaticamente una extension/telefono a cada usuario</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais para cada usuario nuevo. Si no hay suficientes extensiones, las filas restantes se marcan como error.</small></div>' +
-            apiConfigHtml +
             '<div id="bulk-import-result" style="display:none;margin-bottom:12px;"></div>' +
             '<div class="modal-footer" style="padding:16px 0 0;">' +
                 '<button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button>' +
@@ -3144,7 +3098,7 @@ async function showBulkImportModal() {
             '</div>' +
         '</form>'
     );
-    if (state.user.userActions?.auto_voice === false) document.getElementById('bulk-import-assign-ext').disabled = true;
+    bindBatchCountry('bulk-import');
 }
 
 async function handleBulkImport(event) {

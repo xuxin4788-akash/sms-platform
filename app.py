@@ -3676,8 +3676,7 @@ def resolve_extension_pool_country(member_country=None, team_admin_id=None, db=N
 def _leader_country(db, leader_id):
     """Pais del Administrador de Equipo (team_admin) que gestiona una cuenta.
 
-    Las cuentas de Miembro y roles personalizados (data agent) siempre lo
-    heredan de su lider de equipo, no se eligen manualmente.
+    Valor predeterminado para cuentas sin selección explícita.
     """
     if not leader_id:
         return None
@@ -4831,7 +4830,60 @@ def list_users():
         else:
             ud['team_affiliation'] = None
         result.append(ud)
-    return jsonify(users=result, actions=business_policy.user_actions(db, current))
+    # Keep team choices available even when the directory is filtered by role.
+    teams = db.execute("SELECT id,country FROM users WHERE role='team_admin' AND deleted_at IS NULL AND is_active=1"
+                       + ("" if current['role']=='admin' else " AND id=?"),
+                       () if current['role']=='admin' else (current['id'],)).fetchall()
+    choices = {t['id']: _agent_choices(db,t['id'],normalize_country(t['country']),current['role']=='admin')
+               for t in teams}
+    return jsonify(users=result, actions=business_policy.user_actions(db, current), agent_countries=choices)
+
+
+def _agent_choices(db, team, home, root):
+    policy = business_policy.load(db,team)
+    routes = {}
+    for cc in dict.fromkeys([home,'mx','pe']):
+        if not cc:
+            continue
+        flags = {ch: cc in business_policy.countries(policy,ch,home) and
+                 (root or business_policy.allowed(policy,ch)) for ch in ('sms','voice')}
+        if cc == home or any(flags.values()):
+            routes[cc] = flags
+    return dict(home=home, routes=routes)
+
+
+def _agent_selection(db, team, raw, root, assign):
+    # Empty selection keeps the legacy inherited account (including its limits).
+    home = _leader_country(db, team)
+    if raw in (None,''):
+        return home, {}, None
+    code = normalize_country(raw) if isinstance(raw,str) else ''
+    if not code:
+        return None, {}, ('País no válido / 国家无效',400)
+    if not team:
+        return None, {}, ('Seleccione un equipo / 请先选择团队',400)
+    if code == home:
+        return home, {}, None
+    flags = _agent_choices(db,team,home,root)['routes'].get(code)
+    if not flags or (assign and not flags['voice']):
+        return None, {}, ('País o telefonía sin autorización / 未授权该国家或话机',403)
+    # Pin both channels so an unavailable service never falls back to the leader.
+    settings = dict(agent_country=code, sms_country=code, **flags)
+    if assign:
+        settings['voice_country'] = code
+    return code, settings, None
+
+
+def _save_agent_selection(db, uid, team, selected, number):
+    if not selected:
+        return
+    if number:
+        binding = db.execute("""SELECT id FROM extensions WHERE assigned_to=? AND country=?
+                                AND LOWER(TRIM(extnumber))=LOWER(?)""",
+                             (uid,selected['voice_country'],_normalize_extnumber(number))).fetchone()
+        selected['extension'] = binding['id']
+    business_policy.save(db,uid,team,selected,{})
+
 
 def _team_available_for_assignment(db, leader_id):
     # Serialize new memberships with the last-member check during archival.
@@ -4901,7 +4953,7 @@ def create_user():
     # libre del pool configurado si el administrador marca "asignar telefono".
     assign_extension = bool(data.get('assign_extension', False))
     extnumber = None
-    raw_country = normalize_country(data.get('country'))
+    raw_country = normalize_country(data.get('country')) if isinstance(data.get('country'),str) else ''
     # El Administrador de Equipo DEBE tener pais: todas las cuentas de su equipo
     # siguen su pais para resolver la API SMS/voz; sin pais no habria match.
     if role == 'team_admin' and not raw_country:
@@ -4913,18 +4965,16 @@ def create_user():
         category_id = get_default_category_id()
     if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
         return jsonify({'error': 'El equipo seleccionado no existe'}), 400
-    # Pais del agente. Regla estricta:
-    #   - team_admin: se toma de la seleccion del usuario (obligatorio).
-    #   - Miembro de Equipo / rol personalizado (data agent): se hereda SIEMPRE
-    #     del Administrador de Equipo que lo gestiona (team_creator_id). El pais
-    #     recibido en el formulario se ignora para estas cuentas, no se puede
-    #     elegir manualmente (la API SMS/voz sigue el pais del lider).
-    if role == 'team_admin':
-        country = raw_country
+    selected = {}
+    if role == 'team_member':
+        country, selected, err = _agent_selection(db,team_creator_id,data.get('country'),
+                                                 current['role']=='admin',assign_extension)
+        if err:
+            return jsonify(error=err[0]),err[1]
     else:
-        country = _leader_country(db, team_creator_id) or None
+        country = raw_country if role=='team_admin' else _leader_country(db,team_creator_id)
     if assign_extension:
-        if team_creator_id and (not country or not business_policy.home_allowed(
+        if team_creator_id and not selected and (not country or not business_policy.home_allowed(
                 business_policy.load(db, team_creator_id), 'voice', country)):
             return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403
         extnumber = allocate_extension(country=country, catalog_only=bool(team_creator_id))
@@ -4940,6 +4990,7 @@ def create_user():
                                                    allow_legacy=not team_creator_id):
         db.rollback()
         return jsonify(error='Extensión no disponible. Inténtelo de nuevo.'), 409
+    _save_agent_selection(db,new_user_id,team_creator_id,selected,extnumber)
     # If creating a team_admin, create team_config (API follows country, so no
     # manual api_config_id is stored).
     if role == 'team_admin':
@@ -5042,12 +5093,7 @@ def update_user(user_id):
         params.append(int(is_active))
     # Pais del agente (mx/co/pe). Cambiar de pais no reasigna la extension:
     # si tenia una y el pais cambia, el admin debe liberarla y reasignar.
-    # Regla estricta de herencia:
-    #   - team_admin: pais seleccionado por el usuario (obligatorio).
-    #   - Miembro de Equipo / rol personalizado (data agent): SIEMPRE se hereda
-    #     del Administrador de Equipo que lo gestiona (team_creator_id, incluido
-    #     el que se asigne en esta misma edicion). El pais del formulario se
-    #     ignora para estas cuentas: no pueden elegirlo manualmente.
+    # Preserve a member's selected country until a role/team change.
     target_role = (data.get('role') if (current['role'] == 'admin' and 'role' in data) else user['role'])
     if target_role == 'team_admin':
         if 'country' in data:
@@ -5057,12 +5103,9 @@ def update_user(user_id):
             updates.append("country=?")
             params.append(new_country)
     else:
-        # Miembro / rol personalizado: el pais quedara atado al lider del equipo.
-        # Resolvemos el team_creator_id final (el asignado en esta edicion si el
-        # admin lo cambio, si no el que tiene ahora guardado).
-        leader_country = _leader_country(db, new_team)
+        choice = business_policy.load(db,user_id).get('agent_country') if not changed_scope else None
         updates.append("country=?")
-        params.append(leader_country or None)
+        params.append(choice or _leader_country(db,new_team) or None)
     # Categoria del empleado (retencion de contactos). Se permite asignar o
     # desasignar (category_id=null -> usa la default en la practica).
     if 'category_id' in data:
@@ -5099,6 +5142,8 @@ def update_user(user_id):
         if not had_ext:
             if new_team:
                 target_country = _leader_country(db, new_team)
+                if not changed_scope and business_policy.load(db,user_id).get('agent_country'):
+                    return jsonify(error='Gestione la extensión desde Permisos / 请从权限分配话机'),409
                 if not target_country or not business_policy.home_allowed(
                         business_policy.load(db, new_team), 'voice', target_country):
                     return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403
@@ -5120,14 +5165,14 @@ def update_user(user_id):
                                                  allow_legacy=not new_team):
         db.rollback()
         return jsonify(error='Extensión no disponible. Inténtelo de nuevo.'), 409
-    # Regla estricta de herencia: si el pais de un Administrador de Equipo cambia,
-    # todos los Miembros de Equipo y roles personalizados que gestiona siguen SIEMPRE
-    # ese pais. Se actualiza en cascada para mantener la vinculacion estricta.
+    # Propagate only to accounts inheriting the team country.
     if current['role'] == 'admin' and target_role == 'team_admin':
         old_country = user['country'] if 'country' in user.keys() else None
         new_leader_country = normalize_country(data.get('country')) if 'country' in data else None
         if new_leader_country and new_leader_country != old_country:
-            db.execute("UPDATE users SET country=? WHERE team_creator_id=? AND deleted_at IS NULL", (new_leader_country, user_id))
+            db.execute("""UPDATE users SET country=? WHERE team_creator_id=? AND deleted_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM business_access b WHERE b.uid=users.id
+                AND b.settings LIKE ?)""", (new_leader_country, user_id, '%"agent_country"%'))
     db.commit()
     return jsonify({'message': 'Usuario actualizado'})
 
@@ -5193,7 +5238,8 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
     default_country (mx/co/pe/'') applies to rows that omit their own country.
     """
     db = get_db()
-    default_country = normalize_country(default_country)
+    requested_default = default_country
+    default_country = normalize_country(default_country) if isinstance(default_country,str) else ''
     # Categoria por defecto de la tanda; si no es valida, cae a la global.
     bulk_category_id = resolve_category_id(default_category_id)
     if bulk_category_id is None:
@@ -5250,18 +5296,18 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             continue
         username = (u.get('username') or '').strip()
         full_name = (u.get('full_name') or '').strip()
-        # Pais del agente. Regla estricta:
-        #   - Administradores de Equipo: fila -> default de la tanda; obligatorio.
-        #   - Miembro / rol personalizado (data agent): SIEMPRE se hereda del
-        #     Administrador de Equipo que los gestiona (team_creator_id); el pais
-        #     de la fila o de la tanda se ignora para estas cuentas.
+        selected = {}
         if role == 'team_admin':
             country = normalize_country(u.get('country')) or default_country
             if not country:
                 errors.append({'index': idx, 'username': username, 'error': 'El Administrador de Equipo debe tener un pais asignado (Mexico/Colombia/Peru/Argentina)'})
                 continue
         else:
-            country = _leader_country(db, team_creator_id) or None
+            country, selected, err = _agent_selection(db,team_creator_id,u.get('country') or requested_default,
+                                                     False,assign_extensions)
+            if err:
+                errors.append(dict(index=idx,username=username,error=err[0]))
+                continue
         # Las extensiones nunca se leen del archivo: se asignan automaticamente.
         extnumber = None
 
@@ -5286,8 +5332,8 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             continue
 
         if assign_extensions:
-            if team_creator_id and (not country or not use_catalog or not business_policy.home_allowed(
-                    business_policy.load(db, team_creator_id), 'voice', country)):
+            if team_creator_id and (not country or not use_catalog or (not selected and not business_policy.home_allowed(
+                    business_policy.load(db, team_creator_id), 'voice', country))):
                 errors.append({'index': idx, 'username': username, 'error': 'Asigne la extensión desde Permisos del miembro'})
                 continue
             pool_info = pools_by_country.get(country) or pools_by_country[fallback_country] or pools_by_country['']
@@ -5326,6 +5372,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             if extnumber and not _extensions_mark_assigned(extnumber, new_user_id, country,
                                                            allow_legacy=not use_catalog):
                 raise ValueError('Extensión no disponible. Inténtelo de nuevo.')
+            _save_agent_selection(db,new_user_id,team_creator_id,selected,extnumber)
             created.append({
                 'id': new_user_id,
                 'username': username,
@@ -5392,22 +5439,20 @@ def _parse_excel_users(file_storage):
         'usuario': 'username', 'username': 'username', 'user': 'username', 'cuenta': 'username',
         'contrasena': 'password', 'password': 'password', 'clave': 'password', 'pass': 'password',
         'nombre': 'full_name', 'nombre completo': 'full_name', 'nombre_completo': 'full_name', 'fullname': 'full_name', 'name': 'full_name', 'full name': 'full_name',
-        'pais': 'country', 'país': 'country', 'country': 'country',
+        'pais': 'country', 'país': 'country', 'country': 'country', '国家': 'country',
     }
 
     def parse_country(val):
         s = normalize(val)
-        if s in ('mx', 'mexico', 'méxico', '52', '+52'):
+        if s in ('mx', 'mexico', 'méxico', '52', '+52', '墨西哥'):
             return 'mx'
         if s in ('co', 'colombia', '57', '+57'):
             return 'co'
-        if s in ('pe', 'peru', 'perú', '51', '+51'):
+        if s in ('pe', 'peru', 'perú', '51', '+51', '秘鲁'):
             return 'pe'
         if s in ('ar', 'argentina', '54', '+54'):
             return 'ar'
-        if s in ('ar', 'argentina', '54', '+54'):
-            return 'ar'
-        return ''
+        return s
 
     first = rows[0]
     first_norm = [normalize(c) for c in first]

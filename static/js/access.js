@@ -72,7 +72,7 @@ async function showPermModal(uid, onSaved) {
                 self || !d.active ? null : form => putPolicy(Object.fromEntries(Object.keys(flags).map(k=>[k,form.elements[k].checked]))));
         } else if (role === 'team_member') {
             const route = (ch, title, list) => {
-                const current = cfg[ch+'_country'] || home;
+                const current = cfg[ch+'_country'] || cfg.agent_country || home;
                 const opts = list.map(r => '<option value="' + r.country + ':' + r.id + '" ' +
                     (r.ready === false ? 'disabled' : '') + '>' + d.countries[r.country] + ' · ' +
                     escapeHtml(r.name || r.number) + (r.ready === false ? ' (incompleto)' : '') + '</option>');

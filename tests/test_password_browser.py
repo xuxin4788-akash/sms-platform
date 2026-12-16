@@ -75,6 +75,25 @@ class BatchBrowser(unittest.TestCase):
             wb.save(buf)
             page.set_input_files('#bulk-import-file',dict(name='users.xlsx',mimeType='application/octet-stream',buffer=buf.getvalue()))
             self.assertEqual(download('#bulk-import-submit')[1],'team-import')
+            page.evaluate('hideModal()')
+            with a.app.app_context():
+                db = a.get_db()
+                team = db.execute("SELECT id FROM users WHERE username='sample-team'").fetchone()['id']
+                db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                           (team,team,'{"sms_countries":["mx","pe"],"voice_countries":["mx"]}'))
+                db.commit()
+            page.evaluate("renderUsers(document.getElementById('page-content'))")
+            page.click('[onclick="showAddUserModal()"]')
+            page.select_option('#add-user-role','team_member')
+            page.select_option('#user-equipo-select',str(team))
+            page.select_option('#add-user-country','pe')
+            self.assertTrue(page.is_disabled('#modal-body [name=assign_extension]'))
+            page.fill('#modal-body [name=username]','peru-agent')
+            page.fill('#modal-body [name=password]','example123')
+            page.click('#modal-body button[type=submit]')
+            page.wait_for_selector('[data-username="peru-agent"].user-row-check')
+            with a.app.app_context():
+                self.assertEqual(a.get_db().execute("SELECT country FROM users WHERE username='peru-agent'").fetchone()['country'],'pe')
             page.evaluate('logout()')
             self.assertEqual(page.locator('form[data-batch]').count(),0)
             self.assertFalse(errors,errors)
