@@ -215,3 +215,43 @@ class GroupLeadTest(base.PolicyTest):
             attempts = [(path,payload(path,True,member)),(second_path,payload(second_path,True,peer,member))]
             with ThreadPoolExecutor(max_workers=2) as pool:
                 self.assertEqual(sorted(pool.map(claim,attempts)),[200,409])
+
+        # Release the whole roster on deactivation, single and bulk archival.
+        # Keep an overlapping observer throughout, including after reactivation.
+        def assign(url, leader, *ids):
+            self.assertEqual(manager.put(url, json=payload(url, leader, *ids)).status_code, 200)
+
+        assign(second_path, False, member, peer)
+        assign(path, True, member, peer)
+        observer = login('second')
+        observer_grants = manager.get(second_path).json['rights']
+
+        def released(uid):
+            with a.app.app_context():
+                db = a.get_db()
+                self.assertEqual(a.access_policy.grants(db, uid), [])
+                self.assertEqual(a.access_policy.lead_members(db, uid, team), set())
+            self.assertEqual(manager.get(second_path).json['rights'], observer_grants)
+            rows = observer.get(report).json['rows']
+            self.assertEqual({r['id'] for r in rows}, {member, peer})
+            self.assertTrue(all(r['lead_name'] is None and not r.get('can_reset') for r in rows))
+            self.assertEqual(manager.get(second_path).json['other_leads'], {})
+
+        account = f'/api/users/{lead}'
+        self.assertEqual(manager.put(account, json={'is_active':False}).status_code, 200)
+        released(lead)
+        fresh = next(u['id'] for u in manager.get('/api/users').json['users'] if u['username']=='newlead')
+        fresh_path = f'/api/access/{fresh}'
+        assign(fresh_path, True, member, peer)
+        self.assertEqual(manager.put(account, json={'is_active':True}).status_code, 200)
+        self.assertEqual(manager.get(path).json['rights'], [])
+        self.assertEqual(manager.get(path).json['other_leads'], {str(mid):'newlead' for mid in (member,peer)})
+        self.assertEqual(login('lead').get(report).json['rows'], [])
+        self.assertEqual(manager.delete(f'/api/users/{fresh}').status_code, 200)
+        released(fresh)
+        assign(path, True, member, peer)
+        result = manager.post('/api/users/bulk-delete', json={'ids':[lead]})
+        self.assertEqual(result.json['deleted_count'], 1)
+        released(lead)
+        assign(second_path, True, member, peer)
+        self.assertTrue(all(r['can_reset'] for r in observer.get(report).json['rows']))
