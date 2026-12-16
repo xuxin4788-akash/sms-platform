@@ -16,6 +16,12 @@ class GroupLeadTest(base.PolicyTest):
             member = add('member', 'team_member', team)
             peer = add('peer', 'team_member', team)
             outside = add('outside', 'team_member', other)
+            db.execute("UPDATE users SET extnumber='6001' WHERE id=?", (member,))
+            db.execute("INSERT INTO extensions(extnumber,country,assigned_to) VALUES ('6001','mx',?)", (member,))
+            db.execute("""INSERT INTO business_access(uid,team_id,settings,voice_country)
+                          VALUES (?,?,'{"channel_id":1,"sms":true,"voice":true}','mx')""",(member,team))
+            db.execute("""INSERT INTO business_access(uid,team_id,settings)
+                          VALUES (?,?,'{"sms_cap":600,"sms_cap_mx":500}')""",(team,team))
             db.commit()
 
         def login(name, password='sample123'):
@@ -51,7 +57,40 @@ class GroupLeadTest(base.PolicyTest):
             self.assertEqual(reset(mid),403)
         self.assertEqual(reset(member,password='tiny'),400)
         self.assertEqual(reset(member,password='newpass123',role='admin'),400)
+        def account_snapshot():
+            with a.app.app_context():
+                db = a.get_db()
+                return [[dict(r) for r in db.execute(query).fetchall()] for query in (
+                    "SELECT id,username,role,is_active,deleted_at,team_creator_id,extnumber FROM users ORDER BY id",
+                    "SELECT * FROM business_access ORDER BY uid",
+                    "SELECT * FROM extensions ORDER BY id",
+                    "SELECT * FROM access_grants ORDER BY subject_id,capability,resource")]
+        before = account_snapshot()
+        user = f'/api/users/{member}'
+        forbidden = [
+            ('POST','/api/users',dict(username='unexpected',role='team_member')),
+            ('POST','/api/users/bulk',dict(users=[dict(username='unexpected')])),
+            ('POST','/api/users/bulk-import',{}),
+            ('DELETE',user,{}),
+            ('POST','/api/users/bulk-delete',dict(ids=[member])),
+            ('POST','/api/users/bulk-password',dict(ids=[member])),
+            ('PUT',user,dict(is_active=False)),
+            ('PUT',user,dict(release_extension=True)),
+            ('PUT',user,dict(assign_extension=True)),
+            ('POST','/api/users/refill-extensions',dict(ids=[member])),
+            ('PUT',user+'/policy',dict(changes=dict(extension=None,channel_id=None))),
+            ('PUT','/api/admin/operations/staff',dict(ids=[member],changes=dict(channel_id=None))),
+            ('PUT',f'/api/users/{team}/policy',dict(changes=dict(sms_cap=0,sms_cap_mx=0))),
+            ('POST','/api/config/daily-limit',dict(type='sms',limit=0)),
+            ('PUT','/api/config/team-api-config',dict(team_admin_id=team,daily_sms_limit=0)),
+        ]
+        for method, url, body in forbidden:
+            with self.subTest(method=method,url=url,body=body):
+                self.assertEqual(agent.open(url,method=method,json=body).status_code,403)
+        for key in ('is_active','release_extension','assign_extension','channel_id','sms_cap','sms_cap_mx'):
+            self.assertEqual(reset(member,password='newpass123',**{key:0}),400)
         self.assertEqual(reset(member),200)
+        self.assertEqual(account_snapshot(),before)
         self.assertEqual(old.get('/api/auth/me').status_code,401)
         login('member','newpass123')
         with a.app.app_context():
@@ -66,7 +105,7 @@ class GroupLeadTest(base.PolicyTest):
         with a.app.app_context():
             db = a.get_db()
             db.execute('UPDATE users SET is_active=1 WHERE id=?',(member,))
-            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",(team,team,'{"manage":false}'))
+            db.execute("UPDATE business_access SET settings=? WHERE uid=?",('{"manage":false}',team))
             db.commit()
         self.assertEqual(reset(member),403)
         self.assertEqual(save(True, peer),403)
