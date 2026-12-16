@@ -24,6 +24,18 @@ with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as db:
 PY
 }
 mail_paused
+mode=${2:-deploy}
+[[ $mode == check || $mode == deploy || $mode == bind ]] || exit 1
+if [[ $mode == bind ]]; then
+    [[ $# -ge 4 ]] || exit 1
+    reviewed=("${@:3}")
+    binder=$(git show "$target:deploy/pin-reviewed-sms.py")
+    pin_routes() {
+        git show "$target:deploy/check-bound-routes.sql" |
+            docker compose exec -T app python -B -c "$binder" "$1" "${reviewed[@]}"
+    }
+    pin_routes apply
+fi
 if ! docker compose exec -T app grep -q 'def voice_bindings(' /app/business_policy.py </dev/null; then
     echo '预检现有员工绑定。若有待复核员工，将在更新前停止。'
     git show "$target:deploy/check-bound-routes.sql" |
@@ -44,6 +56,7 @@ docker compose exec -T nginx nginx -s reload
 sleep 2
 bash deploy/verify-release.sh "$target"
 docker compose exec -T app python -B app.py audit-routes
+if [[ $mode == bind ]]; then pin_routes verify; fi
 mail_paused
 docker compose ps
 echo '部署和只读核查完成，请复核各团队的通道和额度'
