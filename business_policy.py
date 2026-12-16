@@ -129,14 +129,14 @@ def guard(db, user):
         if endpoint == 'bulk_create_users':
             assign = bool(body.get('assign_extensions'))
         elif endpoint == 'bulk_import_users':
-            assign = str(body.get('assign_extensions', '')).lower() in ('true','1','yes','on')
+            assign = str(body.get('assign_extensions', '')).lower() in ('true','1','yes','on','eligible')
         if assign or body.get('release_extension'):
             checks.append('voice')
         # Explicit countries are checked against the locked team per row at creation.
         rows = body.get('users') if endpoint == 'bulk_create_users' else None
         per_row = isinstance(rows,list) and any(isinstance(u,dict) and u.get('country') for u in rows)
         inherited = not body.get('country') and not per_row and endpoint != 'bulk_import_users'
-        if assign and (endpoint == 'update_user' or inherited):
+        if assign and (endpoint == 'update_user' or (inherited and body.get('assign_extensions') != 'eligible')):
             home = (user.get('country') or '').lower()
             if not home_allowed(settings, 'voice', home):
                 return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403

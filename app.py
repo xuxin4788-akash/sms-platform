@@ -3796,32 +3796,30 @@ def _extensions_seed_from_config(force=False, *, commit=True):
         db.commit()
 
 
-def _extensions_allocate(country, exclude_id=None):
-    """Pick a candidate. The caller must claim it atomically in the
-    extensions catalog. Returns the extension string or '' if none available.
-    """
-    import random as _random
-    db = get_db()
-    country = normalize_country(country)
-    rows = db.execute(
-        "SELECT id, extnumber FROM extensions "
-        "WHERE country=? AND (assigned_to IS NULL) "
-        "ORDER BY id",
-        (country,)
-    ).fetchall()
-    candidates = []
-    for r in rows:
-        ext = r['extnumber'] if not isinstance(r, tuple) else r[1]
-        eid = r['id'] if not isinstance(r, tuple) else r[0]
-        # Extra safety: ensure no active user holds it (assigned_to should be
-        # NULL already, but users assigned before the table existed may exist).
-        if _find_user_by_extnumber(ext, exclude_id=exclude_id):
+def _free_extensions(db, exclude_id=None):
+    """One catalogue definition for previews, single requests and batch creation."""
+    taken = {_normalize_extnumber(r['extnumber']).lower() for r in db.execute(
+        "SELECT id,extnumber FROM users WHERE is_active=1 AND TRIM(extnumber)<>''"
+    ).fetchall() if r['id'] != exclude_id}
+    pools = {}
+    for row in db.execute("SELECT country,extnumber,assigned_to FROM extensions ORDER BY id").fetchall():
+        number = _normalize_extnumber(row['extnumber'])
+        key = number.lower()
+        if not number or row['assigned_to'] is not None:
+            taken.add(key)
             continue
-        candidates.append((eid, ext))
-    if not candidates:
-        return ''
-    eid, ext = _random.choice(candidates)
-    return ext
+        pool = pools.setdefault(row['country'], {})
+        # Duplicate normalized rows cannot be claimed unambiguously.
+        pool[key] = number if key not in pool and number == row['extnumber'].strip() else None
+    return {cc:[num for key,num in pool.items() if num and key not in taken]
+            for cc,pool in pools.items()}
+
+
+def _extensions_allocate(country, exclude_id=None):
+    """The caller still has to claim the choice atomically."""
+    import random
+    pool = _free_extensions(get_db(),exclude_id).get(normalize_country(country))
+    return random.choice(pool) if pool else ''
 
 
 def _extensions_mark_assigned(extnumber, user_id, country, *, allow_legacy=False):
@@ -4830,13 +4828,34 @@ def list_users():
         else:
             ud['team_affiliation'] = None
         result.append(ud)
+    return jsonify(users=result, actions=business_policy.user_actions(db,current),
+                   agent_countries=_creation_countries(db,current))
+
+
+def _creation_countries(db,current):
     # Keep team choices available even when the directory is filtered by role.
     teams = db.execute("SELECT id,country FROM users WHERE role='team_admin' AND deleted_at IS NULL AND is_active=1"
                        + ("" if current['role']=='admin' else " AND id=?"),
                        () if current['role']=='admin' else (current['id'],)).fetchall()
     choices = {t['id']: _agent_choices(db,t['id'],normalize_country(t['country']),current['role']=='admin')
                for t in teams}
-    return jsonify(users=result, actions=business_policy.user_actions(db, current), agent_countries=choices)
+    return choices
+
+
+@app.route('/api/users/extension-availability')
+@manager_required
+def extension_availability():
+    db = get_db()
+    choices = _creation_countries(db,g.user)
+    actions = business_policy.user_actions(db,g.user)
+    if actions.get('create', True) and actions.get('voice',True):
+        free = _free_extensions(db)
+        for choice in choices.values():
+            choice['free'] = {cc:len(free.get(cc,())) for cc,flags in choice['routes'].items()
+                              if flags['voice']}
+    response = jsonify(agent_countries=choices)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
 
 
 def _agent_choices(db, team, home, root):
@@ -5259,35 +5278,28 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
     existing_users = set(r['username'].lower() for r in db.execute("SELECT username FROM users").fetchall())
     _extensions_seed_from_config(commit=False)
     use_catalog = _extensions_table_ready()
-    # Extensions already taken (active users / catalog assignments).
+    pools = _free_extensions(db) if use_catalog else {
+        cc:_get_extension_pool(cc or None) for cc in ('mx','co','pe','ar','')}
+    eligible_only = team_creator_id and assign_extensions == 'eligible'
+    voice = set()
+    if eligible_only:
+        home = _leader_country(db,team_creator_id)
+        routes = _agent_choices(db,team_creator_id,home,False)['routes']
+        voice = {cc for cc,flags in routes.items() if flags['voice']}
+        # Recheck the whole request under the team lock before inserting any users.
+        needed = {}
+        for row in users:
+            cc = normalize_country(row.get('country') or requested_default or home)
+            if cc in voice:
+                needed[cc] = needed.get(cc,0) + 1
+        for cc,count in needed.items():
+            available = len(pools.get(cc,()))
+            if count > available:
+                error = f'{cc.upper()} · Extensiones insuficientes / 分机不足 ({available}/{count})'
+                return None, [dict(index=-1,username='',error=error)], role
+    elif assign_extensions and not any(pools.values()):
+        return None, [dict(index=-1,username='',error='No hay extensiones disponibles / 暂无可用分机')], role
     taken_extensions = set()
-    if use_catalog:
-        for r in db.execute(
-            "SELECT LOWER(TRIM(extnumber)) AS e FROM extensions WHERE assigned_to IS NOT NULL"
-        ).fetchall():
-            taken_extensions.add((r['e'] if not isinstance(r, tuple) else r[0]) or '')
-    for r in db.execute(
-        "SELECT extnumber FROM users WHERE is_active = 1 AND extnumber IS NOT NULL AND TRIM(extnumber) != ''"
-    ).fetchall():
-        taken_extensions.add(_normalize_extnumber(r['extnumber'] if not isinstance(r, tuple) else r[0]).lower())
-    # Build per-country free pools (catalog first, legacy pool string fallback).
-    pools_by_country = {}
-    for _cc in ('mx', 'co', 'pe', 'ar', ''):
-        if use_catalog:
-            rows = db.execute("SELECT extnumber FROM extensions WHERE country=?", (_cc,)).fetchall()
-            all_pool = [_normalize_extnumber(r['extnumber'] if not isinstance(r, tuple) else r[0]) for r in rows]
-        else:
-            all_pool = _get_extension_pool(_cc or None)
-        pools_by_country[_cc] = {
-            'all': all_pool,
-            'free': [e for e in all_pool if _normalize_extnumber(e).lower() not in taken_extensions]
-        }
-    if assign_extensions:
-        if not any(p['all'] for p in pools_by_country.values()):
-            preflight_error = 'No hay extensiones configuradas. Pida al administrador del sistema que agregue extensiones en la pagina de Extensiones antes de asignar.'
-            return None, [{'index': -1, 'username': '', 'error': preflight_error}], role
-    # Pais de respaldo para filas sin pais: pais del lider/equipo -> mx.
-    fallback_country = resolve_extension_pool_country(default_country, team_admin_id=team_creator_id, db=db)
     seen_usernames = set()
 
     for idx, u in enumerate(users):
@@ -5297,6 +5309,9 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
         username = (u.get('username') or '').strip()
         full_name = (u.get('full_name') or '').strip()
         selected = {}
+        assign_row = assign_extensions
+        if eligible_only:
+            assign_row = normalize_country(u.get('country') or requested_default or home) in voice
         if role == 'team_admin':
             country = normalize_country(u.get('country')) or default_country
             if not country:
@@ -5304,7 +5319,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
                 continue
         else:
             country, selected, err = _agent_selection(db,team_creator_id,u.get('country') or requested_default,
-                                                     False,assign_extensions)
+                                                     False,assign_row)
             if err:
                 errors.append(dict(index=idx,username=username,error=err[0]))
                 continue
@@ -5331,20 +5346,20 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             errors.append({'index': idx, 'username': username, 'error': 'El nombre de usuario ya existe'})
             continue
 
-        if assign_extensions:
+        if assign_row:
             if team_creator_id and (not country or not use_catalog or (not selected and not business_policy.home_allowed(
                     business_policy.load(db, team_creator_id), 'voice', country))):
                 errors.append({'index': idx, 'username': username, 'error': 'Asigne la extensión desde Permisos del miembro'})
                 continue
-            pool_info = pools_by_country.get(country) or pools_by_country[fallback_country] or pools_by_country['']
-            free_pool = pool_info['free']
+            free_pool = [n for n in pools.get(country,()) if n.lower() not in taken_extensions]
             if not free_pool:
+                if eligible_only:
+                    return None, [dict(error='Extensiones insuficientes / 分机不足')],role
                 label = COUNTRY_LABELS.get(country, 'el pool')
                 errors.append({'index': idx, 'username': username, 'error': f'No quedan extensiones libres para {label}. Pida al administrador del sistema que agregue mas extensiones.'})
                 continue
             import random as _random
             chosen = _random.choice(free_pool)
-            free_pool.remove(chosen)
             extnumber = chosen
             taken_extensions.add(_normalize_extnumber(chosen).lower())
 
@@ -5371,6 +5386,8 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
                 )
             if extnumber and not _extensions_mark_assigned(extnumber, new_user_id, country,
                                                            allow_legacy=not use_catalog):
+                if eligible_only:
+                    return None, [dict(error='Extensión ocupada / 分机已被占用，请刷新后重试')],role
                 raise ValueError('Extensión no disponible. Inténtelo de nuevo.')
             _save_agent_selection(db,new_user_id,team_creator_id,selected,extnumber)
             created.append({
@@ -5409,7 +5426,8 @@ def bulk_create_users():
     if len(users) > 500:
         return jsonify({'error': 'No se pueden crear mas de 500 usuarios a la vez'}), 400
 
-    return _create_batch(users, data, bool(data.get('assign_extensions')))
+    assign = data.get('assign_extensions')
+    return _create_batch(users, data, 'eligible' if assign == 'eligible' else bool(assign))
 
 
 def _parse_excel_users(file_storage):
@@ -5494,6 +5512,26 @@ def _parse_excel_users(file_storage):
     return users
 
 
+@app.route('/api/users/extension-preview', methods=['POST'])
+@manager_required
+def preview_extension_countries():
+    # Return no account names, numbers or passwords. Never seed/claim from a preview.
+    if g.user['role'] != 'team_admin' or not business_policy.allowed(
+            business_policy.load(get_db(),g.user['id']), 'create'):
+        return jsonify(error='Acceso denegado'),403
+    upload = request.files.get('file')
+    if not upload or not upload.filename.lower().endswith('.xlsx'):
+        return jsonify(error='Archivo Excel no válido / 请选择 Excel 文件'),400
+    try:
+        rows = _parse_excel_users(upload)
+    except Exception:
+        return jsonify(error='No se pudo leer Excel / 无法读取 Excel'),400
+    if not 1 <= len(rows) <= 500:
+        return jsonify(error='Se requieren 1–500 filas / 需要 1–500 行'),400
+    return jsonify(countries=[row['country'] if row['country'] in _SUPPORTED_COUNTRIES else
+                              ('invalid' if row['country'] else '') for row in rows])
+
+
 @app.route('/api/users/bulk-import', methods=['POST'])
 @manager_required
 def bulk_import_users():
@@ -5519,7 +5557,8 @@ def bulk_import_users():
     if len(users) > 500:
         return jsonify({'error': 'No se pueden crear mas de 500 usuarios a la vez'}), 400
 
-    assign = request.form.get('assign_extensions', '').lower() in ('1','true','on','yes')
+    mode = request.form.get('assign_extensions','').lower()
+    assign = 'eligible' if mode == 'eligible' else mode in ('1','true','on','yes')
     return _create_batch(users, request.form, assign)
 
 
@@ -5582,7 +5621,7 @@ def _lock_batch(db, targets=()):
 def _create_batch(users, defaults, assign_extensions):
     db = get_db()
     default = defaults.get('default_password') or ''
-    if not isinstance(default, str) or any(not isinstance(u, dict) or
+    if not isinstance(default, str) or not isinstance(defaults.get('country') or '',str) or any(not isinstance(u, dict) or
             any(not isinstance(u.get(k) or '', str) for k in ('username','password','full_name','country'))
             for u in users):
         return jsonify(error='Formato inválido'), 400

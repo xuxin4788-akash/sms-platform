@@ -2501,7 +2501,6 @@ async function renderUsers(container, resetFilters = false) {
         if (!isCurrent()) return;
         container.dataset.usersQuery = qs;
         const actions = viewer.userActions = data.actions || {};
-        viewer.agentCountries = data.agent_countries || {};
         function applyActions() {
             const visibility = {
                 showBulkCreateModal: actions.create, showBulkImportModal: actions.create,
@@ -2593,7 +2592,21 @@ function debounceRenderUsers() {
     _userSearchTimer = setTimeout(function() { renderUsers(document.getElementById('page-content')); }, 300);
 }
 
+async function refreshAgentPools() {
+    const viewer = state.user;
+    try {
+        const data = await api('/api/users/extension-availability');
+        if (viewer !== state.user || state.currentPage !== 'users') return false;
+        viewer.agentCountries = data.agent_countries;
+        return true;
+    } catch (err) {
+        showToast(err.message,'error');
+        return false;
+    }
+}
+
 async function showAddUserModal() {
+    if (!await refreshAgentPools()) return;
     var myRole = state.user.role;
     var roleOptions = '';
     if (myRole === 'admin') {
@@ -2673,15 +2686,65 @@ function agentOptions(admin) {
         '<option value="'+cc+'">'+labels[cc]+'</option>').join('');
 }
 
+// Preserve an explicit opt-out for this dialog, even across country changes.
+function showExtensionCapacity(ext, team, countries) {
+    if (!ext.capacityNote) {
+        const note = document.createElement('div');
+        note.className = 'mt-2';
+        note.setAttribute('role','status');
+        ext.closest('.form-group').append(note);
+        ext.capacityNote = note;
+        ext.addEventListener('change', () => {
+            ext.optOut = !ext.checked;
+            ext.renderCapacity();
+        });
+    }
+    const demand = new Map();
+    for (const code of countries) {
+        const cc = code || team?.home;
+        if (team?.routes[cc]?.voice === true)
+            demand.set(cc,(demand.get(cc) || 0)+1);
+    }
+    ext.disabled = !demand.size;
+    ext.checked = !ext.disabled && !ext.optOut;
+    ext.renderCapacity = () => {
+        const lines = [];
+        let shortage = false;
+        for (const [cc,count] of demand) {
+            const free = team.free?.[cc] ?? 0;
+            const needed = ext.checked ? count : 0;
+            shortage ||= needed > free;
+            lines.push(cc.toUpperCase() + smsText(' · Disponibles ', ' · 可用 ') + free +
+                smsText(' · Necesarias ', ' · 需要 ') + needed +
+                smsText(' · Restantes ', ' · 分配后剩余 ') + Math.max(0,free-needed));
+        }
+        if (!demand.size) lines.push(smsText('Sin permiso de telefonía para esta selección.','当前选择无话机分配权限。'));
+        if (shortage) lines.push(smsText('Faltan extensiones. Ajuste la lista o desmarque la asignación.',
+            '分机不足，请调整名单或取消自动分配。'));
+        ext.capacityNote.textContent = lines.join('  /  ');
+        ext.capacityNote.style.color = shortage ? 'var(--danger)' : 'var(--text-secondary)';
+        ext.setCustomValidity(shortage ? lines.at(-1) : '');
+    };
+    ext.renderCapacity();
+}
+
 function updateAgentExtension() {
     const role = document.getElementById('add-user-role');
     const select = document.getElementById('add-user-country');
     const ext = role.form.elements.assign_extension;
     const team = agentCountries();
     const flags = team?.routes[select.value || team.home];
-    ext.disabled = role.value === 'data_agent' || (!select.value && state.user.userActions?.auto_voice === false) ||
-        (role.value === 'team_member' && flags?.voice === false);
-    if (ext.disabled) ext.checked = false;
+    if (role.value === 'team_member' && team) {
+        showExtensionCapacity(ext,team,[select.value]);
+    } else {
+        ext.disabled = role.value === 'data_agent' || role.value === 'team_member';
+        ext.checked = false;
+        ext.setCustomValidity('');
+        if (ext.capacityNote) {
+            ext.capacityNote.textContent = '';
+            ext.renderCapacity = () => {};
+        }
+    }
     if (role.value === 'team_member') {
         document.getElementById('add-country-hint').textContent = !team ?
             smsText('Seleccione un equipo para elegir país.','请先选择团队，再选择国家。') :
@@ -2894,6 +2957,7 @@ async function bulkDeleteUsers() {
 }
 
 async function showBulkCreateModal() {
+    if (state.user.role === 'team_admin' && !await refreshAgentPools()) return;
     var myRole = state.user.role;
     if (myRole !== 'admin' && myRole !== 'team_admin') { showToast('Permisos insuficientes', 'error'); return; }
 
@@ -2921,7 +2985,7 @@ async function showBulkCreateModal() {
                 '<input type="password" autocomplete="new-password" name="default_password" id="bulk-default-pwd" placeholder="Se usa cuando la linea no trae contrasena" minlength="6">' +
                 '<small class="text-secondary">Si falta la contraseña de una cuenta, se asignara esta contrasena.</small>' +
             '</div>' +
-            '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="bulk-assign-ext" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar automaticamente una extension/telefono a cada usuario</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais para cada usuario nuevo. Si no hay suficientes extensiones, las filas restantes se marcan como error para que el administrador agregue mas.</small></div>' +
+            '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="bulk-assign-ext" style="width:16px;height:16px;accent-color:var(--primary);"><span>'+smsText('Asignar extensión automáticamente a las cuentas autorizadas','为有话机权限的账户自动分配分机')+'</span></label><small class="text-secondary">'+smsText('Solo se usan extensiones del país de cada fila.','仅从每行对应国家的分机池分配。')+'</small></div>' +
             '<div style="background:var(--light-blue);padding:10px 12px;border-radius:8px;font-size:13px;color:var(--text-secondary);margin-bottom:12px;">' + defaultPwdMsg + ' Maximo 500 usuarios por carga.</div>' +
             '<div id="bulk-result" style="display:none;margin-bottom:12px;"></div>' +
             '<div class="modal-footer" style="padding:16px 0 0;">' +
@@ -2937,12 +3001,43 @@ function bindBatchCountry(prefix) {
     if (state.user.role !== 'team_admin') return;
     const select = document.getElementById(prefix+'-country');
     const ext = document.getElementById(prefix+'-assign-ext');
-    select.onchange = () => {
-        ext.disabled = select.value ? !agentCountries()?.routes[select.value]?.voice :
-            state.user.userActions?.auto_voice === false;
-        if (ext.disabled) ext.checked = false;
+    const text = document.getElementById('bulk-users-text');
+    const file = document.getElementById('bulk-import-file');
+    let rows = [], generation = 0, error = '';
+    const refresh = () => {
+        const countries = text ? parseBulkUsersText(text.value,'',select.value).users.map(u=>u.country)
+            : rows.map(cc=>cc || select.value);
+        showExtensionCapacity(ext,agentCountries(),countries.length ? countries : [select.value]);
+        if (error) {
+            ext.capacityNote.textContent = error;
+            file.setCustomValidity(error);
+        }
     };
-    select.onchange();
+    select.onchange = refresh;
+    if (text) text.addEventListener('input',refresh);
+    if (file) file.addEventListener('change',async () => {
+        const current = ++generation;
+        rows = [];
+        file.setCustomValidity('');
+        error = '';
+        if (!file.files.length) return refresh();
+        error = smsText('Revisando países del Excel…','正在检查 Excel 国家…');
+        refresh();
+        const body = new FormData();
+        body.append('file',file.files[0]);
+        try {
+            const data = await api('/api/users/extension-preview',{method:'POST',body});
+            if (current !== generation || !file.isConnected) return;
+            rows = data.countries;
+            file.setCustomValidity('');
+            error = '';
+        } catch (e) {
+            if (current !== generation || !file.isConnected) return;
+            error = e.message;
+        }
+        refresh();
+    });
+    refresh();
 }
 
 function normalizeCountryInput(val) {
@@ -3033,7 +3128,7 @@ async function handleBulkCreate(event) {
     submitBtn.textContent = 'Creando...';
 
     try {
-        var body = { users: parsed.users, assign_extensions: assignExtensions };
+        var body = { users: parsed.users, assign_extensions: assignExtensions && state.user.role === 'team_admin' ? 'eligible' : assignExtensions };
         if (apiConfigId) body.api_config_id = apiConfigId;
         if (defaultCountry) body.country = defaultCountry;
         var result = await api('/api/users/bulk', { method: 'POST', body: body });
@@ -3066,6 +3161,7 @@ async function handleBulkCreate(event) {
 }
 
 async function showBulkImportModal() {
+    if (state.user.role === 'team_admin' && !await refreshAgentPools()) return;
     var myRole = state.user.role;
     if (myRole !== 'admin' && myRole !== 'team_admin') { showToast('Permisos insuficientes', 'error'); return; }
 
@@ -3080,6 +3176,7 @@ async function showBulkImportModal() {
                         'Descargar plantilla' +
                     '</a>' +
                 '</div>' +
+                (myRole === 'team_admin' ? '<small>'+smsText('Al seleccionar el archivo, se envía al servidor para revisar los países sin crear cuentas.', '选择文件后会上传到本系统预检国家，不会创建账户。')+'</small>' : '') +
                 '<input type="file" name="users_file" id="bulk-import-file" accept=".xlsx" required style="padding:8px;border:1px solid var(--border);border-radius:8px;width:100%;">' +
                 '<small class="text-secondary">Columnas esperadas: <strong>usuario</strong> (obligatorio), <strong>contrasena</strong> (opcional), <strong>nombre_completo</strong> (opcional), <strong>pais</strong> (opcional, según la lista). La primera fila se usa como encabezado. Maximo 500 usuarios. Las extensiones no se leen del archivo: se asignan automaticamente marcando la opcion inferior segun el pais del agente.</small>' +
             '</div>' +
@@ -3090,7 +3187,7 @@ async function showBulkImportModal() {
             '<div class="form-group"><label>Contrasena por defecto (opcional)</label>' +
                 '<input type="password" autocomplete="new-password" name="default_password" id="bulk-import-default-pwd" minlength="6" placeholder="Se usa cuando la fila no trae contrasena">' +
             '</div>' +
-            '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="bulk-import-assign-ext" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar automaticamente una extension/telefono a cada usuario</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais para cada usuario nuevo. Si no hay suficientes extensiones, las filas restantes se marcan como error.</small></div>' +
+            '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="bulk-import-assign-ext" style="width:16px;height:16px;accent-color:var(--primary);"><span>'+smsText('Asignar extensión automáticamente a las cuentas autorizadas','为有话机权限的账户自动分配分机')+'</span></label><small class="text-secondary">'+smsText('Solo se usan extensiones del país de cada fila.','仅从每行对应国家的分机池分配。')+'</small></div>' +
             '<div id="bulk-import-result" style="display:none;margin-bottom:12px;"></div>' +
             '<div class="modal-footer" style="padding:16px 0 0;">' +
                 '<button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button>' +
@@ -3112,7 +3209,7 @@ async function handleBulkImport(event) {
     var apiConfig = document.getElementById('bulk-import-api-config');
     if (apiConfig && apiConfig.value) formData.append('api_config_id', apiConfig.value);
     var assignExt = document.getElementById('bulk-import-assign-ext');
-    if (assignExt && assignExt.checked) formData.append('assign_extensions', 'true');
+    if (assignExt && assignExt.checked) formData.append('assign_extensions', state.user.role === 'team_admin' ? 'eligible' : 'true');
     var importCountry = document.getElementById('bulk-import-country');
     // Al importar Administradores de Equipo el pais es obligatorio (default o por fila).
     if (state.user.role === 'admin' && (!importCountry || !importCountry.value)) {
