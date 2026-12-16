@@ -805,7 +805,7 @@ async function refreshManagerMenu() {
             user.blocked_pages?.includes(state.currentPage)) navigateTo(state.currentPage);
         if (state.currentPage === 'users') {
             const field = document.querySelector('#add-user-country, #bulk-country, #bulk-import-country');
-            if (field?.getClientRects().length && await refreshAgentPools() && field.isConnected)
+            if (field?.getClientRects().length && !field.disabled && await refreshAgentPools() && field.isConnected && !field.disabled)
                 field.dispatchEvent(new Event('change'));
         }
     } catch (err) {
@@ -3084,6 +3084,9 @@ async function showBulkCreateModal() {
         '<form data-batch onsubmit="handleBulkCreate(event)">' + batchHint() +
             '<div style="margin-bottom:12px;">' +
                 '<a href="/api/users/template?v=ar1" download="plantilla_usuarios.xlsx" class="btn btn-secondary" style="font-size:13px;padding:6px 12px;">⬇ Descargar plantilla Excel</a>' +
+                '<label for="bulk-import-file" style="display:block;margin-top:12px">'+smsText('Subir Excel (.xlsx) o pegar usuarios abajo','上传 Excel（.xlsx）或在下方粘贴账户')+'</label>' +
+                '<input type="file" id="bulk-import-file" accept=".xlsx" style="max-width:100%">' +
+                '<button type="button" class="btn btn-secondary btn-sm" id="bulk-remove-file" style="display:none">'+smsText('Quitar archivo y volver a la lista','移除文件并返回手动输入')+'</button>' +
             '</div>' +
             '<div class="form-group"><label>' + (myRole === 'admin' ? 'Pais por defecto * (obligatorio para administradores)' : 'Pais por defecto (para asignar extensiones)') + '</label>' +
                 '<select id="bulk-country" style="max-width:280px;">' + agentOptions(myRole === 'admin') + '</select>' +
@@ -3107,6 +3110,25 @@ async function showBulkCreateModal() {
             '</div>' +
         '</form>'
     );
+    const file = document.getElementById('bulk-import-file');
+    const text = document.getElementById('bulk-users-text');
+    const remove = document.getElementById('bulk-remove-file');
+    const submit = document.getElementById('bulk-create-submit');
+    const createLabel = submit.textContent;
+    file.addEventListener('change', () => {
+        const excel = file.files.length > 0;
+        text.disabled = excel;
+        text.closest('.form-group').hidden = excel;
+        remove.style.display = excel ? 'inline-flex' : 'none';
+        submit.textContent = excel ? smsText('Importar Excel','导入 Excel') : createLabel;
+        document.getElementById('bulk-result').style.display = 'none';
+    });
+    remove.addEventListener('click', () => {
+        if (submit.disabled || file.disabled) return;
+        file.value = '';
+        file.dispatchEvent(new Event('change'));
+    });
+    file.form.addEventListener('reset', () => { remove.style.display = 'none'; });
     bindBatchCountry('bulk');
 }
 
@@ -3118,7 +3140,7 @@ function bindBatchCountry(prefix) {
     const file = document.getElementById('bulk-import-file');
     let rows = [], generation = 0, error = '';
     const refresh = () => {
-        const countries = text ? parseBulkUsersText(text.value,'',select.value).users.map(u=>u.country)
+        const countries = text && !text.disabled ? parseBulkUsersText(text.value,'',select.value).users.map(u=>u.country)
             : rows.map(cc=>cc || select.value);
         showExtensionCapacity(ext,agentCountries(),countries.length ? countries : [select.value]);
         if (error) {
@@ -3196,6 +3218,7 @@ function parseBulkUsersText(text, defaultPassword, defaultCountry) {
 async function handleBulkCreate(event) {
     event.preventDefault();
     var form = event.target;
+    if (document.getElementById('bulk-import-file').files.length) return handleBulkImport(event,'bulk');
     var text = document.getElementById('bulk-users-text').value;
     var defaultPassword = document.getElementById('bulk-default-pwd').value.trim();
     var defaultCountry = document.getElementById('bulk-country') ? document.getElementById('bulk-country').value : '';
@@ -3238,6 +3261,8 @@ async function handleBulkCreate(event) {
     if (submitBtn.disabled) return;
     submitBtn.dataset.busy = '1';
     submitBtn.disabled = true;
+    const file = document.getElementById('bulk-import-file');
+    file.disabled = true;
     submitBtn.textContent = 'Creando...';
 
     try {
@@ -3269,6 +3294,7 @@ async function handleBulkCreate(event) {
     } finally {
         delete submitBtn.dataset.busy;
         submitBtn.disabled = submitBtn.hidden;
+        file.disabled = submitBtn.hidden;
         submitBtn.textContent = 'Crear Usuarios';
     }
 }
@@ -3311,19 +3337,19 @@ async function showBulkImportModal() {
     bindBatchCountry('bulk-import');
 }
 
-async function handleBulkImport(event) {
+async function handleBulkImport(event, prefix = 'bulk-import') {
     event.preventDefault();
     var fileInput = document.getElementById('bulk-import-file');
     if (!fileInput.files || !fileInput.files.length) { showToast('Selecciona un archivo Excel', 'error'); return; }
     var formData = new FormData();
     formData.append('file', fileInput.files[0]);
-    var defaultPwd = document.getElementById('bulk-import-default-pwd').value.trim();
+    var defaultPwd = document.getElementById(prefix+'-default-pwd').value.trim();
     if (defaultPwd) formData.append('default_password', defaultPwd);
-    var apiConfig = document.getElementById('bulk-import-api-config');
+    var apiConfig = document.getElementById(prefix+'-api-config');
     if (apiConfig && apiConfig.value) formData.append('api_config_id', apiConfig.value);
-    var assignExt = document.getElementById('bulk-import-assign-ext');
+    var assignExt = document.getElementById(prefix+'-assign-ext');
     if (assignExt && assignExt.checked) formData.append('assign_extensions', state.user.role === 'team_admin' ? 'eligible' : 'true');
-    var importCountry = document.getElementById('bulk-import-country');
+    var importCountry = document.getElementById(prefix+'-country');
     // Al importar Administradores de Equipo el pais es obligatorio (default o por fila).
     if (state.user.role === 'admin' && (!importCountry || !importCountry.value)) {
         showToast('Selecciona un pais por defecto para los Administradores de Equipo (o indiquelo por fila)', 'error');
@@ -3331,9 +3357,11 @@ async function handleBulkImport(event) {
     }
     if (importCountry && importCountry.value) formData.append('country', importCountry.value);
 
-    var resultEl = document.getElementById('bulk-import-result');
-    var submitBtn = document.getElementById('bulk-import-submit');
+    var resultEl = document.getElementById(prefix+'-result');
+    var submitBtn = document.getElementById(prefix === 'bulk' ? 'bulk-create-submit' : 'bulk-import-submit');
     if (submitBtn.disabled) return;
+    const label = submitBtn.textContent;
+    fileInput.disabled = true;
     submitBtn.dataset.busy = '1';
     submitBtn.disabled = true;
     submitBtn.textContent = 'Importando...';
@@ -3368,7 +3396,8 @@ async function handleBulkImport(event) {
     } finally {
         delete submitBtn.dataset.busy;
         submitBtn.disabled = submitBtn.hidden;
-        submitBtn.textContent = 'Importar';
+        fileInput.disabled = submitBtn.hidden;
+        submitBtn.textContent = label;
     }
 }
 
