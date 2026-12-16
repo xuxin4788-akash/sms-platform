@@ -96,6 +96,21 @@ LEAD = ['group_lead', '']
 MEMBER_BUNDLE = ('read_sms','read_sms_detail','read_mail','read_mail_detail','read_voice','read_audio')
 
 
+def other_leads(db, uid, team):
+    """Find existing assignments, excluding ordinary Data Agents and this editor's target."""
+    return {row['resource']: row['username'] for row in db.execute("""
+        SELECT DISTINCT a.resource, d.username
+        FROM access_grants a
+        JOIN access_grants l ON l.subject_id=a.subject_id AND l.team_id=a.team_id
+             AND l.capability='group_lead' AND l.resource=''
+        JOIN users d ON d.id=l.subject_id AND d.team_creator_id=l.team_id
+        JOIN users m ON m.team_creator_id=l.team_id AND CAST(m.id AS TEXT)=a.resource
+        WHERE a.team_id=? AND a.subject_id<>? AND a.capability IN ('read_sms','read_voice','read_mail')
+          AND d.role='data_agent' AND d.deleted_at IS NULL
+          AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL
+        ORDER BY a.resource,d.username""", (team, uid)).fetchall()}
+
+
 def lead_members(db, uid, team):
     """Require a live team, an explicit delegation and complete member assignments."""
     import business_policy as policy
@@ -378,7 +393,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                     assigned = {}
                     for key, mid in values:
                         assigned.setdefault(mid,set()).add(key)
-                    if not assigned or any(not keys.issuperset(MEMBER_BUNDLE) for keys in assigned.values()):
+                    if (not assigned and not was_lead) or any(not keys.issuperset(MEMBER_BUNDLE) for keys in assigned.values()):
                         return jsonify(error='Seleccione miembros con acceso completo / 请选择完整授权的员工'), 400
                 if any(action=='read_audio' and ['read_voice',mid] not in values for action,mid in values):
                     return jsonify(error='Las grabaciones requieren permiso de llamadas'), 400
@@ -400,6 +415,12 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                         AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
                     return jsonify(error='Equipo no disponible'), 409
                 if promote:
+                    # The team row stays locked through replace/commit, including competing promotions.
+                    occupied = other_leads(db, uid, team)
+                    conflicts = sorted(assigned.keys() & occupied.keys(), key=int)
+                    if conflicts:
+                        return jsonify(error='Primero desvincule del líder anterior y guarde / 请先在原组长下解绑并保存',
+                                       conflicts=conflicts), 409
                     values.append(LEAD)
             replace(db, g.user['id'], uid, team, [list(p) for p in sorted(set(map(tuple, values)))])
             db.commit()
@@ -412,6 +433,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             bundle.append('read_export')
         current = grants(db, uid)
         return jsonify(team=team, leader=leader, options=options, actions=actions, rights=current,
+                       other_leads={} if leader else other_leads(db, uid, team),
                        bundle=bundle, group_lead=not leader and LEAD in current,
                        history=[dict(dict(r), created_at=local_time(r['created_at'])) for r in history])
 

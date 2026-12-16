@@ -123,16 +123,23 @@ async function showPermModal(uid, onSaved) {
             const bundle = data.bundle;
             const rows = Object.entries(data.options).map(([id,name]) => {
                 const existing = data.rights.filter(([key,mid]) => mid === id && bundle.includes(key));
+                const owner = data.other_leads?.[id];
+                const badge = owner ? '<small hidden data-owner>'+smsText('Líder actual','当前组长')+
+                    ' · <span translate="no">'+escapeHtml(owner)+'</span></small>' : '';
                 const partial = existing.length > 0 && existing.length < bundle.length;
                 return '<label class="perm-line"><input type="checkbox" name="member" value="'+id+'" ' +
                     (partial ? 'data-partial ' : existing.length ? 'checked ' : '') + disabled('data') + '>' +
-                    '<span translate="no">'+escapeHtml(name)+'</span>' + (partial ? '<small>Acceso parcial anterior</small>' : '') + '</label>';
+                    '<span translate="no">'+escapeHtml(name)+'</span>' + (partial ? '<small>Acceso parcial anterior</small>' : '') + badge + '</label>';
             });
             const leadLock = disabled('data') || disabled('manage');
             const leadOption = check('group_lead',smsText(
                 'Líder de grupo · Puede restablecer contraseñas de los miembros seleccionados',
                 '组长 · 可重置下方已分配员工的登录密码'),data.group_lead,leadLock);
-            tab('Datos',leadOption+'<p>Seleccione agentes para consultar SMS y correos con destinatario y contenido, llamadas locales y grabaciones. ' +
+            tab('Datos',leadOption+'<p data-exclusive hidden>'+smsText(
+                'Cada miembro solo puede tener un líder. Quite la asignación anterior y guarde antes de reasignar.',
+                '每名员工只能归属一个组长。请先在原组长下取消勾选并保存，再分配给新组长。')+
+                '</p><p role="alert" data-conflict hidden>'+smsText('Hay miembros seleccionados con otro líder.',
+                '已选员工中有人归属其他组长，请取消冲突项或先解绑。')+'</p><p>Seleccione agentes para consultar SMS y correos con destinatario y contenido, llamadas locales y grabaciones. ' +
                 (bundle.includes('read_export') ? 'Incluye exportación de informes sin destinatarios ni mensajes.' : 'Exportación bloqueada por el equipo.') +
                 '</p><input class="form-control" type="search" placeholder="Buscar agente">' +
                 '<button type="button" class="btn btn-secondary btn-sm" data-all="1" '+disabled('data')+'>Seleccionar visibles</button> ' +
@@ -159,6 +166,22 @@ async function showPermModal(uid, onSaved) {
                 (item.save ? '<button type="submit" class="btn btn-primary">Guardar '+item.title+'</button>' : '') + '</div></form>';
             const form = area.querySelector('form');
             function syncExtras() {
+                if (analyst && item.title === 'Datos') {
+                    const exclusive = form.elements.group_lead.checked;
+                    let conflict = false;
+                    form.querySelector('[data-exclusive]').hidden = !exclusive;
+                    for (const badge of form.querySelectorAll('[data-owner]')) {
+                        const box = badge.parentElement.querySelector('input');
+                        const selected = box.checked || box.indeterminate;
+                        badge.hidden = !exclusive;
+                        // An existing Data Agent selection must be explicitly removed, never silently dropped.
+                        box.disabled = !!disabled('data') || (exclusive && !selected);
+                        if (exclusive && selected) conflict = true;
+                    }
+                    form.querySelector('[data-conflict]').hidden = !conflict;
+                    const submit = form.querySelector('[type=submit]');
+                    if (submit) submit.disabled = conflict;
+                }
                 if (leader && item.title === 'Servicios') {
                     const fields = form.elements;
                     for (const cell of form.querySelectorAll('[data-cap]')) {
@@ -204,6 +227,8 @@ async function showPermModal(uid, onSaved) {
             form.querySelectorAll('[data-all]').forEach(b=>b.onclick=()=>{
                 for (const box of form.querySelectorAll('input[type=checkbox]:enabled')) {
                     if (box.name === 'group_lead' || box.parentElement.style.display === 'none') continue;
+                    if (b.dataset.all==='1' && form.elements.group_lead?.checked &&
+                        box.parentElement.querySelector('[data-owner]')) continue;
                     box.indeterminate = false;
                     box.checked = b.dataset.all==='1';
                 }

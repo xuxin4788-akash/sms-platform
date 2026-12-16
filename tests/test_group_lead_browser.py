@@ -19,7 +19,7 @@ class GroupLeadBrowser(unittest.TestCase):
         with a.app.app_context():
             db = a.get_db()
             ids = {}
-            for name, role in [('boss','team_admin'),('lead','data_agent'),('worker','team_member')]:
+            for name, role in [('boss','team_admin'),('lead','data_agent'),('worker','team_member'),('observer','data_agent')]:
                 db.execute('INSERT INTO users(username,password_hash,role,team_creator_id) VALUES (?,?,?,?)',
                            (name,a.hash_password('sample123'),role,ids.get('boss')))
                 ids[name] = db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
@@ -52,6 +52,21 @@ class GroupLeadBrowser(unittest.TestCase):
             with manager.expect_response('**/api/access/'+str(ids['lead'])) as saved:
                 panel.locator('[type=submit]').click()
             self.assertEqual(saved.value.status,200)
+            manager.wait_for_selector('#modal-overlay',state='hidden')
+            manager.click(f'button[onclick="showPermModal({ids["observer"]})"]')
+            panel.locator("[data-owner]").wait_for(state="attached")
+            worker = panel.locator('[name=member]')
+            switch = panel.locator('[name=group_lead]')
+            worker.check()
+            switch.check()
+            self.assertTrue(panel.locator('[type=submit]').is_disabled())
+            self.assertIn('lead',panel.locator('[data-owner]').inner_text())
+            worker.uncheck()
+            self.assertTrue(worker.is_disabled())
+            panel.locator('[data-all="1"]').click()
+            self.assertFalse(worker.is_checked())
+            switch.uncheck()
+            self.assertTrue(worker.is_enabled())
             page = login('lead')
             page.click('button[data-lead-reset]')
             self.assertFalse(errors)

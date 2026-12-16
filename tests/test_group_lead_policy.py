@@ -13,6 +13,7 @@ class GroupLeadTest(base.PolicyTest):
             team = add('boss', 'team_admin')
             other = add('other', 'team_admin')
             lead = add('lead', 'data_agent', team)
+            second = add('second', 'data_agent', team)
             member = add('member', 'team_member', team)
             peer = add('peer', 'team_member', team)
             outside = add('outside', 'team_member', other)
@@ -132,3 +133,45 @@ class GroupLeadTest(base.PolicyTest):
         self.assertEqual(save(False,peer),200)
         self.assertEqual(reset(peer),403)
         self.assertNotIn('can_reset', agent.get(report).json['rows'][0])
+
+        # Two ordinary observers may overlap. Promotion must recheck even a stale form.
+        second_path = '/api/access/'+str(second)
+        def payload(url, enable, *mids):
+            data = manager.get(url).json
+            return dict(team=team,previous=data['rights'],group_lead=enable,
+                        rights=[[k,str(m)] for m in mids for k in data['bundle']])
+        self.assertEqual(manager.put(second_path,json=payload(second_path,False,peer)).status_code,200)
+        pending = payload(second_path,True,peer,member)
+        self.assertEqual(save(True,peer),200)
+        self.assertEqual(manager.get(second_path).json['other_leads'],{str(peer):'lead'})
+        denied = manager.put(second_path,json=pending)
+        self.assertEqual(denied.status_code,409)
+        self.assertEqual(denied.json['conflicts'],[str(peer)])
+        self.assertEqual(manager.get(second_path).json['rights'],pending['previous'])
+        self.assertEqual(manager.put(second_path,json=payload(second_path,False,member,peer)).status_code,200)
+        self.assertEqual(manager.put(path,json=payload(path,True)).status_code,200)
+        self.assertEqual(agent.get(report).json['rows'],[])
+        self.assertEqual(reset(peer),403)
+        self.assertEqual(manager.put(second_path,json=payload(second_path,True,peer)).status_code,200)
+        self.assertEqual(save(True,peer),409)
+        self.assertEqual(save(False,peer),200)
+        self.assertEqual(reset(peer),403)
+        self.assertTrue(login('second').get(report).json['rows'][0]['can_reset'])
+
+        # Concurrent writes for different leads must serialize on their common team.
+        if self._testMethodName == 'test_postgres':
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Barrier
+            barrier = Barrier(2)
+            with manager.session_transaction() as sess:
+                auth = dict(sess)
+            def claim(args):
+                url, body = args
+                client = a.app.test_client()
+                with client.session_transaction() as sess:
+                    sess.update(auth)
+                barrier.wait(timeout=10)
+                return client.put(url,json=body).status_code
+            attempts = [(path,payload(path,True,member)),(second_path,payload(second_path,True,peer,member))]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(sorted(pool.map(claim,attempts)),[200,409])
