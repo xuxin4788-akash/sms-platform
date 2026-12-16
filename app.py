@@ -961,7 +961,7 @@ def init_db():
 
             CREATE TABLE IF NOT EXISTS email_app_senders (
                 id SERIAL PRIMARY KEY,
-                app_name VARCHAR(255) NOT NULL UNIQUE,
+                app_name VARCHAR(255) NOT NULL,
                 from_email VARCHAR(255) NOT NULL DEFAULT '',
                 from_name VARCHAR(255) DEFAULT '',
                 is_active BOOLEAN NOT NULL DEFAULT TRUE,
@@ -1208,7 +1208,7 @@ def init_db():
             cur.execute("ALTER TABLE email_records ADD COLUMN app_name VARCHAR(255) DEFAULT ''")
         cur.execute("""CREATE TABLE IF NOT EXISTS email_app_senders (
                 id SERIAL PRIMARY KEY,
-                app_name VARCHAR(255) NOT NULL UNIQUE,
+                app_name VARCHAR(255) NOT NULL,
                 from_email VARCHAR(255) NOT NULL DEFAULT '',
                 from_name VARCHAR(255) DEFAULT '',
                 team_creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -1218,6 +1218,10 @@ def init_db():
             )""")
         if not pg_column_exists('email_app_senders', 'team_creator_id'):
             cur.execute("ALTER TABLE email_app_senders ADD COLUMN team_creator_id INTEGER REFERENCES users(id) ON DELETE SET NULL")
+        cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS email_sender_team_app ON email_app_senders(team_creator_id,lower(trim(app_name))) WHERE team_creator_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS email_sender_global_app ON email_app_senders(lower(trim(app_name))) WHERE team_creator_id IS NULL;
+ALTER TABLE email_app_senders DROP CONSTRAINT IF EXISTS email_app_senders_app_name_key;
+ALTER TABLE email_records ADD COLUMN IF NOT EXISTS sender_display_name TEXT;""")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_email_records_job ON email_records(job_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_email_records_status ON email_records(status)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_email_records_creator ON email_records(created_by, created_at)")
@@ -1773,7 +1777,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
 
             CREATE TABLE IF NOT EXISTS email_app_senders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                app_name TEXT NOT NULL UNIQUE,
+                app_name TEXT NOT NULL,
                 from_email TEXT NOT NULL DEFAULT '',
                 from_name TEXT DEFAULT '',
                 team_creator_id INTEGER,
@@ -2549,7 +2553,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
             db.execute('''
                 CREATE TABLE IF NOT EXISTS email_app_senders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    app_name TEXT NOT NULL UNIQUE,
+                    app_name TEXT NOT NULL,
                     from_email TEXT NOT NULL DEFAULT '',
                     from_name TEXT DEFAULT '',
                     team_creator_id INTEGER,
@@ -2756,6 +2760,18 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
             db.execute("ALTER TABLE users ADD COLUMN deleted_by INTEGER")
         db.commit()
 
+        # Replace the SQLite inline constraint without changing sender IDs.
+        ddl = db.execute("SELECT sql FROM sqlite_master WHERE name='email_app_senders' AND type='table'").fetchone()[0]
+        db.execute('BEGIN IMMEDIATE')
+        if 'app_name TEXT NOT NULL UNIQUE' in ddl:
+            db.execute('ALTER TABLE email_app_senders RENAME TO legacy_app_senders')
+            db.execute(ddl.replace('app_name TEXT NOT NULL UNIQUE','app_name TEXT NOT NULL'))
+            db.execute('INSERT INTO email_app_senders SELECT * FROM legacy_app_senders')
+            db.execute('DROP TABLE legacy_app_senders')
+        if 'sender_display_name' not in table_columns('email_records'):
+            db.execute("ALTER TABLE email_records ADD COLUMN sender_display_name TEXT")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS email_sender_team_app ON email_app_senders(team_creator_id,lower(trim(app_name))) WHERE team_creator_id IS NOT NULL;")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS email_sender_global_app ON email_app_senders(lower(trim(app_name))) WHERE team_creator_id IS NULL;")
         _sqlite_login_index(db)
 
         # Self-healing: a failed users rebuild from an older migration could
@@ -15647,10 +15663,13 @@ def test_email_config_api():
     app_name = (data.get('app_name') or '').strip()
     from_email = from_name = None
     if app_name:
-        row = get_db().execute(
+        matches = get_db().execute(
             "SELECT from_email, from_name FROM email_app_senders "
-            "WHERE LOWER(TRIM(app_name))=? AND is_active=1 ORDER BY id LIMIT 1",
-            (app_name.lower(),)).fetchone()
+            "WHERE LOWER(TRIM(app_name))=? AND is_active=1 LIMIT 2",
+            (app_name.lower(),)).fetchall()
+        if len(matches) > 1:
+            return jsonify(error="APP de varios equipos / 多个团队使用同名应用，请勿混用发件地址"), 409
+        row = matches[0] if matches else None
         if row and (row['from_email'] or '').strip():
             from_email = row['from_email'].strip()
             from_name = (row['from_name'] or '').strip()
@@ -15714,7 +15733,8 @@ def email_app_senders_list():
     own_team_id, is_admin = _sender_scope(g.user)
     clause, params = _sender_team_clause(own_team_id)
     rows = db.execute(
-        "SELECT id, app_name, from_email, from_name, team_creator_id, is_active, created_at, updated_at "
+        "SELECT id, app_name, from_email, from_name, team_creator_id, is_active, created_at, updated_at, "
+        "(SELECT username FROM users WHERE id=email_app_senders.team_creator_id) AS team_name "
         "FROM email_app_senders WHERE " + clause + " ORDER BY LOWER(app_name)",
         params
     ).fetchall()
@@ -15739,9 +15759,6 @@ def email_app_senders_create():
     if not from_email or not EMAIL_RE.match(from_email):
         return jsonify({'error': 'Correo de remitente invalido'}), 400
     db = get_db()
-    if db.execute("SELECT 1 FROM email_app_senders WHERE LOWER(TRIM(app_name))=?",
-                  (app_name.lower(),)).fetchone():
-        return jsonify({'error': 'Ya existe una direccion para esta APP'}), 409
     own_team_id, is_admin = _sender_scope(g.user)
     # Team admins always create rows scoped to their own team. Admins create a
     # global default (NULL team) unless they explicitly target a team.
@@ -15751,6 +15768,9 @@ def email_app_senders_create():
             team_creator_id = None
     else:
         team_creator_id = own_team_id
+    if db.execute("SELECT 1 FROM email_app_senders WHERE LOWER(TRIM(app_name))=? "
+                  "AND COALESCE(team_creator_id,0)=?", (app_name.lower(),team_creator_id or 0)).fetchone():
+        return jsonify(error='Ya existe una direccion para esta APP'), 409
     now = datetime.utcnow()
     cur = db.execute(
         "INSERT INTO email_app_senders (app_name, from_email, from_name, team_creator_id, is_active, created_at, updated_at) "
@@ -15780,17 +15800,17 @@ def email_app_senders_update(sid):
     if not from_email or not EMAIL_RE.match(from_email):
         return jsonify({'error': 'Correo de remitente invalido'}), 400
     is_active = bool(data.get('is_active', True))
-    dup = db.execute(
-        "SELECT 1 FROM email_app_senders WHERE LOWER(TRIM(app_name))=? AND id<>?",
-        (app_name.lower(), sid)
-    ).fetchone()
-    if dup:
-        return jsonify({'error': 'Ya existe otra direccion para esta APP'}), 409
     # Admins may also move a mapping to another team (or global with NULL).
     new_team = row['team_creator_id']
     if is_admin:
         if 'team_creator_id' in data:
             new_team = data.get('team_creator_id') or None
+    dup = db.execute(
+        "SELECT 1 FROM email_app_senders WHERE LOWER(TRIM(app_name))=? AND id<>? AND COALESCE(team_creator_id,0)=?",
+        (app_name.lower(), sid, new_team or 0)
+    ).fetchone()
+    if dup:
+        return jsonify({'error': 'Ya existe otra direccion para esta APP'}), 409
     db.execute(
         "UPDATE email_app_senders SET app_name=?, from_email=?, from_name=?, team_creator_id=?, is_active=?, updated_at=? WHERE id=?",
         (app_name, from_email, from_name, new_team, is_active, datetime.utcnow(), sid)
@@ -16001,14 +16021,22 @@ def email_app_senders_bulk():
     else:
         team_creator_id = own_team_id
 
-    # Existing rows keyed by lower app name (case-insensitive uniqueness).
-    clause, params = _sender_team_clause(own_team_id)
+    # Never let row order decide which team's sender an import overwrites.
     existing = {}
-    for r in db.execute(
-        "SELECT id, app_name, team_creator_id FROM email_app_senders WHERE " + clause,
-        params
-    ).fetchall():
-        existing[(r['app_name'] or '').strip().lower()] = r
+    ambiguous = set()
+    clause, params = _sender_team_clause(own_team_id)
+    for r in db.execute("SELECT id, app_name, team_creator_id FROM email_app_senders WHERE " + clause,
+                        params).fetchall():
+        key = r['app_name'].strip().lower()
+        if is_admin and team_creator_id is None:
+            if key in existing:
+                ambiguous.add(key)
+        elif is_admin:
+            if str(r['team_creator_id']) != str(team_creator_id):
+                continue
+        elif r['team_creator_id'] is None and key in existing:
+            continue
+        existing[key] = r
 
     added, updated, invalid = [], [], []
     seen_in_file = set()
@@ -16027,6 +16055,9 @@ def email_app_senders_bulk():
             invalid.append({'row': i, 'app': app_name, 'error': 'APP duplicada dentro del archivo'})
             continue
         seen_in_file.add(key)
+        if key in ambiguous:
+            invalid.append({'row': i, 'app': app_name, 'error': 'Seleccione equipo / 同名应用请按团队单独编辑'})
+            continue
         current = existing.get(key)
         if current:
             # Only update rows the caller may edit (scope already limits this set).
@@ -16579,9 +16610,9 @@ def send_email():
         else:
             db.execute(
                 "INSERT INTO email_records (recipient_email, contact_name, subject, body, from_email, app_name, "
-                "status, error_msg, created_by, job_id, attempts, created_at, sent_at) "
-                "VALUES (?,?,?,?,?,?,'pending','',?,?,0,?,NULL)",
-                (email, c.get('name') or '', subj, html, from_email, app_name, uid, job_id, now)
+                "status, error_msg, created_by, job_id, attempts, created_at, sent_at, sender_display_name) "
+                "VALUES (?,?,?,?,?,?,'pending','',?,?,0,?,NULL,?)",
+                (email, c.get('name') or '', subj, html, from_email, app_name, uid, job_id, now, _sender_name)
             )
         queued += 1
 
@@ -16804,7 +16835,7 @@ def _process_email_queue_once():
         # _still_active checks the same config revision before SMTP submission.
         billed_micros = round(float(cfg['unit_price'] or 0) * 1000000)
         pending = db.execute(
-            "SELECT r.id, r.created_by, r.recipient_email, r.subject, r.body, r.from_email, r.attempts, "
+            "SELECT r.id, r.created_by, r.recipient_email, r.subject, r.body, r.from_email, r.sender_display_name, r.attempts, "
             "CASE WHEN s.email IS NOT NULL THEN 1 ELSE 0 END AS blocked "
             "FROM email_records r "
             "LEFT JOIN email_suppressions s ON LOWER(s.email) = LOWER(r.recipient_email) "
@@ -16837,12 +16868,6 @@ def _process_email_queue_once():
         # Snapshot of blocked addresses for a final in-worker guard.
         blocked_set = {r['recipient_email'].strip().lower() for r in blocked_rows}
         sendable = to_send
-        # From display name per sender mailbox (APP mapping may be edited after
-        # enqueue; records only store the address).
-        sender_names = {}
-        for srow in db.execute(
-                "SELECT from_email, from_name FROM email_app_senders WHERE is_active=1").fetchall():
-            sender_names[(srow['from_email'] or '').strip().lower()] = (srow['from_name'] or '').strip()
         # Mark job as processing.
         db.execute("UPDATE email_jobs SET status='processing', started_at=COALESCE(started_at, ?) "
                    "WHERE status='queued'", (datetime.utcnow(),))
@@ -16867,7 +16892,7 @@ def _process_email_queue_once():
             html = rec['body']
             attempts = rec['attempts'] or 0
             from_email = (rec['from_email'] or '').strip() or cfg['from_email'].strip()
-            from_name = sender_names.get(from_email.lower())
+            from_name = rec['sender_display_name']
             # Final in-worker guard against the black list.
             if (to_email or '').strip().lower() in blocked_set:
                 return rid, 'suppressed', 'Direccion en lista negra (queja/rebote)', attempts

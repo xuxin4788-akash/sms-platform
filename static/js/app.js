@@ -8191,7 +8191,7 @@ function renderEmailSendersCard(data) {
         var isGlobal = !s.team_creator_id;
         var scopeTxt = isGlobal
             ? ' <span class="badge badge-info">Sistema</span>'
-            : '';
+            : ' <span class="badge badge-info">' + escapeHtml(s.team_name || '#' + s.team_creator_id) + '</span>';
         var actions =
             '<button class="btn btn-secondary btn-sm" onclick="editEmailSender(' + s.id + ')">Editar</button> ' +
             '<button class="btn btn-danger btn-sm" onclick="deleteEmailSender(' + s.id + ')">Eliminar</button>';

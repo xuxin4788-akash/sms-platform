@@ -110,4 +110,8 @@ BEGIN
         RAISE EXCEPTION 'Unexpected username uniqueness rule. Review users indexes.';
     END IF;
 END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS email_sender_team_app ON email_app_senders(team_creator_id,lower(trim(app_name))) WHERE team_creator_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS email_sender_global_app ON email_app_senders(lower(trim(app_name))) WHERE team_creator_id IS NULL;
+ALTER TABLE email_app_senders DROP CONSTRAINT IF EXISTS email_app_senders_app_name_key;
+ALTER TABLE email_records ADD COLUMN IF NOT EXISTS sender_display_name TEXT;
 COMMIT;

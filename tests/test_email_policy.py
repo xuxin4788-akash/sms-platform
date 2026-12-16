@@ -12,6 +12,9 @@ class EmailPause(base.PolicyTest):
             for n in (1, 2):
                 db.execute("INSERT INTO contacts(name,phone,email,created_by) VALUES(?,?,?,?)",
                            ('Test', str(n), f't{n}@example.com', uid))
+            db.execute("UPDATE contacts SET app_name='Demo' WHERE created_by=?", (uid,))
+            db.execute("""INSERT INTO email_app_senders(app_name,from_email,from_name)
+                          VALUES ('Demo','test@example.com','Original')""")
             ids = [r['id'] for r in db.execute('SELECT id FROM contacts WHERE created_by=?', (uid,)).fetchall()]
             db.commit()
         client = a.app.test_client()
@@ -29,6 +32,10 @@ class EmailPause(base.PolicyTest):
         res = client.post('/api/email/send', json=payload)
         self.assertEqual(res.status_code, 200, res.json)
         self.assertFalse(res.json['simulated'])
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE email_app_senders SET from_name='Changed'")
+            db.commit()
         save(is_active=False)
         save()
         state = client.get(url).json
@@ -45,6 +52,7 @@ class EmailPause(base.PolicyTest):
             save(is_active=True)
 
             def pause_after_first(msg):
+                self.assertIn('Original',str(msg['From']))
                 save(is_active=False)
             smtp.return_value.send_message.side_effect = pause_after_first
             with a.app.app_context():
