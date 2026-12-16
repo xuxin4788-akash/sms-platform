@@ -4,6 +4,10 @@ trap 'rc=$?; echo "Release stopped at line $LINENO, exit $rc" >&2; exit "$rc"' E
 umask 022
 cd "$(dirname "$0")/.."
 target=${1:?full commit required}
+case "${2:-}" in
+    ""|--resume-after-schema) ;;
+    *) echo 'Unknown release option' >&2; exit 2 ;;
+esac
 test "$(git rev-parse HEAD)" = "$target"
 git diff --quiet HEAD --
 exec 9>/run/sms-route-deploy.lock
@@ -14,6 +18,9 @@ psql_db() {
 }
 echo '1. Build application only'
 docker compose build app
+if [[ ${2:-} == --resume-after-schema ]]; then
+    echo '2. Schema already committed. Run read-only checks before switching app.'
+else
 echo '2. Validate paused mail, existing rates and history fence. Add nullable snapshot fields.'
 # Generate both attempt views with the same SQL as both test backends, without importing app.
 sql=$(python3 -B - <<'PY'
@@ -33,6 +40,7 @@ PY
     echo "$sql"
     echo 'COMMIT;'
 } | psql_db
+fi
 echo '3. Verify configuration before restarting application'
 psql_db < deploy/verify-route-prices.sql
 psql_db < deploy/verify-sms-charges.sql

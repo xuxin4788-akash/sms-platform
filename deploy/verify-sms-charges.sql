@@ -6,16 +6,28 @@ BEGIN
     IF (SELECT count(*) FROM email_config)<>1 OR
        EXISTS(SELECT FROM email_config WHERE is_active IS DISTINCT FROM false)
     THEN RAISE EXCEPTION 'Mail is not paused'; END IF;
+    IF NOT EXISTS(SELECT FROM system_settings WHERE key='sms_billing_rule_version'
+                  AND value='v6-approved-latin-160-spanish-cjk-70')
+    THEN RAISE EXCEPTION 'Historical segment recomputation fence missing'; END IF;
     IF NOT has_table_privilege('sms_runtime','sms_channel_guard','SELECT')
        OR NOT has_table_privilege('sms_runtime','sms_channel_guard','INSERT')
        OR NOT has_table_privilege('sms_runtime','sms_channel_guard','UPDATE')
     THEN RAISE EXCEPTION 'Missing channel guard grants'; END IF;
     IF EXISTS (
+        -- Drive the check from marked records. Keep each UNION view lookup
+        -- correlated by primary key even when PostgreSQL estimates no matches.
         SELECT FROM sms_records r
-        JOIN sms_attempts a ON a.id=r.id AND a.retry_index=0
-        JOIN sms_billed_attempts b ON b.id=r.id AND b.retry_index=0
+        LEFT JOIN LATERAL (
+            SELECT billed_segments,quota_used FROM sms_attempts
+            WHERE id=r.id AND retry_index=0 OFFSET 0
+        ) a ON true
+        LEFT JOIN LATERAL (
+            SELECT billed_segments,quota_used FROM sms_billed_attempts
+            WHERE id=r.id AND retry_index=0 OFFSET 0
+        ) b ON true
         WHERE r.chargeable IS NOT NULL AND (
-            a.billed_segments IS DISTINCT FROM b.billed_segments
+            a.quota_used IS NULL OR b.quota_used IS NULL
+            OR a.billed_segments IS DISTINCT FROM b.billed_segments
             OR a.quota_used IS DISTINCT FROM b.quota_used
             OR a.quota_used IS DISTINCT FROM CASE WHEN r.status='pending' THEN 1 ELSE r.chargeable END
             OR b.billed_segments IS DISTINCT FROM CASE WHEN r.chargeable=1 THEN r.billing_parts ELSE 0 END
