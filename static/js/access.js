@@ -268,11 +268,28 @@ async function renderAgentReport(container) {
     const picker = form.querySelector('details'), excel = form.querySelector('[data-export]');
     let data, visible=[], sequence=0, sort='name', sign=1;
     const hidden = new Set(), hiddenColumns = new Set();
+    const ascendingFirst = new Set(['name','team','country','extensions','first','last']);
+    const collator = new Intl.Collator('es',{numeric:true});
+    function compareRows(a,b) {
+        const x=a[sort], y=b[sort];
+        const emptyX=x==null || x==='', emptyY=y==null || y==='';
+        if (emptyX !== emptyY) return emptyX ? 1 : -1;
+        const order = emptyX ? 0 : typeof x==='number' && typeof y==='number' ?
+            x-y : collator.compare(x,y);
+        return sign*order || collator.compare(a.name,b.name) || a.id-b.id;
+    }
     for (const [key,title] of Object.entries(cols)) {
         if (key==='name') continue;
         const label=document.createElement('label'), check=document.createElement('input');
         check.type='checkbox'; check.checked=true;
-        check.onchange=()=>{ if (check.checked) hiddenColumns.delete(key); else hiddenColumns.add(key); draw(); };
+        check.onchange=()=>{
+            if (check.checked) hiddenColumns.delete(key);
+            else {
+                hiddenColumns.add(key);
+                if (sort===key) { sort='name'; sign=1; }
+            }
+            draw();
+        };
         label.append(check,title); form.querySelector('[data-columns] div').append(label);
     }
     start.value = end.value = todayLocalStr();
@@ -299,8 +316,7 @@ async function renderAgentReport(container) {
     function draw() {
         if (!data) return;
         visible = data.rows.filter(r => !hidden.has(r.id) && matches(r));
-        visible.sort((a,b)=>sign*(typeof a[sort]==='number' && typeof b[sort]==='number' ?
-            a[sort]-b[sort] : String(a[sort]??'').localeCompare(String(b[sort]??''),'es',{numeric:true})));
+        visible.sort(compareRows);
         excel.disabled = !visible.length || !visible.every(r=>r.export);
         const total = agentRollup(visible);
         const cards = {members:'Miembros',calls:'Llamadas',answered:'Conectadas',rate:'Conexión',
@@ -312,7 +328,8 @@ async function renderAgentReport(container) {
             '<p>'+esc(data.start)+' → '+esc(data.end)+' · Cobertura de llamadas (VE) · '+
             (data.coverage.map(esc).join(' / ') || 'Sin cobertura confirmada')+'</p>'+
             (visible.length ? '<div class="card agent-grid"><table><thead><tr>'+keys.map(k=>
-                '<th><button data-sort="'+k+'">'+cols[k]+(sort===k?(sign>0?' ↑':' ↓'):'')+'</button></th>').join('')+
+                '<th aria-sort="'+(sort===k?(sign>0?'ascending':'descending'):'none')+'">'+
+                '<button type="button" data-sort="'+k+'">'+cols[k]+'</button></th>').join('')+
             '</tr></thead><tbody>'+visible.map((r,i)=>'<tr>'+keys.map(k=>{
                 const value = format(k,r[k]);
                 const clickable = analyst && r[k]>0 && ['calls','answered','missed','sms','sms_ok','sms_failed','mail','mail_ok','mail_failed'].includes(k);
@@ -320,9 +337,13 @@ async function renderAgentReport(container) {
             }).join('')+'</tr>').join('')+'</tbody></table></div>' :
             '<p>'+(data.rows.length?'Sin coincidencias':'No hay miembros asignados.')+'</p>');
         output.querySelectorAll('[data-sort]').forEach(b=>b.onclick=()=>{
-            sign = sort===b.dataset.sort ? -sign : 1; sort=b.dataset.sort;
+            const key=b.dataset.sort;
+            sign = sort===key ? -sign : ascendingFirst.has(key) ? 1 : -1;
+            sort=key;
             const left=output.querySelector('.agent-grid').scrollLeft;
-            draw(); output.querySelector('.agent-grid').scrollLeft=left;
+            draw();
+            output.querySelector('.agent-grid').scrollLeft=left;
+            output.querySelector('[data-sort="'+key+'"]').focus({preventScroll:true});
         });
         output.querySelectorAll('[data-row]').forEach(b=>b.onclick=()=>detail(visible[b.dataset.row],b.dataset.field));
     }
@@ -415,7 +436,7 @@ async function renderAgentReport(container) {
     country.onchange=query.oninput=filterMembers;
     if (team) team.onchange=filterMembers;
     form.querySelector('[data-reset]').onclick=()=>{
-        hidden.clear(); if (team) team.value=''; query.value=country.value=''; start.value=end.value=todayLocalStr();refresh();
+        sort='name'; sign=1; hidden.clear(); if (team) team.value=''; query.value=country.value=''; start.value=end.value=todayLocalStr();refresh();
     };
     excel.onclick=async()=>{
         const args=new URLSearchParams({kind:'overview',export:1,day:data.start,end:data.end});

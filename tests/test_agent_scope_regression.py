@@ -157,6 +157,9 @@ class FiveMemberScope(base.PolicyTest):
         sheet = load_workbook(io.BytesIO(result.data)).active
         self.assertEqual(sheet.max_row,2)
         self.assertEqual(sheet['E2'].value,99)
+        ordered = c.get(overview+f'&export=1&member={allowed[1]}&member={allowed[0]}&member={allowed[1]}')
+        sheet = load_workbook(io.BytesIO(ordered.data)).active
+        self.assertEqual([cell.value for cell in sheet['E'][1:]], [34, 99])
         for denied in (staff[-1],foreign):
             self.assertEqual(c.get(overview+f'&export=1&member={denied}').status_code,403)
         self.assertEqual(c.get(overview+'&end=2026-12-14').status_code,400)

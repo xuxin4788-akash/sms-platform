@@ -1,0 +1,46 @@
+"""Exercise the overview UI with synthetic rows and no database or network."""
+import shutil
+import unittest
+from pathlib import Path
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+@unittest.skipUnless(sync_playwright and shutil.which('chromium'), 'requires Playwright and Chromium')
+class OverviewSort(unittest.TestCase):
+    def test_sort_and_export(self):
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+            page = browser.new_page()
+            page.set_content('<main></main>')
+            page.add_script_tag(path=str(Path(__file__).resolve().parents[1]/'static/js/access.js'))
+            page.evaluate("""async () => {
+                window.state={user:{role:'admin'}};
+                window.todayLocalStr=()=> '2026-12-15';
+                window.escapeHtml=window.voiceCdrClock=String;
+                window.downloadCsvExport=url=>window.ids=new URL(url,'https://example.test').searchParams.getAll('member');
+                window.api=async()=>({coverage:[],rows:[
+                    {id:1,name:'A10',calls:2,team:'T',export:true},
+                    {id:2,name:'A2',calls:10,team:'T',export:true},
+                    {id:3,name:'B',team:'X',export:true},
+                    {id:4,name:'A1',calls:0,team:'T',export:true}
+                ]});
+                await renderAgentReport(document.querySelector('main'));
+            }""")
+            names = page.locator('tbody td:first-child')
+            self.assertEqual(page.locator('th [data-sort]').count(), 23)
+            self.assertEqual(names.all_text_contents(), ['A1','A2','A10','B'])
+            calls = page.locator('[data-sort=calls]')
+            calls.click()
+            self.assertEqual(names.all_text_contents(), ['A2','A10','A1','B'])
+            calls.press('Enter')
+            self.assertEqual(names.all_text_contents(), ['A1','A10','A2','B'])
+            page.select_option('[name=team]', 'T')
+            page.click('[data-export]')
+            self.assertEqual(page.evaluate('ids'), ['4','1','2'])
+            page.click('[data-reset]')
+            self.assertEqual(names.all_text_contents(), ['A1','A2','A10','B'])
+            browser.close()

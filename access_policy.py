@@ -242,15 +242,19 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, manager=False, s
 
 def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, manager=False):
     export = 'export' in request.args
+    selected = request.args.getlist('member')
     try:
         people, coverage, windows = overview_data(
             db, uid, team, lo, hi, routes, can_export, manager=manager,
-            selected=request.args.getlist('member'), export=export)
+            selected=selected, export=export)
     except PermissionError as exc:
         return jsonify(error=str(exc)), 403
     rows = sorted(people.values(),key=lambda r:r['name'].lower())
     if not export:
         return jsonify(rows=rows,start=start,end=end,coverage=coverage,windows=windows)
+    if selected:
+        # Preserve the table order only after overview_data validates every ID and export grant.
+        rows = [people[int(mid)] for mid in dict.fromkeys(selected)]
     from openpyxl import Workbook
     workbook = Workbook()
     sheet = workbook.active

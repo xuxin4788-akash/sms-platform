@@ -2017,7 +2017,14 @@ button.var-chip:active {
 .agent-grid tr>:first-child { position:sticky; left:0; text-align:left; background:#f6f9ff; font-weight:600; z-index:1; }
 .agent-grid tr>th:first-child { z-index:3; }
 .agent-grid button,.agent-picker button { cursor:pointer; border:0; background:transparent; color:#2754ce; font:inherit; padding:3px; }
-.agent-grid th button { color:#354665; }
+.agent-grid th[aria-sort] { padding:0; }
+.agent-grid th button[data-sort] { width:100%; padding:15px 12px; color:#354665; text-align:inherit; white-space:nowrap; }
+.agent-grid [data-sort]::after { content:"↕"; margin-left:5px; color:#6a7892; }
+.agent-grid th[aria-sort="ascending"] button::after { content:"↑"; color:inherit; }
+.agent-grid th[aria-sort="descending"] button::after { content:"↓"; color:inherit; }
+.agent-grid th[aria-sort]:not([aria-sort="none"]) button,
+.agent-grid th button[data-sort]:hover { color:#244ec3; background:#e1eaff; }
+.agent-grid th button[data-sort]:focus-visible { outline:2px solid #2754ce; outline-offset:-3px; }
 .agent-grid button:hover,.agent-picker button:hover { text-decoration:underline; }
 .agent-overview dialog { width:min(1100px,95vw); border:0; padding:20px; border-radius:14px; margin:auto; color:inherit; }
 .agent-overview dialog::backdrop { background:#12244170; }
