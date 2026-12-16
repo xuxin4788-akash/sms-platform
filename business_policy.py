@@ -1,4 +1,5 @@
 """Explicit channel assignments. Missing policy means legacy routing and limits."""
+import sms_numbers
 import hashlib
 import json
 from flask import g, jsonify, request
@@ -55,12 +56,28 @@ def member(db, user):
         home = ''
     policy = load(db, team)
     personal = load(db, user['id'])
+    return _routes(db, personal, policy, home)
+
+
+def _channel_country(db, channel_id):
+    row = db.execute('SELECT country,name FROM sms_api_configs WHERE id=?', (channel_id,)).fetchone()
+    return sms_numbers.channel_country(row) if row else ''
+
+
+def _routes(db, personal, policy, home, channel_map=None):
     result = dict(personal)
     for channel in ('sms', 'voice'):
         cc = personal.get(channel + '_country', personal.get('agent_country', home))
+        pinned = channel == 'sms' and personal.get('channel_id') is not None
+        if pinned:
+            cid = personal['channel_id']
+            cc = _channel_country(db, cid) if channel_map is None else channel_map.get(cid, '')
+        elif channel == 'sms':
+            cc = (cc or '').strip().lower()
         result[channel + '_country'] = cc
         result[channel] = (allowed(personal, channel) and
-                           (channel + '_countries' not in policy or cc in countries(policy, channel, home)))
+                           ((not pinned and channel + '_countries' not in policy)
+                            or cc in countries(policy, channel, home)))
     return result
 
 
@@ -193,16 +210,17 @@ def staff_routes(api, db):
         LEFT JOIN business_access p ON p.uid=u.id LEFT JOIN business_access b ON b.uid=t.id
         WHERE u.role='team_member' AND u.deleted_at IS NULL ORDER BY t.username,u.username""").fetchall()
     channels = {}
+    channel_map = {r['id']: sms_numbers.channel_country(r) for r in
+                   db.execute('SELECT id,country,name FROM sms_api_configs').fetchall()}
     result = []
     for r in rows:
         own = json.loads(r['personal'] or '{}')
         parent = json.loads(r['parent'] or '{}')
         home = api.normalize_country(r['country'])
         item = {k:r[k] for k in ('id','username','team','extnumber','is_active')}
-        for ch in ('sms','voice'):
-            code = own.get(ch+'_country', own.get('agent_country', home))
-            item[ch+'_country'] = code
-            item[ch] = allowed(own,ch) and (ch+'_countries' not in parent or code in countries(parent,ch,home))
+        routes = _routes(db, own, parent, home, channel_map)
+        for field in ('sms','voice','sms_country','voice_country'):
+            item[field] = routes[field]
         key = (item['sms_country'],own.get('channel_id'))
         if key not in channels:
             cfg = api.get_sms_config_for_country(*key)
@@ -461,6 +479,10 @@ def install(api):
                     if not allowed(updated,ch):
                         continue
                     code = updated.get(ch+'_country',updated.get('agent_country',home))
+                    if ch == 'sms' and 'sms_country' not in patch and updated.get('channel_id') is not None:
+                        code = _channel_country(db, updated['channel_id'])
+                        if not code:
+                            return jsonify(error='Canal SMS no disponible'), 409
                     if code not in countries(parent,ch,home):
                         return jsonify(error='País fuera de la delegación del equipo'), 403
                     if ch == 'sms':

@@ -61,5 +61,12 @@ class SmsBrowser(unittest.TestCase):
             with page.expect_response('**/api/config/sms/reconciliation?*') as event:
                 panel.locator('button').click()
             self.assertTrue(event.value.ok)
+            for prefix, sample in [('+51', '912345678'), ('+52', '5512345678')]:
+                page.evaluate('prefix => { state.user.team_country_code = prefix; showBatchImportModal(); }', prefix)
+                self.assertEqual(page.locator('#batch-phones').get_attribute('placeholder'), prefix + sample + '\n' + sample)
+                page.evaluate('hideModal()')
+                page.evaluate('openQuickSms()')
+                self.assertIn(prefix, page.locator('#quick-sms-phone').get_attribute('placeholder'))
+                page.evaluate('closeQuickSms()')
             self.assertFalse(errors)
             browser.close()

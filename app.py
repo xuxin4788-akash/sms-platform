@@ -3412,30 +3412,8 @@ def get_user_api_country(user_row):
 # stored a non-ISO value in `country` (e.g. empty, "Mexico", "Colombia ") are
 # displayed under the right country block there, so the server-side lookup
 # must accept the same forms to avoid "No hay configuracion SMS para el pais".
-_SMS_COUNTRY_NAME_ALIASES = {
-    'mx': ('mexico', 'méxico', 'méx', 'mex'),
-    'co': ('colombia', 'col', 'colomb'),
-    'pe': ('peru', 'per', 'perú'),
-    'ar': ('argentina', 'arg', 'argent'),
-}
-
-
 def _sms_row_matches_country(config, cc):
-    """True when an sms_api_configs row belongs to country code `cc`.
-
-    Accepts an exact ISO code (uppercase-insensitive), or any documented
-    country-name alias (Mexico/Colombia/Peru/Argentina + short forms) so
-    legacy rows with a name-ish/in-empty `country` still resolve.
-    """
-    stored = (config['country'] or '').strip().lower()
-    if stored in sms_numbers.CODES:
-        return stored == cc
-    aliases = _SMS_COUNTRY_NAME_ALIASES.get(cc, ())
-    if stored:
-        return stored in aliases
-    # Some legacy rows only carry the country in the display `name`.
-    name = (config['name'] or '').strip().lower()
-    return bool(name and any(a == name for a in aliases))
+    return bool(cc) and sms_numbers.channel_country(config) == cc
 
 
 def get_sms_config_for_country(country, channel_id=None):
@@ -4543,23 +4521,20 @@ def get_me():
             if p not in permissions:
                 permissions.append(p)
 
-    # Get team country code. The country follows the team admin of the account
-    # (all accounts in a team inherit their team admin's pais) so the dashboard
-    # phone default matches the actual API/voice country.
-    team_country = ''
-    try:
-        if g.user['role'] == 'admin':
-            team_country = _sms_dial_country(g.user)
-        else:
-            team_country = get_user_api_country(g.user)
-    except Exception as e:
-        app.logger.error(f"Error loading team country: {e}")
-
-    country_codes = {**_COUNTRY_CALLING_CODES, 'us': '1', 'br': '55'}
-    team_country_code = '+' + country_codes.get(team_country.strip().lower(), '52')
+    # Keep the legacy profile key for SMS clients. A member's prefix follows
+    # their single SMS route, never the voice route or settlement country.
     routes = business_policy.member(db, g.user) if g.user['role'] == 'team_member' else {}
-    if routes.get('sms_country') in _COUNTRY_CALLING_CODES:
-        team_country_code = '+' + _COUNTRY_CALLING_CODES[routes['sms_country']]
+    if routes:
+        prefix = sms_numbers.CODES.get(routes['sms_country'])
+        team_country_code = '+' + prefix if prefix else ''
+    else:
+        team_country = ''
+        try:
+            team_country = _sms_dial_country(g.user)
+        except Exception as e:
+            app.logger.error(f"Error loading team country: {e}")
+        country_codes = {**_COUNTRY_CALLING_CODES, 'us': '1', 'br': '55'}
+        team_country_code = '+' + country_codes.get(team_country.strip().lower(), '52')
 
     # Categoria del empleado (define retencion de contactos). Un usuario SIN
     # categoria retiene sus contactos UNCATEGORIZED_RETENTION_DAYS dias (1).

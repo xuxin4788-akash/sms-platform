@@ -1947,6 +1947,10 @@ async function deleteTemplate(id) {
 // ============================================================
 // Send SMS
 // ============================================================
+function smsDialPrefix() {
+    return state.user?.team_country_code || '';
+}
+
 async function renderSendSMS(container) {
     state.sendPhones = [];
     state.groupPhones = [];
@@ -1965,7 +1969,7 @@ async function renderSendSMS(container) {
             '<div class="card"><div class="card-body">' +
                 '<div id="sms-quota-banner"></div>' +
                 '<div class="send-options"><button class="tab active" onclick="switchSendMode(\'manual\', this)">Manual</button><button class="tab" onclick="switchSendMode(\'contacts\', this)">Seleccionar Contactos</button><button class="tab" onclick="switchSendMode(\'group\', this)">Por Grupo</button></div>' +
-                '<div id="send-manual" class="form-group"><label>Numeros de telefono</label>' +
+                '<div id="send-manual" class="form-group"><label>Numeros de telefono</label> <strong>' + escapeHtml(smsDialPrefix()) + '</strong>' +
                     '<form class="phone-add-row" onsubmit="commitPhoneInput(); return false;">' +
                       '<input type="text" id="phone-input" inputmode="tel" enterkeyhint="done" placeholder="Escriba un numero y toque Agregar" autocomplete="off" onkeydown="handlePhoneInput(event)" oninput="onPhoneTyping(event)" onblur="schedulePhoneCommit()">' +
                       '<button type="submit" class="btn btn-primary btn-sm" id="phone-add-btn">Agregar</button>' +
@@ -2215,7 +2219,7 @@ async function reviewSms(phones, content, ids, previewOnly=false) {
     const labels = {
         empty:tr('Mensaje vacío después de sustituir variables','模板替换后内容为空'),
         length:tr('Longitud incorrecta','长度错误'), format:tr('Formato incorrecto','格式错误'),
-        country:tr('Otro país','国家不匹配'), mobile:tr('Revise el móvil','请核对手机格式'),
+        country:tr('Otro país','国家不匹配') + ' ' + smsDialPrefix(), mobile:tr('Revise el móvil','请核对手机格式'),
         route:tr('Sin ruta','无授权线路'), duplicate:tr('Duplicado','重复号码'),
         choose:tr('Elija el contacto','请选择联系人'), contact:tr('Contacto no válido','联系人不匹配')
     };
@@ -2343,7 +2347,9 @@ function getSendPhones() {
 
 
 function showBatchImportModal() {
-    var defaultCode = (state.user && state.user.team_country_code) || '+52';
+    const defaultCode = smsDialPrefix();
+    const local = ({'+51':'912345678','+52':'5512345678','+54':'91123456789','+57':'3111234567'})[defaultCode];
+    const example = local ? defaultCode + local + '&#10;' + local : '';
     showModal('Importar Numeros en Lote', 
         '<div class="form-group">' +
             '<label>Prefijo internacional (codigo de pais)</label>' +
@@ -2357,7 +2363,7 @@ function showBatchImportModal() {
         '</div>' +
         '<div class="form-group mt-3">' +
             '<label>O pegar numeros (uno por linea o separados por coma)</label>' +
-            '<textarea id="batch-phones" rows="6" class="form-control" placeholder="+521234567890&#10;7226452713&#10;o: 7226452713, 226452714"></textarea>' +
+            '<textarea id="batch-phones" rows="6" class="form-control" placeholder="' + example + '"></textarea>' +
         '</div>' +
         '<div class="modal-footer" style="padding:16px 0 0;">' +
             '<button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button>' +
@@ -6273,6 +6279,7 @@ function openQuickSms(prefillPhone) {
     updateQuickSmsCount();
     const phoneInput = document.getElementById('quick-sms-phone');
     if (phoneInput) {
+        phoneInput.placeholder = smsText('Número o contacto', '号码或联系人') + ' · ' + smsDialPrefix();
         phoneInput.value = '';
         setTimeout(() => phoneInput.focus(), 200);
     }

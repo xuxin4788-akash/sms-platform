@@ -6,6 +6,23 @@ CODES = {'mx': '52', 'co': '57', 'pe': '51', 'ar': '54'}
 FORMATS = ('00', 'e164', 'digits', 'local', 'custom')
 
 
+_SMS_COUNTRY_NAME_ALIASES = {
+    'mx': ('mexico', 'méxico', 'méx', 'mex'),
+    'co': ('colombia', 'col', 'colomb'),
+    'pe': ('peru', 'per', 'perú'),
+    'ar': ('argentina', 'arg', 'argent'),
+}
+
+
+def channel_country(config):
+    """Legacy channels may store the country name only in the display name."""
+    stored = (config['country'] or '').strip().lower()
+    if stored in CODES:
+        return stored
+    key = stored or (config['name'] or '').strip().lower()
+    return next((cc for cc, names in _SMS_COUNTRY_NAME_ALIASES.items() if key in names), '')
+
+
 def address(raw, country, mobile=True):
     """Return a canonical destination or an explicit, non-repairable reason."""
     if country not in CODES:
