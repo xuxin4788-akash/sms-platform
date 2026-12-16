@@ -19,6 +19,7 @@ test('same task survives network errors, refresh, partial success and pending re
                 setItem: (key, value) => saved.set(key, value),
                 removeItem: key => saved.delete(key),
             },
+            async reviewSms(numbers){return {numbers,ids:[],review:'fixture'};},
             async api(url, { body }) {
                 assert.equal(url, '/api/sms/send');
                 refs.push(body.client_ref);
@@ -76,41 +77,27 @@ test('date filters use Caracas midnight and preserve manual ranges', () => {
     assert.equal(cdr.dateTo, '2026-12-15 23:59:59');
 });
 
-test('national prefixes follow the route without changing international numbers', () => {
-    const context = vm.createContext({});
-    vm.runInContext(src.slice(src.indexOf('function normalizePhone('), src.indexOf('function showBatchImportModal(')), context);
-    for (const [raw, code, expected] of [
-        ['11 0000 0000', '+54', '+541100000000'],
-        ['3111111111', '+57', '+573111111111'],
-        ['912345678', '+51', '+51912345678'],
-        ['5512345678', '+52', '+525512345678'],
-        ['+573111111111', '+54', '+573111111111'],
-        ['00573111111111', '+52', '+573111111111'],
-    ]) assert.equal(context.normalizePhone(raw, code), expected);
+test('CSV selects one phone column, preserves duplicate and malformed rows for review', () => {
+    const c=vm.createContext({});
+    vm.runInContext(src.slice(src.indexOf('function smsCsvPhones('),src.indexOf('async function handleBatchImport(')),c);
+    assert.deepEqual([...c.smsCsvPhones('name,teléfono\r\n"a,b",5512345678\r\nb,5512345678\nc,')],['5512345678','5512345678','']);
+    assert.deepEqual([...c.smsCsvPhones('5512345678\n+51912345678')],['5512345678','+51912345678']);
+    for (const input of ['phone,tel\n1,2','id,name\n1,a','phone\n"open']) assert.throws(()=>c.smsCsvPhones(input));
 });
 
-test('paste and CSV import deduplicate normalized numbers without sending', () => {
-    const inputs = {
-        'batch-country-code': { value: '+52' },
-        'batch-phones': { value: '55 1234 5678;123; +51912345678' },
-        'batch-file': { files: ['name,phone\nfirst,5512345678\nsecond,5512345679'] },
-    };
-    const state = { sendPhones: ['+51912345678'] };
-    const ctx = vm.createContext({
-        document: { getElementById: id => inputs[id] }, state,
-        FileReader: class { readAsText(result) { this.onload({ target: { result } }); } },
-        renderPhoneTags() {}, hideModal() {}, showToast() {},
-    });
-    vm.runInContext(src.slice(src.indexOf('function normalizePhone('), src.indexOf('// Global guard so a SMS batch')), ctx);
-    ctx.handleBatchImport();
-    assert.deepEqual(state.sendPhones, ['+51912345678', '+525512345678', '+525512345679']);
+test('pasting preserves national spaces and explicit prefixes', () => {
+    const input={value:'+52 55 1234 5678;0445512345678'};
+    const c=vm.createContext({document:{getElementById:()=>input},state:{sendPhones:[]},renderPhoneTags(){},refreshSmsQuotaUI(){}});
+    vm.runInContext(src.slice(src.indexOf('function commitPhoneInput('),src.indexOf('function renderPhoneTags(')),c);
+    c.commitPhoneInput();
+    assert.deepEqual(c.state.sendPhones,['+52 55 1234 5678','0445512345678']);
 });
 
 test('Android embed and web quick send share one in-flight guard and keep recipients separate', async () => {
     const calls = [];
     const ctx = vm.createContext({
         document: { getElementById: () => ({ style: {}, value: ' hello ' }) },
-        quickSendPhones: ['+51912345678'], qsRecipients: ['+525512345678'],
+        quickIds:new Map(), qsIds:new Map(), quickSendPhones: ['+51912345678'], qsRecipients: ['+525512345678'],
         smsSending: false, SMS_MAX_LEN: 160, applySmsInputRules() {},
         showSmsSendToast() {}, closeQuickSms() {},
         async submitSms(numbers, content) { calls.push([numbers, content]); return {}; },

@@ -2,6 +2,7 @@ import os
 import re
 import sqlite3
 import hashlib
+import sms_numbers
 import secrets
 import string
 import csv
@@ -1221,6 +1222,9 @@ def init_db():
         if not pg_column_exists('email_replies', 'contact_id'):
             cur.execute("ALTER TABLE email_replies ADD COLUMN contact_id INTEGER REFERENCES contacts(id) ON DELETE SET NULL")
 
+        cur.execute("""ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_format TEXT NOT NULL DEFAULT '00';
+ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DEFAULT '';
+""")
         # sms_api_configs: per-country SMS unit price (facturacion por pais).
         if not pg_column_exists('sms_api_configs', 'unit_price'):
             cur.execute("ALTER TABLE sms_api_configs ADD COLUMN unit_price NUMERIC(14,4) DEFAULT 0")
@@ -2334,6 +2338,10 @@ def init_db():
         except Exception:
             pass
 
+        for column, default in [('sms_format', '00'), ('sms_prefix', '')]:
+            if column not in table_columns('sms_api_configs'):
+                db.execute(f"ALTER TABLE sms_api_configs ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
+        db.commit()
         # Migration: add unit_price to sms_api_configs (precio por SMS por pais)
         try:
             cols = table_columns('sms_api_configs')
@@ -3323,6 +3331,7 @@ def get_sms_api_config(config_id=None):
         'spid': config['spid'] or '',
         'api_pwd': config['api_pwd'] or '',
         'sender_name': config['sender_name'] or '',
+        'sms_format': config['sms_format'], 'sms_prefix': config['sms_prefix'],
         'unit_price': uprice,
     }
 
@@ -3360,7 +3369,7 @@ def get_user_api_country(user_row):
 # displayed under the right country block there, so the server-side lookup
 # must accept the same forms to avoid "No hay configuracion SMS para el pais".
 _SMS_COUNTRY_NAME_ALIASES = {
-    'mx': ('mexico', 'méx', 'mex'),
+    'mx': ('mexico', 'méxico', 'méx', 'mex'),
     'co': ('colombia', 'col', 'colomb'),
     'pe': ('peru', 'per', 'perú'),
     'ar': ('argentina', 'arg', 'argent'),
@@ -3375,11 +3384,11 @@ def _sms_row_matches_country(config, cc):
     legacy rows with a name-ish/in-empty `country` still resolve.
     """
     stored = (config['country'] or '').strip().lower()
-    if stored == cc:
-        return True
+    if stored in sms_numbers.CODES:
+        return stored == cc
     aliases = _SMS_COUNTRY_NAME_ALIASES.get(cc, ())
-    if stored and any(a == stored for a in aliases):
-        return True
+    if stored:
+        return stored in aliases
     # Some legacy rows only carry the country in the display `name`.
     name = (config['name'] or '').strip().lower()
     return bool(name and any(a == name for a in aliases))
@@ -3411,11 +3420,12 @@ def get_sms_config_for_country(country, channel_id=None):
     return {
         'id': config['id'],
         'name': config['name'] or '',
-        'country': config['country'] or cc,
+        'country': cc,
         'domain': config['domain'] or '',
         'spid': config['spid'] or '',
         'api_pwd': config['api_pwd'] or '',
         'sender_name': config['sender_name'] or '',
+        'sms_format': config['sms_format'], 'sms_prefix': config['sms_prefix'],
         'unit_price': uprice,
     }
 
@@ -3483,6 +3493,16 @@ def normalize_phone(phone, default_country='+52'):
     return default_country + digits
 
 
+def _contact_phone(phone, country):
+    # Contacts can include landlines and foreign numbers. Never coerce an
+    # ambiguous input to another destination. SMS admission is stricter.
+    raw = str(phone or '').strip()
+    try:
+        return sms_numbers.address(raw, country, mobile=False)
+    except ValueError:
+        return raw
+
+
 def _route_phone(phone, country):
     """Respect explicit international prefixes and route domestic numbers locally."""
     if country not in ('co', 'ar', 'pe'):
@@ -3491,12 +3511,6 @@ def _route_phone(phone, country):
     if not raw.isdigit() or raw.startswith('00') or len(raw) >= 11 and not raw.startswith('0'):
         return normalize_phone(raw)
     return '+' + _COUNTRY_CALLING_CODES[country] + raw.lstrip('0')
-
-
-def _sms_dial_country(user):
-    if user['role'] == 'team_member':
-        return business_policy.member(get_db(), user)['sms_country']
-    return get_user_api_country(user)
 
 
 def _routed_recipients(phones, names, country):
@@ -3513,6 +3527,17 @@ def phone_to_das(phone):
     if p.startswith('+'):
         return '00' + p[1:]
     return p
+
+
+def _sms_dial_country(user):
+    if user['role'] == 'admin':
+        cfg = get_sms_api_config()
+        if not cfg:
+            return 'mx'
+        return next((cc for cc in sms_numbers.CODES if _sms_row_matches_country(cfg, cc)), '')
+    if user['role'] == 'team_member':
+        return business_policy.member(get_db(), user)['sms_country']
+    return get_user_api_country(user)
 
 
 def _fmt_money(value):
@@ -3955,6 +3980,9 @@ def create_or_get_short_link(original_url, db=None, auto_commit=True):
         ).fetchone()
         if row and row['original_url'] == url:
             return f"{base}/l/{row['code']}"
+        if getattr(g, 'sms_dry_run', False):
+            # No inserts during preview. A true collision is rechecked at commit.
+            return f"{base}/l/{candidate if not row else 'x' * 12}"
         if not row:
             # Code free: try to insert it (unique race isolated by a SAVEPOINT).
             in_sp = False
@@ -4076,8 +4104,8 @@ def sms_api_send_single(phone, content, config=None):
     pwd = generate_api_pwd(config['spid'], config['api_pwd'], timestamp)
     sm_hex = str_to_hex(content)
 
-    # Normalize and convert phone format: +52... -> 0052...
-    das = phone_to_das(phone)
+    # Apply the channel format only at the provider boundary.
+    das = sms_numbers.wire(phone, config)
 
     params = {
         'spid': config['spid'],
@@ -4130,8 +4158,8 @@ def sms_api_send_batch(phone_content_pairs, config=None):
     parts = []
     for phone, content in phone_content_pairs:
         hex_content = str_to_hex(content)
-        # Normalize and convert phone format: +52... -> 0052...
-        das = phone_to_das(phone)
+        # Apply the channel format only at the provider boundary.
+        das = sms_numbers.wire(phone, config)
         parts.append(f"{das},{hex_content}")
     dasm = '/'.join(parts)
 
@@ -4442,9 +4470,7 @@ def get_me():
     team_country = ''
     try:
         if g.user['role'] == 'admin':
-            cfg = db.execute("SELECT country FROM sms_api_configs WHERE is_active = 1 LIMIT 1").fetchone()
-            if cfg:
-                team_country = cfg['country'] or ''
+            team_country = _sms_dial_country(g.user)
         else:
             team_country = get_user_api_country(g.user)
     except Exception as e:
@@ -6867,7 +6893,7 @@ def list_contacts():
 def create_contact():
     data = request.get_json() or {}
     name = (data.get('name') or '').strip()
-    phone = _route_phone((data.get('phone') or '').strip(), _sms_dial_country(g.user))
+    phone = _contact_phone((data.get('phone') or '').strip(), _sms_dial_country(g.user))
     notes = (data.get('notes') or '').strip()
     remark = (data.get('remark') or '').strip()
     app_name = (data.get('app_name') or '').strip()[:255]
@@ -6933,7 +6959,7 @@ def import_device_contacts():
             skipped += 1
             continue
         name = (str(item.get('name') or '').strip())[:100]
-        phone = _route_phone((str(item.get('phone') or '').strip())[:30], dial_country)
+        phone = _contact_phone(str(item.get('phone') or '').strip(), dial_country)
         notes = (str(item.get('notes') or '').strip())[:255]
         if not name:
             name = phone or 'Sin nombre'
@@ -6946,8 +6972,8 @@ def import_device_contacts():
             continue
         seen.add(key)
         existing = db.execute(
-            "SELECT id FROM contacts WHERE REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', '') = ? LIMIT 1",
-            (key.lstrip('+'),)
+            "SELECT id FROM contacts WHERE created_by=? AND REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', '') = ? LIMIT 1",
+            (g.user['id'], key.lstrip('+'))
         ).fetchone()
         if existing:
             skipped += 1
@@ -6972,7 +6998,7 @@ def update_contact(contact_id):
         return jsonify({'error': 'No autorizado: solo puedes editar tus contactos o los de tu equipo'}), 403
     name = data.get('name', contact['name'])
     raw_phone = data.get('phone', contact['phone'])
-    phone = _route_phone(raw_phone, _sms_dial_country(g.user)) if raw_phone else contact['phone']
+    phone = _contact_phone(raw_phone, _sms_dial_country(g.user)) if raw_phone and raw_phone != contact['phone'] else contact['phone']
     if not phone:
         return jsonify({'error': 'Teléfono inválido'}), 400
     notes = data.get('notes', contact['notes'])
@@ -7233,7 +7259,7 @@ def import_contacts():
         dial_country = _sms_dial_country(g.user)
         for i, row in enumerate(reader, start=2):
             name = (row.get('name') or row.get('nombre') or '').strip()
-            phone = _route_phone((row.get('phone') or row.get('telefono') or row.get('tel') or '').strip(), dial_country)
+            phone = _contact_phone((row.get('phone') or row.get('telefono') or row.get('tel') or '').strip(), dial_country)
             notes = (row.get('notes') or row.get('notas') or row.get('observaciones') or '').strip()
             remark = (row.get('remark') or row.get('nota') or '').strip()
             app_name = (row.get('app_name') or row.get('app') or '').strip()[:255]
@@ -7791,16 +7817,22 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
             api_msg = str(res.get('msg') or '')
             if code == 0 and isinstance(res.get('data'), list) and res['data']:
                 result_map = {}
+                aliases = {}
+                for p in pbatch:
+                    raw = p['phone']
+                    digits = raw.removeprefix('+')
+                    for form in (raw, digits, '00' + digits, sms_numbers.wire(raw, sms_config)):
+                        aliases.setdefault(form, set()).add(raw)
                 for item in res['data']:
                     if not isinstance(item, dict):
                         continue
                     das_val = str(item.get('das', '') or '').strip()
-                    if das_val:
-                        key = das_val.removeprefix('00').removeprefix('+')
+                    if len(aliases.get(das_val, ())) == 1:
+                        key = next(iter(aliases[das_val]))
                         # Multiple results for one recipient are ambiguous.
                         result_map[key] = item if key not in result_map else None
                 for p in pbatch:
-                    item = result_map.get(p['phone'].removeprefix('+'))
+                    item = result_map.get(p['phone'])
                     st, mid2, dmsg = _sms_status_from_code(None, '', api_msg, per_item=item, per_item_missing=item is None)
                     rcode = _sms_code(item.get('state')) if item else None
                     _upd(p['id'], st, mid2, rcode, dmsg)
@@ -7863,7 +7895,14 @@ def _sms_pending_recovery_once():
         valid = user_active and cfg and cfg.get('id') == config_id and is_sms_api_configured(uid)
         queued = []
         for r in group:
-            if valid and r['dispatch_state'] == 'queued' and r['current_day']:
+            allowed = valid
+            if valid and 'country' in cfg:
+                route = next((cc for cc in sms_numbers.CODES if _sms_row_matches_country(cfg, cc)), '')
+                try:
+                    allowed = sms_numbers.address(r['phone'],route) == r['phone']
+                except ValueError:
+                    allowed = False
+            if allowed and r['dispatch_state'] == 'queued' and r['current_day']:
                 queued.append(dict(id=r['id'], phone=r['phone'], msg=r['content'], token=token))
                 continue
             processed += db.execute(
@@ -7893,10 +7932,142 @@ def _sms_pending_recovery_loop():
             app.logger.exception('SMS pending recovery sweep failed')
 
 
+def _sms_contacts(db, numbers, country):
+    """Resolve only visible candidates. A suffix narrows the SQL scan, never proves identity."""
+    matches = {n: [] for n in numbers}
+    if not numbers:
+        return matches
+    scope, params = _contact_scope_for_group('c', g.user['id'], g.user['role'], None)
+    tails = sorted({n[-6:] for n in numbers})
+    digits = 'c.phone'
+    for char in (' ', '-', '(', ')', '\t', '\u00a0'):
+        digits = f"REPLACE({digits},'{char}','')"
+    tail = f'RIGHT({digits},6)' if db.db_type == 'postgres' else f'SUBSTR({digits},-6)'
+    rows = db.execute(f"""SELECT c.id,c.name,c.phone,c.app_name,c.amount,c.discount_amount,c.payment_link
+        FROM contacts c WHERE ({scope}) AND {tail} IN ({','.join('?' for _ in tails)})
+        ORDER BY c.id""", list(params) + tails).fetchall()
+    for row in rows:
+        try:
+            key = sms_numbers.address(row['phone'], country)
+        except ValueError:
+            continue
+        if key in matches:
+            matches[key].append(dict(row))
+    return matches
+
+
+def _sms_selection(db, data, country):
+    raw = data['phones']
+    ids = data.get('contact_ids', [None] * len(raw))
+    names = data.get('contact_names', {})
+    if (not isinstance(ids, list) or len(ids) != len(raw) or
+            any(i is not None and (type(i) is not int or i <= 0) for i in ids)
+            or not isinstance(names, dict) or not all(isinstance(v,str) for v in names.values())):
+        raise ValueError('Selección inválida')
+    rows, seen = [], set()
+    for phone, cid in zip(raw, ids):
+        item = dict(raw=phone, contact_id=cid)
+        rows.append(item)
+        try:
+            n = sms_numbers.address(phone, country)
+        except ValueError as exc:
+            item['error'] = str(exc)
+            continue
+        item['number'] = n
+        if n in seen:
+            item['error'] = 'duplicate'
+        seen.add(n)
+    selected = {n: set() for n in seen}
+    for row in rows:
+        if row.get('number') and row['contact_id']:
+            selected[row['number']].add(row['contact_id'])
+    matches = _sms_contacts(db, seen, country)
+    cache, confirmed = {}, {}
+    for row in rows:
+        if 'error' in row:
+            continue
+        n, cid = row['number'], row['contact_id']
+        options = matches[n]
+        if (cid is None or len(selected[n]) > 1) and len(options) > 1:
+            row.update(error='choose', options=[dict(id=r['id'],name=r['name'],app=r['app_name']) for r in options])
+            continue
+        if cid is not None:
+            options = [r for r in options if r['id'] == cid]
+            if not options:
+                row['error'] = 'contact'
+                continue
+        if options:
+            cache[n] = options[0]
+            row['contact_id'] = options[0]['id']
+            confirmed[n] = options[0]['name'] or ''
+        else:
+            confirmed[n] = names.get(row['raw'].strip()) or names.get(n,'')
+    return rows, confirmed, cache
+
+
+def _sms_review(db, data, rows, names, cache, content, country, config):
+    import hmac
+    g.sms_dry_run = True
+    try:
+        wire = []
+        for row in rows:
+            if 'error' in row:
+                continue
+            n = row['number']
+            msg = build_sms_message(content, n, names, cache, shorten_db=db, shorten_commit=False)
+            row['segments'] = sms_billing_segments_short(msg)
+            if data.get('preview'):
+                row['message'] = msg
+            wire.append((n,row['contact_id'],msg))
+    finally:
+        g.sms_dry_run = False
+    fingerprint = json.dumps([g.user['id'], country, config, wire], sort_keys=True, default=str)
+    key = app.secret_key
+    digest = hmac.new(key.encode() if isinstance(key,str) else key, fingerprint.encode(), hashlib.sha256).hexdigest()
+    if not data.get('preview'):
+        if data.get('review') != digest:
+            return jsonify(error='Cambió la selección o la ruta. Revise el envío.'), 409
+        return None
+    remaining = None
+    if g.user['role'] == 'team_member':
+        quota = member_sms_quota(db, g.user)
+        if quota['limit']:
+            remaining = max(0, quota['limit'] - quota['used'])
+    required = len(wire)
+    ref = (data.get('client_ref') or '').strip()[:64]
+    if ref:
+        previous = db.execute('''SELECT phone,content,status,api_code,msgid,dr_state
+             FROM sms_records WHERE created_by=? AND request_id=?''',(g.user['id'],ref)).fetchall()
+        if previous:
+            if sorted((r['phone'],r['content']) for r in previous) != sorted((n,m) for n,_,m in wire):
+                return jsonify(error='La solicitud repetida cambió. Revise los datos.'), 409
+            retry = {r['phone'] for r in previous if r['status']=='failed' and (r['api_code'] or 0)>0
+                     and not r['msgid'] and not r['dr_state']}
+            if any(r['status'] in ('pending','verifying') for r in previous):
+                retry.clear()
+            required = len(retry)
+            for row in rows:
+                if 'segments' in row and row['number'] not in retry:
+                    row.update(segments=0, skipped=True)
+    total = sum(row.get('segments',0) for row in rows)
+    result = dict(rows=rows, country=country, segments=total, valid=len(wire), remaining=remaining,
+                  after=None if remaining is None else max(0,remaining-required), review=digest, required=required,
+                  export_allowed=g.user['role']=='admin' or business_policy.allowed(business_policy.load(db,
+                      g.user['id'] if g.user['role']=='team_admin' else g.user.get('team_creator_id')), 'export'),
+                  ready=bool(config and all(config.get(k) for k in ('domain','spid','api_pwd'))))
+    if g.user['role']=='admin' or business_policy.settlement_rights(db,g.user)[0]:
+        result['estimated_cost'] = round(total*get_sms_unit_price_for(g.user['id'],db), 6)
+    response = jsonify(result)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
+
+
 @app.route('/api/sms/send', methods=['POST'])
 @login_required
 def send_sms():
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('content', ''), str):
+        return jsonify(error='Solicitud inválida'), 400
     phones = data.get('phones', [])
 
     # ---- Limites de envio (reactivados) ----
@@ -7916,7 +8087,7 @@ def send_sms():
     SMS_MAX_LEN = 140
     if len(content) > SMS_MAX_LEN:
         return jsonify({'error': 'El mensaje no puede superar los %s caracteres' % SMS_MAX_LEN}), 400
-    if not isinstance(phones, list) or any(not isinstance(p, str) or not p.strip() for p in phones):
+    if not isinstance(phones, list) or any(not isinstance(p, str) or len(p)>128 for p in phones):
         return jsonify({'error': 'Lista de destinatarios invalida.'}), 400
     if len(phones) > SMS_BATCH_CAP:
         return jsonify({'error': 'Maximo %s numeros por envio' % SMS_BATCH_CAP}), 400
@@ -7924,13 +8095,35 @@ def send_sms():
     # Tomar lock de fila sobre la cuenta ANTES de leer el contador: asi dos
     # envios concurrentes de la misma cuenta se serializan y no pueden ambos
     # pasar el chequeo del tope diario (evita el rebase del limite por TOCTOU).
-    lock_user_row(db, g.user['id'])
+    if not data.get('preview'):
+        lock_user_row(db, g.user['id'])
     dial_country = _sms_dial_country(g.user)
     if g.user['role'] == 'team_member' and data.get('expected_country', dial_country) != dial_country:
         return jsonify(error='Cambió el país de SMS. Actualice la página y revise los números.'), 409
-    phones, contact_names = _routed_recipients(phones, contact_names, dial_country)
-    if len(set(phones)) != len(phones):
-        return jsonify({'error': 'Hay numeros repetidos en el envio.'}), 400
+    sms_config = get_team_sms_config(g.user['id'])
+    if not isinstance(data.get('client_ref',''), str):
+        return jsonify(error='Referencia inválida'), 400
+    if sms_config and sms_config.get('country') and not _sms_row_matches_country(sms_config, dial_country):
+        return jsonify(error='País del canal incompatible'), 409
+    if sms_config:
+        sms_config = dict(sms_config, country=dial_country)
+        try:
+            sms_numbers.settings(sms_config)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 409
+    try:
+        rows, contact_names, contact_cache = _sms_selection(db, data, dial_country)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    if data.get('preview'):
+        return _sms_review(db, data, rows, contact_names, contact_cache, content, dial_country, sms_config)
+    if any('error' in row for row in rows):
+        return jsonify(error='Revise números, país, duplicados y contactos', issues=rows), 400
+    phones = [r['number'] for r in rows]
+    if 'review' in data:
+        invalid = _sms_review(db, data, rows, contact_names, contact_cache, content, dial_country, sms_config)
+        if invalid:
+            return invalid
     # ---- Idempotency gate (client_ref -> sms_records.request_id) ----
     # Network timeouts / UI retries must NEVER double-send. The gate looks at
     # EVERY row of the request (never LIMIT 1):
@@ -7941,7 +8134,6 @@ def send_sms():
     #                                   each actual retry consumes a new slot)
     #   same request_id, different content/recipients -> HTTP 400 (new task)
     client_ref = (data.get('client_ref') or '').strip()[:64]
-    contact_cache = build_contact_template_cache(db, phones)
     retry_targets = []
     if client_ref:
         past = db.execute(
@@ -7963,6 +8155,7 @@ def send_sms():
                     history = json.loads(r['retry_history'])
                     history.append({k: r[k] for k in ('api_code', 'api_msg', 'api_config_id', 'sent_at', 'submitted_at', 'quota_reserved_at', 'quota_country')})
                     retry_targets.append(dict(id=r['id'], phone=r['phone'], msg=r['content'],
+                                              bill_segments=r['billed_segments'],
                                               history=json.dumps(history, default=str)))
             if not retry_targets:
                 db.rollback()
@@ -7978,7 +8171,6 @@ def send_sms():
             return jsonify(error='Limite diario alcanzado (%s): %s de %s SMS hoy. Este envio requiere %s numero(s).'
                            % (scope, quota['used'], quota['limit'], send_delta)), 429
     api_configured = is_sms_api_configured(g.user['id'])
-    sms_config = get_team_sms_config(g.user['id'])
     # El pais de la cuenta SIEMPRE sigue al Administrador de Equipo. Si el equipo
     # no tiene pais asignado, o ese pais no tiene configuracion SMS, no se cae en
     # simulacion ni en la config global: se rechaza con 404.
@@ -8043,7 +8235,7 @@ def send_sms():
     elif api_configured and len(phones) == 1:
         # Single SMS - use /sms/send endpoint
         raw_phone = (phones[0] or '').strip()
-        phone = _route_phone(raw_phone, dial_country)
+        phone = raw_phone
         name = contact_names.get(raw_phone, '') or contact_names.get(phone, '')
         msg = build_sms_message(content, raw_phone, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
         # Rate the final wire text after short-link substitution.
@@ -8066,7 +8258,7 @@ def send_sms():
             raw = (raw or '').strip()
             if not raw:
                 continue
-            phone = _route_phone(raw, dial_country)
+            phone = raw
             name = contact_names.get(raw, '') or contact_names.get(phone, '')
             msg = build_sms_message(content, raw, contact_names, contact_cache, shorten_links=True, shorten_db=db, shorten_commit=False)
             phone_content_pairs.append((phone, msg))
@@ -8097,6 +8289,11 @@ def send_sms():
             )
             pending_records.append({'id': cur.lastrowid, 'phone': phone, 'name': name, 'msg': msg, 'bill_segments': bill_segments})
 
+    if 'review' in data:
+        predicted = {r['number']: r['segments'] for r in rows}
+        if any(p['bill_segments'] != predicted[p['phone']] for p in pending_records):
+            db.rollback()
+            return jsonify(error='Cambió la cantidad de segmentos. Actualice la vista previa.'), 409
     if pending_records:
         token = secrets.token_hex(16)
         for row in pending_records:
@@ -8994,6 +9191,7 @@ def get_sms_configs():
             'spid': c['spid'] or '',
             'api_pwd': c['api_pwd'] or '',
             'sender_name': c['sender_name'] or '',
+            'sms_format': c['sms_format'], 'sms_prefix': c['sms_prefix'],
             'unit_price': float(c['unit_price']) if 'unit_price' in c.keys() and c['unit_price'] is not None else 0.0,
             'is_active': bool(c['is_active']),
             'updated_at': c['updated_at']
@@ -9013,13 +9211,17 @@ def create_sms_config():
     sender_name = data.get('sender_name', '').strip()
     if not name:
         return jsonify({'error': 'Nombre es requerido'}), 400
+    try:
+        mode, prefix = sms_numbers.settings(data)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     unit_price, price_err = parse_unit_price(data, 'por SMS')
     if price_err:
         return jsonify({'error': price_err}), 400
     try:
         cursor = db.execute(
-            "INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name, unit_price) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (name, country, domain, spid, api_pwd, sender_name, unit_price)
+            "INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name, unit_price, sms_format, sms_prefix) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (name, country, domain, spid, api_pwd, sender_name, unit_price, mode, prefix)
         )
         db.commit()
         return jsonify({'message': 'Configuracion creada', 'id': cursor.lastrowid})
@@ -9031,19 +9233,27 @@ def create_sms_config():
 def update_sms_config(config_id):
     data = request.get_json()
     db = get_db()
+    existing = db.execute('SELECT * FROM sms_api_configs WHERE id=?',(config_id,)).fetchone()
+    if not existing:
+        return jsonify(error='Canal no encontrado'), 404
+    is_active = data.get('is_active', existing['is_active'])
+    data = {**dict(existing), **data}
     name = data.get('name', '').strip()
     country = data.get('country', '').strip()
     domain = data.get('domain', '').strip()
     spid = data.get('spid', '').strip()
     api_pwd = data.get('api_pwd', '').strip()
     sender_name = data.get('sender_name', '').strip()
-    is_active = data.get('is_active', True)
+    try:
+        mode, prefix = sms_numbers.settings(data)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     unit_price, price_err = parse_unit_price(data, 'por SMS')
     if price_err:
         return jsonify({'error': price_err}), 400
     db.execute(
-        "UPDATE sms_api_configs SET name=?, country=?, domain=?, spid=?, api_pwd=?, sender_name=?, unit_price=?, is_active=?, updated_at=datetime('now') WHERE id=?",
-        (name, country, domain, spid, api_pwd, sender_name, unit_price, 1 if is_active else 0, config_id)
+        "UPDATE sms_api_configs SET name=?, country=?, domain=?, spid=?, api_pwd=?, sender_name=?, unit_price=?, sms_format=?, sms_prefix=?, is_active=?, updated_at=datetime('now') WHERE id=?",
+        (name, country, domain, spid, api_pwd, sender_name, unit_price, mode, prefix, 1 if is_active else 0, config_id)
     )
     db.commit()
     return jsonify({'message': 'Configuracion actualizada'})

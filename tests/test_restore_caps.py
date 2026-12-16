@@ -83,7 +83,8 @@ class RestoredQuota(base.PolicyTest):
                         client = a.app.test_client()
                         with client.session_transaction() as session:
                             session.update(user_id=uid,session_token='quota')
-                        phones = ['5551112222','5551112223'] if n < cap else ['5551112222']
+                        pair = ['+5491112345678','+5491112345679'] if cc == 'ar' else ['5551112222','5551112223']
+                        phones = pair if n < cap else pair[:1]
                         reply = client.post('/api/sms/send',json=dict(phones=phones,content='quota test'))
                         self.assertEqual(reply.status_code,429,reply.json)
                         q = client.get('/api/my/send-quota').json['sms']

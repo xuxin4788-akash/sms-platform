@@ -163,8 +163,13 @@ class BusinessPermissions(base.PolicyTest):
             self.assertEqual(submit.call_count,1)
             change(leader,user,sms_country='mx',channel_id=mx)
             self.assertEqual(quota_sms()['remaining'],1)
-            submit.return_value = dict(code=0,data={'msgid':'retry_ok'})
-            self.assertEqual(member.post('/api/sms/send',json=attempt).status_code,200)
+            # A Colombian retry cannot consume the Mexican quota after reassignment.
+            self.assertEqual(member.post('/api/sms/send',json=attempt).status_code,400)
+            self.assertEqual(submit.call_count,1)
+            self.assertEqual(quota_sms()['remaining'],1)
+            submit.return_value = dict(code=0,data={'msgid':'mx_ok'})
+            domestic = dict(attempt, phones=['+525511111112'], client_ref='mx_task')
+            self.assertEqual(member.post('/api/sms/send',json=domestic).status_code,200)
             self.assertEqual(quota_sms()['country_used'],1)
             self.assertEqual(member.post('/api/sms/send',json=payload).status_code,429)
             self.assertEqual(submit.call_count,2)
@@ -176,7 +181,7 @@ class BusinessPermissions(base.PolicyTest):
             self.assertEqual(before, 0.04)
             self.assertEqual(a.sms_segments_for_scope('created_by=?', [user], db=db), 5)
             self.assertEqual(a.sms_cost_for_scope('created_by=?', [user], db=db), 0.20)
-            self.assertEqual(a.sms_cost_for_scope("created_by=? AND request_id='quota_retry'", [user], db=db), 0.08)
+            self.assertEqual(a.sms_cost_for_scope("created_by=? AND request_id IN ('quota_retry','mx_task')", [user], db=db), 0.08)
             self.assertEqual(db.execute("SELECT team_creator_id FROM users WHERE id=?", (user,)).fetchone()['team_creator_id'], team)
         if a.get_db_type() == 'postgres':
             import io

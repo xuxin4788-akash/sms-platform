@@ -24,6 +24,8 @@ GRANT USAGE ON SCHEMA public TO sms_runtime;
 SET LOCAL search_path=public;
 -- Freeze the rate once for old sends. No rewrite or UPDATE of email history.
 SET LOCAL lock_timeout='5s';
+ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_format TEXT NOT NULL DEFAULT '00';
+ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DEFAULT '';
 ALTER TABLE email_records ADD COLUMN IF NOT EXISTS billed_micros BIGINT;
 CREATE TABLE IF NOT EXISTS mail_billing_baseline (
     id INTEGER PRIMARY KEY CHECK (id=1), micros BIGINT NOT NULL CHECK (micros>=0));

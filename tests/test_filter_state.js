@@ -17,9 +17,9 @@ test('late group response cannot switch recipients or overwrite manual input', a
     const state = {sendPhones:['manual'], sendMode:'group'};
     const ctx = vm.createContext({state, refreshSmsQuotaUI(){},
         document:{getElementById:()=>preview, querySelectorAll:()=>[{value:'checked'}]},
-        api:url=>new Promise(resolve=>calls.push(phone=>resolve({contacts:[{phone}]})))});
+        api:url=>new Promise(resolve=>calls.push(phone=>resolve({contacts:[{phone,id:phone==='new'?2:1}]})))});
     vm.runInContext(block('let groupRequest', 'function loadTemplateContent') +
-                    block('function getSendPhones()', 'function normalizePhone'),ctx);
+                    block('function getSendPhones()', 'function showBatchImportModal'),ctx);
     const old = ctx.loadGroupContacts('1');
     const current = ctx.loadGroupContacts('2');
     assert.equal(ctx.getSendPhones().length,0);
@@ -28,6 +28,7 @@ test('late group response cannot switch recipients or overwrite manual input', a
     calls[0]('old');
     await old;
     assert.deepEqual([...ctx.getSendPhones()],['new']);
+    assert.deepEqual([...state.groupContactIds],[2]);
     state.sendMode='contacts';
     assert.deepEqual([...ctx.getSendPhones()],['checked']);
     state.sendMode='manual';

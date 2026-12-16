@@ -149,11 +149,14 @@ function getSmsClientRef(phones, content) {
     smsRefs.set(key, ref);
     return ref;
 }
-async function submitSms(phones, content, contact_names = {}) {
+async function submitSms(phones, content, contact_names = {}, ids) {
+    const approval = await reviewSms(phones, content, ids);
+    if (!approval) return null;
+    phones = approval.numbers;
     const key = smsPayloadKey(phones, content);
     const client_ref = getSmsClientRef(phones, content);
     const data = await api('/api/sms/send', {
-        method: 'POST', body: { phones, content, contact_names, client_ref,
+        method: 'POST', body: { phones, content, contact_names, client_ref, contact_ids:approval.ids, review:approval.review,
             expected_country: state.user.role === 'team_member' ? state.user.sms_country : undefined },
     });
     const c = countSmsResults(data);
@@ -633,6 +636,7 @@ function goLogin() {
 }
 
 function showLogin() {
+    document.querySelectorAll('dialog.sms-check').forEach(d=>d.close());
     clearBatch();
     document.getElementById('login-screen').style.display = 'flex';
     document.getElementById('main-layout').style.display = 'none';
@@ -1803,12 +1807,7 @@ function commitPhoneInput() {
     var raw = (input.value || '').trim();
     if (!raw) return;
     // Support multiple numbers separated by comma/semicolon
-    var parts = raw.split(/[,;，；\s]+/).map(function(s){return s.trim();}).filter(Boolean);
-    var defaultCode = (state.user && state.user.team_country_code) || '+52';
-    parts.forEach(function(part) {
-        var p = normalizePhone(part, defaultCode);
-        if (p && state.sendPhones.indexOf(p) === -1) state.sendPhones.push(p);
-    });
+    state.sendPhones.push(...raw.split(/[,;，；\r\n]+/).map(s=>s.trim()).filter(Boolean));
     input.value = '';
     renderPhoneTags();
     refreshSmsQuotaUI();
@@ -1837,7 +1836,7 @@ async function loadContactsForSelection() {
         if (list?.isConnected) {
             list.innerHTML = data.contacts.length === 0
                 ? '<div class="text-center text-secondary" style="padding:20px;">No hay contactos</div>'
-                : data.contacts.map(function(c) { return '<label class="contact-select-item"><input type="checkbox" value="' + escapeHtml(c.phone) + '" data-name="' + escapeHtml(c.name) + '" onchange="updateSelectedContacts()"><span><strong>' + escapeHtml(c.name) + '</strong> - ' + escapeHtml(c.phone) + '</span></label>'; }).join('');
+                : data.contacts.map(function(c) { return '<label class="contact-select-item"><input type="checkbox" value="' + escapeHtml(c.phone) + '" data-id="' + c.id + '" data-name="' + escapeHtml(c.name) + '" onchange="updateSelectedContacts()"><span><strong>' + escapeHtml(c.name) + '</strong> - ' + escapeHtml(c.phone) + '</span></label>'; }).join('');
         }
     } catch (e) {}
 }
@@ -1857,6 +1856,7 @@ async function loadGroupContacts(groupId) {
     try {
         var data = await api('/api/contacts?picker=sms&group_id=' + encodeURIComponent(groupId));
         if (!preview.isConnected || version !== groupRequest) return;
+        state.groupContactIds = data.contacts.map(c=>c.id);
         state.groupPhones = data.contacts.map(function(c) { return c.phone; });
         preview.innerHTML = '<span class="badge badge-blue">' + data.contacts.length + ' contactos seleccionados</span>';
         refreshSmsQuotaUI();
@@ -1969,14 +1969,146 @@ function checkCharsetInfo(content) {
     infoEl.innerHTML = 'Tarifa: <strong>' + data.lang + ' (' + (data.billing_class === 'latin' ? '160' : '70') + '/SMS)</strong> | Caracteres: ' + data.char_count + '/' + data.single + ' | Partes: <strong>' + data.parts + '</strong> SMS';
 }
 
-function showSendPreviewModal() {
-    var content = document.getElementById('send-content').value;
-    var phones = getSendPhones();
-    if (!content) return showToast('Escriba un mensaje', 'error');
-    if (phones.length === 0) return showToast('Seleccione al menos un destinatario', 'error');
-    var sample = content.replace(/{nombre}/g, 'Juan').replace(/{telefono}/g, phones[0] || '').replace(/{app_name}/g, 'App Demo').replace(/{amount}/g, '150.00').replace(/{discount}/g, '20.00').replace(/{payment_link}/gi, 'https://tudominio.com/l/aB3kPq9Z');
-    var linkNote = /{payment_link}/i.test(content) ? '<p class="text-secondary" style="font-size:12px;margin-top:8px;">&#8505;&#65039; El enlace de pago se acorta automaticamente en el SMS para ahorrar caracteres.</p>' : '';
-    showModal('Vista Previa del Envio', '<div class="preview-box"><div class="preview-label">Mensaje (' + phones.length + ' destinatario(s))</div><div class="preview-content">' + escapeHtml(sample) + '</div></div>' + linkNote + '<p class="mt-2 text-secondary"><strong>Envio:</strong> Inmediato</p>' + '<div class="modal-footer" style="padding:16px 0 0;"><button class="btn btn-secondary" onclick="hideModal()">Cerrar</button></div>');
+// The API is the sole numbering authority. Retain raw rows until reviewed.
+function smsText(es, zh) {
+    return document.documentElement.lang.startsWith('zh') ? zh : es;
+}
+
+function smsIssuesCsv(rows, labels) {
+    function cell(value) {
+        let text = String(value ?? '');
+        if (/^\s*[=+@\-\t\r]/.test(text)) text = "'" + text;
+        return '"' + text.replace(/"/g, '""') + '"';
+    }
+    const lines = [['#',smsText('Original','原号码'),smsText('Destino','修正号码'),smsText('Motivo','原因')]];
+    rows.forEach((r,i) => { if (r.error) lines.push([i+1,r.raw,r.number,labels[r.error]]); });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['\uFEFF'+lines.map(row=>row.map(cell).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+    a.download = 'sms-revision.csv';
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+}
+
+async function reviewSms(phones, content, ids, previewOnly=false) {
+    const tr = smsText;
+    const labels = {
+        length:tr('Longitud incorrecta','长度错误'), format:tr('Formato incorrecto','格式错误'),
+        country:tr('Otro país','国家不匹配'), mobile:tr('Revise el móvil','请核对手机格式'),
+        route:tr('Sin ruta','无授权线路'), duplicate:tr('Duplicado','重复号码'),
+        choose:tr('Elija el contacto','请选择联系人'), contact:tr('Contacto no válido','联系人不匹配')
+    };
+    const user = state.user;
+    const draft = phones.map((raw,i)=>({raw,contact_id:ids?.[i] ?? null}));
+    const dialog = document.createElement('dialog');
+    dialog.className = 'sms-check';
+    dialog.setAttribute('aria-label',tr('Revisión de SMS','短信发送核对'));
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    let accepted = null;
+    const closed = new Promise(resolve=>dialog.onclose=()=>{dialog.remove();resolve(accepted);});
+    async function check() {
+        const body = {phones:draft.map(r=>r.raw), contact_ids:draft.map(r=>r.contact_id),
+            content, preview:true, expected_country:user.role==='team_member'?user.sms_country:undefined};
+        dialog.innerHTML = '<p>'+tr('Revisando…','正在核对…')+'</p>';
+        try {
+            let report = await api('/api/sms/send',{method:'POST',body});
+            const valid = report.rows.filter(r=>!r.error);
+            const numbers = valid.map(r=>r.number);
+            const previous = savedSmsRef(smsPayloadKey(numbers,content)) || savedSmsRef(smsPayloadKey(numbers,content,true));
+            if (previous) report = await api('/api/sms/send',{method:'POST', body:{...body,client_ref:previous}});
+            if (!dialog.open) return;
+            const rows = report.rows;
+            const issues = rows.length - report.valid;
+            const fixed = rows.filter(r=>!r.error && r.raw!==r.number).length;
+            const budget = report.remaining === null ? tr('Sin límite','不限') : report.remaining+' → '+report.after;
+            const allowed = report.ready && (report.required || (previous && report.valid)) && (report.remaining===null || report.required<=report.remaining);
+            const titles = [tr('Original','原号码'),tr('Destino','标准号码'),tr('Estado / contacto','状态 / 联系人'),tr('Segmentos','计费段数')];
+            dialog.innerHTML = '<h2>'+tr('Revisión de SMS','短信发送核对')+' · '+escapeHtml(report.country.toUpperCase())+'</h2>'+
+                '<p>'+tr('Total','总数')+' '+rows.length+' · '+tr('Corregidos','已修正')+' '+fixed+' · '+tr('Excluidos','排除')+' '+issues+
+                ' · '+tr('Para enviar','待发送')+' '+report.required+' · '+titles[3]+' '+report.segments+
+                (report.estimated_cost==null?'':' · '+tr('Estimación','预计')+' USD '+report.estimated_cost)+'</p>'+
+                '<p>'+tr('Cupo disponible','可用额度')+' '+budget+' '+(!report.ready?tr('Canal no disponible','通道不可用'):!allowed?tr('Revise la selección o el cupo','请核对号码和额度'):'')+'</p>'+
+                '<div class="sms-check-list"><table><thead><tr>'+titles.map(t=>'<th>'+t+'</th>').join('')+'</tr></thead><tbody></tbody></table></div>'+
+                '<footer><button class="btn btn-secondary" data-action="close">'+tr('Cancelar','取消')+'</button>'+
+                '<button class="btn btn-secondary" data-action="export">'+tr('CSV de errores','导出异常 CSV')+'</button>'+
+                '<button class="btn btn-secondary" data-action="review">'+tr('Revisar de nuevo','重新核对')+'</button>'+
+                '<button class="btn btn-primary" data-action="send">'+(previous && !report.required ? tr('Ver estado','核实状态') : tr('Enviar solo válidos','仅提交有效号码'))+' ('+report.required+')</button></footer>';
+            const action = k=>dialog.querySelector('[data-action="'+k+'"]');
+            const send = action('send');
+            send.disabled = !allowed;
+            send.hidden = previewOnly;
+            if (previewOnly) send.remove();
+            action('close').onclick=()=>dialog.close();
+            action('review').onclick=check;
+            action('export').disabled=!issues || report.export_allowed===false;
+            action('export').onclick=()=>smsIssuesCsv(rows,labels);
+            const tbody = dialog.querySelector('tbody');
+            rows.forEach((r,i)=>{
+                const line = tbody.insertRow();
+                const input = document.createElement('input');
+                input.value = r.raw;
+                input.setAttribute('aria-label',titles[0]+' '+(i+1));
+                input.oninput=()=>{draft[i]={raw:input.value.trim(),contact_id:null};send.disabled=true;action('export').disabled=true;};
+                line.insertCell().append(input);
+                line.insertCell().textContent=r.number || '—';
+                const status = line.insertCell();
+                status.textContent=r.skipped ? tr('Sin reenvío','不重复发送') : labels[r.error] || (r.raw===r.number?'OK':tr('Corregido','已修正'))+(r.contact_id?' #'+r.contact_id:'');
+                if (r.error) status.style.color='#ae4018';
+                if (r.options) {
+                    const pick=document.createElement('select');
+                    pick.add(new Option(labels.choose,''));
+                    r.options.forEach(o=>pick.add(new Option('#'+o.id+' '+o.name+' '+(o.app||''),o.id)));
+                    pick.onchange=()=>{
+                        rows.forEach((other,j)=>{
+                            if (other.number===r.number && draft[j].raw===other.raw)
+                                draft[j].contact_id=j===i ? Number(pick.value)||null : null;
+                        });
+                        send.disabled=true;
+                        action('export').disabled=true;
+                    };
+                    status.replaceChildren(pick);
+                }
+                if (r.message) {
+                    const details=document.createElement('details');
+                    const summary=document.createElement('summary');
+                    summary.textContent=tr('Ver mensaje','查看短信');
+                    const text=document.createElement('div');
+                    text.style.overflowWrap='anywhere';
+                    text.setAttribute('translate','no');
+                    text.textContent=r.message;
+                    details.append(summary,text);
+                    status.append(details);
+                }
+                line.insertCell().textContent=r.segments ?? '—';
+            });
+            send.onclick=()=>{
+                if (send.disabled || state.user!==user) return;
+                accepted={numbers,ids:valid.map(r=>r.contact_id),review:report.review};
+                dialog.close();
+            };
+        } catch(e) {
+            dialog.textContent=e.message;
+            const close=document.createElement('button');
+            close.className='btn btn-secondary';
+            close.textContent=tr('Cerrar','关闭');
+            close.onclick=()=>dialog.close();
+            dialog.append(close);
+        }
+    }
+    check();
+    return closed;
+}
+
+function smsPickerIds() {
+    if (state.sendMode==='contacts') return Array.from(document.querySelectorAll('#contacts-select-list input:checked'),cb=>Number(cb.dataset.id));
+    if (state.sendMode==='group') return state.groupContactIds;
+}
+
+async function showSendPreviewModal() {
+    commitPhoneInput();
+    const content=document.getElementById('send-content').value.trim();
+    if (!content || !getSendPhones().length) return showToast(smsText('Complete el envío','请先填写号码和内容'),'error');
+    await reviewSms(getSendPhones(),content,smsPickerIds(),true);
 }
 
 function getSendPhones() {
@@ -1988,51 +2120,12 @@ function getSendPhones() {
 }
 
 
-function normalizePhone(phone, defaultCode) {
-    phone = phone.replace(/[\s\-\(\)]/g, '');
-    if (!phone) return '';
-    // Known country codes (1-3 digits)
-    var knownCodes = ['+52', '+57', '+1', '+55', '+54', '+56', '+51', '+58', '+593', '+502', '+503', '+504', '+505', '+506', '+507', '+591', '+595', '+34', '+44', '+33', '+49', '+39', '+86', '+91', '+81', '+82', '+61'];
-    // Already has + prefix
-    if (phone.startsWith('+')) {
-        return phone;
-    }
-    // Starts with 00 (international prefix)
-    if (phone.startsWith('00')) {
-        return '+' + phone.substring(2);
-    }
-    // Domestic area codes such as 11 (Argentina) can resemble international prefixes.
-    const domesticLength = {'+54':10, '+57':10, '+51':9, '+52':10}[defaultCode];
-    if (domesticLength && /^\d+$/.test(phone) && phone.replace(/^0+/, '').length === domesticLength) {
-        return defaultCode + phone.replace(/^0+/, '');
-    }
-    // Check if starts with a known country code (without +)
-    for (var i = 0; i < knownCodes.length; i++) {
-        var code = knownCodes[i].substring(1); // remove +
-        if (phone.startsWith(code) && phone.length > code.length + 5) {
-            return '+' + phone;
-        }
-    }
-    // No country code detected, add default
-    var prefix = (defaultCode || '+52').replace('+', '');
-    return '+' + prefix + phone;
-}
-
 function showBatchImportModal() {
     var defaultCode = (state.user && state.user.team_country_code) || '+52';
     showModal('Importar Numeros en Lote', 
         '<div class="form-group">' +
             '<label>Prefijo internacional (codigo de pais)</label>' +
-            '<select id="batch-country-code" class="form-control">' +
-                '<option value="+52"' + (defaultCode === '+52' ? ' selected' : '') + '>Mexico (+52)</option>' +
-                '<option value="+57"' + (defaultCode === '+57' ? ' selected' : '') + '>Colombia (+57)</option>' +
-                '<option value="+1">Estados Unidos (+1)</option>' +
-                '<option value="+55">Brasil (+55)</option>' +
-                '<option value="+54"' + (defaultCode === '+54' ? ' selected' : '') + '>Argentina (+54)</option>' +
-                '<option value="+56">Chile (+56)</option>' +
-                '<option value="+51"' + (defaultCode === '+51' ? ' selected' : '') + '>Peru (+51)</option>' +
-                '<option value="+34">Espana (+34)</option>' +
-            '</select>' +
+            '<strong>' + escapeHtml(defaultCode) + '</strong><br>' +
             '<small class="text-secondary">Se aplicara automaticamente a numeros sin codigo de pais</small>' +
         '</div>' +
         '<div class="form-group mt-3">' +
@@ -2051,59 +2144,43 @@ function showBatchImportModal() {
     );
 }
 
-function handleBatchImport() {
-    var fileInput = document.getElementById('batch-file');
-    var phonesText = document.getElementById('batch-phones').value.trim();
-    var countryCode = document.getElementById('batch-country-code').value;
-    var phones = [];
-    
-    function collectPhone(raw) {
-        var phone = normalizePhone(raw.trim(), countryCode);
-        if (phone && phone.length >= 10 && phones.indexOf(phone) === -1) phones.push(phone);
+function smsCsvPhones(text) {
+    const first=text.split(/\r?\n/,1)[0];
+    const delimiter=['\t',';',','].find(d=>first.includes(d)) || ',';
+    let quoted=false, field='', row=[], rows=[];
+    for(let i=0;i<=text.length;i++) {
+        const c=text[i] ?? '\n';
+        if (c==='"') {
+            if(quoted && text[i+1]==='"') {field+='"';i++;}
+            else quoted=!quoted;
+        } else if (!quoted && (c===delimiter || c==='\n')) {
+            row.push(field.trim());field='';
+            if(c==='\n') {if(row.some(Boolean)) rows.push(row);row=[];}
+        } else field+=c;
     }
-    if (phonesText) phonesText.split(/[\n,;]+/).forEach(collectPhone);
-    
-    // Parse file if provided
-    if (fileInput.files.length > 0) {
-        var file = fileInput.files[0];
-        var reader = new FileReader();
-        reader.onload = function(e) {
-            var text = e.target.result;
-            var lines = text.split(/\r?\n/);
-            var isHeader = true;
-            lines.forEach(function(line) {
-                if (isHeader) { isHeader = false; return; } // Skip header
-                var parts = line.split(/[,;\t]/);
-                var phone = '';
-                // Try to find phone column
-                for (var i = 0; i < parts.length; i++) {
-                    var p = parts[i].trim();
-                    if (/^[0-9\+\s\-]{7,20}$/.test(p)) {
-                        phone = p;
-                        break;
-                    }
-                }
-                collectPhone(phone);
-            });
-            
-            // Add to send phones
-            addBatchPhones(phones);
-        };
-        reader.readAsText(file);
-    } else {
-        addBatchPhones(phones);
+    if(quoted || !rows.length) throw Error('CSV');
+    const cols=rows[0].map((v,i)=>/^(phone|tel|tel[eé]fono|celular|m[oó]vil|手机号|电话|号码)$/i.test(v)?i:-1).filter(i=>i>=0);
+    if(cols.length===1) {
+        const width=rows.shift().length;
+        if(rows.some(r=>r.length!==width)) throw Error('CSV');
     }
+    else if(cols.length || rows.some(r=>r.length!==1) || !/^[+0-9(]/.test(rows[0][0])) throw Error('CSV');
+    return rows.map(r=>r[cols[0] ?? 0] || '');
 }
 
-function addBatchPhones(phones) {
-    phones.forEach(function(phone) {
-        if (state.sendPhones.indexOf(phone) === -1) {
-            state.sendPhones.push(phone);
-        }
-    });
+async function handleBatchImport() {
+    const file=document.getElementById('batch-file').files[0];
+    const phones=document.getElementById('batch-phones').value.split(/[\n,;，；]+/).map(x=>x.trim()).filter(Boolean);
+    if(file) {
+        try { phones.push(...smsCsvPhones(await file.text())); }
+        catch { return showToast(smsText('Revise la columna phone o teléfono del CSV','请检查 CSV 中的号码列及表头'),'error'); }
+    }
+    if(!phones.length || state.sendPhones.length+phones.length>500)
+        return showToast(smsText('Seleccione entre 1 y 500 filas','请选择 1 至 500 行'),'error');
+    state.sendPhones.push(...phones);
     renderPhoneTags();
+    refreshSmsQuotaUI();
     hideModal();
-    showToast(phones.length + ' numeros importados', 'success');
 }
 
 // Global guard so a SMS batch can only be in flight at once. Double-clicks,
@@ -2122,14 +2199,12 @@ async function handleSendSMS() {
     if (!content) return showToast('Escriba un mensaje', 'error');
     if (content.length > SMS_MAX_LEN) return showToast('El mensaje no puede superar los ' + SMS_MAX_LEN + ' caracteres', 'error');
     if (phones.length === 0) return showToast('Seleccione al menos un destinatario', 'error');
-    if (quotaExceeded('sms', smsQuotaDelta(phones, content))) return showToast('Superas el limite diario de SMS (' + state.myQuota.sms.used + '/' + state.myQuota.sms.limit + ' ya enviados). Quita destinatarios.', 'error');
-    var contactNames = {};
-    document.querySelectorAll('#contacts-select-list input[type="checkbox"]:checked').forEach(function(cb) { contactNames[cb.value] = cb.dataset.name || ''; });
     var sendBtn = document.getElementById('btn-send-sms');
     smsSending = true;
     if (sendBtn) { sendBtn.disabled = true; sendBtn.style.opacity = '0.6'; sendBtn.style.cursor = 'not-allowed'; }
     try {
-        const data = await submitSms(phones, content, contactNames);
+        const data = await submitSms(phones, content, {}, smsPickerIds());
+        if (!data) return;
         showSmsSendToast(data, data.message);
         state.sendPhones = [];
         state.groupPhones = [];
@@ -5533,14 +5608,9 @@ async function renderConfig(container) {
 
 async function handleSaveApiConfig(event, configId) {
     event.preventDefault(); var form = event.target;
-    var card = form.closest('.card');
-    var name = card.querySelector('h3').textContent.trim().split(' ')[0];
     var price = parseFloat(form.unit_price.value);
     if (isNaN(price) || price < 0) { showToast('Ingrese un costo por SMS valido', 'error'); return; }
-    // Preserve the country tag (badge next to the title).
-    var badge = card.querySelector('h3 .badge');
-    var country = badge ? badge.textContent.trim() : '';
-    try { await api('/api/config/sms/' + configId, { method: 'PUT', body: { name: name, country: country, domain: form.domain.value.trim(), spid: form.spid.value.trim(), api_pwd: form.api_pwd.value.trim(), sender_name: form.sender_name.value.trim(), unit_price: price, is_active: true } }); showToast('Configuracion guardada', 'success'); refreshConfigPage(); }
+    try { await api('/api/config/sms/' + configId, { method: 'PUT', body: { domain: form.domain.value.trim(), spid: form.spid.value.trim(), api_pwd: form.api_pwd.value.trim(), sender_name: form.sender_name.value.trim(), sms_format:form.sms_format.value, sms_prefix:form.sms_format.value==="custom"?form.sms_prefix.value.trim():"", unit_price: price } }); showToast('Configuracion guardada', 'success'); refreshConfigPage(); }
     catch (err) { showToast(err.message, 'error'); }
 }
 
@@ -5580,6 +5650,7 @@ async function deleteApiConfig(configId) {
 // Quick SMS for the embedded Android panel
 // ============================================================
 let quickSendPhones = [];
+const quickIds = new Map(), qsIds = new Map();
 
 function renderQuickSend() {
     const chips = document.getElementById('quick-phone-chips');
@@ -5600,6 +5671,7 @@ function addQuickPhone(phone) {
 }
 
 function removeQuickPhone(idx) {
+    quickIds.delete(quickSendPhones[idx]);
     quickSendPhones.splice(idx, 1);
     renderQuickSend();
 }
@@ -5639,14 +5711,15 @@ async function onQuickPhoneInput() {
         if (!input.isConnected || input.value.trim() !== q) return;
         const contacts = (data && data.contacts) || [];
         results.innerHTML = contacts.length
-            ? contacts.map(c => `<li onclick="pickQuickContact('${c.phone}','${(c.name||'').replace(/'/g,"\\'")}')"><strong>${escapeHtml(c.name || '(Sin nombre)')}</strong><span class="muted">${escapeHtml(c.phone)}</span></li>`).join('')
+            ? contacts.map(c => `<li data-phone="${escapeHtml(c.phone)}" onclick="pickQuickContact(this.dataset.phone,${Number(c.id)})"><strong>${escapeHtml(c.name || '(Sin nombre)')}</strong><span class="muted">${escapeHtml(c.phone)}</span></li>`).join('')
             : '<li class="muted" style="cursor:default">Sin coincidencias — escribe un número y pulsa "Añadir"</li>';
     } catch (e) {
         results.innerHTML = '<li class="muted" style="cursor:default">Error al buscar contactos</li>';
     }
 }
 
-function pickQuickContact(phone, name) {
+function pickQuickContact(phone, id) {
+    quickIds.set(phone,quickIds.has(phone) && quickIds.get(phone)!==id ? null : id);
     addQuickPhone(phone);
     const input = document.getElementById('quick-phone-input');
     if (input) input.value = '';
@@ -5681,7 +5754,8 @@ async function submitQuickSend() {
     smsSending = true;
     if (sendBtn) { sendBtn.disabled = true; sendBtn.style.opacity = '0.6'; sendBtn.style.cursor = 'not-allowed'; }
     try {
-        const result = await submitSms(quickSendPhones, content);
+        const result = await submitSms(quickSendPhones, content, {}, quickSendPhones.map(p=>quickIds.get(p)));
+        if (!result) return;
         showSmsSendToast(result, 'Envio procesado');
         if (result.warnings && result.warnings.length) {
             console.warn('SMS warnings:', result.warnings);
@@ -5763,6 +5837,7 @@ function renderQuickSendEmbed() {
             '</div>' +
         '</div>';
     quickSendPhones = [];
+    quickIds.clear();
     renderQuickSend();
 }
 
@@ -5887,6 +5962,7 @@ let qsContacts = [];
 
 function openQuickSms(prefillPhone) {
     qsRecipients = [];
+    qsIds.clear();
     qsContacts = [];
     if (prefillPhone) qsRecipients.push(prefillPhone);
     const overlay = document.getElementById('quick-sms-overlay');
@@ -5909,6 +5985,7 @@ function closeQuickSms(ev) {
     document.getElementById('quick-sms-contact-list').style.display = 'none';
     document.getElementById('quick-sms-content').value = '';
     qsRecipients = [];
+    qsIds.clear();
     qsContacts = [];
 }
 
@@ -5925,6 +6002,7 @@ function renderQsRecipients() {
 }
 
 function removeQsRecipient(i) {
+    qsIds.delete(qsRecipients[i]);
     qsRecipients.splice(i, 1);
     renderQsRecipients();
 }
@@ -5958,6 +6036,7 @@ function renderQsContactList() {
 function pickQsContactIndex(i) {
     const c = qsContacts[i];
     if (!c) return;
+    qsIds.set(c.phone,qsIds.has(c.phone) && qsIds.get(c.phone)!==c.id ? null : c.id);
     if (!qsRecipients.includes(c.phone)) qsRecipients.push(c.phone);
     renderQsRecipients();
     const input = document.getElementById('quick-sms-phone');
@@ -5997,7 +6076,7 @@ function addQsTypedPhone() {
     const val = input.value.trim();
     if (!val) return;
     val.split(/[;,]/).map(s => s.trim()).filter(Boolean).forEach(raw => {
-        const p = normalizePhone(raw, state.user.team_country_code || '+52');
+        const p = raw;
         if (!qsRecipients.includes(p)) qsRecipients.push(p);
     });
     renderQsRecipients();
@@ -6035,7 +6114,8 @@ async function submitQuickSms() {
     sendBtn.disabled = true;
     sendBtn.textContent = 'Enviando...';
     try {
-        const result = await submitSms(qsRecipients, content);
+        const result = await submitSms(qsRecipients, content, {}, qsRecipients.map(p=>qsIds.get(p)));
+        if (!result) return;
         showSmsSendToast(result, 'Envio procesado');
         closeQuickSms();
         if (typeof loadSmsData === 'function' && (location.hash || '').includes('records')) loadSmsData();
@@ -6153,9 +6233,17 @@ function toEsDateInput(v) {
 // Unified API Config page (Configuracion de APIs)
 // SMS + Voz merged per country, Correo (SMTP) separate.
 // ============================================================
+function smsFormatFields(c) {
+    const opts={'00':'00 + CC + N',e164:'+CC + N',digits:'CC + N',local:'N',custom:smsText('Prefijo','前缀')+' + CC + N'};
+    return '<div class="form-group"><label>'+smsText('Formato del proveedor SMS','短信供应商号码格式')+'</label><select name="sms_format">'+
+        Object.entries(opts).map(([key,label])=>'<option value="'+key+'" '+(key===(c.sms_format||'00')?'selected':'')+'>'+label+'</option>').join('')+
+        '</select><small>'+smsText('CC = país, N = número nacional','CC 为国家区号，N 为国内号码')+'</small></div>'+
+        '<div class="form-group"><label>'+smsText('Prefijo personalizado (solo dígitos)','自定义线路前缀（仅数字）')+
+        '</label><input name="sms_prefix" maxlength="12" pattern="[0-9]*" value="'+escapeHtml(c.sms_prefix||'')+'"></div>';
+}
 function _smsConfigCardHtml(c) {
     var isCfg = c.domain && c.spid && c.api_pwd;
-    return '<div class="card mb-3"><div class="card-header" style="display:flex;align-items:center;gap:10px;"><h3 translate="no" style="margin:0;">' + escapeHtml(c.name) + ' <span class="badge ' + (c.country === 'MX' ? 'badge-green' : 'badge-blue') + '">' + escapeHtml(c.country) + '</span></h3><span class="badge ' + (c.is_active ? 'badge-green' : 'badge-gray') + '" style="margin-left:auto;">' + (c.is_active ? 'Activa' : 'Inactiva') + '</span></div><div class="card-body"><form onsubmit="handleSaveApiConfig(event, ' + c.id + ')"><div class="form-grid"><div class="form-group"><label>Dominio del Servidor</label><input type="text" name="domain" value="' + escapeHtml(c.domain || '') + '" placeholder="api.infin8linx.com"></div><div class="form-group"><label>Cuenta de Interfaz (SPID)</label><input type="text" name="spid" value="' + escapeHtml(c.spid || '') + '" placeholder="Su cuenta de interfaz"></div><div class="form-group"><label>Contrasena API</label><input type="password" name="api_pwd" value="' + escapeHtml(c.api_pwd || '') + '" placeholder="Contrasena de la API"></div><div class="form-group"><label>Nombre del Remitente</label><input type="text" name="sender_name" value="' + escapeHtml(c.sender_name || '') + '" placeholder="MiEmpresa"></div><div class="form-group"><label>Costo por SMS (' + escapeHtml(c.country || 'pais') + ')</label><input type="number" name="unit_price" value="' + (c.unit_price != null ? c.unit_price : 0) + '" min="0" step="0.0001" placeholder="0.0000"></div></div><div class="flex gap-2 mt-3"><button type="submit" class="btn btn-primary">Guardar</button><button type="button" class="btn btn-secondary" onclick="testApiConfig(' + c.id + ')">Probar</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteApiConfig(' + c.id + ')">Eliminar</button></div></form>' + (isCfg ? '<div class="mt-3"><span class="badge badge-green">API Configurada</span></div>' : '<div class="mt-3"><span class="badge badge-yellow">API No Configurada - Modo Simulacion</span></div>') + '</div></div>';
+    return '<div class="card mb-3"><div class="card-header" style="display:flex;align-items:center;gap:10px;"><h3 translate="no" style="margin:0;">' + escapeHtml(c.name) + ' <span class="badge ' + (c.country === 'MX' ? 'badge-green' : 'badge-blue') + '">' + escapeHtml(c.country) + '</span></h3><span class="badge ' + (c.is_active ? 'badge-green' : 'badge-gray') + '" style="margin-left:auto;">' + (c.is_active ? 'Activa' : 'Inactiva') + '</span></div><div class="card-body"><form onsubmit="handleSaveApiConfig(event, ' + c.id + ')"><div class="form-grid"><div class="form-group"><label>Dominio del Servidor</label><input type="text" name="domain" value="' + escapeHtml(c.domain || '') + '" placeholder="api.infin8linx.com"></div><div class="form-group"><label>Cuenta de Interfaz (SPID)</label><input type="text" name="spid" value="' + escapeHtml(c.spid || '') + '" placeholder="Su cuenta de interfaz"></div><div class="form-group"><label>Contrasena API</label><input type="password" name="api_pwd" value="' + escapeHtml(c.api_pwd || '') + '" placeholder="Contrasena de la API"></div><div class="form-group"><label>Nombre del Remitente</label><input type="text" name="sender_name" value="' + escapeHtml(c.sender_name || '') + '" placeholder="MiEmpresa"></div>' + smsFormatFields(c) + '<div class="form-group"><label>Costo por SMS (' + escapeHtml(c.country || 'pais') + ')</label><input type="number" name="unit_price" value="' + (c.unit_price != null ? c.unit_price : 0) + '" min="0" step="0.0001" placeholder="0.0000"></div></div><div class="flex gap-2 mt-3"><button type="submit" class="btn btn-primary">Guardar</button><button type="button" class="btn btn-secondary" onclick="testApiConfig(' + c.id + ')">Probar</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteApiConfig(' + c.id + ')">Eliminar</button></div></form>' + (isCfg ? '<div class="mt-3"><span class="badge badge-green">API Configurada</span></div>' : '<div class="mt-3"><span class="badge badge-yellow">API No Configurada - Modo Simulacion</span></div>') + '</div></div>';
 }
 
 // Two provider callback URLs per country (final CDR + realtime status), each
@@ -6961,7 +7049,7 @@ function applyQuotaUI(channel, bannerElId, btnId, selectedCount) {
     if (banner) banner.innerHTML = quotaBannerHTML(channel, selectedCount);
     var btn = document.getElementById(btnId);
     if (btn && !btn.dataset.busy) {
-        var ex = !!btn.dataset.paused || quotaExceeded(channel, selectedCount);
+        var ex = !!btn.dataset.paused || (channel !== 'sms' && quotaExceeded(channel, selectedCount));
         btn.disabled = ex;
         btn.style.opacity = ex ? '0.6' : '';
         btn.style.cursor = ex ? 'not-allowed' : '';

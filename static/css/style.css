@@ -2036,3 +2036,12 @@ button.var-chip:active {
     .agent-overview .agent-grid tr { display:table-row; }
     .agent-overview .agent-grid td { display:table-cell; }
 }
+
+dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:none; border-radius:14px; padding:22px; color:var(--text-primary); }
+.sms-check::backdrop { background:rgba(15,23,42,.48); }
+.sms-check p { margin:10px 0; }
+.sms-check-list { overflow:auto; max-height:54dvh; margin-block:16px; }
+.sms-check-list th { position:sticky; top:0; background:#f7f9fb; }
+.sms-check-list td { padding:8px; }
+.sms-check-list input,.sms-check-list select { min-width:155px; max-width:260px; border:1px solid #d3daea; padding:7px; border-radius:6px; }
+.sms-check footer { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
