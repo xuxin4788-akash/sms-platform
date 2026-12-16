@@ -1,4 +1,5 @@
 """Scoped password delegation under real SQLite and PostgreSQL sessions."""
+import json
 import test_access_policy as base
 
 
@@ -10,6 +11,7 @@ class GroupLeadTest(base.PolicyTest):
                 db.execute("""INSERT INTO users(username,password_hash,role,team_creator_id)
                               VALUES (?,?,?,?)""", (name, a.hash_password('sample123'), role, team))
                 return db.execute('SELECT id FROM users WHERE username=?', (name,)).fetchone()['id']
+            add('lead_creator', 'admin')
             team = add('boss', 'team_admin')
             other = add('other', 'team_admin')
             lead = add('lead', 'data_agent', team)
@@ -32,6 +34,36 @@ class GroupLeadTest(base.PolicyTest):
         manager, agent, old = login('boss'), login('lead'), login('member')
         path = '/api/access/'+str(lead)
         report = '/api/agent/report?kind=overview&day=2026-12-14'
+        admin = login('lead_creator')
+        create = dict(username='newlead', password='sample123', role='data_agent', group_lead=True)
+        def post(actor, **changes):
+            return actor.post('/api/users', json={**create, **changes}).status_code
+        self.assertEqual(post(admin), 400)
+        self.assertEqual(post(manager, role='team_member'), 400)
+        self.assertEqual(post(manager, group_lead='false'), 400)
+        self.assertEqual(post(manager, assign_extension=True), 400)
+        self.assertEqual(post(agent), 403)
+        for key in ('manage', 'data', 'create_data'):
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute('UPDATE business_access SET settings=? WHERE uid=?', (json.dumps({key:False}), team))
+                db.commit()
+            self.assertEqual(post(manager), 403)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute('UPDATE business_access SET settings=? WHERE uid=?', ('{"sms_cap":600,"sms_cap_mx":500}',team))
+            db.commit()
+        self.assertEqual(post(manager, team_creator_id=other), 201)
+        self.assertEqual(post(admin, username='adminlead', team_creator_id=team), 201)
+        for name in ('newlead','adminlead'):
+            created = login(name)
+            user = created.get('/api/auth/me').json['user']
+            self.assertTrue(user['group_lead'])
+            self.assertEqual(user['role'], 'data_agent')
+            with a.app.app_context():
+                self.assertEqual(a.access_policy.grants(a.get_db(), user['id']), [['group_lead','']])
+            self.assertEqual(created.post(f'/api/agent/members/{member}/password',json={'password':'sample123'}).status_code,403)
+            self.assertTrue(any(u['id']==user['id'] and u['team_creator_id']==team for u in manager.get('/api/users').json['users']))
         def save(enable, mid=member, partial=False):
             data = manager.get(path).json
             rights = [[k,str(mid)] for k in data['bundle']]

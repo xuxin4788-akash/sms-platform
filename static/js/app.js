@@ -2850,9 +2850,12 @@ async function showAddUserModal() {
         if (actions.create_data !== false) roleOptions += '<option value="data_agent">Data Agent</option>';
         if (!roleOptions) return showToast('Creación no autorizada', 'error');
     }
-    var infoText = myRole === 'admin'
-        ? 'Se creara un Administrador de Equipo, un Miembro de Equipo o un rol personalizado (todas las cuentas son gestionadas por el sistema).'
-        : smsText('Data Agent comienza sin acceso. Use Permisos → Datos para asignar miembros y habilitar el permiso de líder de grupo.', 'Data Agent 默认无数据权限。可在“权限 → 数据”中分配员工并启用组长权限。');
+    const grants = state.user.userActions || {};
+    if (myRole === 'admin' || (myRole === 'team_admin' && grants.create_data && grants.manage && grants.data)) {
+        roleOptions += '<option value="group_lead" data-lead="1">' + smsText('Líder de grupo','组长') + '</option>';
+    }
+    const infoText = smsText('Los líderes y Data Agents empiezan sin miembros. Asigne miembros en Permisos → Datos. Solo los líderes pueden restablecer sus contraseñas.',
+        '组长和 Data Agent 创建后名单为空。请在“权限 → 数据”中分配员工。组长可重置已分配员工的密码。');
     const countryFieldHtml = '<div class="form-group" id="add-country-group"><label for="add-user-country" id="add-country-label"></label><select name="country" id="add-user-country" onchange="updateAgentExtension()"></select><small class="text-secondary" id="add-country-hint"></small></div>';
 
     var extFieldHtml = '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" name="assign_extension" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar una extension/telefono automaticamente</span></label><small class="text-secondary">' + smsText('El sistema elige una extension libre del pool del pais seleccionado. No se permite escribir el numero manualmente; si no hay extensiones libres, pida al administrador del sistema que agregue mas.','系统自动选择对应国家的空闲分机，不支持手动输入。分机不足时请联系系统管理员补充。') + '</small></div>';
@@ -2964,7 +2967,7 @@ function updateAgentExtension() {
     if (role.value === 'team_member' && team) {
         showExtensionCapacity(ext,team,[select.value]);
     } else {
-        ext.disabled = role.value === 'data_agent' || role.value === 'team_member';
+        ext.disabled = role.selectedOptions[0]?.dataset.lead === '1' || role.value === 'data_agent' || role.value === 'team_member';
         ext.checked = false;
         ext.setCustomValidity('');
         if (ext.capacityNote) {
@@ -2985,6 +2988,8 @@ function toggleApiConfig() {
     const role = document.getElementById('add-user-role').value;
     const admin = role === 'team_admin', member = role === 'team_member';
     const group = document.getElementById('equipo-field-group');
+    const teamSelect = document.getElementById('user-equipo-select');
+    if (teamSelect) teamSelect.required = role === 'data_agent' || document.getElementById('add-user-role').selectedOptions[0]?.dataset.lead === '1';
     if (group) group.style.display = admin ? 'none' : '';
     const select = document.getElementById('add-user-country');
     document.getElementById('add-country-group').style.display = admin || member ? '' : 'none';
@@ -3000,6 +3005,10 @@ function toggleApiConfig() {
 async function handleAddUser(event) {
     event.preventDefault(); var form = event.target;
     var body = { username: form.username.value.trim(), full_name: form.full_name.value.trim(), password: form.password.value, role: form.role.value, country: form.country ? form.country.value : '', assign_extension: !!form.assign_extension.checked };
+    if (form.role.selectedOptions[0]?.dataset.lead === '1') {
+        body.role = 'data_agent';
+        body.group_lead = true;
+    }
     if (form.category_id) { body.category_id = form.category_id.value ? parseInt(form.category_id.value) : null; }
     var apiConfigSelect = form.querySelector('select[name="api_config_id"]');
     if (apiConfigSelect && apiConfigSelect.value) {

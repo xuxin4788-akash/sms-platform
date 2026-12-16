@@ -4809,6 +4809,9 @@ def create_user():
     password = (data.get('password') or '').strip()
     full_name = (data.get('full_name') or '').strip()
     role = data.get('role', 'team_member')
+    group_lead = data.get('group_lead', False)
+    if type(group_lead) is not bool or (group_lead and role != 'data_agent'):
+        return jsonify(error='Permiso de líder no válido / 组长权限无效'), 400
     if not username:
         return jsonify({'error': 'El usuario es requerido'}), 400
     generated_password = None
@@ -4868,6 +4871,14 @@ def create_user():
         category_id = get_default_category_id()
     if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
         return jsonify({'error': 'El equipo seleccionado no existe'}), 400
+    if group_lead:
+        # Team row is locked above. Check the same conditions as promotion.
+        settings = business_policy.load(db, team_creator_id)
+        required = ('manage', 'data', 'create_data') if current['role'] == 'team_admin' else ('manage', 'data')
+        if not all(business_policy.allowed(settings, k) for k in required):
+            return jsonify(error='Equipo sin permisos para crear líderes / 团队缺少组长创建所需权限'), 403
+        if not db.execute('SELECT id FROM users WHERE id=? AND is_active=1', (team_creator_id,)).fetchone():
+            return jsonify(error='Equipo inactivo / 团队已停用'), 400
     if _username_key(username) in _live_username_keys(db, [username]):
         return jsonify(error='El nombre de usuario ya existe'), 409
     if current['role'] == 'team_admin' and assign_extension:
@@ -4903,6 +4914,9 @@ def create_user():
         db.rollback()
         return jsonify(error='Extensión no disponible. Inténtelo de nuevo.'), 409
     _save_agent_selection(db,new_user_id,team_creator_id,selected,extnumber)
+    if group_lead:
+        # Start empty. Member assignments always go through the exclusive grant editor.
+        access_policy.replace(db, current['id'], new_user_id, team_creator_id, [access_policy.LEAD])
     # A new manager has no personal SMS binding.
     if role == 'team_admin':
         db.execute(

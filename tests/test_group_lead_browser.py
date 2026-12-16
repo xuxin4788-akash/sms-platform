@@ -19,7 +19,7 @@ class GroupLeadBrowser(unittest.TestCase):
         with a.app.app_context():
             db = a.get_db()
             ids = {}
-            for name, role in [('boss','team_admin'),('lead','data_agent'),('worker','team_member'),('observer','data_agent')]:
+            for name, role in [('boss','team_admin'),('worker','team_member'),('observer','data_agent')]:
                 db.execute('INSERT INTO users(username,password_hash,role,team_creator_id) VALUES (?,?,?,?)',
                            (name,a.hash_password('sample123'),role,ids.get('boss')))
                 ids[name] = db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
@@ -43,11 +43,22 @@ class GroupLeadBrowser(unittest.TestCase):
                 return page
             manager = login('boss')
             manager.click('[data-page="users"]')
+            manager.click('[onclick="showAddUserModal()"]')
+            manager.select_option('#add-user-role', 'group_lead')
+            form = manager.locator('#modal-body form')
+            self.assertTrue(form.locator('[name=assign_extension]').is_disabled())
+            form.locator('[name=username]').fill('lead')
+            form.locator('[name=password]').fill('sample123')
+            with manager.expect_response(lambda r: r.url.endswith('/api/users') and r.request.method=='POST') as created:
+                form.locator('[type=submit]').click()
+            self.assertEqual(created.value.status,201)
+            with a.app.app_context():
+                ids['lead'] = a.get_db().execute("SELECT id FROM users WHERE username='lead'").fetchone()['id']
             manager.click(f'button[onclick="showPermModal({ids["lead"]})"]')
             panel = manager.locator('#perm-panel')
             panel.locator('[data-all="1"]').click()
             self.assertTrue(panel.locator('[name=member]').is_checked())
-            self.assertFalse(panel.locator('[name=group_lead]').is_checked())
+            self.assertTrue(panel.locator('[name=group_lead]').is_checked())
             panel.locator('[name=group_lead]').check()
             with manager.expect_response('**/api/access/'+str(ids['lead'])) as saved:
                 panel.locator('[type=submit]').click()
