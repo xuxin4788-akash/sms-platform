@@ -20,6 +20,8 @@ class ExtensionPolicy(base.PolicyTest):
 
             team = add('team', 'team_admin')
             other = add('other', 'team_admin')
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)", (team,team,'{"voice_countries":["mx"]}'))
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)", (other,other,'{"voice_countries":["mx"]}'))
             first = add('first', 'team_member', team, '7001')
             second = add('second', 'team_member', other)
             promote = add('promote', 'team_member', team)
@@ -61,7 +63,7 @@ class ExtensionPolicy(base.PolicyTest):
         # Force a stale choice. A failed claim must roll back the account edit and creation.
         with patch.object(a, 'allocate_extension', return_value='absent'):
             self.assertEqual(manager.put(path, json=dict(assign_extension=True,full_name='bad')).status_code, 409)
-            self.assertEqual(manager.post(users, json=dict(username='bad',assign_extension=True)).status_code, 409)
+            self.assertEqual(manager.post(users, json=dict(username='bad',country='mx',assign_extension=True)).status_code, 409)
         with a.app.app_context():
             db = a.get_db()
             row = db.execute('SELECT full_name,extnumber FROM users WHERE id=?', (first,)).fetchone()
@@ -75,7 +77,7 @@ class ExtensionPolicy(base.PolicyTest):
         with patch.object(a, '_extensions_mark_assigned') as mock:
             # Delegate the second call to the real implementation.
             mock.side_effect = lambda *args, **kw: mock.call_count > 1 and claim(*args, **kw)
-            result = manager.post(users + '/bulk', json=dict(assign_extensions=True,
+            result = manager.post(users + '/bulk', json=dict(country='mx',assign_extensions=True,
                                   users=[dict(username='lost'),dict(username='won')]))
         self.assertEqual(result.status_code, 200, result.json)
         self.assertEqual(result.json['error_count'], 1)

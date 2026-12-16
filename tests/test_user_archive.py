@@ -68,6 +68,8 @@ class ArchiveTest(unittest.TestCase):
                 return db.execute("SELECT id FROM users WHERE username=?", (name,)).fetchone()['id']
             admin = add('boss', 'admin')
             leader = add('leader', 'team_admin')
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)",
+                       (leader,leader,'{"voice_countries":["mx"],"sms_countries":[]}'))
             first = add('first', team=leader)
             second = add('second', team=leader)
             other = add('other')
@@ -175,8 +177,12 @@ class ArchiveTest(unittest.TestCase):
         second_id = imported['created'][0]['id']
         self.assertNotEqual(second_id,second)
         with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE users SET country='pe' WHERE id=?", (second_id,))
+            db.commit()
             a.init_db()
             db = a.get_db()
+            self.assertEqual(db.execute("SELECT country FROM users WHERE id=?", (second_id,)).fetchone()['country'],'pe')
             self.assertEqual(db.execute("SELECT assigned_to FROM extensions WHERE extnumber='99001'").fetchone()['assigned_to'],fresh_id)
             self.assertEqual(db.execute("SELECT COUNT(*) n FROM users WHERE username='first' AND deleted_at IS NULL").fetchone()['n'],1)
             self.assertEqual(db.execute("SELECT account_id FROM infinity_cdr WHERE call_key='old'").fetchone()['account_id'],first)

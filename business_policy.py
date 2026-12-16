@@ -42,21 +42,39 @@ def settlement_rights(db, user):
     return view, view and allowed(settings, 'export') is True
 
 
-def countries(settings, channel, home):
-    # Legacy cross flags are inert. Missing lists inherit home, explicit [] denies all.
-    return settings.get(channel + '_countries', [home] if home else [])
+def countries(settings, channel):
+    # Only explicit grants authorize destinations. Missing grants never switch
+    # a member to the manager's account country.
+    return settings.get(channel + '_countries', [])
+
+
+def voice_bindings(db, uid=None):
+    """A route requires one catalogue owner and a matching live account number."""
+    rows = db.execute("""SELECT e.id,e.country,e.assigned_to,u.extnumber AS current_number,e.extnumber
+        FROM extensions e JOIN users u ON u.id=e.assigned_to
+        WHERE u.deleted_at IS NULL""" + (' AND u.id=?' if uid is not None else ''),
+        (uid,) if uid is not None else ()).fetchall()
+    result = {}
+    for row in rows:
+        owner = row['assigned_to']
+        number = (row['extnumber'] or '').strip().lower()
+        cc = (row['country'] or '').strip().lower()
+        valid = number and number == (row['current_number'] or '').strip().lower() and cc in COUNTRIES
+        result[owner] = (row['id'], cc) if valid and owner not in result else None
+    return result
 
 
 def member(db, user):
-    """Resolve route independently of the country used by settlement."""
+    uid = user['id']
     team = user.get('team_creator_id')
-    leader = db.execute('SELECT country FROM users WHERE id=?', (team,)).fetchone() if team else None
-    home = ((leader['country'] if leader else user.get('country') if not team else '') or '').strip().lower()
-    if home not in COUNTRIES:
-        home = ''
-    policy = load(db, team)
-    personal = load(db, user['id'])
-    return _routes(db, personal, policy, home)
+    personal = load(db, uid)
+    if user.get('role') == 'team_admin':
+        team = uid
+        # Management rights do not grant the manager a personal sending route.
+        personal = dict(channel_id=personal.get('manager_channel_id'))
+    cid = personal.get('channel_id')
+    sms = _channel_country(db, cid) if cid else ''
+    return _routes(personal, load(db, team), sms, voice_bindings(db, uid).get(uid))
 
 
 def _channel_country(db, channel_id):
@@ -64,20 +82,14 @@ def _channel_country(db, channel_id):
     return sms_numbers.channel_country(row) if row else ''
 
 
-def _routes(db, personal, policy, home, channel_map=None):
+def _routes(personal, policy, sms, binding):
     result = dict(personal)
-    for channel in ('sms', 'voice'):
-        cc = personal.get(channel + '_country', personal.get('agent_country', home))
-        pinned = channel == 'sms' and personal.get('channel_id') is not None
-        if pinned:
-            cid = personal['channel_id']
-            cc = _channel_country(db, cid) if channel_map is None else channel_map.get(cid, '')
-        elif channel == 'sms':
-            cc = (cc or '').strip().lower()
+    result.pop('extension', None)
+    if binding:
+        result['extension'] = binding[0]
+    for channel, cc in [('sms', sms), ('voice', binding[1] if binding else '')]:
         result[channel + '_country'] = cc
-        result[channel] = (allowed(personal, channel) and
-                           ((not pinned and channel + '_countries' not in policy)
-                            or cc in countries(policy, channel, home)))
+        result[channel] = bool(cc and allowed(personal, channel) and cc in countries(policy, channel))
     return result
 
 
@@ -89,15 +101,11 @@ def limit(db, user, channel):
     return min((n for n in (own, cap) if n > 0), default=0)
 
 
-def unlimited_routes(settings, home):
+def unlimited_routes(settings):
     if settings.get('sms_cap', 0):
         return set()
-    return {cc for cc in countries(settings, 'sms', home)
+    return {cc for cc in countries(settings, 'sms')
             if not settings.get('sms_cap_' + cc, 0)}
-
-
-def home_allowed(settings, channel, home):
-    return channel + '_countries' not in settings or home in countries(settings, channel, home)
 
 
 def can_delegate(settings, key):
@@ -111,19 +119,18 @@ def user_actions(db, user):
         return {}
     settings = load(db, user['id'])
     flags = {key: can_delegate(settings, key) for key in MANAGEMENT}
-    flags['auto_voice'] = flags['voice'] and home_allowed(settings, 'voice', (user.get('country') or '').lower())
+    flags['auto_voice'] = flags['voice'] and bool(settings.get('voice_countries'))
     return flags
 
 
 def channel_enabled(db, user, channel):
     if user['role'] == 'admin':
         return True
-    if user['role'] == 'team_member':
+    if channel in ('sms','voice'):
         return allowed(member(db, user), channel)
-    team = user['id'] if user['role'] == 'team_admin' else user.get('team_creator_id')
-    leader = db.execute('SELECT country FROM users WHERE id=?', (team,)).fetchone() if team else None
-    home = ((leader['country'] if leader else '') or '').strip().lower()
-    return home_allowed(load(db, team), channel, home)
+    if user['role'] == 'team_member':
+        return allowed(load(db,user['id']), channel)
+    return True
 
 
 def guard(db, user):
@@ -157,14 +164,9 @@ def guard(db, user):
             assign = str(body.get('assign_extensions', '')).lower() in ('true','1','yes','on','eligible')
         if assign or body.get('release_extension'):
             checks.append('voice')
-        # Explicit countries are checked against the locked team per row at creation.
-        rows = body.get('users') if endpoint == 'bulk_create_users' else None
-        per_row = isinstance(rows,list) and any(isinstance(u,dict) and u.get('country') for u in rows)
-        inherited = not body.get('country') and not per_row and endpoint != 'bulk_import_users'
-        if assign and (endpoint == 'update_user' or (inherited and body.get('assign_extensions') != 'eligible')):
-            home = (user.get('country') or '').lower()
-            if not home_allowed(settings, 'voice', home):
-                return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403
+        if assign and endpoint == 'bulk_create_users' and body.get('assign_extensions') is True and not body.get('country') and isinstance(body.get('users'),list) and not any(
+                isinstance(row,dict) and row.get('country') for row in (body.get('users') or [])):
+            return jsonify(error='Seleccione el país de la extensión / 请选择分机国家'),403
     if endpoint in {'email_app_senders_create', 'email_app_senders_update',
                     'email_app_senders_delete', 'email_app_senders_bulk'}:
         checks.append('mail')
@@ -210,15 +212,15 @@ def staff_routes(api, db):
         LEFT JOIN business_access p ON p.uid=u.id LEFT JOIN business_access b ON b.uid=t.id
         WHERE u.role='team_member' AND u.deleted_at IS NULL ORDER BY t.username,u.username""").fetchall()
     channels = {}
+    bindings = voice_bindings(db)
     channel_map = {r['id']: sms_numbers.channel_country(r) for r in
                    db.execute('SELECT id,country,name FROM sms_api_configs').fetchall()}
     result = []
     for r in rows:
         own = json.loads(r['personal'] or '{}')
         parent = json.loads(r['parent'] or '{}')
-        home = api.normalize_country(r['country'])
         item = {k:r[k] for k in ('id','username','team','extnumber','is_active')}
-        routes = _routes(db, own, parent, home, channel_map)
+        routes = _routes(own, parent, channel_map.get(own.get('channel_id'), ''), bindings.get(r['id']))
         for field in ('sms','voice','sms_country','voice_country'):
             item[field] = routes[field]
         key = (item['sms_country'],own.get('channel_id'))
@@ -294,7 +296,6 @@ def bulk_staff_policy(api, db, body):
         return jsonify(error='Equipo inactivo'), 409
     current = {r['id']:r for r in staff_routes(api, db) if r['id'] in versions}
     parent = load(db, team)
-    home = api.get_user_api_country(dict(id=team, role='team_admin'))
     pending = []
     for row in rows:
         uid = row['id']
@@ -304,11 +305,13 @@ def bulk_staff_policy(api, db, body):
         old = load(db, uid)
         if field in ('sms','voice') and value:
             code = entry[field+'_country']
-            if code not in countries(parent, field, home):
+            if not code:
+                return jsonify(error='Sin ruta asignada / 未绑定线路'),409
+            if code not in countries(parent, field):
                 return jsonify(error='País fuera de la delegación del equipo'), 403
             if field == 'sms':
-                cfg = api.get_sms_config_for_country(code, old.get('channel_id'))
-                if not cfg or not all(cfg[k].strip() for k in ('domain','spid','api_pwd')):
+                cfg = api.get_sms_config_for_country(code, old.get('channel_id')) if old.get('channel_id') else None
+                if not api.sms_audit.ready(cfg):
                     return jsonify(error='Revise el canal SMS de ' + entry['username']), 409
             else:
                 cfg = api.get_voice_config(code)
@@ -407,8 +410,7 @@ def install(api):
             api.lock_user_row(db, team)
         config = load(db, uid)
         parent = load(db, team)
-        home = api.get_user_api_country(user)
-        previous = dict(config=config, team=team, role=user['role'], home=home,
+        previous = dict(config=config, team=team, role=user['role'],
                         extension=user['extnumber'], parent=parent, permissions=user['permissions'])
         if write:
             body = request.get_json(silent=True) or {}
@@ -423,7 +425,7 @@ def install(api):
                     AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
                 return jsonify(error='Equipo inactivo'), 409
             flags = set(MANAGEMENT) if leader else {'sms','mail','voice'}
-            nums = {'sms_cap','mail_cap', *('sms_cap_' + cc for cc in COUNTRIES)} if leader else {'mail_limit','extension','channel_id'}
+            nums = {'manager_channel_id','sms_cap','mail_cap', *('sms_cap_' + cc for cc in COUNTRIES)} if leader else {'mail_limit','extension','channel_id'}
             extra = {'sms_countries','voice_countries'} if leader else {'sms_country','voice_country'}
             if set(patch) - flags - nums - extra:
                 return jsonify(error='Campo no autorizado'), 400
@@ -442,7 +444,14 @@ def install(api):
                     return jsonify(error='Active Gestionar cuentas / 请先开启账户管理权限'), 400
                 if patch.get('manage') is False:
                     updated['voice'] = False
-                newly_free = sorted(unlimited_routes(updated, home) - unlimited_routes(config, home))
+                if patch.get('manager_channel_id'):
+                    cid = patch['manager_channel_id']
+                    cc = _channel_country(db, cid)
+                    if cc not in countries(updated,'sms'):
+                        return jsonify(error='País SMS no autorizado / 未授权该短信国家'), 403
+                    if not api.sms_audit.ready(api.get_sms_config_for_country(cc, cid)):
+                        return jsonify(error='Canal SMS no disponible / 短信通道不可用'), 409
+                newly_free = sorted(unlimited_routes(updated) - unlimited_routes(config))
                 if newly_free and body.get('confirm_unlimited') != newly_free:
                     return jsonify(error='Confirme los países sin límite de SMS.',
                                    unlimited=newly_free), 409
@@ -452,7 +461,7 @@ def install(api):
                     updated['settlement'] = False
                 if set(patch) & {'voice_countries','sms_countries'}:
                     for ch in ('sms','voice'):
-                        updated.setdefault(ch+'_countries', [home] if home else [])
+                        updated.setdefault(ch+'_countries', [])
                     rights = sorted(['delegate_'+ch, c] for ch in ('sms','voice')
                                     for c in set(updated[ch+'_countries']))
                     replace(db, g.user['id'], uid, team, rights)
@@ -478,16 +487,23 @@ def install(api):
                         return jsonify(error='Active el canal antes de cambiar la ruta'), 400
                     if not allowed(updated,ch):
                         continue
-                    code = updated.get(ch+'_country',updated.get('agent_country',home))
+                    code = patch.get(ch+'_country')
+                    if ch == 'voice' and not code:
+                        binding = voice_bindings(db, uid).get(uid)
+                        if not binding:
+                            return jsonify(error='Seleccione una extensión / 请选择分机'), 409
+                        updated['extension'], code = binding
+                    if ch == 'sms' and not updated.get('channel_id'):
+                        return jsonify(error='Seleccione un canal SMS / 请选择短信通道'), 409
                     if ch == 'sms' and 'sms_country' not in patch and updated.get('channel_id') is not None:
                         code = _channel_country(db, updated['channel_id'])
                         if not code:
                             return jsonify(error='Canal SMS no disponible'), 409
-                    if code not in countries(parent,ch,home):
+                    if code not in countries(parent,ch):
                         return jsonify(error='País fuera de la delegación del equipo'), 403
                     if ch == 'sms':
                         cfg = api.get_sms_config_for_country(code, updated.get('channel_id'))
-                        if not cfg or not all(cfg[k].strip() for k in ('domain','spid','api_pwd')):
+                        if not api.sms_audit.ready(cfg):
                             return jsonify(error='Canal SMS incompleto o inactivo'), 409
                         updated.update(sms_country=code, channel_id=cfg['id'])
                     else:
@@ -510,15 +526,16 @@ def install(api):
         # No credentials or provider secrets leave the server.
         channels = []
         extensions = []
-        if user['role'] == 'team_member':
-            for code in countries(parent,'sms',home):
+        if user['role'] == 'team_member' or (leader and root):
+            for code in (COUNTRIES if leader else countries(parent,'sms')):
                 for r in db.execute('SELECT * FROM sms_api_configs WHERE is_active=1 ORDER BY id').fetchall():
                     if (api.normalize_country(r['country']) or code) == code and api._sms_row_matches_country(r,code):
                         channels.append(dict(id=r['id'],name=r['name'],country=code,
-                            ready=all((r[k] or '').strip() for k in ('domain','spid','api_pwd'))))
+                            ready=api.sms_audit.ready(dict(r))))
+        if user['role'] == 'team_member':
             for r in db.execute("""SELECT id,country,extnumber,assigned_to FROM extensions
                     WHERE assigned_to IS NULL OR assigned_to=? ORDER BY country,extnumber""",(uid,)).fetchall():
-                if (root or can_delegate(parent,'voice')) and r['country'] in countries(parent,'voice',home):
+                if (root or can_delegate(parent,'voice')) and r['country'] in countries(parent,'voice'):
                     extensions.append(dict(id=r['id'],country=r['country'],number=r['extnumber'],mine=r['assigned_to']==uid))
         pages = [p['id'] for p in api.AVAILABLE_PAGES if p['id'] not in api.ADMIN_ONLY_PAGES
                  and (p['id'] != 'agent-report' or user['role'] == 'team_admin')]

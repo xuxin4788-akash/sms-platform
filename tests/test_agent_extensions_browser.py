@@ -47,6 +47,8 @@ class ExtensionBrowser(unittest.TestCase):
             expect(page.locator('#user-category')).to_be_visible()
             single = page.locator('#modal-body [name=assign_extension]')
             page.evaluate('refreshManagerMenu()')
+            expect(single).to_be_disabled()
+            self.assertEqual(page.locator('#add-user-country').input_value(),'')
             page.select_option('#add-user-country','ar')
             expect(single).to_be_enabled(timeout=1000)
             expect(single).to_be_checked()

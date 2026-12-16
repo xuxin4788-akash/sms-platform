@@ -76,17 +76,17 @@ class BusinessPermissions(base.PolicyTest):
         with a.app.app_context():
             db = a.get_db()
             self.assertEqual(a.get_team_sms_config(user)['id'],channel)
-            self.assertEqual(a.get_team_sms_config(peer)['name'],'Mexico')
+            self.assertIsNone(a.get_team_sms_config(peer))
             self.assertEqual(a.get_sms_unit_price_for(user,db),before)
             self.assertEqual(db.execute('SELECT country FROM users WHERE id=?',(user,)).fetchone()['country'],'mx')
             self.assertEqual(db.execute('SELECT billed_segments FROM sms_records WHERE created_by=?',(user,)).fetchone()['billed_segments'],2)
         quota = member.get('/api/my/send-quota').json
         self.assertEqual((quota['sms']['limit'],quota['email']['limit']),(2,3))
         external = login('outside')
-        self.assertEqual(external.get('/api/auth/me').json['user']['team_country_code'], '+54')
+        self.assertEqual(external.get('/api/auth/me').json['user']['team_country_code'], '')
         self.assertEqual(member.get('/api/auth/me').json['user']['team_country_code'], '+57')
         self.assertEqual(external.post('/api/contacts',json=dict(name='Arg',phone='1100000000')).json['phone'],
-                         '+541100000000')
+                         '+521100000000')
         self.assertEqual(member.post('/api/contacts',json=dict(name='Own',phone='3111111111')).json['phone'],
                          '+573111111111')
         with a.app.app_context():
@@ -149,7 +149,10 @@ class BusinessPermissions(base.PolicyTest):
             return member.get('/api/my/send-quota').json['sms']
         self.assertEqual(quota_sms()['country_used'],1)
         with a.app.app_context():
-            mx = a.get_team_sms_config(peer)['id']
+            mx = a.get_db().execute("SELECT id FROM sms_api_configs WHERE name='Mexico'").fetchone()['id']
+        change(leader,peer,channel_id=mx)
+        with a.app.app_context():
+            self.assertEqual(a.get_team_sms_config(peer)['id'],mx)
             db = a.get_db()
             db.execute("INSERT INTO sms_records(created_by,phone,content,status,api_config_id) "
                        "VALUES (?, '+521234567891', 'legacy', 'sent', ?)", (peer,mx))
@@ -262,7 +265,7 @@ class BusinessPermissions(base.PolicyTest):
         self.assertIsNone(leader.get(path(user)).json['previous']['config'].get('extension'))
         with a.app.app_context():
             self.assertIsNone(a.get_db().execute('SELECT assigned_to FROM extensions WHERE id=?',(ext,)).fetchone()['assigned_to'])
-        # Legacy edit must use the team country even when the form requests Argentina.
+        # Provision from the member's own pool, ignoring submitted edits to the account country.
         with a.app.app_context():
             db = a.get_db()
             db.execute("INSERT INTO extensions(country,extnumber) VALUES ('mx','771177')")
@@ -273,9 +276,9 @@ class BusinessPermissions(base.PolicyTest):
             db = a.get_db()
             self.assertEqual(db.execute('SELECT extnumber FROM users WHERE id=?',(peer,)).fetchone()['extnumber'],'771177')
         self.assertEqual(leader.post('/api/users',json=dict(username='wrong',role='legacy')).status_code,403)
-        self.assertEqual(leader.post('/api/users',json=dict(username='no-pool',assign_extension=True)).status_code,409)
+        self.assertEqual(leader.post('/api/users',json=dict(username='no-pool',country='mx',assign_extension=True)).status_code,409)
         change(root,team,voice_countries=['ar'],sms_countries=['co'])
-        self.assertFalse(leader.get('/api/users').json['actions']['auto_voice'])
+        self.assertTrue(leader.get('/api/users').json['actions']['auto_voice'])
         for client in (leader,login('legacy-user')):
             for url in ('/api/voice/call','/api/sms/send'):
                 self.assertEqual(client.post(url,json={}).status_code,403)

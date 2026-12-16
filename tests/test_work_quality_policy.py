@@ -24,6 +24,7 @@ class WorkQuality(base.PolicyTest):
             db.execute("UPDATE users SET is_active=0 WHERE id=?", (create('disabled',left),))
             db.execute("UPDATE users SET deleted_at=? WHERE id=?", (lo,create('archived',left)))
             db.execute("UPDATE users SET extnumber='800' WHERE id=?", (peer,))
+            db.execute("INSERT INTO extensions(country,extnumber,assigned_to) VALUES('mx','800',?)",(peer,))
             for uid in (callers[0],peer,sender):
                 db.execute("""INSERT INTO contacts(name,phone,email,created_by)
                     VALUES('shared','1234567890','x@example.org',?)""",(uid,))

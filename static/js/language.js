@@ -72,7 +72,7 @@
         [/^Sin envios aceptados en ([\d-]+)$/,null,'$1 无受理记录'],
         [/^Aceptados por el operador, cada 30 min \(Venezuela \(UTC-4\)\)$/,null,'运营商每半小时受理量（委内瑞拉 UTC-4）'],
         [/^Permisos de (.+)$/,null,'$1 的权限'],
-        [/^Se mantiene el país heredado · (\d+) miembros activos\. Los cambios limitan las rutas del equipo\. No asignan teléfonos automáticamente\.$/,null,'保留继承的国家 · $1 名活跃成员。更改将限制团队线路，不自动分配电话。'],
+        [/^Sin países SMS autorizados · (\d+) miembros activos\. Los cambios limitan las rutas del equipo\. No asignan teléfonos automáticamente\.$/,null,'未授权短信国家 · $1 名活跃成员。更改将限制团队线路，不自动分配电话。'],
         [/^Delegación activa · (\d+) miembros activos\. Los cambios limitan las rutas del equipo\. No asignan teléfonos automáticamente\.$/,null,'授权已启用 · $1 名活跃成员。更改将限制团队线路，不自动分配电话。'],
         [/^(\d+) correos anteriores sin precio individual · Tarifa de referencia fija USD ([\d.]+)$/,null,'$1 封历史邮件无独立单价 · 固定参考单价 $2 美元'],
         [/^挂起未回单\(>(\d+)min\)$/, 'Pendientes (>$1 min)'],

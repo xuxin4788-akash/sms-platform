@@ -165,7 +165,7 @@ async function submitSms(phones, content, contact_names = {}, ids) {
     const client_ref = getSmsClientRef(phones, content);
     const data = await api('/api/sms/send', {
         method: 'POST', body: { phones, content, contact_names, client_ref, contact_ids:approval.ids, review:approval.review,
-            expected_country: state.user.role === 'team_member' ? state.user.sms_country : undefined },
+            expected_country: state.user.role !== 'admin' ? state.user.sms_country : undefined },
     });
     const c = countSmsResults(data);
     if ((c.sent || c.idempotent) && !c.failed && !c.verifying && !c.verifyingBatch &&
@@ -1827,7 +1827,7 @@ async function dialZoiper(phone, name) {
         var res = await api('/api/voice/call', {
             method: 'POST',
             body: JSON.stringify({ phones: [num], contact_names: contactNames,
-                expected_country: state.user.role === 'team_member' ? state.user.voice_country : undefined })
+                expected_country: state.user.role !== 'admin' ? state.user.voice_country : undefined })
         });
         var r = (res && res.results && res.results[0]) || {};
         if (r.status !== 'initiated' || r.error) {
@@ -2234,7 +2234,7 @@ async function reviewSms(phones, content, ids, previewOnly=false) {
     const closed = new Promise(resolve=>dialog.onclose=()=>{dialog.remove();resolve(accepted);});
     async function check() {
         const body = {phones:draft.map(r=>r.raw), contact_ids:draft.map(r=>r.contact_id),
-            content, preview:true, expected_country:user.role==='team_member'?user.sms_country:undefined};
+            content, preview:true, expected_country:user.role!=='admin'?user.sms_country:undefined};
         dialog.innerHTML = '<p>'+tr('Revisando…','正在核对…')+'</p>';
         try {
             let report = await api('/api/sms/send',{method:'POST',body});
@@ -2897,11 +2897,6 @@ async function categoryFieldHtml(selectedId, batch = false) {
 
 var COUNTRY_LABELS_UI = {mx: 'Mexico', co: 'Colombia', pe: 'Peru', ar: 'Argentina'};
 function countryName(cc) { return COUNTRY_LABELS_UI[cc] || (cc ? cc.toUpperCase() : ''); }
-// Pais del Administrador de Equipo dado su user id (desde la lista cargada).
-function leaderCountryOf(leaderId) {
-    var found = (window._users || []).find(function(u) { return String(u.id) === String(leaderId); });
-    return found ? (found.country || '') : '';
-}
 function agentCountries() {
     const id = state.user.role === 'admin' ? document.getElementById('user-equipo-select')?.value : state.user.id;
     return state.user.agentCountries?.[id];
@@ -2913,7 +2908,7 @@ function agentOptions(admin) {
     const team = agentCountries();
     const codes = admin ? Object.keys(labels) : Object.keys(team?.routes || {});
     const first = admin ? smsText('Seleccione país','请选择国家') :
-        (labels[team?.home] ? smsText('Equipo · ','随团队 · ')+labels[team.home] : smsText('Heredar del equipo','随团队'));
+        smsText('Sin asignar canales','暂不分配通道');
     return '<option value="">'+first+'</option>'+codes.filter(cc=>labels[cc]).map(cc=>
         '<option value="'+cc+'">'+labels[cc]+'</option>').join('');
 }
@@ -2933,7 +2928,7 @@ function showExtensionCapacity(ext, team, countries) {
     }
     const demand = new Map();
     for (const code of countries) {
-        const cc = code || team?.home;
+        const cc = code;
         if (team?.routes[cc]?.voice === true)
             demand.set(cc,(demand.get(cc) || 0)+1);
     }
@@ -2965,7 +2960,7 @@ function updateAgentExtension() {
     const select = document.getElementById('add-user-country');
     const ext = role.form.elements.assign_extension;
     const team = agentCountries();
-    const flags = team?.routes[select.value || team.home];
+    const flags = team?.routes[select.value];
     if (role.value === 'team_member' && team) {
         showExtensionCapacity(ext,team,[select.value]);
     } else {
@@ -2981,7 +2976,7 @@ function updateAgentExtension() {
         document.getElementById('add-country-hint').textContent = !team ?
             smsText('Seleccione un equipo para elegir país.','请先选择团队，再选择国家。') :
             smsText('Se aplican los permisos y límites del equipo.','按团队授权和国家额度执行。') +
-            (select.value && select.value !== team.home && flags ?
+            (select.value && flags ?
                 (flags.sms ? ' SMS' : '') + (flags.voice ? smsText(' · Telefonía',' · 电话') : '') : '');
     }
 }
@@ -3020,7 +3015,7 @@ async function showEditUserModal(id) {
     var u = (window._users || []).find(function(usr) { return usr.id === id; });
     if (!u) return;
     var extHtml;
-    if (u.assigned_voice_country || (u.role === 'team_member' && u.team_creator_country && u.country !== u.team_creator_country)) {
+    if (u.assigned_voice_country || (u.role === 'team_member' && !u.extnumber)) {
         extHtml = '<div class="form-group"><label>Telefonía · ' + escapeHtml((u.assigned_voice_country || u.country || '').toUpperCase()) +
             '</label><span class="badge badge-blue">' + escapeHtml(u.extnumber || '') +
             '</span> <small>Para cambiar o liberar esta extensión, abre Permisos → Servicios.</small></div>';
@@ -3040,12 +3035,10 @@ async function showEditUserModal(id) {
     };
     var countryHtml;
     if (u.role === 'team_admin') {
-        // El Administrador de Equigo DEBE tener pais: todas las cuentas del equipo
-        // siguen su pais para la API SMS/voz. Si aun no tiene, se exige elegir.
         var placeholder = currentCountry ? '' : '<option value="" selected disabled>Seleccionar pais...</option>';
-        countryHtml = '<div class="form-group"><label>Pais del administrador *</label><select name="country" required>' + placeholder + countryOpts(currentCountry) + '</select><small class="text-secondary">'+smsText('País predeterminado del equipo.','团队默认国家。')+'</small></div>';
+        countryHtml = '<div class="form-group"><label>Pais del administrador *</label><select name="country" required>' + placeholder + countryOpts(currentCountry) + '</select><small class="text-secondary">'+smsText('País de la cuenta. No cambia las rutas del personal.','管理员账户国家，不影响员工线路。')+'</small></div>';
     } else {
-        var inheritLabel = currentCountry ? countryName(currentCountry) : 'Se hereda del Administrador de Equipo';
+        var inheritLabel = currentCountry ? countryName(currentCountry) : smsText('Sin asignar','未指定');
         countryHtml = '<div class="form-group"><label>'+smsText('País','国家')+'</label><input type="hidden" name="country" id="edit-user-country-hidden" value="'+escapeHtml(u.country || '')+'"><strong id="edit-user-country-inherit">'+escapeHtml(inheritLabel)+'</strong></div>';
     }
     var categoryHtml = await categoryFieldHtml(u.category_id);
@@ -3055,24 +3048,6 @@ async function showEditUserModal(id) {
         editEquipoHtml = await equipoSelectHtml(u.team_creator_id);
     }
     showModal('Editar Usuario', '<form onsubmit="handleEditUser(event, ' + id + ')"><div class="form-group"><label>Nombre de usuario</label><input type="text" value="' + escapeHtml(u.username) + '" disabled style="background:var(--bg);"></div><div class="form-group"><label>Rol</label><input type="text" value="' + escapeHtml(ROLE_LABELS[u.role]||u.role) + '" disabled style="background:var(--bg);"><small class="text-secondary">El rol no se puede cambiar despues de la creacion</small></div>' + editEquipoHtml + '<div class="form-group"><label>Nombre completo</label><input type="text" name="full_name" value="' + escapeHtml(u.full_name || '') + '"></div>' + countryHtml + categoryHtml + extHtml + '<div class="form-group"><label>Nueva contrasena (dejar vacio para no cambiar)</label><input type="password" name="password" minlength="6"></div><div class="form-group"><label>Estado</label><select name="is_active"><option value="1"' + (u.is_active?' selected':'') + '>Activo</option><option value="0"' + (!u.is_active?' selected':'') + '>Desactivado</option></select></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Actualizar</button></div></form>');
-    // Al reasignar el equipo (admin) de un miembro/rol personalizado, el pais
-    // heredado se actualiza en vivo con el del nuevo Administrador de Equipo.
-    var editEqSel = document.querySelector('#modal-container select[name="team_creator_id"]');
-    if (editEqSel) {
-        editEqSel.onchange = function() {
-            var inh = document.getElementById('edit-user-country-inherit');
-            var hidden = document.getElementById('edit-user-country-hidden');
-            if (!inh || !hidden) return;
-            var lc = leaderCountryOf(editEqSel.value);
-            if (editEqSel.value && lc) {
-                inh.textContent = countryName(lc);
-                hidden.value = lc;
-            } else {
-                inh.textContent = 'Se hereda del Administrador de Equipo';
-                hidden.value = '';
-            }
-        };
-    }
 }
 
 async function handleEditUser(event, id) {
@@ -5616,7 +5591,7 @@ async function renderTeamApiConfig(container) {
 
         var html = '<div class="flex-between mb-4"><h1 style="font-size:22px;font-weight:700;">API y Limites por Equipo</h1></div>' +
             '<div class="card mb-4"><div class="card-header"><h3 style="margin:0;">Nota</h3></div><div class="card-body">' +
-            '<p class="text-secondary" style="margin-bottom:0;">La configuracion de API (SMS y voz) de cada cuenta se asigna <strong>automaticamente</strong> segun el pais del Administrador de Equipo. Crea cada equipo con su pais y este se asociara a la configuracion SMS/voz de ese pais. Si un pais no tiene configuracion, esa funcionalidad devolvera error 404.</p>' +
+            '<p class="text-secondary" style="margin-bottom:0;">' + smsText('Cada empleado usa su canal SMS y su extensión. Sin canal asignado no puede enviar SMS.', '员工按本人绑定的短信通道发短信，按本人绑定的分机拨号。未绑定短信通道时无法发送。') + '</p>' +
             '</div></div>' +
             '<div class="card mb-4"><div class="card-header"><h3 style="margin:0;">Límite diario global de correo</h3></div><div class="card-body">' +
             '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">' +
@@ -7413,6 +7388,8 @@ function quotaBannerHTML(channel, selectedCount) {
     if (!q) return '';
     var info = q[channel];
     if (!info || !info.enforced) return '';
+    if (channel === 'sms' && info.available === false)
+        return '<div class="alert">' + smsText('Canal SMS no disponible', '短信通道不可用') + '</div>';
     var n = selectedCount || 0;
     var remaining = info.limit > 0 ? (info.limit - info.used) : null;
     var after = (remaining === null) ? null : (remaining - n);

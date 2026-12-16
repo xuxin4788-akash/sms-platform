@@ -1,4 +1,5 @@
 """Isolated GetBill archive. All persisted timestamps are naive UTC."""
+import business_policy
 import hashlib
 import json
 from bisect import bisect_right
@@ -34,15 +35,20 @@ def capture(api, db):
     if db.db_type == 'postgres':
         db.execute('SELECT pg_advisory_xact_lock(78431101)')
     users = defaultdict(list)
+    bindings = business_policy.voice_bindings(db)
+    unresolved = set()
     for r in db.execute("""SELECT u.id,u.username,u.role,u.extnumber,
-            COALESCE(b.voice_country,NULLIF(u.country,''),t.country) AS country,
             t.id AS team_id,t.username AS team_name
-        FROM users u LEFT JOIN business_access b ON b.uid=u.id
+        FROM users u
         LEFT JOIN users t ON t.id=u.team_creator_id AND t.role='team_admin'
             AND t.is_active=1 AND t.deleted_at IS NULL
         WHERE u.is_active=1 AND u.deleted_at IS NULL AND TRIM(u.extnumber)<>''""").fetchall():
         num = api._normalize_extnumber(r['extnumber']).lower()
-        users[(api.normalize_country(r['country']),num)].append(r)
+        binding = bindings.get(r['id'])
+        if binding:
+            users[(binding[1],num)].append(r)
+        else:
+            unresolved.add(num)
     pool = defaultdict(list)
     for r in db.execute('SELECT country,extnumber,assigned_to FROM extensions').fetchall():
         num = api._normalize_extnumber(r['extnumber']).lower()
@@ -53,7 +59,7 @@ def capture(api, db):
             continue
         candidates, owners = users[cc,num], pool[cc,num]
         key = cc + ':' + num
-        if len(candidates) == 1 and owners == [candidates[0]['id']]:
+        if num not in unresolved and len(candidates) == 1 and owners == [candidates[0]['id']]:
             u = candidates[0]
             if u['role'] == 'team_member' and u['team_id']:
                 state[key] = [u['id'],u['username'],u['team_id'],u['team_name']]

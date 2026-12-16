@@ -50,6 +50,9 @@ class CarrierPolicy(base.PolicyTest):
                 db.execute("""INSERT INTO sms_api_configs(name,country,domain,spid,api_pwd,is_active)
                               VALUES (?,?,'test.invalid',?,'pass',TRUE)""",(cc,cc,cc))
             co,mx=[r['id'] for r in db.execute('SELECT id FROM sms_api_configs ORDER BY id').fetchall()]
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)", (team,team,'{"sms_countries":["mx"]}'))
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)",
+                       (uid,team,'{"channel_id":%d}' % mx))
             db.execute("""INSERT INTO sms_billing_prices(country,unit_price) VALUES ('MX',0.004)
                           ON CONFLICT(country) DO UPDATE SET unit_price=excluded.unit_price""")
             db.execute("""INSERT INTO sms_records(phone,created_by,content,status,api_code,api_config_id,request_id,billed_segments)

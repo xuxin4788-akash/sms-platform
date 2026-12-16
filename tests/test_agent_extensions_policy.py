@@ -106,6 +106,8 @@ class AutoExtensions(base.PolicyTest):
             other = db.execute("""INSERT INTO users(username,password_hash,role,country,session_token)
                 VALUES ('other-manager','unused','team_admin','pe','test')""").lastrowid
             db.commit()
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)", (other,other,'{"voice_countries":["pe"]}'))
+            db.commit()
         # Two managers see the last free line before either transaction claims it.
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier

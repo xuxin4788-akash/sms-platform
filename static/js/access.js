@@ -3,7 +3,7 @@ async function showPermModal(uid, onSaved) {
     const url = '/api/users/' + uid + '/policy';
     try {
         const d = await api(url);
-        const {config: cfg, role, parent, home, team, extension} = d.previous;
+        const {config: cfg, role, parent, team, extension} = d.previous;
         const leader = role === 'team_admin';
         const analyst = role === 'data_agent';
         const self = uid === state.user.id;
@@ -21,7 +21,7 @@ async function showPermModal(uid, onSaved) {
         const putPolicy = (changes, confirm_unlimited) =>
             api(url, {method:'PUT',body:{previous:d.previous, changes, confirm_unlimited}});
         function dailyCap(settings, cc) {
-            if (!(settings.sms_countries || [home]).includes(cc)) return null;
+            if (!(settings.sms_countries || []).includes(cc)) return null;
             const caps = [settings.sms_cap, settings['sms_cap_'+cc]].filter(v => v > 0);
             return caps.length ? Math.min(...caps) : 0;
         }
@@ -35,7 +35,7 @@ async function showPermModal(uid, onSaved) {
         if (leader) {
             const grid = Object.entries(d.countries).map(([cc,name]) =>
                 '<tr><td data-ui>' + name + '</td>' + ['voice','sms'].map(ch => {
-                    const list = cfg[ch+'_countries'] || [home];
+                    const list = cfg[ch+'_countries'] || [];
                     return '<td>' + check(ch+'_'+cc, '', list.includes(cc), disabled(ch)) + '</td>';
                 }).join('') + '<td><input class="form-control" type="number" min="0" max="2147483647" required ' +
                     'aria-label="SMS diarios por miembro · ' + name + '" name="sms_cap_' + cc + '" value="' +
@@ -43,13 +43,22 @@ async function showPermModal(uid, onSaved) {
             const staged = !cfg.sms_countries && d.staged.length ?
                 '<p>Propuesta anterior sin activar: ' + d.staged.map(([k,v]) => (k === 'delegate_sms' ? 'SMS ' : 'Voz ') + escapeHtml(v)).join(', ') +
                 '. Marque los países que desea autorizar.</p>' : '';
-            tab('Servicios', '<p>' + (cfg.sms_countries ? 'Delegación activa' : 'Se mantiene el país heredado') +
+            const personalSms = d.root ? '<label>' + smsText('Canal SMS personal del administrador','管理员本人短信通道') +
+                '<select name="manager_channel_id"><option value="0">' + smsText('Sin canal','未绑定通道') + '</option>' +
+                d.channels.map(r => '<option value="' + r.id + '"' + (cfg.manager_channel_id === r.id ? ' selected' : '') +
+                    (r.ready ? '' : ' disabled') + '>' + escapeHtml(r.country.toUpperCase()+' · '+r.name) + '</option>').join('') +
+                '</select></label>' : '';
+            tab('Servicios', '<p>' + (cfg.sms_countries ? 'Delegación activa' : 'Sin países SMS autorizados') +
                 ' · ' + d.members + ' miembros activos. Los cambios limitan las rutas del equipo. No asignan teléfonos automáticamente.</p>' +
-                staged + '<div class="perm-scroll"><table><thead><tr><th>País</th><th>Telefonía</th><th>SMS</th><th>SMS diarios por miembro</th><th>Máximo diario efectivo</th></tr></thead><tbody>' + grid +
+                staged + personalSms + '<div class="perm-scroll"><table><thead><tr><th>País</th><th>Telefonía</th><th>SMS</th><th>SMS diarios por miembro</th><th>Máximo diario efectivo</th></tr></thead><tbody>' + grid +
                 '</tbody></table></div>' +
                 '<div class="perm-grid">' + number('sms_cap','SMS diarios por miembro · todos los países','sms') + number('mail_cap','Tope diario de correos por miembro','mail') +
                 '</div><p>0 = sin límite adicional. Cada país tiene su propio cupo según la ruta SMS. El tope total se comparte entre países. Día de Venezuela.</p>', self || !d.active ? null : form => {
                     const changes = {};
+                    const personal = form.elements.manager_channel_id;
+                    if (personal && Number(personal.value) !== (cfg.manager_channel_id || 0) &&
+                        (personal.value !== '0' || Array.from(personal.options).some(o => Number(o.value) === cfg.manager_channel_id)))
+                        changes.manager_channel_id = Number(personal.value);
                     for (const ch of ['sms','voice']) {
                         changes[ch+'_countries'] = Object.keys(d.countries).filter(cc => form.elements[ch+'_'+cc].checked);
                     }
@@ -80,7 +89,7 @@ async function showPermModal(uid, onSaved) {
                     escapeHtml((current || 'Sin país').toUpperCase()) + ' · ' +
                     escapeHtml(ch === 'voice' ? extension || 'Sin extensión' : d.sms_name || 'Sin canal') +
                     '</option>' + (ch === 'voice' && extension ? '<option value="release">Liberar extensión y desactivar</option>' : '') + opts.join('') + '</select>' +
-                    (d.effective[ch] === false && cfg[ch] !== false ? '<small>País bloqueado por el equipo</small>' : '') +
+                    (!current ? '<small>'+smsText('Sin asignación','尚未绑定')+'</small>' : d.effective[ch] === false && cfg[ch] !== false ? '<small>País bloqueado por el equipo</small>' : '') +
                     '</fieldset>';
             };
             tab('Servicios', '<p>Solo se guardan los cambios. Desactivar telefonía conserva la extensión. La tarifa de la cuenta no cambia al elegir otra ruta.</p>' +

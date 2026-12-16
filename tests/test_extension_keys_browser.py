@@ -20,7 +20,7 @@ class PhoneBrowser(unittest.TestCase):
         with a.app.app_context():
             db = a.get_db()
             db.execute("UPDATE business_access SET settings=? WHERE uid=?",
-                       ('{"voice":true,"manage":false,"create":false}', team))
+                       ('{"voice_countries":["mx"],"voice":true,"manage":false,"create":false}', team))
             uid = db.execute("""INSERT INTO users(username,password_hash,role,team_creator_id,country)
                 VALUES ('newuser',?,'team_member',?,'mx')""",(a.hash_password('sample123'),team)).lastrowid
             row = db.execute("SELECT id FROM extensions WHERE extnumber='7001'").fetchone()
@@ -55,7 +55,7 @@ class PhoneBrowser(unittest.TestCase):
             with a.app.app_context():
                 db = a.get_db()
                 db.execute("UPDATE business_access SET settings=? WHERE uid=?",
-                           ('{"voice":true,"manage":true,"create":false}',team))
+                           ('{"voice_countries":["mx"],"voice":true,"manage":true,"create":false}',team))
                 db.commit()
             page.reload(wait_until='domcontentloaded')
             page.check(f'.user-row-check[data-id="{uid}"]')

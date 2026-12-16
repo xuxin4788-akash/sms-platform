@@ -17,6 +17,7 @@ class OperationsTest(base.PolicyTest):
             leader = add('one')
             first, second = add('first', leader), add('second', leader)
             outside = add('outside', add('two'))
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)", (leader,leader,'{"voice_countries":["mx"]}'))
             archive = add('archive', leader)
             db.execute("UPDATE users SET deleted_at=CURRENT_TIMESTAMP,is_active=0 WHERE id=?", (archive,))
             db.execute("INSERT INTO email_config(is_active,unit_price) VALUES(FALSE,0)")

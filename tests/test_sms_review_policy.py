@@ -38,6 +38,11 @@ class SmsReview(base.PolicyTest):
             other=add('outside','team_admin')
             db.execute("""UPDATE sms_api_configs SET domain='test.invalid',spid='test',api_pwd='test',
                           is_active=1 WHERE lower(country)='mx'""")
+            team = db.execute('SELECT team_creator_id FROM users WHERE id=?',(uid,)).fetchone()['team_creator_id']
+            mx = db.execute("SELECT id FROM sms_api_configs WHERE lower(country)='mx'").fetchone()['id']
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)", (team,team,'{"sms_countries":["mx"]}'))
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES(?,?,?)",
+                       (uid,team,'{"channel_id":%d}' % mx))
             for name,owner in [('One',uid),('Two',uid),('Other',other)]:
                 db.execute("""INSERT INTO contacts(name,phone,created_by,payment_link)
                               VALUES (?,'55 1234 5678',?,'https://example.invalid/long-payment-link')""",(name,owner))

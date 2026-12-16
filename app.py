@@ -1598,29 +1598,6 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
                 # A missing table/column shouldn't block startup.
                 print(f"Index warning: {e}")
         conn.commit()
-        # Migration (strict inheritance): Miembro de Equipo and custom roles
-        # (data agent) must always follow their team admin's country. Backfill
-        # any historic rows created before this rule so they align with their
-        # leader (same chain as create_user/update_user). Idempotent.
-        try:
-            cur.execute("""
-                UPDATE users SET country = tc.country
-                FROM users tc
-                WHERE users.team_creator_id = tc.id AND users.deleted_at IS NULL
-                  AND tc.role = 'team_admin'
-                  AND users.role <> 'admin'
-                  AND users.role <> 'team_admin'
-                  AND tc.country IS NOT NULL
-                  AND tc.country <> ''
-                  AND (users.country IS NULL OR users.country <> tc.country)
-            """)
-            conn.commit()
-        except Exception as e:
-            print(f"Backfill member country (PG) warning: {e}")
-            try:
-                conn.rollback()
-            except Exception:
-                pass
         access_policy.init_policy(DBWrapper(conn, "postgres"))
         _init_mail_billing(DBWrapper(conn, "postgres"))
         infinity_archive.init(DBWrapper(conn, "postgres"))
@@ -2838,30 +2815,6 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
         except Exception:
             pass
 
-        # Migration (strict inheritance, SQLite): Miembro de Equipo / custom
-        # roles must always follow their team admin's country. Backfill historic
-        # rows created before this rule (see PG branch above). Idempotent.
-        try:
-            db.execute("""
-                UPDATE users
-                SET country = (SELECT tc.country FROM users tc
-                               WHERE tc.id = users.team_creator_id
-                                 AND tc.role = 'team_admin')
-                WHERE team_creator_id IS NOT NULL AND deleted_at IS NULL
-                  AND role != 'admin'
-                  AND role != 'team_admin'
-                  AND (
-                      country IS NULL
-                      OR country != (SELECT tc.country FROM users tc
-                                     WHERE tc.id = users.team_creator_id
-                                       AND tc.role = 'team_admin')
-                  )
-            """)
-            db.commit()
-        except Exception as e:
-            print(f"Backfill member country (SQLite) warning: {e}")
-            db.rollback()
-
         # Migration (legacy SMS country, SQLite): normalise any
         # sms_api_configs.country that stored a display name / empty value
         # instead of the ISO code (see PG branch above). Idempotent.
@@ -3379,34 +3332,6 @@ def get_sms_api_config(config_id=None):
         'unit_price': uprice,
     }
 
-def get_user_api_country(user_row):
-    """Pais de configuracion (SMS + voz) de una cuenta.
-
-    Sigue SIEMPRE el pais del Administrador de Equipo que gestiona la cuenta
-    (creador del equipo). El Administrador del Sistema (admin) no pertenece a
-    ningun equipo y usa la configuracion global (devuelve '').
-    """
-    if not user_row:
-        return ''
-    if isinstance(user_row, dict):
-        user_row = dict(user_row)
-    else:
-        user_row = dict(user_row)
-    if user_row['role'] == 'admin':
-        return ''
-    ta_id = user_row.get('team_creator_id')
-    if user_row['role'] == 'team_admin':
-        # El propio administrador de equipo: su pais.
-        ta_id = user_row.get('id')
-    if not ta_id:
-        return normalize_country(user_row.get('country') or '')
-    row = get_db().execute(
-        "SELECT country FROM users WHERE id=? AND country IS NOT NULL AND country != ''",
-        (ta_id,)
-    ).fetchone()
-    return normalize_country(row['country'] if row else '')
-
-
 # Country-name normalisation for legacy SMS config rows. Mirrors the JS
 # helper _countryFromNameOrCode used by the unified config page: rows that
 # stored a non-ISO value in `country` (e.g. empty, "Mexico", "Colombia ") are
@@ -3453,12 +3378,7 @@ def get_sms_config_for_country(country, channel_id=None):
 
 
 def get_team_sms_config(user_id):
-    """Get SMS API config for a user.
-
-    Unless explicitly delegated, the config follows the team managing the
-    account (the system admin uses the global config). Returns None when the
-    account's country has no SMS config row -> the caller must return 404.
-    """
+    """Employees may only use their explicitly assigned active channel."""
     db = get_db()
     user = db.execute(
         "SELECT id, role, team_creator_id, country FROM users WHERE id = ?", (user_id,)
@@ -3467,18 +3387,11 @@ def get_team_sms_config(user_id):
         return None
     if user['role'] == 'admin':
         return get_sms_api_config()
-    if user['role'] == 'team_member':
-        route = business_policy.member(db, dict(user))
-        if not route['sms']:
-            return None
-        return get_sms_config_for_country(route['sms_country'], route.get('channel_id'))
-    country = get_user_api_country(user)
-    # Cuentas no-admin sin pais de equipo (p.ej. un Administrador de Equipo
-    # historico sin pais): NO caen a la config global -> el emisor devuelve 404
-    # para obligar a asignar el pais del equipo.
-    if not country:
+    route = business_policy.member(db, dict(user))
+    if not route['sms'] or not route.get('channel_id'):
         return None
-    return get_sms_config_for_country(country)
+    return get_sms_config_for_country(route['sms_country'], route['channel_id'])
+
 
 def normalize_phone(phone, default_country='+52'):
     """Normalize a phone number to E.164-ish form: +<digits>.
@@ -3557,9 +3470,12 @@ def _sms_dial_country(user):
         if not cfg:
             return 'mx'
         return next((cc for cc in sms_numbers.CODES if _sms_row_matches_country(cfg, cc)), '')
-    if user['role'] == 'team_member':
-        return business_policy.member(get_db(), user)['sms_country']
-    return get_user_api_country(user)
+    return business_policy.member(get_db(), user)['sms_country']
+
+
+def _contact_country(user):
+    # Contact entry (including non-senders) does not authorize any delivery.
+    return _sms_dial_country(user) or normalize_country(user.get('country'))
 
 
 def _fmt_money(value):
@@ -3665,61 +3581,6 @@ def normalize_country(country):
 # International calling codes used to strip a leading country code before
 # applying a per-trunk dial-plan prefix (see infin8linx_make_call).
 _COUNTRY_CALLING_CODES = {'mx': '52', 'co': '57', 'pe': '51', 'ar': '54'}
-
-
-def resolve_extension_pool_country(member_country=None, team_admin_id=None, db=None):
-    """Pais del que se toma la extension para un agente nuevo.
-
-    Orden de fallback (igual que la marcacion de voz):
-      pais propio del miembro (form) -> pais del lider de equipo (team_admin)
-      -> pais por defecto del equipo (team_config) -> 'mx'.
-    Asi, si el lider/equipo es de Mexico y el miembro no trae pais, la
-    extension se toma del pool de Mexico en vez del pool vacio ''.
-    """
-    c = normalize_country(member_country)
-    if c:
-        return c
-    own_db = db is None
-    if own_db:
-        db = get_db()
-    # Pais del lider que crea/gestiona al miembro.
-    if team_admin_id:
-        row = db.execute(
-            "SELECT country FROM users WHERE id = ? AND country IS NOT NULL AND country != ''",
-            (team_admin_id,)
-        ).fetchone()
-        c = normalize_country(row['country'] if row and not isinstance(row, tuple) else '')
-        if c:
-            return c
-    # Pais por defecto del equipo (team_config, si la columna existe).
-    try:
-        if getattr(db, 'db_type', 'sqlite') == 'postgres':
-            tc = db.execute("SELECT country FROM team_config WHERE country IS NOT NULL AND country != '' ORDER BY id LIMIT 1").fetchone()
-        else:
-            cols = {r[1] for r in db.execute("PRAGMA table_info(team_config)").fetchall()}
-            tc = db.execute("SELECT country FROM team_config WHERE country IS NOT NULL AND country != '' ORDER BY id LIMIT 1").fetchone() if 'country' in cols else None
-        if tc:
-            val = tc['country'] if not isinstance(tc, tuple) else tc[0]
-            c = normalize_country(val)
-            if c:
-                return c
-    except Exception:
-        pass
-    return 'mx'
-
-
-def _leader_country(db, leader_id):
-    """Pais del Administrador de Equipo (team_admin) que gestiona una cuenta.
-
-    Valor predeterminado para cuentas sin selección explícita.
-    """
-    if not leader_id:
-        return None
-    row = db.execute("SELECT country FROM users WHERE id = ?", (leader_id,)).fetchone()
-    if not row:
-        return None
-    c = normalize_country(row['country'] if not isinstance(row, tuple) else row[0])
-    return c or None
 
 
 def allocate_extension(exclude_id=None, country=None, catalog_only=False):
@@ -4523,7 +4384,7 @@ def get_me():
 
     # Keep the legacy profile key for SMS clients. A member's prefix follows
     # their single SMS route, never the voice route or settlement country.
-    routes = business_policy.member(db, g.user) if g.user['role'] == 'team_member' else {}
+    routes = business_policy.member(db, g.user) if g.user['role'] != 'admin' else {}
     if routes:
         prefix = sms_numbers.CODES.get(routes['sms_country'])
         team_country_code = '+' + prefix if prefix else ''
@@ -4611,6 +4472,8 @@ def my_send_quota():
 
     # Lowering a cap preserves attempts already used. Available SMS cannot be negative.
     sms.update(_block(sms['used'], sms['limit'], sms_enforced))
+    if sms_enforced and not sms_audit.ready(get_team_sms_config(uid)):
+        sms.update(available=False, remaining=0)
     if sms['remaining'] is not None:
         sms['remaining'] = max(0, sms['remaining'])
     return jsonify({
@@ -4839,12 +4702,12 @@ def list_users():
         SELECT u.id, u.username, u.full_name, u.role, u.permissions, u.team_creator_id,
                u.is_active, u.created_at, u.updated_at,
                u.last_login_ip, u.last_login_at, u.extnumber, u.country,
-               u.category_id, ba.voice_country AS assigned_voice_country,
+               u.category_id, (SELECT MIN(e.country) FROM extensions e WHERE e.assigned_to=u.id
+                AND LOWER(TRIM(e.extnumber))=LOWER(TRIM(u.extnumber)) HAVING COUNT(*)=1) AS assigned_voice_country,
                c.name AS category_name, c.retention_days AS category_retention_days,
                tc.username AS team_creator_name, tc.full_name AS team_creator_fullname,
                tc.role AS team_creator_role, tc.country AS team_creator_country
         FROM users u
-        LEFT JOIN business_access ba ON ba.uid=u.id
         LEFT JOIN users tc ON u.team_creator_id = tc.id
         LEFT JOIN user_categories c ON u.category_id = c.id
     """
@@ -4856,13 +4719,7 @@ def list_users():
     for u in users:
         ud = dict(u)
         ud['role_label'] = ROLE_LABELS.get(ud['role'], ud['role'])
-        # Country (Pais column): show the account's own country, else inherit
-        # the country of its team admin (same chain as create_user:
-        # self -> team leader -> team default). This keeps e.g. a member whose
-        # team leader is Mexico (AK-MX/AG-MX) showing "Mexico" even when it has
-        # no country of its own (common for inactive accounts).
-        own_country = normalize_country(ud.get('country'))
-        ud['country'] = own_country or normalize_country(ud.get('team_creator_country'))
+        ud['country'] = normalize_country(ud.get('country'))
         ud['country_label'] = COUNTRY_LABELS.get(ud['country'], '') if ud['country'] else ''
         # Parse permissions
         import json as _json
@@ -4892,10 +4749,10 @@ def list_users():
 
 def _creation_countries(db,current):
     # Keep team choices available even when the directory is filtered by role.
-    teams = db.execute("SELECT id,country FROM users WHERE role='team_admin' AND deleted_at IS NULL AND is_active=1"
+    teams = db.execute("SELECT id FROM users WHERE role='team_admin' AND deleted_at IS NULL AND is_active=1"
                        + ("" if current['role']=='admin' else " AND id=?"),
                        () if current['role']=='admin' else (current['id'],)).fetchall()
-    choices = {t['id']: _agent_choices(db,t['id'],normalize_country(t['country']),current['role']=='admin')
+    choices = {t['id']: _agent_choices(db,t['id'],current['role']=='admin')
                for t in teams}
     return choices
 
@@ -4916,36 +4773,36 @@ def extension_availability():
     return response
 
 
-def _agent_choices(db, team, home, root):
+def _agent_choices(db, team, root):
     policy = business_policy.load(db,team)
     routes = {}
-    for cc in dict.fromkeys([home, *business_policy.COUNTRIES]):
-        if not cc:
-            continue
-        flags = {ch: cc in business_policy.countries(policy,ch,home) and
+    for cc in business_policy.COUNTRIES:
+        flags = {ch: cc in business_policy.countries(policy,ch) and
                  (root or business_policy.can_delegate(policy,ch)) for ch in ('sms','voice')}
-        if cc == home or any(flags.values()):
+        if any(flags.values()):
             routes[cc] = flags
-    return dict(home=home, routes=routes)
+    return dict(routes=routes)
 
 
 def _agent_selection(db, team, raw, root, assign):
-    # Empty selection keeps the legacy inherited account (including its limits).
-    home = _leader_country(db, team)
     if raw in (None,''):
-        return home, {}, None
+        if assign:
+            return None, {}, ('Seleccione el país de la extensión / 请选择分机国家',400)
+        return '', {}, None
     code = normalize_country(raw) if isinstance(raw,str) else ''
-    if not code:
-        return None, {}, ('País no válido / 国家无效',400)
-    if not team:
-        return None, {}, ('Seleccione un equipo / 请先选择团队',400)
-    if code == home:
-        return home, {}, None
-    flags = _agent_choices(db,team,home,root)['routes'].get(code)
+    if not code or not team:
+        return None, {}, ('Seleccione equipo y país / 请选择团队和国家',400)
+    flags = _agent_choices(db,team,root)['routes'].get(code)
     if not flags or (assign and not flags['voice']):
         return None, {}, ('País o telefonía sin autorización / 未授权该国家或话机',403)
-    # Pin both channels so an unavailable service never falls back to the leader.
-    settings = dict(agent_country=code, sms_country=code, **flags)
+    settings = dict(agent_country=code, **flags)
+    if flags['sms']:
+        # Pin only an unambiguous channel for an explicitly requested country.
+        ids = [r['id'] for r in db.execute(
+            'SELECT id,country,name FROM sms_api_configs WHERE is_active=1').fetchall()
+            if sms_numbers.channel_country(r) == code]
+        if len(ids) == 1 and sms_audit.ready(get_sms_config_for_country(code,ids[0])):
+            settings.update(channel_id=ids[0], sms_country=code)
     if assign:
         settings['voice_country'] = code
     return code, settings, None
@@ -5050,8 +4907,7 @@ def create_user():
     assign_extension = bool(data.get('assign_extension', False))
     extnumber = None
     raw_country = normalize_country(data.get('country')) if isinstance(data.get('country'),str) else ''
-    # El Administrador de Equipo DEBE tener pais: todas las cuentas de su equipo
-    # siguen su pais para resolver la API SMS/voz; sin pais no habria match.
+    # Keep the manager's own account country for settlement.
     if role == 'team_admin' and not raw_country:
         return jsonify({'error': 'El Administrador de Equipo debe tener un pais asignado (Mexico/Colombia/Peru/Argentina)'}), 400
     # Categoria del empleado (define los dias de retencion de sus contactos).
@@ -5074,11 +4930,10 @@ def create_user():
         if err:
             return jsonify(error=err[0]),err[1]
     else:
-        country = raw_country if role=='team_admin' else _leader_country(db,team_creator_id)
+        country = raw_country if role=='team_admin' else ''
     if assign_extension:
-        if team_creator_id and not selected and (not country or not business_policy.home_allowed(
-                business_policy.load(db, team_creator_id), 'voice', country)):
-            return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403
+        if team_creator_id and not selected:
+            return jsonify(error='Seleccione un país autorizado / 请选择已授权国家'), 403
         extnumber = allocate_extension(country=country, catalog_only=bool(team_creator_id))
         if not extnumber:
             label = {'mx': 'Mexico', 'co': 'Colombia', 'pe': 'Peru', 'ar': 'Argentina'}.get(country, 'el pool')
@@ -5097,8 +4952,7 @@ def create_user():
         db.rollback()
         return jsonify(error='Extensión no disponible. Inténtelo de nuevo.'), 409
     _save_agent_selection(db,new_user_id,team_creator_id,selected,extnumber)
-    # If creating a team_admin, create team_config (API follows country, so no
-    # manual api_config_id is stored).
+    # A new manager has no personal SMS binding.
     if role == 'team_admin':
         db.execute(
             "INSERT INTO team_config (team_admin_id) VALUES (?)",
@@ -5189,6 +5043,8 @@ def update_user(user_id):
         new_team = None
     changed_scope = next_role != user['role'] or new_team != user['team_creator_id']
     if changed_scope:
+        if user['extnumber'] and user['role']=='team_member':
+            return jsonify(error='Libere la extensión antes de cambiar el equipo / 转组前请先释放分机'),409
         old_policy = business_policy.load(db, user_id)
         if old_policy:
             if old_policy.get('extension'):
@@ -5204,7 +5060,7 @@ def update_user(user_id):
         params.append(int(is_active))
     # Pais del agente (mx/co/pe). Cambiar de pais no reasigna la extension:
     # si tenia una y el pais cambia, el admin debe liberarla y reasignar.
-    # Preserve a member's selected country until a role/team change.
+    # Editing a team or moving an employee must not rewrite billing countries.
     target_role = (data.get('role') if (current['role'] == 'admin' and 'role' in data) else user['role'])
     if target_role == 'team_admin':
         if 'country' in data:
@@ -5213,10 +5069,6 @@ def update_user(user_id):
                 return jsonify({'error': 'El Administrador de Equipo debe tener un pais asignado (Mexico/Colombia/Peru/Argentina)'}), 400
             updates.append("country=?")
             params.append(new_country)
-    else:
-        choice = business_policy.load(db,user_id).get('agent_country') if not changed_scope else None
-        updates.append("country=?")
-        params.append(choice or _leader_country(db,new_team) or None)
     # Categoria del empleado (retencion de contactos). Se permite asignar o
     # desasignar (category_id=null -> usa la default en la practica).
     if 'category_id' in data:
@@ -5252,14 +5104,13 @@ def update_user(user_id):
         had_ext = _normalize_extnumber(user['extnumber'] if 'extnumber' in user.keys() else None)
         if not had_ext:
             if new_team:
-                target_country = _leader_country(db, new_team)
-                if not changed_scope and business_policy.load(db,user_id).get('agent_country'):
-                    return jsonify(error='Gestione la extensión desde Permisos / 请从权限分配话机'),409
-                if not target_country or not business_policy.home_allowed(
-                        business_policy.load(db, new_team), 'voice', target_country):
+                target_country = _phone_country(db,dict(user), for_assignment=True) if not changed_scope else ''
+                if not target_country:
                     return jsonify(error='Asigne la extensión desde Permisos del miembro'), 403
             else:
-                target_country = resolve_extension_pool_country(data.get('country', user['country']))
+                target_country = normalize_country(data.get('country', user['country']))
+                if not target_country:
+                    return jsonify(error='Seleccione país / 请选择国家'),400
             new_ext = allocate_extension(exclude_id=user_id, country=target_country, catalog_only=bool(new_team))
             if not new_ext:
                 label = {'mx': 'Mexico', 'co': 'Colombia', 'pe': 'Peru', 'ar': 'Argentina'}.get(target_country, 'el pool')
@@ -5276,14 +5127,6 @@ def update_user(user_id):
                                                  allow_legacy=not new_team):
         db.rollback()
         return jsonify(error='Extensión no disponible. Inténtelo de nuevo.'), 409
-    # Propagate only to accounts inheriting the team country.
-    if current['role'] == 'admin' and target_role == 'team_admin':
-        old_country = user['country'] if 'country' in user.keys() else None
-        new_leader_country = normalize_country(data.get('country')) if 'country' in data else None
-        if new_leader_country and new_leader_country != old_country:
-            db.execute("""UPDATE users SET country=? WHERE team_creator_id=? AND deleted_at IS NULL
-                AND NOT EXISTS (SELECT 1 FROM business_access b WHERE b.uid=users.id
-                AND b.settings LIKE ?)""", (new_leader_country, user_id, '%"agent_country"%'))
     db.commit()
     return jsonify({'message': 'Usuario actualizado'})
 
@@ -5375,13 +5218,12 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
     eligible_only = team_creator_id and assign_extensions == 'eligible'
     voice = set()
     if eligible_only:
-        home = _leader_country(db,team_creator_id)
-        routes = _agent_choices(db,team_creator_id,home,False)['routes']
+        routes = _agent_choices(db,team_creator_id,False)['routes']
         voice = {cc for cc,flags in routes.items() if flags['voice']}
         # Recheck the whole request under the team lock before inserting any users.
         needed = {}
         for row in users:
-            cc = normalize_country(row.get('country') or requested_default or home)
+            cc = normalize_country(row.get('country') or requested_default)
             if cc in voice:
                 needed[cc] = needed.get(cc,0) + 1
         for cc,count in needed.items():
@@ -5403,7 +5245,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
         selected = {}
         assign_row = assign_extensions
         if eligible_only:
-            assign_row = normalize_country(u.get('country') or requested_default or home) in voice
+            assign_row = normalize_country(u.get('country') or requested_default) in voice
         if role == 'team_admin':
             country = normalize_country(u.get('country')) or default_country
             if not country:
@@ -5439,8 +5281,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             continue
 
         if assign_row:
-            if team_creator_id and (not country or not use_catalog or (not selected and not business_policy.home_allowed(
-                    business_policy.load(db, team_creator_id), 'voice', country))):
+            if team_creator_id and (not country or not use_catalog or not selected):
                 errors.append({'index': idx, 'username': username, 'error': 'Asigne la extensión desde Permisos del miembro'})
                 continue
             free_pool = [n for n in pools.get(country,()) if n.lower() not in taken_extensions]
@@ -5812,30 +5653,25 @@ def bulk_update_passwords():
 def _users_for_export(current_user, *, directory=False):
     """Return the list of users visible to the current user, with joined fields."""
     db = get_db()
-    if directory:
-        where, params = _directory_filter(current_user)
-        return db.execute("""
-            SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
-                   u.team_creator_id, u.last_login_ip, u.last_login_at, u.extnumber, u.country,
-                   c.username as creator_username, tc.api_config_id,
-                   sac.name as config_name, sac.country as config_country
-            FROM users u LEFT JOIN users c ON u.team_creator_id=c.id
-            LEFT JOIN team_config tc ON u.id=tc.team_admin_id
-            LEFT JOIN sms_api_configs sac ON tc.api_config_id=sac.id
-        """ + where, params).fetchall()
-    if current_user['role'] == 'admin':
+    if directory or current_user['role'] == 'admin':
+        where, params = _directory_filter(current_user) if directory else (' WHERE u.deleted_at IS NULL ORDER BY u.id', ())
         rows = db.execute("""
             SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
                    u.team_creator_id, u.last_login_ip, u.last_login_at, u.extnumber, u.country,
-                   c.username as creator_username,
-                   tc.api_config_id, sac.name as config_name, sac.country as config_country
-            FROM users u
-            LEFT JOIN users c ON u.team_creator_id = c.id
-            LEFT JOIN team_config tc ON u.id = tc.team_admin_id
-            LEFT JOIN sms_api_configs sac ON tc.api_config_id = sac.id
-            WHERE u.deleted_at IS NULL
-            ORDER BY u.id
-        """).fetchall()
+                   c.username as creator_username, b.settings
+            FROM users u LEFT JOIN users c ON u.team_creator_id=c.id
+            LEFT JOIN business_access b ON b.uid=u.id
+        """ + where, params).fetchall()
+        channels = {r['id']:r for r in db.execute('SELECT id,name,country FROM sms_api_configs').fetchall()} if current_user['role']=='admin' else {}
+        result = []
+        for row in rows:
+            item = dict(row)
+            settings = json.loads(item.pop('settings') or '{}')
+            channel = channels.get(settings.get('manager_channel_id' if item['role']=='team_admin' else 'channel_id'))
+            item.update(config_name=channel['name'] if channel else '',
+                        config_country=sms_numbers.channel_country(channel).upper() if channel else '')
+            result.append(item)
+        return result
     elif current_user['role'] == 'team_admin':
         rows = db.execute("""
             SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
@@ -7110,7 +6946,7 @@ def _contact_app_name(raw, allowed):
 def create_contact():
     data = request.get_json() or {}
     name = (data.get('name') or '').strip()
-    phone = _contact_phone((data.get('phone') or '').strip(), _sms_dial_country(g.user))
+    phone = _contact_phone((data.get('phone') or '').strip(), _contact_country(g.user))
     notes = (data.get('notes') or '').strip()
     remark = (data.get('remark') or '').strip()
     app_name = _contact_app_name(data.get('app_name'), _contact_apps(get_db()))
@@ -7189,7 +7025,7 @@ def quick_contacts():
     if group is not None and (type(group) is not int or not 0 < group <= 2147483647
                               or not _group_assignable(uid, g.user['role'], group)):
         return jsonify(error='Grupo no disponible / 群组不可用'), 403
-    apps, country = _contact_apps(db), _sms_dial_country(g.user)
+    apps, country = _contact_apps(db), _contact_country(g.user)
     # Never disclose another employee's existing contacts through duplicate hints.
     existing = set()
     for r in db.execute('SELECT phone, app_name FROM contacts WHERE created_by=?', (uid,)).fetchall():
@@ -7271,7 +7107,7 @@ def import_device_contacts():
     created = 0
     skipped = 0
     seen = set()
-    dial_country = _sms_dial_country(g.user)
+    dial_country = _contact_country(g.user)
     for item in contacts:
         if not isinstance(item, dict):
             skipped += 1
@@ -7316,7 +7152,7 @@ def update_contact(contact_id):
         return jsonify({'error': 'No autorizado: solo puedes editar tus contactos o los de tu equipo'}), 403
     name = data.get('name', contact['name'])
     raw_phone = data.get('phone', contact['phone'])
-    phone = _contact_phone(raw_phone, _sms_dial_country(g.user)) if raw_phone and raw_phone != contact['phone'] else contact['phone']
+    phone = _contact_phone(raw_phone, _contact_country(g.user)) if raw_phone and raw_phone != contact['phone'] else contact['phone']
     if not phone:
         return jsonify({'error': 'Teléfono inválido'}), 400
     notes = data.get('notes', contact['notes'])
@@ -7569,7 +7405,7 @@ def import_contacts():
         _grp_rows = db.execute("SELECT id, name FROM contact_groups").fetchall()
         group_by_name = {(r['name'] or '').strip().lower(): r['id'] for r in _grp_rows if r['name']}
         batch_group_id = group_id
-        dial_country = _sms_dial_country(g.user)
+        dial_country = _contact_country(g.user)
         for i, row in enumerate(reader, start=2):
             name = (row.get('name') or row.get('nombre') or '').strip()
             phone = _contact_phone((row.get('phone') or row.get('telefono') or row.get('tel') or '').strip(), dial_country)
@@ -8406,11 +8242,13 @@ def send_sms():
     if not data.get('preview'):
         lock_user_row(db, g.user['id'])
     dial_country = _sms_dial_country(g.user)
-    if g.user['role'] == 'team_member' and data.get('expected_country', dial_country) != dial_country:
+    if g.user['role'] != 'admin' and data.get('expected_country', dial_country) != dial_country:
         return jsonify(error='Cambió el país de SMS. Actualice la página y revise los números.'), 409
     sms_config = get_team_sms_config(g.user['id'])
     if not isinstance(data.get('client_ref',''), str):
         return jsonify(error='Referencia inválida'), 400
+    if not data.get('preview') and g.user['role']!='admin' and not sms_audit.ready(sms_config):
+        return jsonify(error='Canal SMS no disponible / 短信通道未配置或已停用'), 503
     if sms_config and sms_config.get('country') and not _sms_row_matches_country(sms_config, dial_country):
         return jsonify(error='País del canal incompatible'), 409
     if sms_config:
@@ -8479,30 +8317,6 @@ def send_sms():
             return jsonify(error='Limite diario alcanzado (%s): %s de %s SMS hoy. Este envio requiere %s numero(s).'
                            % (scope, quota['used'], quota['limit'], send_delta)), 429
     api_configured = sms_audit.ready(sms_config)
-    # El pais de la cuenta SIEMPRE sigue al Administrador de Equipo. Si el equipo
-    # no tiene pais asignado, o ese pais no tiene configuracion SMS, no se cae en
-    # simulacion ni en la config global: se rechaza con 404.
-    if g.user['role'] != 'admin':
-        country = (business_policy.member(db,g.user)['sms_country'] if g.user['role']=='team_member'
-                   else get_user_api_country(g.user))
-        if not country:
-            return jsonify({
-                'error': 'Este equipo no tiene un pais asignado. El Administrador del Sistema debe definir el pais del Administrador de Equipo (Mexico/Colombia/Peru/Argentina).'
-            }), 404
-        if not sms_config:
-            # P0-2: distinguish a channel that exists but was disabled from a
-            # country that never had a row — both reject, but the message and
-            # HTTP code say why (503 vs 404).
-            country_rows = db.execute(
-                "SELECT * FROM sms_api_configs WHERE is_active=0"
-            ).fetchall()
-            if any(_sms_row_matches_country(c, country) for c in country_rows):
-                return jsonify({
-                    'error': 'El canal de SMS esta desactivado para el pais (%s). Contacta al Administrador del Sistema.' % country.upper()
-                }), 503
-            return jsonify({
-                'error': 'No hay configuracion SMS para el pais (%s) de este equipo. Contacta al Administrador del Sistema.' % country.upper()
-            }), 404
     if not api_configured:
         return jsonify(error='Canal SMS incompleto o desactivado / 短信通道配置不完整或已停用'), 503
     api_config_id = sms_config.get('id') if sms_config else None
@@ -10609,7 +10423,7 @@ def _quality_voice_gaps(db, users, windows, lo, hi):
     """Protect zero-activity decisions for current and historical phone routes."""
     required = {u['id']: set() for u in users}
     for u in users:
-        if u['extnumber'] or u['explicit_voice']:
+        if u['extnumber']:
             required[u['id']].add((u['voice_country'] or '').strip().lower())
     snapshots = db.execute("""SELECT bindings FROM infinity_bindings WHERE
         (observed_at>=? AND observed_at<?) OR observed_at=(
@@ -10712,13 +10526,13 @@ def admin_work_quality():
     routes = _real_infin8linx_rows()
     people, coverage, windows = access_policy.overview_data(
         db, None, None, lo, hi, lambda: routes, False, manager=True, counts_only=True)
-    users = db.execute("""SELECT u.id,u.username,u.full_name,u.role,u.team_creator_id,u.extnumber,b.voice_country AS explicit_voice,
-            COALESCE(NULLIF(b.voice_country,''),NULLIF(u.country,''),t.country) AS voice_country
+    users = db.execute("""SELECT u.id,u.username,u.full_name,u.role,u.team_creator_id,u.extnumber
         FROM users u JOIN users t ON t.id=u.team_creator_id
-        LEFT JOIN business_access b ON b.uid=u.id AND b.team_id=t.id
         WHERE u.role='team_member' AND u.is_active=1 AND u.deleted_at IS NULL
         AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL ORDER BY u.id""").fetchall()
-    users = [u for u in users if u['id'] in people]
+    bindings = business_policy.voice_bindings(db)
+    users = [dict(dict(u), voice_country=(bindings.get(u['id']) or (None,''))[1])
+             for u in users if u['id'] in people]
     gaps = _quality_voice_gaps(db, users, windows, lo, hi)
     leaders = db.execute("""SELECT id,username,full_name FROM users WHERE role='team_admin'
                          AND is_active=1 AND deleted_at IS NULL ORDER BY id""").fetchall()
@@ -14107,6 +13921,8 @@ def _voice_binding_valid(db, user, country, route):
     number = _normalize_extnumber(user.get('extnumber'))
     if not number:
         return False
+    if user.get('role') and user['role'] != 'admin':
+        return business_policy.voice_bindings(db, user['id']).get(user['id']) == (route.get('extension'), country)
     if route.get('extension'):
         return bool(db.execute(
             'SELECT id FROM extensions WHERE id=? AND assigned_to=? AND country=? AND extnumber=?',
@@ -14135,24 +13951,20 @@ def voice_place_call_route():
     if len(phones) > 200:
         return jsonify({'error': 'Maximo 200 numeros por llamada masiva'}), 400
 
-    # Resolve the voice config for the team admin's country. The country of a
-    # call ALWAYS follows the team admin (administrador de equipo) that manages
-    # the account; the system admin has no team and uses the global config.
-    caller_country = get_user_api_country(g.user) if hasattr(g, 'user') else ''
+    # Employee calls require a live extension binding.
+    caller_country = ''
     route = {}
-    if g.user['role'] == 'team_member':
+    if g.user['role'] != 'admin':
         route = business_policy.member(get_db(), g.user)
         caller_country = route['voice_country']
+        if not route['voice']:
+            return jsonify(error='Sin extensión autorizada / 未绑定已授权分机'),403
         if data.get('expected_country', caller_country) != caller_country:
             return jsonify(error='Cambió el país de telefonía. Actualice la página antes de llamar.'), 409
-    # Las cuentas no-admin deben seguir el pais de su Administrador de Equipo.
-    # Si el equipo no tiene pais, o ese pais no tiene fila de voz configurada,
-    # no se cae en fallback ni en la config global: se rechaza con 404.
+    # Never fall back to another country when the binding is missing.
     if g.user.get('role') != 'admin':
         if not caller_country:
-            return jsonify({
-                'error': 'Este equipo no tiene un pais asignado. El Administrador del Sistema debe definir el pais del Administrador de Equipo (Mexico/Colombia/Peru).'
-            }), 404
+            return jsonify(error='Sin extensión autorizada / 未绑定已授权分机'),403
         row = get_db().execute(
             "SELECT 1 FROM voice_configs WHERE country = ? LIMIT 1", (caller_country,)
         ).fetchone()
@@ -14327,7 +14139,7 @@ def voice_statistics():
         last7.append({'date': day, 'count': c})
     answer_rate = (completed / total * 100) if total else 0
     caller_country = normalize_country(g.user.get('country')) if hasattr(g, 'user') else ''
-    route = business_policy.member(db, g.user) if g.user['role']=='team_member' else {}
+    route = business_policy.member(db, g.user) if g.user['role']!='admin' else {}
     caller_country = route.get('voice_country', caller_country)
     vcfg = resolve_voice_config(caller_country)
     provider = (vcfg or {}).get('provider', 'simulation')
@@ -14337,9 +14149,6 @@ def voice_statistics():
     can_call = route.get('voice', True) and configured and bool(caller_ext)
     if can_call and g.user['role'] != 'admin':
         can_call = _voice_binding_valid(db, g.user, caller_country, route)
-    if g.user['role'] not in ('admin', 'team_member'):
-        team = g.user['id'] if g.user['role']=='team_admin' else g.user.get('team_creator_id')
-        can_call = can_call and business_policy.home_allowed(business_policy.load(db,team),'voice',get_user_api_country(g.user))
     return jsonify({
         'today_calls': today_calls, 'total': total, 'completed': completed,
         'failed': failed, 'pending': pending,
@@ -15318,18 +15127,20 @@ def download_extensions_template():
     )
 
 
-def _phone_country(db, user):
+def _phone_country(db, user, for_assignment=False):
     team = user['team_creator_id']
     leader = db.execute("""SELECT country FROM users WHERE id=? AND role='team_admin'
         AND is_active=1 AND deleted_at IS NULL""",(team,)).fetchone()
     if not leader or user['role'] != 'team_member':
         return ''
-    home = normalize_country(leader['country'])
-    policy = business_policy.member(db,user)
-    cc = normalize_country(policy['voice_country'])
-    if not policy['voice'] or cc not in business_policy.countries(business_policy.load(db,team),'voice',home):
-        return ''
-    return cc
+    if not for_assignment:
+        route = business_policy.member(db, user)
+        return route['voice_country'] if route['voice'] else ''
+    # Provisioning needs a requested pool before a live binding exists.
+    own = business_policy.load(db,user['id'])
+    cc = normalize_country(own.get('agent_country') or user.get('country'))
+    grants = business_policy.load(db, team).get('voice_countries', [])
+    return cc if business_policy.allowed(own,'voice') and cc in grants else ''
 
 
 @app.route('/api/my-extension')
@@ -15386,7 +15197,7 @@ def refill_extensions():
     assigned, shortage, skipped = 0, {}, 0
     for uid in ids:
         user = current[uid]
-        cc = _phone_country(db,user)
+        cc = _phone_country(db,user,for_assignment=True)
         if not cc or user['extnumber'] or db.execute('SELECT id FROM extensions WHERE assigned_to=?',(uid,)).fetchone():
             skipped += 1
             continue
@@ -17828,7 +17639,7 @@ def audit_member_routes():
         print('READ ONLY, mail paused, VE',today)
         latest = db.execute('SELECT bindings FROM infinity_bindings ORDER BY observed_at DESC LIMIT 1').fetchone()
         bindings = json.loads(latest['bindings']) if latest else {}
-        active = {r['id']:dict(r) for r in db.execute("""SELECT u.id,u.team_creator_id,
+        active = {r['id']:dict(r) for r in db.execute("""SELECT u.id,u.role,u.team_creator_id,
             t.is_active AS team_active,t.deleted_at AS team_deleted FROM users u
             LEFT JOIN users t ON t.id=u.team_creator_id AND t.role='team_admin'
             WHERE u.is_active=1 AND u.deleted_at IS NULL AND u.role='team_member'""").fetchall()}
@@ -17836,8 +17647,8 @@ def audit_member_routes():
             policy = business_policy.load(db,leader['id'])
             home = normalize_country(leader['country'])
             caps = {cc:policy.get('sms_cap_'+cc,0) for cc in business_policy.COUNTRIES}
-            print('team',leader['id'],'home',home,'SMS',business_policy.countries(policy,'sms',home),
-                  'voice',business_policy.countries(policy,'voice',home),'country caps',caps)
+            print('team',leader['id'],'home',home,'SMS',business_policy.countries(policy,'sms'),
+                  'voice',business_policy.countries(policy,'voice'),'country caps',caps)
         groups = Counter()
         mismatches = []
         for staff in business_policy.staff_routes(sys.modules[__name__],db):
@@ -17862,7 +17673,7 @@ def audit_member_routes():
             channel = get_team_sms_config(uid)
             sms = ('blocked' if not route['sms'] else 'no_channel' if not channel else
                    'country_conflict' if normalize_country(channel['country']) not in ('',cc) else
-                   'incomplete' if not all(channel[k] for k in ('domain','spid','api_pwd')) else 'configured')
+                   'incomplete' if not sms_audit.ready(channel) else 'configured')
             number = _normalize_extnumber(staff['extnumber'])
             user['extnumber'] = number
             config = resolve_voice_config(vc) if vc else None
@@ -17873,6 +17684,10 @@ def audit_member_routes():
             snapshot = ('none' if not number else 'matched' if isinstance(owner,list)
                         and owner[0]==uid and owner[2]==team else 'review')
             groups[(team,cc,sms,channel['id'] if channel else 0,ceiling,cap,vc,voice,snapshot)] += 1
+            if sms!='configured':
+                remaining = 0
+            if not cc or (number and not vc):
+                print('unbound team/member', team, uid, 'SMS', cc or '-', 'voice', vc or '-')
             if used or remaining == 0:
                 print('quota team/member',team,uid,cc,'total used',used,'country used',local if cap else '-',
                       'remaining',remaining if remaining is not None else 'unlimited')
