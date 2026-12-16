@@ -978,7 +978,6 @@ window.panelLabels = {
   "Los enlaces restringidos se muestran bloqueados. Cada usuario conserva su ámbito de datos.": "受限入口会显示为锁定。每位用户保留原有数据范围。",
   "SMS diarios por miembro · todos los países": "每人每日短信总限额（所有国家）",
   "Tope diario de correos por miembro": "每人每日邮件限额",
-  "Permitir otros países": "允许其他国家",
   "0 = sin límite adicional. Cada país tiene su propio cupo según la ruta SMS. El tope total se comparte entre países. Día de Venezuela.": "0 表示不额外限制。按短信线路国家独立计数，共享每日总限额。按委内瑞拉日期计算。",
   "Límite adicional de SMS": "短信附加限额",
   "Límite adicional de correos": "邮件附加限额",

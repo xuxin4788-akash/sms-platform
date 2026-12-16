@@ -42,8 +42,8 @@ def settlement_rights(db, user):
 
 
 def countries(settings, channel, home):
-    values = settings.get(channel + '_countries', [home] if home else [])
-    return values if settings.get('cross', True) else [c for c in values if c == home]
+    # Legacy cross flags are inert. Missing lists inherit home, explicit [] denies all.
+    return settings.get(channel + '_countries', [home] if home else [])
 
 
 def member(db, user):
@@ -404,7 +404,7 @@ def install(api):
             if not db.execute("""SELECT id FROM users WHERE id=? AND role='team_admin'
                     AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
                 return jsonify(error='Equipo inactivo'), 409
-            flags = set(MANAGEMENT) | {'cross'} if leader else {'sms','mail','voice'}
+            flags = set(MANAGEMENT) if leader else {'sms','mail','voice'}
             nums = {'sms_cap','mail_cap', *('sms_cap_' + cc for cc in COUNTRIES)} if leader else {'mail_limit','extension','channel_id'}
             extra = {'sms_countries','voice_countries'} if leader else {'sms_country','voice_country'}
             if set(patch) - flags - nums - extra:
@@ -432,7 +432,7 @@ def install(api):
                     return jsonify(error='Active Ver costos del equipo para consultar la liquidación.'), 400
                 if patch.get('cost') is False:
                     updated['settlement'] = False
-                if set(patch) & {'voice_countries','sms_countries','cross'}:
+                if set(patch) & {'voice_countries','sms_countries'}:
                     for ch in ('sms','voice'):
                         updated.setdefault(ch+'_countries', [home] if home else [])
                     rights = sorted(['delegate_'+ch, c] for ch in ('sms','voice')

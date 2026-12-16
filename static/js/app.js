@@ -3180,7 +3180,7 @@ function normalizeCountryInput(val) {
     var v = String(val).trim().toLowerCase();
     if (!v) return '';
     if (['mx', 'mexico', 'méxico', 'mex', '52', '+52', '墨西哥'].indexOf(v) >= 0) return 'mx';
-    if (['co', 'colombia', 'col', '57', '+57'].indexOf(v) >= 0) return 'co';
+    if (['co', 'colombia', 'col', '57', '+57', '哥伦比亚'].indexOf(v) >= 0) return 'co';
     if (['pe', 'peru', 'perú', 'per', '51', '+51', '秘鲁'].indexOf(v) >= 0) return 'pe';
     if (['ar', 'argentina', '54', '+54', '阿根廷'].indexOf(v) >= 0) return 'ar';
     return '';

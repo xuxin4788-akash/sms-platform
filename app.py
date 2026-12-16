@@ -4917,7 +4917,7 @@ def extension_availability():
 def _agent_choices(db, team, home, root):
     policy = business_policy.load(db,team)
     routes = {}
-    for cc in dict.fromkeys([home,'mx','pe','ar']):
+    for cc in dict.fromkeys([home, *business_policy.COUNTRIES]):
         if not cc:
             continue
         flags = {ch: cc in business_policy.countries(policy,ch,home) and
@@ -5533,7 +5533,7 @@ def _parse_excel_users(file_storage):
         s = normalize(val)
         if s in ('mx', 'mexico', 'méxico', '52', '+52', '墨西哥'):
             return 'mx'
-        if s in ('co', 'colombia', '57', '+57'):
+        if s in ('co', 'colombia', '57', '+57', '哥伦比亚'):
             return 'co'
         if s in ('pe', 'peru', 'perú', '51', '+51', '秘鲁'):
             return 'pe'

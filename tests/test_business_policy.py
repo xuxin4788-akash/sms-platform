@@ -67,6 +67,7 @@ class BusinessPermissions(base.PolicyTest):
         self.assertEqual(member.get(path(user)).status_code,403)
         self.assertEqual(leader.put(path(team),json={}).status_code,403)
         change(leader,user,403,sms_country='co',channel_id=channel)
+        change(root,team,400,cross=True)
         change(root,team,voice_countries=['ar','mx'],sms_countries=['mx','co'],sms_cap=2,mail_cap=5)
         change(leader,user,409,voice_country='ar',extension=ext,sms_country='mx',channel_id=channel)
         previous_routes = member.get('/api/auth/me').json['user']

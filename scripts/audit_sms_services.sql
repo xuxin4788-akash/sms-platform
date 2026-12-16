@@ -4,7 +4,7 @@ SET LOCAL statement_timeout='30s';
 WITH staff AS (
     SELECT t.username AS team, lower(trim(t.country)) AS home, COALESCE(b.settings::jsonb,'{}') AS policy,
            COALESCE(p.settings::jsonb,'{}') AS own,
-           COALESCE(p.settings::jsonb->>'sms_country',lower(trim(t.country)),'') AS cc,
+           COALESCE(p.settings::jsonb->>'sms_country',p.settings::jsonb->>'agent_country',lower(trim(t.country)),'') AS cc,
            u.daily_limit, c.daily_sms_limit,
            (SELECT max(global_daily_sms_limit) FROM team_config) AS global_cap
     FROM users u
@@ -17,8 +17,7 @@ WITH staff AS (
     SELECT team, cc,
         COALESCE((own->>'sms')::boolean,true) AND
         (NOT (policy ? 'sms_countries') OR
-            ((policy->'sms_countries') ? cc AND
-             (COALESCE((policy->>'cross')::boolean,true) OR cc=home))) AS permitted,
+            (policy->'sms_countries') ? cc) AS permitted,
         nullif((policy->>'sms_cap')::int,0) AS shared,
         nullif((policy->>('sms_cap_'||cc))::int,0) AS country_cap,
         least(nullif(global_cap,0),nullif(daily_sms_limit,0),

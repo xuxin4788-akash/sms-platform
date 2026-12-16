@@ -1,6 +1,7 @@
 """New team members may select a delegated country without changing the team."""
 import json
 from io import BytesIO
+from pathlib import Path
 from openpyxl import Workbook
 import test_access_policy as base
 
@@ -14,11 +15,26 @@ class AgentCountry(base.PolicyTest):
             db.execute("""INSERT INTO users(username,password_hash,role,country,session_token)
                         VALUES ('leader','unused','team_admin','mx','test')""")
             team = db.execute("SELECT id FROM users WHERE username='leader'").fetchone()['id']
-            policy = dict(sms_countries=['mx','pe'], voice_countries=['mx'], sms_cap_pe=100, sms_cap_mx=200)
+            policy = dict(cross=False,sms_countries=['mx','pe'], voice_countries=['mx'], sms_cap_pe=100, sms_cap_mx=500)
             db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
                        (team,team,json.dumps(policy)))
             db.execute("""INSERT INTO sms_api_configs(name,country,domain,spid,api_pwd,is_active)
                         VALUES ('Peru','PE','test.invalid','fake','pass',TRUE)""")
+            if db.db_type == 'postgres':
+                import psycopg2
+                guard = (Path(__file__).resolve().parents[1]/'deploy/check-country-routes.sql').read_text()
+                db.execute("INSERT INTO email_config(is_active) VALUES (FALSE)")
+                db.commit()
+                with db.conn.cursor() as cur:
+                    cur.execute(guard)
+                    self.assertTrue(any('sms pe limit=100 affected_staff=0' in n for n in db.conn.notices))
+                    db.execute("UPDATE business_access SET settings=? WHERE uid=?",
+                               (json.dumps(dict(policy,sms_cap_pe=0)),team))
+                    db.commit()
+                    with self.assertRaises(psycopg2.errors.RaiseException):
+                        cur.execute(guard)
+                    db.rollback()
+                    db.execute("UPDATE business_access SET settings=? WHERE uid=?", (json.dumps(policy),team))
             db.commit()
 
         def client(uid):
@@ -63,6 +79,11 @@ class AgentCountry(base.PolicyTest):
                 self.assertEqual(a.member_sms_quota(db,user)['limit'],100)
                 self.assertFalse(a.business_policy.member(db,user)['voice'])
             self.assertEqual(a.business_policy.load(db,team),policy)
+            if db.db_type == 'postgres':
+                db.commit()
+                with db.conn.cursor() as cur, self.assertRaises(psycopg2.errors.RaiseException):
+                    cur.execute(guard)
+                db.rollback()
             db.execute("INSERT INTO extensions(country,extnumber) VALUES ('pe','770991')")
             db.execute("UPDATE business_access SET settings=? WHERE uid=?",
                        (json.dumps(dict(policy,voice_countries=['pe'])),team))
@@ -73,8 +94,10 @@ class AgentCountry(base.PolicyTest):
             owner = db.execute("SELECT id,assigned_to FROM extensions WHERE extnumber='770991'").fetchone()
             settings = a.business_policy.load(db,owner['assigned_to'])
             self.assertEqual((settings['extension'],settings['voice_country']),(owner['id'],'pe'))
-            db.execute("UPDATE business_access SET settings=? WHERE uid=?",(json.dumps(dict(policy,cross=False)),team))
+            self.assertTrue(a.business_policy.member(db,dict(id=owner['assigned_to'],team_creator_id=team))['voice'])
+            db.execute("UPDATE business_access SET settings=? WHERE uid=?",(json.dumps(dict(policy,sms_countries=['mx','co'])),team))
             db.commit()
+        ok(leader.post(url,json=dict(username='colombia',country='co')))
         self.assertEqual(leader.post(url,json=dict(username='denied',country='pe')).status_code,403)
 
 

@@ -14,12 +14,10 @@ WITH team AS (
         coalesce((cfg->>'create')::boolean,true) AS can_create,
         coalesce((cfg->>'manage')::boolean,true) AS manage,
         coalesce((cfg->>'voice')::boolean,true) AS voice,
-        coalesce((cfg->>'cross')::boolean,true) AS cross_country,
         coalesce(cfg->'voice_countries',jsonb_build_array(home)) ? 'ar' AS ar
  FROM team
 )
-SELECT *, is_active AND can_create AND manage AND voice AND ar
-          AND (cross_country OR home='ar') AS ar_on_create,
+SELECT *, is_active AND can_create AND manage AND voice AND ar AS ar_on_create,
        (SELECT count(*) FROM extensions WHERE country='ar' AND assigned_to IS NULL)
           AS raw_unassigned_ar FROM flags;
 

@@ -20,7 +20,7 @@ class ExtensionBrowser(unittest.TestCase):
         with app.app.app_context():
             db = app.get_db()
             db.execute("UPDATE business_access SET settings=? WHERE uid=?",
-                       ('{"voice":true,"manage":true,"cross":true,"voice_countries":["mx","pe","ar"],"sms_countries":["mx","pe"]}',team))
+                       ('{"voice":true,"manage":true,"cross":false,"voice_countries":["mx","pe","ar"],"sms_countries":["mx","pe"]}',team))
             db.execute("INSERT INTO extensions(country,extnumber) VALUES ('ar','9001')")
             db.commit()
         server = make_server('127.0.0.1',0,app.app,threaded=True)

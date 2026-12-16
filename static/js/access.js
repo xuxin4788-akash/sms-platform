@@ -21,8 +21,7 @@ async function showPermModal(uid, onSaved) {
         const putPolicy = (changes, confirm_unlimited) =>
             api(url, {method:'PUT',body:{previous:d.previous, changes, confirm_unlimited}});
         function dailyCap(settings, cc) {
-            if (!(settings.sms_countries || [home]).includes(cc) ||
-                (settings.cross === false && cc !== home)) return null;
+            if (!(settings.sms_countries || [home]).includes(cc)) return null;
             const caps = [settings.sms_cap, settings['sms_cap_'+cc]].filter(v => v > 0);
             return caps.length ? Math.min(...caps) : 0;
         }
@@ -47,10 +46,10 @@ async function showPermModal(uid, onSaved) {
             tab('Servicios', '<p>' + (cfg.sms_countries ? 'Delegación activa' : 'Se mantiene el país heredado') +
                 ' · ' + d.members + ' miembros activos. Los cambios limitan las rutas del equipo. No asignan teléfonos automáticamente.</p>' +
                 staged + '<div class="perm-scroll"><table><thead><tr><th>País</th><th>Telefonía</th><th>SMS</th><th>SMS diarios por miembro</th><th>Máximo diario efectivo</th></tr></thead><tbody>' + grid +
-                '</tbody></table></div>' + check('cross','Permitir otros países', cfg.cross !== false, disabled('cross')) +
+                '</tbody></table></div>' +
                 '<div class="perm-grid">' + number('sms_cap','SMS diarios por miembro · todos los países','sms') + number('mail_cap','Tope diario de correos por miembro','mail') +
                 '</div><p>0 = sin límite adicional. Cada país tiene su propio cupo según la ruta SMS. El tope total se comparte entre países. Día de Venezuela.</p>', self || !d.active ? null : form => {
-                    const changes = {cross:form.elements.cross.checked};
+                    const changes = {};
                     for (const ch of ['sms','voice']) {
                         changes[ch+'_countries'] = Object.keys(d.countries).filter(cc => form.elements[ch+'_'+cc].checked);
                     }
@@ -152,7 +151,6 @@ async function showPermModal(uid, onSaved) {
                     for (const cell of form.querySelectorAll('[data-cap]')) {
                         const cc = cell.dataset.cap;
                         const limit = dailyCap({
-                            cross: fields.cross.checked,
                             sms_countries: fields['sms_'+cc].checked ? [cc] : [],
                             sms_cap: Number(fields.sms_cap.value),
                             ['sms_cap_'+cc]: Number(fields['sms_cap_'+cc].value)
