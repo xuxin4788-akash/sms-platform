@@ -1,5 +1,6 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  "Líder asignado": "所属组长",
   "Actualización automática": "自动刷新",
   "Desactivada": "关闭",
   "1 min": "1 分钟",

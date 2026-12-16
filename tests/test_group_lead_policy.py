@@ -42,6 +42,7 @@ class GroupLeadTest(base.PolicyTest):
         self.assertEqual(login('other').get(path).status_code,403)
         self.assertEqual(save(False),200)
         self.assertEqual(reset(member),403)
+        self.assertIsNone(agent.get(report).json['rows'][0]['lead_name'])
         self.assertEqual(save(True, outside),400)
         self.assertEqual(save(True, partial=True),400)
         self.assertEqual(save(True),200)
@@ -50,6 +51,12 @@ class GroupLeadTest(base.PolicyTest):
         rows = agent.get(report).json['rows']
         self.assertEqual([r['id'] for r in rows],[member])
         self.assertTrue(rows[0]['can_reset'])
+        self.assertEqual(rows[0]['lead_name'],'lead')
+        from openpyxl import load_workbook
+        from io import BytesIO
+        sheet = load_workbook(BytesIO(agent.get(report+'&export=1').data)).active
+        self.assertEqual(sheet['X1'].value,'Líder asignado')
+        self.assertEqual(sheet['X2'].value,'lead')
         self.assertFalse({'price','cost','fees'} & rows[0].keys())
         self.assertEqual(agent.get(report+'&export=1&member='+str(peer)).status_code,403)
         self.assertEqual(agent.put(path,json={}).status_code,403)
@@ -156,6 +163,7 @@ class GroupLeadTest(base.PolicyTest):
         self.assertEqual(save(True,peer),409)
         self.assertEqual(save(False,peer),200)
         self.assertEqual(reset(peer),403)
+        self.assertEqual(agent.get(report).json['rows'][0]['lead_name'],'second')
         self.assertTrue(login('second').get(report).json['rows'][0]['can_reset'])
 
         # Concurrent writes for different leads must serialize on their common team.

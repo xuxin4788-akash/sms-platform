@@ -348,7 +348,7 @@ async function renderAgentReport(container) {
     const active = () => form.isConnected && state.user === viewer;
     const esc = v => escapeHtml(String(v ?? '—'));
     const cols = {
-        name:'Cuenta',team:'Equipo',country:'País',extensions:'Extensiones',calls:'Llamadas',
+        name:'Cuenta',team:'Equipo',lead_name:'Líder asignado',country:'País',extensions:'Extensiones',calls:'Llamadas',
         answered:'Conectadas',missed:'Sin conexión',rate:'Conexión',seconds:'Duración',
         sms:'SMS',sms_ok:'SMS enviados',sms_failed:'SMS fallidos',segments:'Segmentos',
         mail:'Correos',mail_ok:'Correos enviados',mail_failed:'Correos fallidos',unique_calls:'Destinos únicos',
@@ -362,6 +362,7 @@ async function renderAgentReport(container) {
         <form class="card"><label>Desde<input type="date" name="start" required></label>
         <label>Hasta<input type="date" name="end" required></label>
         ${viewer.role === 'admin' ? '<label>Equipo<select name="team"><option value="">Todos</option></select></label>' : ''}
+        <label>Líder asignado<select name="lead"><option value="">Todos</option><option value="-">Sin asignar</option></select></label>
         <label>País de cuenta<select name="country"><option value="">Todos</option></select></label>
         <label>Buscar cuenta<input name="query" type="search" placeholder="Nombre de usuario"></label>
         <details class="agent-picker"><summary>Miembros</summary><div></div></details>
@@ -370,12 +371,12 @@ async function renderAgentReport(container) {
         <button type="button" class="btn btn-secondary" data-reset>Restablecer</button>
         <button type="button" class="btn btn-secondary" data-export disabled>Excel</button></form>
         <section aria-live="polite"></section><dialog></dialog></div>`;
-    const form = container.querySelector('form'), {start,end,country,query,team} = form.elements;
+    const form = container.querySelector('form'), {start,end,country,query,team,lead} = form.elements;
     const output = container.querySelector('section'), modal = container.querySelector('dialog');
     const picker = form.querySelector('details'), excel = form.querySelector('[data-export]');
     let data, visible=[], sequence=0, sort='name', sign=1;
     const hidden = new Set(), hiddenColumns = new Set();
-    const ascendingFirst = new Set(['name','team','country','extensions','first','last']);
+    const ascendingFirst = new Set(['name','team','lead_name','country','extensions','first','last']);
     const collator = new Intl.Collator('es',{numeric:true});
     function compareRows(a,b) {
         const x=a[sort], y=b[sort];
@@ -402,8 +403,22 @@ async function renderAgentReport(container) {
     start.value = end.value = todayLocalStr();
     let pinned = false;
     start.oninput = end.oninput = () => { pinned = true; };
+    function refreshLeads() {
+        if (!data) return;
+        const previous = lead.value;
+        lead.length = 2;
+        const scoped = data.rows.filter(r=>!team?.value || r.team===team.value);
+        for (const name of [...new Set(scoped.map(r=>r.lead_name).filter(Boolean))].sort(collator.compare)) {
+            const option = new Option(name,'@'+name);
+            option.setAttribute('translate','no');
+            lead.add(option);
+        }
+        lead.value = previous;
+        if (!lead.value) lead.value = '';
+    }
     function matches(r) {
         return (!team?.value || team.value===r.team) && (!country.value || country.value===r.country)
+            && (!lead.value || lead.value===(r.lead_name ? '@'+r.lead_name : '-'))
             && r.name.toLowerCase().includes(query.value.trim().toLowerCase());
     }
     function rebuildPicker() {
@@ -441,6 +456,7 @@ async function renderAgentReport(container) {
                 '<button type="button" data-sort="'+k+'">'+cols[k]+'</button></th>').join('')+
             '</tr></thead><tbody>'+visible.map((r,i)=>'<tr>'+keys.map(k=>{
                 const value = format(k,r[k]);
+                if (k==='lead_name') return '<td translate="no">'+value+'</td>';
                 if (k==='name' && analyst && r.can_reset) return '<td>'+value+
                     ' <button type="button" data-lead-reset="'+i+'">'+smsText('Restablecer contraseña','重置密码')+'</button></td>';
                 const clickable = analyst && r[k]>0 && ['calls','answered','missed','sms','sms_ok','sms_failed','mail','mail_ok','mail_failed'].includes(k);
@@ -585,6 +601,7 @@ async function renderAgentReport(container) {
                 team.value=current;
                 if (!team.value) team.value='';
             }
+            refreshLeads();
             rebuildPicker();
             draw();
             const grid = output.querySelector('.agent-grid');
@@ -602,10 +619,10 @@ async function renderAgentReport(container) {
     }
     form.onsubmit=e=>{e.preventDefault();refresh();};
     function filterMembers() { rebuildPicker(); draw(); }
-    country.onchange=query.oninput=filterMembers;
-    if (team) team.onchange=filterMembers;
+    lead.onchange=country.onchange=query.oninput=filterMembers;
+    if (team) team.onchange=()=>{ lead.value=''; refreshLeads(); filterMembers(); };
     form.querySelector('[data-reset]').onclick=()=>{
-        pinned=false; sort='name'; sign=1; hidden.clear(); if (team) team.value=''; query.value=country.value=''; start.value=end.value=todayLocalStr();refresh();
+        pinned=false; sort='name'; sign=1; hidden.clear(); if (team) team.value=''; query.value=country.value=lead.value=''; start.value=end.value=todayLocalStr();refresh();
     };
     excel.onclick=async()=>{
         const args=new URLSearchParams({kind:'overview',export:1,day:data.start,end:data.end});

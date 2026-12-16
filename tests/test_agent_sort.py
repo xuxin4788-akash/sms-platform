@@ -28,16 +28,25 @@ class OverviewSort(unittest.TestCase):
                     modes.push(options.headers['X-Report-Refresh']);
                     return {start:todayLocalStr(),end:todayLocalStr(),coverage:[],
                             syncState:modes.length===2?'running':'complete',rows:[
-                    {id:1,name:'A10',calls:2,team:'T',export:true},
-                    {id:2,name:'A2',calls:10,team:'T',export:true},
-                    {id:3,name:'B',team:'X',export:true},
+                    {id:1,name:'A10',lead_name:'Ana',calls:2,team:'T',export:true},
+                    {id:2,name:'A2',lead_name:'Zed',calls:10,team:'T',export:true},
+                    {id:3,name:'B',lead_name:'Ana',team:'X',export:true},
                     {id:4,name:'A1',calls:0,team:'T',export:true}
                 ]}};
                 await renderAgentReport(document.querySelector('main'));
             }""")
             names = page.locator('tbody td:first-child')
-            self.assertEqual(page.locator('th [data-sort]').count(), 23)
+            self.assertEqual(page.locator('th [data-sort]').count(), 24)
             self.assertEqual(names.all_text_contents(), ['A1','A2','A10','B'])
+            page.click('[data-sort=lead_name]')
+            self.assertEqual(names.all_text_contents(), ['A10','B','A2','A1'])
+            page.select_option('[name=lead]', '@Ana')
+            self.assertEqual(names.all_text_contents(), ['A10','B'])
+            page.click('[data-export]')
+            self.assertEqual(page.evaluate('ids'), ['1','3'])
+            page.select_option('[name=lead]', '-')
+            self.assertEqual(names.all_text_contents(), ['A1'])
+            page.select_option('[name=lead]', '')
             calls = page.locator('[data-sort=calls]')
             calls.click()
             self.assertEqual(names.all_text_contents(), ['A2','A10','A1','B'])

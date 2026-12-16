@@ -159,14 +159,30 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, manager=False, s
             params = (team,)
     people = {}
     rights = defaultdict(set)
-    for grant in db.execute("""SELECT m.id,m.username,m.country,t.username AS team,a.capability"""
-                            + scope, params).fetchall():
+    grants_sql = "SELECT m.id,m.username,m.country,t.username AS team,t.id AS team_id,a.capability" + scope
+    if not counts_only:
+        # Join one current leader per scoped member. Do not multiply activity by grant count.
+        grants_sql = """WITH visible AS (""" + grants_sql + """), owners AS (
+            SELECT a.team_id,a.resource,MIN(d.username) AS lead_name
+            FROM access_grants a
+            JOIN access_grants l ON l.subject_id=a.subject_id AND l.team_id=a.team_id
+                AND l.capability='group_lead' AND l.resource=''
+            JOIN users d ON d.id=a.subject_id AND d.team_creator_id=a.team_id
+            WHERE a.capability IN ('read_sms','read_voice','read_mail')
+              AND d.role='data_agent' AND d.is_active=1 AND d.deleted_at IS NULL
+            GROUP BY a.team_id,a.resource HAVING COUNT(DISTINCT d.id)=1
+        )
+        SELECT v.*,o.lead_name FROM visible v LEFT JOIN owners o
+          ON o.team_id=v.team_id AND o.resource=CAST(v.id AS TEXT)"""
+    for grant in db.execute(grants_sql, params).fetchall():
         mid = grant['id']
         cap = grant['capability']
         rights[mid].add(cap)
         if cap in REPORTS:
             row = people.setdefault(mid, dict(id=mid, name=grant['username'], team=grant['team'],
                                               country=(grant['country'] or '').upper()))
+            if not counts_only:
+                row['lead_name'] = grant['lead_name']
             if cap == 'read_voice':
                 row.update(calls=0, answered=0, seconds=0, connected_seconds=0, long_calls=0,
                            recordings=0, extensions=[], routes=[], first='', last='', unique_calls=0)
@@ -308,6 +324,7 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
                    recordings='Grabaciones',unique_calls='Destinos únicos',first='Primera VE',last='Última VE',
                    sms='SMS',sms_ok='SMS enviados',sms_failed='SMS fallidos',segments='Segmentos',
                    unique_sms='Números SMS únicos',mail='Correos',mail_ok='Correos enviados',mail_failed='Correos fallidos')
+    columns['lead_name'] = 'Líder asignado'
     sheet.append(list(columns.values()))
     for row in rows:
         sheet.append([row.get(k) for k in columns])
