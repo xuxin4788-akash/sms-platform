@@ -23,6 +23,7 @@ from functools import wraps
 import access_policy
 import business_policy
 import infinity_archive
+import report_refresh
 import sys
 from flask import Flask, request, jsonify, render_template, session, g, send_from_directory, send_file, redirect, Response
 from flask_cors import CORS
@@ -4314,6 +4315,32 @@ def sms_api_check_charset(content, config=None):
 # ============================================================
 # Frontend route
 # ============================================================
+
+@app.before_request
+def mark_report_read():
+    if request.method == 'GET' and request.headers.get('X-Report-Refresh') in ('start', 'check'):
+        g.report_began = time.time()
+
+
+@app.after_request
+def refresh_current_report(response):
+    # Authorized screen reads, including a current-day gap before the first sync.
+    # Never launch from downloads, historical reports, audits or detail dialogs.
+    if (hasattr(g, 'report_began') and hasattr(g, 'report_country')
+            and (response.status_code == 200 or (response.status_code == 502 and getattr(g,'archive_gap',False)))
+            and response.is_json and 'export' not in request.args):
+        try:
+            status, finished = report_refresh.request_update(
+                sys.modules[__name__], request.headers['X-Report-Refresh'] == 'start',
+                g.report_country, g.report_began)
+            if finished:
+                response.headers['X-Report-Finished'] = str(int(finished * 1000))
+        except Exception:
+            app.logger.exception('Cannot schedule Infinity refresh')
+            status = 'unavailable'
+        response.headers['X-Report-Sync'] = status
+    return response
+
 
 @app.after_request
 def add_cache_headers(response):
@@ -13328,14 +13355,20 @@ def _voice_report_bills(cfg, lo, hi, ext, include_accounts):
         if not _infinity_ready(cfg):
             return [], 'Infinity 未启用或配置不完整', {}
         src = infinity_archive.source(cfg)
+        today = (infinity_archive.utcnow() - timedelta(hours=4)).date().isoformat()
+        current_window = lo[:10] <= today <= hi[:10]
         p = db.execute('SELECT first_start,through_utc FROM infinity_progress WHERE source=?',(src,)).fetchone()
         if not p or p['through_utc'] == p['first_start']:
+            if current_window:
+                g.report_country, g.archive_gap = cfg['country'], True
             return [], '该国家尚未成功同步，请检查 Infinity 授权和同步任务', {}
         first = datetime.fromisoformat(str(p['first_start']))
         until = datetime.fromisoformat(str(p['through_utc']))
         if start < first < end:
             return [], '查询跨越归档起点，请按委内瑞拉时间 %s 分开查询' % _utc_to_ve(first), {}
         if start >= until:
+            if current_window:
+                g.report_country, g.archive_gap = cfg['country'], True
             return [], '尚未同步到所选时间，归档截止 %s（委内瑞拉时间）' % _utc_to_ve(until), {}
         if start >= first:
             args = [src, cfg['country'], infinity_archive.stamp(start), infinity_archive.stamp(min(end,until))]
@@ -13353,6 +13386,8 @@ def _voice_report_bills(cfg, lo, hi, ext, include_accounts):
             records = db.execute(sql,args+[_VOICE_CDR_MAX_ROWS+1]).fetchall()
             if len(records)>_VOICE_CDR_MAX_ROWS:
                 return [], '归档结果超过 50000 条，请缩小时间范围', {}
+            if current_window:
+                g.report_country = cfg['country']
             def archived():
                 for r in records:
                     owner = (r['binding'],r['account_id'],r['account_name'],r['team_id'],r['team_name'])
@@ -17810,7 +17845,7 @@ with app.app_context():
 
     # One-shot systemd job. Never start the other delivery/retention workers.
     if __name__ == '__main__' and sys.argv[1:] == ['sync-infinity']:
-        sys.exit(infinity_archive.sync(sys.modules[__name__]))
+        sys.exit(report_refresh.scheduled(sys.modules[__name__]))
 
 # Start daily auto-clear worker after the database is ready. In production,
 # Gunicorn imports this module once per worker; the advisory/SQLite lock

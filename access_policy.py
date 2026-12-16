@@ -251,6 +251,9 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
         return jsonify(error=str(exc)), 403
     rows = sorted(people.values(),key=lambda r:r['name'].lower())
     if not export:
+        today = (datetime.now(timezone.utc) - timedelta(hours=4)).date().isoformat()
+        if start <= today <= end and any('calls' in r for r in rows):
+            g.report_country = None
         return jsonify(rows=rows,start=start,end=end,coverage=coverage,windows=windows)
     if selected:
         # Preserve the table order only after overview_data validates every ID and export grant.

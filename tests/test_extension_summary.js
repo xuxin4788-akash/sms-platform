@@ -15,7 +15,7 @@ test('extension summary scopes cards and employees, resets filters and hides pri
     const ctx = vm.createContext({
         state, URLSearchParams, escapeHtml: String, EXT_COUNTRIES: [], extState: {country: 'mx'},
         document: {getElementById: id => id === 'page-content' ? page : body},
-        renderVoiceCdr() {}, renderVoiceCdrStats() {},
+        renderVoiceCdr() {}, renderVoiceCdrStats() {}, watchReport() {},
         async api(url) {
             urls.push(url);
             const rows = url.includes('account_id=') ? [row] : [row, {...row, account: 'previous'}, {...row, extension: '9002', recorded_count: 0}];

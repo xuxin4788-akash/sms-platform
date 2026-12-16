@@ -15,6 +15,7 @@ class OverviewSort(unittest.TestCase):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
             page = browser.new_page()
+            page.clock.install()
             page.set_content('<main></main>')
             page.add_script_tag(path=str(Path(__file__).resolve().parents[1]/'static/js/access.js'))
             page.evaluate("""async () => {
@@ -22,12 +23,16 @@ class OverviewSort(unittest.TestCase):
                 window.todayLocalStr=()=> '2026-12-15';
                 window.escapeHtml=window.voiceCdrClock=String;
                 window.downloadCsvExport=url=>window.ids=new URL(url,'https://example.test').searchParams.getAll('member');
-                window.api=async()=>({coverage:[],rows:[
+                window.modes=[];
+                window.api=async(url, options)=>{
+                    modes.push(options.headers['X-Report-Refresh']);
+                    return {start:todayLocalStr(),end:todayLocalStr(),coverage:[],
+                            syncState:modes.length===2?'running':'complete',rows:[
                     {id:1,name:'A10',calls:2,team:'T',export:true},
                     {id:2,name:'A2',calls:10,team:'T',export:true},
                     {id:3,name:'B',team:'X',export:true},
                     {id:4,name:'A1',calls:0,team:'T',export:true}
-                ]});
+                ]}};
                 await renderAgentReport(document.querySelector('main'));
             }""")
             names = page.locator('tbody td:first-child')
@@ -39,8 +44,25 @@ class OverviewSort(unittest.TestCase):
             calls.press('Enter')
             self.assertEqual(names.all_text_contents(), ['A1','A10','A2','B'])
             page.select_option('[name=team]', 'T')
+            interval = page.locator('[data-report-updates] select')
+            page.clock.fast_forward(310000)
+            self.assertEqual(page.evaluate('modes'), ['start'])
+            interval.select_option('1')
+            page.clock.fast_forward(60000)
+            self.assertEqual(page.evaluate('modes'), ['start','start'])
+            page.clock.fast_forward(5000)
+            self.assertEqual(page.evaluate('modes'), ['start','start','check'])
+            self.assertEqual(names.all_text_contents(), ['A1','A10','A2'])
+            interval.select_option('5')
+            page.clock.fast_forward(290000)
+            self.assertEqual(len(page.evaluate('modes')), 3)
+            page.clock.fast_forward(10000)
+            self.assertEqual(len(page.evaluate('modes')), 4)
             page.click('[data-export]')
             self.assertEqual(page.evaluate('ids'), ['4','1','2'])
             page.click('[data-reset]')
             self.assertEqual(names.all_text_contents(), ['A1','A2','A10','B'])
+            page.evaluate('document.querySelector("main").replaceChildren()')
+            page.clock.fast_forward(310000)
+            self.assertEqual(len(page.evaluate('modes')), 5)
             browser.close()

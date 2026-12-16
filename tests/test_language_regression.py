@@ -17,7 +17,11 @@ except ImportError:
 class LanguageRegression(unittest.TestCase):
     def test_language_round_trip(self):
         import voice_test_util as V
+        from unittest.mock import patch
         a = V.setup_db()
+        refresh = patch.object(a.report_refresh, 'request_update', return_value=('complete', 1760000000))
+        refresh.start()
+        self.addCleanup(refresh.stop)
         self.addCleanup(V.teardown_db)
         with a.app.app_context():
             db = a.get_db()
@@ -147,6 +151,11 @@ class LanguageRegression(unittest.TestCase):
                                     x => [x.title,x.placeholder,x.getAttribute('aria-label')]
                                         .some(v => v?.includes(label)));
                         }""", arg=label, timeout=4000)
+                        if route in ('agent-report','voice-cdr','voice-cdr-stats','extension-stats'):
+                            bar = page.locator('#page-content [data-report-updates]')
+                            expect(bar).to_contain_text('自动刷新' if lang == 'zh' else 'Actualización automática')
+                            expect(bar.locator('time')).to_have_count(2)
+                            expect(bar.locator('select')).to_have_value('0')
                         if route == 'work-quality':
                             expect(page.locator('#page-content')).to_contain_text(
                                 '待同步确认' if lang == 'zh' else 'Pendiente de sincronización')

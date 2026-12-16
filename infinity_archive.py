@@ -161,7 +161,7 @@ def sync_one(api,db,cfg,now):
     return len(rows)
 
 
-def sync(api):
+def sync(api, failed_countries=None):
     db = api.get_db()
     capture(api,db)
     db.commit()
@@ -181,6 +181,8 @@ def sync(api):
         except Exception as exc:
             db.rollback()
             failed += 1
+            if failed_countries is not None:
+                failed_countries.append(cc)
             reason = str(exc) if isinstance(exc, InvalidWindow) else type(exc).__name__
             print('Infinity',cc,'sync failed',reason,flush=True)
     return int(bool(failed))
@@ -201,7 +203,7 @@ def route_progress(api, db):
             if through < first or through > now:
                 row['status'] = 'invalid'
             elif through > first:
-                # Every 10 min, with a 2 min safety delay. Allow one missed cycle.
+                # Five-minute timer with two-minute safety delay. Keep the 25-minute alert threshold.
                 lag = int((now-through).total_seconds() // 60)
                 row.update(status='delayed' if lag >= 25 else 'recent',
                            lag_minutes=lag,until=api._utc_to_ve(through))

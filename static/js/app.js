@@ -96,7 +96,14 @@ async function api(url, options = {}) {
     }
     if (!res.ok) {
         var detail = (data && data.error) || (data && data.message) || 'Error en la solicitud';
-        throw new Error('HTTP ' + res.status + ': ' + detail);
+        const error = new Error('HTTP ' + res.status + ': ' + detail);
+        if (options.headers?.['X-Report-Refresh']) error.syncState = res.headers.get('X-Report-Sync');
+        throw error;
+    }
+    if (options.headers?.['X-Report-Refresh']) {
+        data.syncState = res.headers.get('X-Report-Sync');
+        data.readTime = res.headers.get('Date');
+        data.syncFinished = Number(res.headers.get('X-Report-Finished'));
     }
     return data;
 }
@@ -4972,8 +4979,14 @@ var VOICE_CDR_HEADERS = [
     '呼叫时间', '应答时间', '结束时间', '等待时长', '通话时长', '操作'
 ];
 
-async function renderVoiceCdr(container) {
-    container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando CDR...</p></div>';
+function trackVoiceInputs(container) {
+    // Compare mounted values, since browsers normalize datetime-local seconds.
+    const fields = Array.from(container.querySelectorAll('.page-filter input'), field => [field,field.value]);
+    return () => fields.some(([field,value]) => field.value !== value);
+}
+
+async function renderVoiceCdr(container, mode='start', background=false) {
+    if (!background) container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando CDR...</p></div>';
     const pendingView = container.firstElementChild;
     try {
         if (!state.voiceCdr) state.voiceCdr = withToday({ page: 1, perPage: 10, total: 0, ext: '', dest: '', answered: '', direccion: '', metodo: '', country: '' }, true);
@@ -4981,7 +4994,7 @@ async function renderVoiceCdr(container) {
         const st = state.voiceCdr;
         const applied = {query, dateFrom:st.dateFrom, dateTo:st.dateTo, ext:st.ext,
                          teamId:st.teamId, accountId:st.accountId};
-        var data = await api(voiceReportUrl('cdr', applied, query));
+        var data = await api(voiceReportUrl('cdr', applied, query), {headers:{'X-Report-Refresh':mode}});
         if (!pendingView?.isConnected) return;
         if (data.country) {
             const resolved = new URLSearchParams(applied.query);
@@ -5122,8 +5135,11 @@ async function renderVoiceCdr(container) {
             '</div></div></div></div>';
 
         container.innerHTML = filterHtml + voiceSourceNotice(data) + statsHtml + tableHtml;
+        watchReport(container,'voiceCdr',data, (next,quiet)=>renderVoiceCdr(container,next,quiet),
+            trackVoiceInputs(container));
     } catch (err) { if (!pendingView?.isConnected) return;
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><button class="btn btn-secondary" onclick="resetVoiceReport(\'voiceCdr\')">返回默认国家和今天</button></div>';
+        if (err.syncState) watchReport(container,'voiceCdr',err,(next,quiet)=>renderVoiceCdr(container,next,quiet));
     }
 }
 
@@ -5171,8 +5187,8 @@ async function voiceCdrStatsExport() {
     }
 }
 
-async function renderVoiceCdrStats(container) {
-    container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas de extensiones...</p></div>';
+async function renderVoiceCdrStats(container, mode='start', background=false) {
+    if (!background) container.innerHTML = '<div class="loading"><div class="spinner"></div><p>Cargando estadisticas de extensiones...</p></div>';
     const pendingView = container.firstElementChild;
     try {
         if (!state.voiceCdrStats) state.voiceCdrStats = withToday({ ext: '', country: '' });
@@ -5186,7 +5202,7 @@ async function renderVoiceCdrStats(container) {
         const st = state.voiceCdrStats;
         const applied = {query, dateFrom:st.dateFrom, dateTo:st.dateTo, ext:st.ext,
                          teamId:st.teamId, accountId:st.accountId};
-        var data = await api(voiceReportUrl('extension-stats', applied, query));
+        var data = await api(voiceReportUrl('extension-stats', applied, query), {headers:{'X-Report-Refresh':mode}});
         if (!pendingView?.isConnected) return;
         if (data.country) {
             const resolved = new URLSearchParams(applied.query);
@@ -5298,8 +5314,11 @@ async function renderVoiceCdrStats(container) {
             '</tr></thead><tbody>' + tRows + '</tbody></table></div></div></div>';
 
         container.innerHTML = filterHtml + voiceSourceNotice(data) + statsHtml + chartHtml + tableHtml;
+        watchReport(container,'voiceCdrStats',data, (next,quiet)=>renderVoiceCdrStats(container,next,quiet),
+            trackVoiceInputs(container));
     } catch (err) { if (!pendingView?.isConnected) return;
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p><button class="btn btn-secondary" onclick="resetVoiceReport(\'voiceCdrStats\')">返回默认国家和今天</button></div>';
+        if (err.syncState) watchReport(container,'voiceCdrStats',err,(next,quiet)=>renderVoiceCdrStats(container,next,quiet));
     }
 }
 
@@ -6928,18 +6947,25 @@ function renderExtensionStats(content) {
 }
 
 // 截图①：话单分机（按 CDR 实时聚合的活跃分机视图）
-function loadExtensionSummary() {
+function loadExtensionSummary(mode='start') {
     var target = document.getElementById('extension-summary-body');
     var st = state.voiceSummary;
     var params = new URLSearchParams({country: st.country});
     if (st.forceRefresh) { params.set('refresh', '1'); st.forceRefresh = 0; }
     var url = voiceReportUrl('extension-summary', st, params);
-    api(url).then(function(d) {
-        if (!target || target !== document.getElementById('extension-summary-body')) return;
+    if (!target) return;
+    const token = Symbol();
+    target.refreshToken = token;
+    api(url,{headers:{'X-Report-Refresh':mode}}).then(function(d) {
+        if (target.refreshToken !== token || target !== document.getElementById('extension-summary-body')) return;
         renderExtensionSummaryBody(d);
+        watchReport(target,'voiceSummary',d,loadExtensionSummary);
     }).catch(function(e) {
         var body = document.getElementById('extension-summary-body');
-        if (body && body === target) body.innerHTML = '<div class="alert alert-danger">' + escapeHtml(e.message || 'Error al cargar') + '</div>';
+        if (body && body === target && target.refreshToken === token) {
+            body.innerHTML = '<div class="alert alert-danger">' + escapeHtml(e.message || 'Error al cargar') + '</div>';
+            if (e.syncState) watchReport(target,'voiceSummary',e,loadExtensionSummary);
+        }
     });
 }
 

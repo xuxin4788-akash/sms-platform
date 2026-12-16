@@ -15,7 +15,11 @@ except ImportError:
 class UserFilters(unittest.TestCase):
     def test_role_and_search(self):
         import voice_test_util as V
+        from unittest.mock import patch
         a = V.setup_db()
+        refresh = patch.object(a.report_refresh, 'request_update', return_value=('complete', 1760000000))
+        refresh.start()
+        self.addCleanup(refresh.stop)
         self.addCleanup(V.teardown_db)
         with a.app.app_context():
             db = a.get_db()

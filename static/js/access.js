@@ -233,12 +233,81 @@ function agentRollup(rows) {
     return totals;
 }
 
+// One timer per mounted report. A follow-up read must not start another GetBill job.
+const reportIntervals = new WeakMap();
+function watchReport(host, key, result, reload, dirty = () => false) {
+    const viewer = state.user;
+    if (!viewer || !host.isConnected) return;
+    const previous = host.querySelector('[data-report-updates]');
+    previous?.remove();
+    const bar = document.createElement('div');
+    bar.dataset.reportUpdates = key;
+    bar.className = 'filter-row mb-3';
+    const label = document.createElement('label'), select = document.createElement('select');
+    label.textContent = 'Actualización automática ';
+    select.className = 'form-control';
+    select.style.width = 'auto';
+    for (const min of [0,1,5]) select.add(new Option(min ? min+' min' : 'Desactivada', min));
+    const intervals = reportIntervals.get(viewer) || {};
+    reportIntervals.set(viewer,intervals);
+    select.value = intervals[key] || '0';
+    label.append(select);
+    const manual = document.createElement('button');
+    manual.type = 'button';
+    manual.className = 'btn btn-secondary btn-sm';
+    manual.textContent = 'Actualizar ahora';
+    const status = document.createElement('span');
+    status.setAttribute('role','status');
+    const clock = value => new Date(value).toLocaleTimeString('es-VE',{
+        timeZone:'America/Caracas',hourCycle:'h23',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+    const notices = {
+        running:'Sincronizando llamadas…',
+        partial:'Sincronización parcial. Revise la cobertura.',
+        unavailable:'Sincronización no disponible. Revise la cobertura.'
+    };
+    const time = document.createElement('time');
+    time.textContent = clock(result.readTime || Date.now())+' VE';
+    status.append('Hora de consulta ',time);
+    if (result.syncFinished) {
+        const finished = document.createElement('time');
+        finished.textContent = clock(result.syncFinished)+' VE';
+        const caption = document.createElement('span');
+        caption.textContent = 'Último intento de sincronización';
+        status.append(' · ',caption,' ',finished);
+    }
+    if (notices[result.syncState]) {
+        const note = document.createElement('strong');
+        note.textContent = notices[result.syncState];
+        status.append(' · ',note);
+    }
+    bar.append(label,manual,status);
+    host.prepend(bar);
+    host.pendingReads = result.syncState === 'running' ? (host.pendingReads || 0)+1 : 0;
+    let timer;
+    const active = () => bar.isConnected && state.user === viewer;
+    function schedule() {
+        clearTimeout(timer);
+        const checking = result.syncState === 'running';
+        const delay = checking ? Math.min(30000,5000 * (host.pendingReads || 1)) : Number(select.value)*60000;
+        if (!delay) return;
+        timer = setTimeout(() => {
+            if (!active()) return;
+            if (document.hidden || dirty() || host.querySelector('dialog[open],details[open]') ||
+                host.querySelector('input:focus,select:focus:not([data-report-updates] select)')) return schedule();
+            reload(checking ? 'check' : 'start', true);
+        },delay);
+    }
+    select.onchange=()=>{ intervals[key]=select.value; schedule(); };
+    manual.onclick=()=>{ if (active()) { clearTimeout(timer); reload('start'); } };
+    schedule();
+}
+
 async function renderAgentReport(container) {
     const viewer = state.user;
     const analyst = viewer.role === 'data_agent';
     const scopeLabel = analyst ? 'Solo lectura · Hora de Venezuela · Solo cuentas asignadas' :
         viewer.role === 'admin' ? 'Hora de Venezuela · Todos los equipos activos' : 'Hora de Venezuela · Mi equipo';
-    const active = () => container.isConnected && state.user === viewer;
+    const active = () => form.isConnected && state.user === viewer;
     const esc = v => escapeHtml(String(v ?? '—'));
     const cols = {
         name:'Cuenta',team:'Equipo',country:'País',extensions:'Extensiones',calls:'Llamadas',
@@ -293,6 +362,8 @@ async function renderAgentReport(container) {
         label.append(check,title); form.querySelector('[data-columns] div').append(label);
     }
     start.value = end.value = todayLocalStr();
+    let pinned = false;
+    start.oninput = end.oninput = () => { pinned = true; };
     function matches(r) {
         return (!team?.value || team.value===r.team) && (!country.value || country.value===r.country)
             && r.name.toLowerCase().includes(query.value.trim().toLowerCase());
@@ -404,13 +475,24 @@ async function renderAgentReport(container) {
         }
         loadPage(1);
     }
-    async function refresh() {
+    async function refresh(mode='start', background=false) {
         const token=++sequence;
-        data=null; picker.querySelector('div').replaceChildren(); excel.disabled=true; form.querySelectorAll('details').forEach(d=>d.open=false); output.textContent='Consultando…';
+        if (!pinned && start.value === end.value && data && data.start === start.value)
+            start.value = end.value = todayLocalStr();
+        if (!background) {
+            container.querySelector('[data-report-updates]')?.remove();
+            data=null;
+            picker.querySelector('div').replaceChildren();
+            excel.disabled=true;
+            form.querySelectorAll('details').forEach(d=>d.open=false);
+            output.textContent='Consultando…';
+        }
         const args=new URLSearchParams({kind:'overview',day:start.value,end:end.value});
         try {
-            const next=await api('/api/agent/report?'+args);
+            const next=await api('/api/agent/report?'+args,{headers:{'X-Report-Refresh':mode}});
             if (!active() || token!==sequence) return;
+            const oldGrid = output.querySelector('.agent-grid');
+            const left = oldGrid?.scrollLeft || 0, top = oldGrid?.scrollTop || 0;
             data=next;
             const previous=country.value;
             country.length=1;
@@ -429,14 +511,25 @@ async function renderAgentReport(container) {
             }
             rebuildPicker();
             draw();
-        } catch(err) { if(token===sequence) output.textContent=err.message; }
+            const grid = output.querySelector('.agent-grid');
+            if (grid) { grid.scrollLeft = left; grid.scrollTop = top; }
+            watchReport(form.parentElement,'overview',data,refresh,
+                () => start.value !== data.start || end.value !== data.end);
+        } catch(err) {
+            if (!active() || token!==sequence) return;
+            data=null;
+            picker.querySelector('div').replaceChildren();
+            excel.disabled=true;
+            output.textContent=err.message;
+            container.querySelector('[data-report-updates]')?.remove();
+        }
     }
     form.onsubmit=e=>{e.preventDefault();refresh();};
     function filterMembers() { rebuildPicker(); draw(); }
     country.onchange=query.oninput=filterMembers;
     if (team) team.onchange=filterMembers;
     form.querySelector('[data-reset]').onclick=()=>{
-        sort='name'; sign=1; hidden.clear(); if (team) team.value=''; query.value=country.value=''; start.value=end.value=todayLocalStr();refresh();
+        pinned=false; sort='name'; sign=1; hidden.clear(); if (team) team.value=''; query.value=country.value=''; start.value=end.value=todayLocalStr();refresh();
     };
     excel.onclick=async()=>{
         const args=new URLSearchParams({kind:'overview',export:1,day:data.start,end:data.end});

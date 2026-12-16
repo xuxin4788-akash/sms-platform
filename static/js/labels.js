@@ -1,5 +1,14 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  "Actualización automática": "自动刷新",
+  "Desactivada": "关闭",
+  "1 min": "1 分钟",
+  "5 min": "5 分钟",
+  "Último intento de sincronización": "上次同步尝试",
+  "Hora de consulta": "查询时间",
+  "Sincronizando llamadas…": "话单同步中…",
+  "Sincronización parcial. Revise la cobertura.": "部分线路同步失败，请查看覆盖时间。",
+  "Sincronización no disponible. Revise la cobertura.": "同步暂不可用，请查看覆盖时间。",
   "Pendiente de sincronización": "待同步确认",
   "Si faltan llamadas por sincronizar, las cuentas sin acciones quedan pendientes de revisión.": "话单覆盖不完整时，零活动账户暂列为待同步确认。",
   "Tope SMS compartido por miembro": "每人每日短信总限额（所有国家）",
