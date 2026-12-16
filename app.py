@@ -7175,6 +7175,105 @@ def create_contact():
         return jsonify({'error': 'Error al crear contacto: %s' % str(e)}), 500
 
 
+def _quick_money(value):
+    """Accept unambiguous decimal amounts. Reject ambiguous grouping rather than guessing."""
+    raw = re.sub(r'^(?:MXN|PEN|COP|ARS|USD|S/|\$)\s*', '', value, flags=re.I)
+    if re.fullmatch(r'[0-9]{1,3}(?:,[0-9]{3})+\.[0-9]{1,2}', raw):
+        raw = raw.replace(',', '')
+    elif re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]{1,2}', raw):
+        raw = raw.replace('.', '')
+    if not re.fullmatch(r'[0-9]{1,12}(?:[.,][0-9]{1,2})?', raw):
+        raise ValueError('money')
+    return raw.replace(',', '.')
+
+
+def _quick_phone(raw, country):
+    # Explicit international numbers never inherit the employee's domestic prefix.
+    digits = re.sub(r'[ ()\t\-\u00a0]', '', raw)
+    if digits.startswith(('+', '00')):
+        digits = digits[1:] if digits.startswith('+') else digits[2:]
+        country = next((cc for cc, prefix in sms_numbers.CODES.items() if digits.startswith(prefix)), '')
+    return sms_numbers.address(raw, country, mobile=False)
+
+
+@app.route('/api/contacts/quick', methods=['POST'])
+@login_required
+def quick_contacts():
+    """Preview by default. Confirm only a fully valid batch for the signed-in owner."""
+    data = request.get_json(silent=True)
+    rows = data.get('rows') if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 200:
+        return jsonify(error='1–200 filas / 每次 1–200 行'), 400
+    fields = {'name':255, 'phone':64, 'app_name':255, 'amount':40, 'discount_amount':40,
+              'email':255, 'payment_link':2048, 'notes':2000}
+    db, uid = get_db(), g.user['id']
+    save = data.get('confirm') is True
+    if save:
+        lock_user_row(db, uid)
+    group = data.get('group_id')
+    if group is not None and (type(group) is not int or not 0 < group <= 2147483647
+                              or not _group_assignable(uid, g.user['role'], group)):
+        return jsonify(error='Grupo no disponible / 群组不可用'), 403
+    apps, country = _contact_apps(db), _sms_dial_country(g.user)
+    # Never disclose another employee's existing contacts through duplicate hints.
+    existing = set()
+    for r in db.execute('SELECT phone, app_name FROM contacts WHERE created_by=?', (uid,)).fetchall():
+        try:
+            key = _quick_phone(r['phone'].strip(), country)
+        except ValueError:
+            continue
+        existing.add((key, (r['app_name'] or '').strip().lower()))
+    result, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() - fields.keys() or any(
+                not isinstance(v, str) or '\x00' in v for v in row.values()):
+            return jsonify(error='Formato inválido / 数据格式错误'), 400
+        item = {k:row.get(k,'').strip() for k in fields}
+        errors = [k for k,n in fields.items() if len(item[k]) > n]
+        if not item['name']:
+            errors.append('name')
+        app_name = _contact_app_name(item['app_name'], apps)
+        if app_name is None:
+            errors.append('app_name')
+        else:
+            item['app_name'] = app_name
+        try:
+            item['phone'] = _quick_phone(item['phone'], country)
+        except ValueError:
+            errors.append('phone')
+        for k in ('amount','discount_amount'):
+            if item[k]:
+                try:
+                    item[k] = _quick_money(item[k])
+                except ValueError:
+                    errors.append(k)
+        if item['email'] and not re.fullmatch(r'[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>"]+', item['email']):
+            errors.append('email')
+        if item['payment_link'] and not re.fullmatch(r"""https?://[\w.-]+(?::\d+)?(?:[/?#][^\s"'<>\\]*)?""", item['payment_link'], re.I):
+            errors.append('payment_link')
+        if not errors:
+            pair = (item['phone'], item['app_name'].lower())
+            if pair in existing:
+                errors.append('existing')
+            elif pair in seen:
+                errors.append('duplicate')
+            seen.add(pair)
+        result.append(dict(row=item, errors=sorted(set(errors))))
+    if not save or any(r['errors'] for r in result):
+        if save:
+            db.rollback()
+        return jsonify(rows=result, created=0)
+    for entry in result:
+        r = entry['row']
+        db.execute("""INSERT INTO contacts
+            (name,phone,app_name,amount,discount_amount,email,payment_link,notes,group_id,created_by)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (r['name'],r['phone'],r['app_name'],r['amount'] or '0',r['discount_amount'] or '0',
+             r['email'],r['payment_link'],r['notes'],group,uid))
+    db.commit()
+    return jsonify(created=len(result)), 201
+
+
 @app.route('/api/contacts/import-device', methods=['POST'])
 @login_required
 def import_device_contacts():

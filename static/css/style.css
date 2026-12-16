@@ -2072,3 +2072,25 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 #contact-app-options [role=option]:hover,
 #contact-app-options [aria-selected=true] { background: var(--light-blue); color: var(--primary); }
 #contact-app-options [role=status] { color: var(--text-secondary); }
+
+/* Contact paste and review */
+#modal:has(#quick-entry) { max-width: min(94vw, 850px); }
+#modal:has(#qe-grid:not([hidden])) { max-width: min(96vw, 1440px); }
+#quick-entry [hidden] { display:none; }
+.qe-controls { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr)); gap:12px; }
+.qe-controls label { display:grid; font-size:13px; font-weight:600; gap:6px; min-width:0; }
+#quick-entry :is(input,select,textarea) { color:inherit; background:var(--surface); font:inherit; width:100%; min-width:0; border:1px solid var(--border); border-radius:7px; padding:9px; }
+#quick-entry p { color:var(--text-secondary); font-size:13px; margin:14px 0; }
+#quick-entry #qe-status:not(:empty) { padding:10px 12px; background:var(--light-blue); color:var(--primary); font-weight:600; border-radius:8px; }
+#qe-grid { max-height:44vh; overflow:auto; border:1px solid var(--border); border-radius:8px; }
+#qe-grid table { width:max-content; min-width:100%; border-collapse:separate; border-spacing:0; }
+#qe-grid :is(th,td) { padding:7px; font-size:13px; }
+#qe-grid th { position:sticky; top:0; background:var(--surface); }
+#qe-grid td:last-child { position:sticky; right:0; background:var(--surface); }
+#qe-grid input { width:155px; }
+#qe-grid input:is([data-field=amount],[data-field=discount_amount]) { width:105px; }
+#qe-grid .qe-error td:nth-child(2) { color:var(--danger); font-weight:600; }
+#qe-grid input[aria-invalid] { border-color:var(--danger); background:#fff5f5; }
+.qe-actions { display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap; }
+#qe-back { margin-right:auto; }
+#toast-container:has(.toast.success:only-child) { pointer-events:none; }
