@@ -785,22 +785,31 @@ function showMainApp() {
 }
 
 // Re-check grants on return to a manager tab, without reloading unrelated forms.
+let managerRefresh = 0;
 async function refreshManagerMenu() {
     const prior = state.user;
     if (prior?.role !== 'team_admin' || document.hidden) return;
+    const generation = ++managerRefresh;
     try {
         const {user} = await api('/api/auth/me');
-        if (state.user !== prior) return;
+        if (generation !== managerRefresh || state.user !== prior) return;
         if (prior.id !== user.id || prior.role !== user.role) return location.reload();
-        state.user = user;
+        // Keep the open editor and in-flight directory requests on the same viewer.
+        const before = {...prior};
+        Object.assign(prior,user);
         applyRoleSidebar(user.role,user.sidebar,user.permissions,user.team_settlement,false,user.blocked_pages);
         if ((state.currentPage === 'settlement' &&
-             (prior.team_settlement !== user.team_settlement || prior.team_export !== user.team_export)) ||
+             (before.team_settlement !== user.team_settlement || before.team_export !== user.team_export)) ||
             (state.currentPage === 'agent-report' &&
-             prior.permissions.includes('agent-report') !== user.permissions.includes('agent-report')) ||
+             before.permissions.includes('agent-report') !== user.permissions.includes('agent-report')) ||
             user.blocked_pages?.includes(state.currentPage)) navigateTo(state.currentPage);
+        if (state.currentPage === 'users') {
+            const field = document.querySelector('#add-user-country, #bulk-country, #bulk-import-country');
+            if (field?.getClientRects().length && await refreshAgentPools() && field.isConnected)
+                field.dispatchEvent(new Event('change'));
+        }
     } catch (err) {
-        if (state.user === prior && state.currentPage === 'settlement') {
+        if (generation === managerRefresh && state.user === prior && state.currentPage === 'settlement') {
             ++settlementRequest;
             renderAccessDenied(document.getElementById('page-content'));
         }
@@ -2694,11 +2703,13 @@ function debounceRenderUsers() {
     _userSearchTimer = setTimeout(function() { renderUsers(document.getElementById('page-content')); }, 300);
 }
 
+let poolRequest = 0;
 async function refreshAgentPools() {
+    const request = ++poolRequest;
     const viewer = state.user;
     try {
         const data = await api('/api/users/extension-availability');
-        if (viewer !== state.user || state.currentPage !== 'users') return false;
+        if (request !== poolRequest || viewer !== state.user || state.currentPage !== 'users') return false;
         viewer.agentCountries = data.agent_countries;
         return true;
     } catch (err) {
@@ -2723,10 +2734,10 @@ async function showAddUserModal() {
     }
     var infoText = myRole === 'admin'
         ? 'Se creara un Administrador de Equipo, un Miembro de Equipo o un rol personalizado (todas las cuentas son gestionadas por el sistema).'
-        : 'Data Agent comienza sin acceso. Use Permisos → Datos para asignar informes si tiene autorización.';
+        : smsText('Data Agent comienza sin acceso. Use Permisos → Datos para asignar informes si tiene autorización.', 'Data Agent 默认无数据权限。获授权后可在“权限 → 数据”中分配报表。');
     const countryFieldHtml = '<div class="form-group" id="add-country-group"><label for="add-user-country" id="add-country-label"></label><select name="country" id="add-user-country" onchange="updateAgentExtension()"></select><small class="text-secondary" id="add-country-hint"></small></div>';
 
-    var extFieldHtml = '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" name="assign_extension" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar una extension/telefono automaticamente</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais seleccionado. No se permite escribir el numero manualmente; si no hay extensiones libres, pida al administrador del sistema que agregue mas.</small></div>';
+    var extFieldHtml = '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" name="assign_extension" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar una extension/telefono automaticamente</span></label><small class="text-secondary">' + smsText('El sistema elige una extension libre del pool del pais seleccionado. No se permite escribir el numero manualmente; si no hay extensiones libres, pida al administrador del sistema que agregue mas.','系统自动选择对应国家的空闲分机，不支持手动输入。分机不足时请联系系统管理员补充。') + '</small></div>';
     var categoryHtml = await categoryFieldHtml(null);
     // Equipo assignment only for system admin creating member/custom-role accounts.
     var equipoHtml = '';

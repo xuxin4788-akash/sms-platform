@@ -71,6 +71,13 @@ class ArchiveTest(unittest.TestCase):
             first = add('first', team=leader)
             second = add('second', team=leader)
             other = add('other')
+            db.execute("""UPDATE users SET permissions='["contacts"]' WHERE id=?""", (first,))
+            db.execute("""INSERT INTO business_access(uid,team_id,settings)
+                          VALUES (?,?,'{"sms_country":"pe"}')""", (first,leader))
+            db.execute("""INSERT INTO infinity_cdr(source,call_key,country,started_at,extension,
+                          answered,seconds,raw_json,binding,account_id,account_name,team_id,team_name)
+                          VALUES ('test','old','mx',CURRENT_TIMESTAMP,'99001',1,60,'{}',
+                          'matched',?,'first',?,'leader')""",(first,leader))
             for uid in (first, second, None):
                 db.execute("""INSERT INTO sms_records(phone,content,status,billed_segments,created_by)
                               VALUES ('123','sample','sent',2,?)""", (uid,))
@@ -172,9 +179,15 @@ class ArchiveTest(unittest.TestCase):
             db = a.get_db()
             self.assertEqual(db.execute("SELECT assigned_to FROM extensions WHERE extnumber='99001'").fetchone()['assigned_to'],fresh_id)
             self.assertEqual(db.execute("SELECT COUNT(*) n FROM users WHERE username='first' AND deleted_at IS NULL").fetchone()['n'],1)
+            self.assertEqual(db.execute("SELECT account_id FROM infinity_cdr WHERE call_key='old'").fetchone()['account_id'],first)
+            self.assertNotEqual(db.execute("SELECT permissions FROM users WHERE id=?", (fresh_id,)).fetchone()['permissions'],'["contacts"]')
+            self.assertNotIn('sms_country',a.business_policy.load(db,fresh_id))
             for table in ('sms_records','email_records','voice_records'):
                 self.assertEqual(db.execute(f"SELECT COUNT(*) n FROM {table} WHERE created_by IN (?,?)",(fresh_id,second_id)).fetchone()['n'],0)
         _,_,reused = report()
+        for uid in (first,second):
+            account = lambda data: next(row for row in data['accounts'] if row['user_id']==uid)
+            self.assertEqual(account(after),account(reused))
         for key,value in after['summary'].items():
             if key != 'member_count':
                 self.assertEqual(reused['summary'][key],value,key)
