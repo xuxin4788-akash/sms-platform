@@ -128,17 +128,21 @@ async function showPermModal(uid, onSaved) {
                     (partial ? 'data-partial ' : existing.length ? 'checked ' : '') + disabled('data') + '>' +
                     '<span translate="no">'+escapeHtml(name)+'</span>' + (partial ? '<small>Acceso parcial anterior</small>' : '') + '</label>';
             });
-            tab('Datos','<p>Seleccione agentes para consultar SMS y correos con destinatario y contenido, llamadas locales y grabaciones. ' +
+            const leadLock = disabled('data') || disabled('manage');
+            const leadOption = check('group_lead',smsText(
+                'Líder de grupo · Puede restablecer contraseñas de los miembros seleccionados',
+                '组长 · 可重置下方已分配员工的登录密码'),data.group_lead,leadLock);
+            tab('Datos',leadOption+'<p>Seleccione agentes para consultar SMS y correos con destinatario y contenido, llamadas locales y grabaciones. ' +
                 (bundle.includes('read_export') ? 'Incluye exportación de informes sin destinatarios ni mensajes.' : 'Exportación bloqueada por el equipo.') +
                 '</p><input class="form-control" type="search" placeholder="Buscar agente">' +
                 '<button type="button" class="btn btn-secondary btn-sm" data-all="1" '+disabled('data')+'>Seleccionar visibles</button> ' +
                 '<button type="button" class="btn btn-secondary btn-sm" data-all="0" '+disabled('data')+'>Deseleccionar visibles</button>' +
-                '<div class="perm-scroll">'+rows.join('')+'</div>',disabled('data') ? null : form => {
+                '<div class="perm-scroll">'+rows.join('')+'</div>',disabled('data') || (data.group_lead && leadLock) ? null : form => {
                     const rights = [...form.querySelectorAll('[name=member]')].flatMap(box => {
                         if (box.indeterminate) return data.rights.filter(([k,id]) => id===box.value && bundle.includes(k));
                         return box.checked ? bundle.map(key => [key,box.value]) : [];
                     });
-                    return api('/api/access/'+uid,{method:'PUT',body:{team,rights,previous:data.rights}});
+                    return api('/api/access/'+uid,{method:'PUT',body:{team,rights,group_lead:form.elements.group_lead.checked,previous:data.rights}});
                 });
         }
         tab('Menú',menu,d.root && !analyst ? form => api('/api/permissions/'+uid,{method:'PUT',body:{
@@ -199,7 +203,7 @@ async function showPermModal(uid, onSaved) {
             };
             form.querySelectorAll('[data-all]').forEach(b=>b.onclick=()=>{
                 for (const box of form.querySelectorAll('input[type=checkbox]:enabled')) {
-                    if (box.parentElement.style.display === 'none') continue;
+                    if (box.name === 'group_lead' || box.parentElement.style.display === 'none') continue;
                     box.indeterminate = false;
                     box.checked = b.dataset.all==='1';
                 }
@@ -314,7 +318,7 @@ function watchReport(host, key, result, reload, dirty = () => false) {
 async function renderAgentReport(container) {
     const viewer = state.user;
     const analyst = viewer.role === 'data_agent';
-    const scopeLabel = analyst ? 'Solo lectura · Hora de Venezuela · Solo cuentas asignadas' :
+    const scopeLabel = viewer.group_lead ? smsText('Líder de grupo · Cuentas asignadas · Hora de Venezuela','组长 · 仅限已分配账户 · 委内瑞拉时间') : analyst ? 'Solo lectura · Hora de Venezuela · Solo cuentas asignadas' :
         viewer.role === 'admin' ? 'Hora de Venezuela · Todos los equipos activos' : 'Hora de Venezuela · Mi equipo';
     const active = () => form.isConnected && state.user === viewer;
     const esc = v => escapeHtml(String(v ?? '—'));
@@ -412,10 +416,13 @@ async function renderAgentReport(container) {
                 '<button type="button" data-sort="'+k+'">'+cols[k]+'</button></th>').join('')+
             '</tr></thead><tbody>'+visible.map((r,i)=>'<tr>'+keys.map(k=>{
                 const value = format(k,r[k]);
+                if (k==='name' && analyst && r.can_reset) return '<td>'+value+
+                    ' <button type="button" data-lead-reset="'+i+'">'+smsText('Restablecer contraseña','重置密码')+'</button></td>';
                 const clickable = analyst && r[k]>0 && ['calls','answered','missed','sms','sms_ok','sms_failed','mail','mail_ok','mail_failed'].includes(k);
                 return '<td>'+(clickable ? '<button data-row="'+i+'" data-field="'+k+'">'+value+'</button>' : value)+'</td>';
             }).join('')+'</tr>').join('')+'</tbody></table></div>' :
             '<p>'+(data.rows.length?'Sin coincidencias':'No hay miembros asignados.')+'</p>');
+        output.querySelectorAll('[data-lead-reset]').forEach(b=>b.onclick=()=>resetPassword(visible[b.dataset.leadReset]));
         output.querySelectorAll('[data-sort]').forEach(b=>b.onclick=()=>{
             const key=b.dataset.sort;
             sign = sort===key ? -sign : ascendingFirst.has(key) ? 1 : -1;
@@ -426,6 +433,41 @@ async function renderAgentReport(container) {
             output.querySelector('[data-sort="'+key+'"]').focus({preventScroll:true});
         });
         output.querySelectorAll('[data-row]').forEach(b=>b.onclick=()=>detail(visible[b.dataset.row],b.dataset.field));
+    }
+    function resetPassword(row) {
+        const dialog = document.createElement('dialog');
+        dialog.innerHTML = `<form method="dialog">
+            <strong translate="no">${esc(row.name)}</strong>
+            <p>${smsText('Se cerrará la sesión de esta cuenta.','保存后该员工需重新登录。')}</p>
+            <label>${smsText('Nueva contraseña (6–128 caracteres)','新密码（6–128 个字符）')}
+                <input class="form-control" type="password" name="first" autocomplete="new-password" required minlength="6" maxlength="128"></label>
+            <label>${smsText('Confirmar contraseña','确认密码')}
+                <input class="form-control" type="password" name="again" autocomplete="new-password" required minlength="6" maxlength="128"></label>
+            <p role="alert"></p>
+            <button type="button" class="btn btn-secondary">${smsText('Cancelar','取消')}</button>
+            <button type="submit" class="btn btn-primary">${smsText('Restablecer contraseña','重置密码')}</button>
+        </form>`;
+        container.querySelector('.agent-overview').append(dialog);
+        const editor = dialog.querySelector('form'), error = editor.querySelector('[role=alert]');
+        const submit = editor.querySelector('[type=submit]');
+        dialog.onclose = () => dialog.remove();
+        editor.querySelector('[type=button]').onclick = () => dialog.close();
+        editor.onsubmit = async e => {
+            e.preventDefault();
+            if (!active() || submit.disabled) return;
+            const password = editor.elements.first.value;
+            if (password !== editor.elements.again.value || password.trim() !== password) {
+                error.textContent = smsText('Compruebe ambas contraseñas y quite los espacios al inicio y al final.','请确认两次密码一致且首尾没有空格。');
+                return;
+            }
+            submit.disabled = true;
+            try {
+                await api('/api/agent/members/'+row.id+'/password',{method:'POST',body:{password}});
+                dialog.close();
+                showToast(smsText('Contraseña actualizada','已重置密码'),'success');
+            } catch (err) { error.textContent=err.message; submit.disabled=false; }
+        };
+        dialog.showModal();
     }
     function detail(row,key) {
         const kind = key.split('_')[0], voice = ['calls','answered','missed'].includes(kind);

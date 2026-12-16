@@ -756,7 +756,7 @@ function showMainApp() {
         identity.after(btn);
     }
     var roleEl = document.getElementById('user-role');
-    roleEl.textContent = state.user.role_label || state.user.role;
+    roleEl.textContent = state.user.group_lead ? smsText('Líder de grupo','组长') : state.user.role_label || state.user.role;
     var roleBadgeClass = {
         'admin': 'badge badge-blue',
         'team_admin': 'badge badge-green',
@@ -2767,7 +2767,7 @@ async function renderUsers(container, resetFilters = false) {
                     categoryCell = '<span class="text-sm text-secondary" data-ui>Por defecto</span>';
                 }
             }
-            return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + editBtn + roleBtn + deleteBtn + '</td></tr>';
+            return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.group_lead ? smsText('Líder de grupo','组长') : u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + editBtn + roleBtn + deleteBtn + '</td></tr>';
         }).join('');
 
         if (tbody) {
@@ -2852,7 +2852,7 @@ async function showAddUserModal() {
     }
     var infoText = myRole === 'admin'
         ? 'Se creara un Administrador de Equipo, un Miembro de Equipo o un rol personalizado (todas las cuentas son gestionadas por el sistema).'
-        : smsText('Data Agent comienza sin acceso. Use Permisos → Datos para asignar informes si tiene autorización.', 'Data Agent 默认无数据权限。获授权后可在“权限 → 数据”中分配报表。');
+        : smsText('Data Agent comienza sin acceso. Use Permisos → Datos para asignar miembros y habilitar el permiso de líder de grupo.', 'Data Agent 默认无数据权限。可在“权限 → 数据”中分配员工并启用组长权限。');
     const countryFieldHtml = '<div class="form-group" id="add-country-group"><label for="add-user-country" id="add-country-label"></label><select name="country" id="add-user-country" onchange="updateAgentExtension()"></select><small class="text-secondary" id="add-country-hint"></small></div>';
 
     var extFieldHtml = '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" name="assign_extension" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar una extension/telefono automaticamente</span></label><small class="text-secondary">' + smsText('El sistema elige una extension libre del pool del pais seleccionado. No se permite escribir el numero manualmente; si no hay extensiones libres, pida al administrador del sistema que agregue mas.','系统自动选择对应国家的空闲分机，不支持手动输入。分机不足时请联系系统管理员补充。') + '</small></div>';

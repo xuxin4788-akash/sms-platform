@@ -1,0 +1,65 @@
+"""Use a temporary database and independent manager and lead browsers."""
+import shutil
+import threading
+import unittest
+
+from werkzeug.serving import make_server
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+@unittest.skipUnless(sync_playwright and shutil.which('chromium'), 'requires Playwright and Chromium')
+class GroupLeadBrowser(unittest.TestCase):
+    def test_assign_and_reset(self):
+        import voice_test_util as V
+        a = V.setup_db()
+        self.addCleanup(V.teardown_db)
+        with a.app.app_context():
+            db = a.get_db()
+            ids = {}
+            for name, role in [('boss','team_admin'),('lead','data_agent'),('worker','team_member')]:
+                db.execute('INSERT INTO users(username,password_hash,role,team_creator_id) VALUES (?,?,?,?)',
+                           (name,a.hash_password('sample123'),role,ids.get('boss')))
+                ids[name] = db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
+            db.commit()
+        server = make_server('127.0.0.1',0,a.app,threaded=True)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        errors = []
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+            def login(name):
+                page = browser.new_page()
+                page.set_default_timeout(5000)
+                page.on('pageerror',lambda e: errors.append(str(e)))
+                page.route('https://**/*', lambda route: route.abort())
+                page.goto(f'http://127.0.0.1:{server.server_port}/',wait_until='domcontentloaded')
+                page.fill('#login-username',name)
+                page.fill('#login-password','sample123')
+                page.press('#login-password','Enter')
+                return page
+            manager = login('boss')
+            manager.click('[data-page="users"]')
+            manager.click(f'button[onclick="showPermModal({ids["lead"]})"]')
+            panel = manager.locator('#perm-panel')
+            panel.locator('[data-all="1"]').click()
+            self.assertTrue(panel.locator('[name=member]').is_checked())
+            self.assertFalse(panel.locator('[name=group_lead]').is_checked())
+            panel.locator('[name=group_lead]').check()
+            with manager.expect_response('**/api/access/'+str(ids['lead'])) as saved:
+                panel.locator('[type=submit]').click()
+            self.assertEqual(saved.value.status,200)
+            page = login('lead')
+            page.click('button[data-lead-reset]')
+            self.assertFalse(errors)
+            page.fill('dialog [name=first]','newpass123')
+            page.fill('dialog [name=again]','newpass123')
+            with page.expect_response('**/api/agent/members/*/password') as reset:
+                page.click('dialog [type=submit]')
+            self.assertEqual(reset.value.status,200)
+            page.wait_for_selector('dialog[open]',state='hidden')
+            self.assertFalse(errors)
+            browser.close()

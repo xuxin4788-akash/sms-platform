@@ -3077,7 +3077,7 @@ def login_required(f):
             session.clear()
             return jsonify({'error': 'Sesion invalidada. Se ha iniciado sesion en otro dispositivo.'}), 401
         session['role'] = user['role']
-        if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice'):
+        if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password'):
             return jsonify(error='Acceso de solo lectura restringido'), 403
         g.user = user
         denial = business_policy.guard(get_db(), user)
@@ -4240,6 +4240,7 @@ def get_me():
     if g.user['role'] == 'data_agent':
         return jsonify(user=dict(id=g.user['id'], username=g.user['username'],
                             full_name=g.user['full_name'], role='data_agent',
+                            group_lead=access_policy.LEAD in access_policy.grants(get_db(), g.user['id']),
                             role_label='Data Agent', permissions=_agent_pages(), permsConfigured=True,
                             agent_voice=bool(access_policy.voice_members(get_db(), g.user['id'])),
                             sidebar=_role_menu('data_agent')))
@@ -4654,7 +4655,9 @@ def list_users():
                 AND LOWER(TRIM(e.extnumber))=LOWER(TRIM(u.extnumber)) HAVING COUNT(*)=1) AS assigned_voice_country,
                c.name AS category_name, c.retention_days AS category_retention_days,
                tc.username AS team_creator_name, tc.full_name AS team_creator_fullname,
-               tc.role AS team_creator_role, tc.country AS team_creator_country
+               tc.role AS team_creator_role, tc.country AS team_creator_country,
+               EXISTS(SELECT 1 FROM access_grants a WHERE a.subject_id=u.id AND a.team_id=u.team_creator_id
+                      AND a.capability='group_lead' AND a.resource='' AND u.role='data_agent') AS group_lead
         FROM users u
         LEFT JOIN users tc ON u.team_creator_id = tc.id
         LEFT JOIN user_categories c ON u.category_id = c.id
@@ -17683,7 +17686,7 @@ def audit_member_routes():
 business_policy.install(sys.modules[__name__])
 access_policy.install(app, get_db, manager_required, login_required, lock_user_row,
                       ve_day_utc_bounds, _utc_to_ve, resolve_voice_config, lambda *args: infin8linx_get_record_url(*args),
-                      lambda: _real_infin8linx_rows(), _resolve_user_permissions)
+                      lambda: _real_infin8linx_rows(), _resolve_user_permissions, hash_password)
 
 # init_db() runs migrations that query schema via get_db()/table_columns(),
 # which require a Flask app context (they read flask.g). At import time there

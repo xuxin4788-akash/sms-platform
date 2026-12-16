@@ -91,6 +91,26 @@ AGENT_SCOPE = """ FROM access_grants a
             AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
 
 
+# Separate from read_* grants. Selecting all reports alone never grants resets.
+LEAD = ['group_lead', '']
+MEMBER_BUNDLE = ('read_sms','read_sms_detail','read_mail','read_mail_detail','read_voice','read_audio')
+
+
+def lead_members(db, uid, team):
+    """Require a live team, an explicit delegation and complete member assignments."""
+    import business_policy as policy
+    settings = policy.load(db, team)
+    if not all(policy.allowed(settings, k) for k in ('data','manage')):
+        return set()
+    placeholders = ','.join('?' for _ in MEMBER_BUNDLE)
+    rows = db.execute("SELECT m.id" + AGENT_SCOPE + f"""
+        AND t.id=? AND EXISTS (SELECT 1 FROM access_grants x
+            WHERE x.subject_id=d.id AND x.team_id=t.id AND x.capability='group_lead' AND x.resource='')
+        AND a.capability IN ({placeholders})
+        GROUP BY m.id HAVING COUNT(*)=?""", (uid,team,*MEMBER_BUNDLE,len(MEMBER_BUNDLE))).fetchall()
+    return {r['id'] for r in rows}
+
+
 def voice_members(db, uid):
     """Live per-member voice grants, including independent audio/export capabilities."""
     rows = db.execute("""SELECT m.id,m.username,t.id AS team_id,t.username AS team,
@@ -254,6 +274,11 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
         today = (datetime.now(timezone.utc) - timedelta(hours=4)).date().isoformat()
         if start <= today <= end and any('calls' in r for r in rows):
             g.report_country = None
+        if not manager:
+            assigned = lead_members(db, uid, team)
+            for row in rows:
+                if row['id'] in assigned:
+                    row['can_reset'] = True
         return jsonify(rows=rows,start=start,end=end,coverage=coverage,windows=windows)
     if selected:
         # Preserve the table order only after overview_data validates every ID and export grant.
@@ -288,7 +313,7 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
                     headers={'Content-Disposition':f'attachment; filename="resumen-{start}-{end}.xlsx"'})
 
 
-def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record, routes, permissions):
+def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record, routes, permissions, hash_password):
     import business_policy as policy
     @app.route('/api/access/<int:uid>', methods=['GET', 'PUT'])
     @manager_required
@@ -338,6 +363,23 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 team_policy = policy.load(db,team)
                 if not admin and not policy.allowed(team_policy,'data'):
                     return jsonify(error='Asignación no autorizada'), 403
+                was_lead = LEAD in body['previous']
+                if was_lead and 'group_lead' not in body:
+                    return jsonify(error='Actualice la página antes de editar un líder'), 409
+                promote = body.get('group_lead', False)
+                if type(promote) is not bool:
+                    return jsonify(error='Permiso no válido'), 400
+                if promote and not all(policy.allowed(team_policy,k) for k in ('data','manage')):
+                    return jsonify(error='El equipo requiere gestión y asignación de datos / 团队需有账户管理及数据分配权限'), 403
+                if was_lead and not admin and not policy.allowed(team_policy,'manage'):
+                    return jsonify(error='Se requiere gestionar cuentas'), 403
+                if promote:
+                    # Never let partial, legacy report access authorize a password reset.
+                    assigned = {}
+                    for key, mid in values:
+                        assigned.setdefault(mid,set()).add(key)
+                    if not assigned or any(not keys.issuperset(MEMBER_BUNDLE) for keys in assigned.values()):
+                        return jsonify(error='Seleccione miembros con acceso completo / 请选择完整授权的员工'), 400
                 if any(action=='read_audio' and ['read_voice',mid] not in values for action,mid in values):
                     return jsonify(error='Las grabaciones requieren permiso de llamadas'), 400
                 for base in DETAIL_FIELDS:
@@ -357,23 +399,54 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 if not db.execute("""SELECT id FROM users WHERE id=? AND role='team_admin'
                         AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
                     return jsonify(error='Equipo no disponible'), 409
+                if promote:
+                    values.append(LEAD)
             replace(db, g.user['id'], uid, team, [list(p) for p in sorted(set(map(tuple, values)))])
             db.commit()
             return jsonify(ok=True)
         history = db.execute("""SELECT actor_id,created_at,previous,current_grants FROM access_history
             WHERE subject_id=? AND team_id=? ORDER BY id DESC LIMIT 10""", (uid, team)).fetchall()
         # Explicit allowlist so future report types are never granted implicitly.
-        bundle = [] if leader else ['read_sms','read_sms_detail','read_mail','read_mail_detail',
-                                    'read_voice','read_audio']
+        bundle = [] if leader else list(MEMBER_BUNDLE)
         if not leader and policy.allowed(policy.load(db,team),'export'):
             bundle.append('read_export')
-        return jsonify(team=team, leader=leader, options=options, actions=actions, rights=grants(db, uid),
-                       bundle=bundle,
+        current = grants(db, uid)
+        return jsonify(team=team, leader=leader, options=options, actions=actions, rights=current,
+                       bundle=bundle, group_lead=not leader and LEAD in current,
                        history=[dict(dict(r), created_at=local_time(r['created_at'])) for r in history])
+
+    @app.post('/api/agent/members/<int:mid>/password')
+    @login_required
+    def lead_password(mid):
+        user = g.user
+        team, uid = user['team_creator_id'], user['id']
+        if user['role'] != 'data_agent' or not team or 'agent-report' not in permissions(user):
+            return jsonify(error='Acceso denegado'), 403
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {'password'}:
+            return jsonify(error='Solicitud no válida'), 400
+        password = body['password']
+        if not isinstance(password,str) or password != password.strip() or not 6 <= len(password) <= 128:
+            return jsonify(error='Contraseña no válida / 密码格式错误'), 400
+        db = get_db()
+        # Same lock order as assignment changes. Recheck the session after waiting.
+        lock(db, uid)
+        lock(db, team)
+        if mid not in lead_members(db, uid, team):
+            return jsonify(error='Acceso denegado'), 403
+        lock(db, mid)
+        actor = db.execute('SELECT session_token FROM users WHERE id=?', (uid,)).fetchone()
+        if not actor or actor['session_token'] != user['session_token'] or mid not in lead_members(db,uid,team):
+            return jsonify(error='Acceso denegado'), 403
+        db.execute("UPDATE users SET password_hash=?,session_token=NULL WHERE id=?",
+                   (hash_password(password),mid))
+        audit(db, uid, mid, team, [], [['lead_password_reset',str(mid)]])
+        db.commit()
+        return jsonify(ok=True)
 
     @app.after_request
     def private_access_response(response):
-        if request.endpoint in ('agent_report', 'agent_voice', 'access_settings','account_policy'):
+        if request.endpoint in ('lead_password', 'agent_report', 'agent_voice', 'access_settings','account_policy'):
             response.headers['Cache-Control'] = 'private, no-store'
         return response
 

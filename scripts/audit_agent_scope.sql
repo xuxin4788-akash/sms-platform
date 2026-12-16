@@ -4,6 +4,8 @@ SET LOCAL statement_timeout='90s';
 SELECT now() AT TIME ZONE 'America/Caracas' AS now_ve,
        bool_or(is_active) AS mail_active FROM email_config;
 
+SELECT EXISTS (SELECT 1 FROM access_grants WHERE subject_id=:'agent'::int AND capability='group_lead') AS group_lead_granted;
+
 WITH bounds AS (
     SELECT date_trunc('day',now() AT TIME ZONE 'America/Caracas')+interval '4 hours' AS lo
 ), expected AS (
@@ -18,7 +20,7 @@ WITH bounds AS (
     LEFT JOIN users d ON d.id=a.subject_id
     LEFT JOIN users t ON t.id=a.team_id
     LEFT JOIN users m ON m.id::text=a.resource
-    WHERE a.subject_id=:'agent'::int
+    WHERE a.subject_id=:'agent'::int AND a.capability <> 'group_lead'
 ), required AS (
     SELECT id::text AS resource,:'team'::int AS team_id,capability
     FROM expected CROSS JOIN unnest(ARRAY['read_sms','read_sms_detail','read_mail',
