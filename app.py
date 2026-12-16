@@ -5606,8 +5606,14 @@ def _batch_result(kind, rows, errors, export=True):
 
 def _lock_batch(db, targets=()):
     # Policy writes also lock the manager. Recheck session and role after waiting.
-    for uid in sorted(set(targets) | {g.user['id']}):
-        lock_user_row(db, uid)
+    if targets and db.db_type == 'postgres':
+        # Acquire the same locks in ascending ID order in one round trip.
+        ids = sorted(set(targets) | {g.user['id']})
+        marks = ','.join('?' for _ in ids)
+        db.execute(f"SELECT id FROM users WHERE id IN ({marks}) ORDER BY id FOR UPDATE", ids).fetchall()
+    else:
+        # SQLite BEGIN IMMEDIATE covers the transaction, including every target.
+        lock_user_row(db, g.user['id'])
     actor = db.execute('''SELECT * FROM users WHERE id=? AND is_active=1
                           AND deleted_at IS NULL AND role=? AND session_token=?''',
                        (g.user['id'], g.user['role'], session['session_token'])).fetchone()
@@ -5694,11 +5700,23 @@ def bulk_update_passwords():
     if not valid:
         db.rollback()
         return jsonify(error='Confirmación caducada o selección modificada'), 409
+    updates = []
     for row in rows:
         del row['password_hash']
         row['password'] = generate_password(10)
-        db.execute("UPDATE users SET password_hash=?, session_token=NULL WHERE id=?",
-                   (hash_password(row['password']), row['id']))
+        updates.append((hash_password(row['password']), row['id']))
+    if db.db_type == 'postgres':
+        # Only hashes enter SQL. Each pair is bound together, independent of selection order.
+        pairs = ','.join('(?,?)' for _ in updates)
+        changed = db.execute(f"""UPDATE users AS u SET password_hash=v.digest, session_token=NULL
+            FROM (VALUES {pairs}) AS v(digest,uid) WHERE u.id=v.uid""",
+            [value for pair in updates for value in pair]).rowcount
+    else:
+        changed = db.conn.executemany(
+            "UPDATE users SET password_hash=?, session_token=NULL WHERE id=?",updates).rowcount
+    if changed != len(rows):
+        db.rollback()
+        return jsonify(error='Selección modificada / 所选账户已变化'),409
     return _batch_result('updated', rows, [])
 
 

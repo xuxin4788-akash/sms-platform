@@ -3452,12 +3452,14 @@ async function handleBulkPassword(event) {
     button.disabled = true;
     panel.style.display = 'block';
     try {
+        panel.textContent = batchText('Verificando cuentas… ', '正在核对账户… ') + ids.length;
         const preview = await api(path, {method:'POST', body:{ids, preview:true}});
+        panel.textContent = '';
         if (!button.isConnected || !confirm(batchText(
             'Se invalidarán las contraseñas y sesiones de estas cuentas. ¿Continuar?',
             '以下账户的原密码和登录会话将失效，确认重置？') + '\n' + preview.usernames.join(', '))) return;
         button.dataset.busy = '1';
-        panel.textContent = batchText('Generando Excel…', '正在生成 Excel…');
+        panel.textContent = batchText('Restableciendo contraseñas y preparando Excel… ', '正在重置密码并生成 Excel… ') + ids.length;
         const result = await api(path, {method:'POST', body:{ids, confirmation:preview.confirmation}});
         if (!button.isConnected) return;
         if (!result.xlsx) throw new Error(batchText('Verifique el resultado antes de repetir.', '请先核对操作结果，避免重复重置。'));

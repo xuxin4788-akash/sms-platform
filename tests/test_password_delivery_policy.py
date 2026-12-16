@@ -92,3 +92,41 @@ class Delivery(base.PolicyTest):
         self.assertEqual(c.post('/api/users/export-passwords',json={}).status_code,410)
         directory = load_workbook(BytesIO(c.get('/api/users/export').data)).active
         self.assertFalse(any(result[-1] in row for row in directory.values))
+
+        # Maximum batch, reversed selection. Match the actual workbook back to all
+        # stored hashes, including after a failed download rolls back the transaction.
+        with a.app.app_context():
+            db = a.get_db()
+            ids = [add('batch%03d'%i,'team_member',team) for i in range(500)]
+            db.commit()
+        ids.reverse()
+        ticket = c.post(reset,json=dict(ids=ids,preview=True)).json['confirmation']
+        body = dict(ids=ids,confirmation=ticket)
+        with patch.object(a,'_password_file',side_effect=ValueError()):
+            self.assertEqual(c.post(reset,json=body).status_code,500)
+        check('batch000','before')
+        check('batch499','before')
+        execute = a.DBWrapper.execute
+        statements = []
+        def count(db, sql, params=None):
+            statements.append(sql.strip().upper())
+            return execute(db,sql,params)
+        with patch.object(a.DBWrapper,'execute',count):
+            result = c.post(reset,json=body)
+        self.assertEqual(result.status_code,200)
+        self.assertEqual(result.json['updated_count'],500)
+        self.assertTrue(result.cache_control.no_store)
+        book = load_workbook(BytesIO(base64.b64decode(result.json['xlsx'])),read_only=True)
+        delivered = {row[1]:a.hash_password(row[3]) for row in list(book.active.values)[1:]}
+        self.assertEqual(len(delivered),500)
+        with a.app.app_context():
+            db = a.get_db()
+            if db.db_type == 'postgres':
+                self.assertEqual(sum('FOR UPDATE' in sql for sql in statements),1)
+                self.assertEqual(sum(sql.startswith('UPDATE USERS') for sql in statements),1)
+            rows = db.execute("SELECT username,password_hash,session_token FROM users WHERE username LIKE 'batch%'").fetchall()
+            self.assertEqual({r['username']:r['password_hash'] for r in rows},delivered)
+            self.assertTrue(all(r['session_token'] is None for r in rows))
+        self.assertEqual(c.post(reset,json=body).status_code,409)
+        check('other','before')
+        check('archived','before')
