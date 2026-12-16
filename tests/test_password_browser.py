@@ -40,6 +40,12 @@ class BatchBrowser(unittest.TestCase):
             page.press('#login-password', 'Enter')
             page.click('[data-page="users"]')
 
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute("INSERT INTO user_categories(name,retention_days) VALUES ('Test category',7)")
+                db.commit()
+                cat = db.execute("SELECT id FROM user_categories WHERE name='Test category'").fetchone()['id']
+
             def download(selector):
                 with page.expect_download() as event:
                     page.click(selector)
@@ -53,6 +59,27 @@ class BatchBrowser(unittest.TestCase):
             page.wait_for_selector('#modal-body #bulk-import-file:visible')
             self.assertEqual(page.locator('#modal-body #bulk-import-file').count(),1)
             page.select_option('#bulk-country','mx')
+            page.select_option('#user-category',str(cat))
+            # Reject the entire invalid paste without rendering or submitting a password as a login.
+            submitted = []
+            page.on('request', lambda req: submitted.append(req.url) if req.url.endswith('/api/users/bulk') else None)
+            page.fill('#bulk-users-text','valid\n\tsecret123\tNombre\tpe')
+            page.click('#bulk-create-submit')
+            page.wait_for_selector('#bulk-result li')
+            self.assertIn('Linea 2',page.inner_text('#bulk-result'))
+            self.assertNotIn('secret123',page.inner_text('#bulk-result'))
+            self.assertFalse(submitted)
+            parsed = page.evaluate(r"""() => parseBulkUsersText(
+                'a\t\tPerez, Juan\tpe\r\nb;;B;ar\nc,,,mx\nd\t\t\t\n', 'sample123', 'co')""")
+            self.assertFalse(parsed['errors'])
+            self.assertEqual([(u['username'],u['full_name'],u['country']) for u in parsed['users']],
+                             [('a','Perez, Juan','pe'),('b','B','ar'),('c','','mx'),('d','','co')])
+            self.assertTrue(all(u['password']=='sample123' for u in parsed['users']))
+            for invalid in (',secret123,Nombre,pe', ';secret123;Nombre;pe', 'user,a,b,c,d', 'user;secret123,Nombre,pe'):
+                result = page.evaluate("line => parseBulkUsersText(line, '', 'mx')", invalid)
+                self.assertFalse(result['users'])
+                self.assertEqual(len(result['errors']),1)
+                self.assertNotIn('secret123',str(result))
             page.fill('#bulk-users-text','sample-team')
             row = download('#bulk-create-submit')
             self.assertEqual(row[:2],('sample-team','sample-team'))
@@ -71,6 +98,7 @@ class BatchBrowser(unittest.TestCase):
             page.evaluate('hideModal()')
             page.click('[onclick="showBulkCreateModal()"]')
             page.select_option('#bulk-country','mx')
+            page.select_option('#user-category',str(cat))
             buf = BytesIO()
             wb = Workbook()
             wb.active.append(['usuario','nombre'])
@@ -91,12 +119,15 @@ class BatchBrowser(unittest.TestCase):
             page.select_option('#user-equipo-select',str(team))
             page.select_option('#add-user-country','pe')
             self.assertTrue(page.is_disabled('#modal-body [name=assign_extension]'))
+            page.select_option('#user-category',str(cat))
             page.fill('#modal-body [name=username]','peru-agent')
             page.fill('#modal-body [name=password]','example123')
             page.click('#modal-body button[type=submit]')
             page.wait_for_selector('[data-username="peru-agent"].user-row-check')
             with a.app.app_context():
                 self.assertEqual(a.get_db().execute("SELECT country FROM users WHERE username='peru-agent'").fetchone()['country'],'pe')
+                for username in ('sample-team','team-import','peru-agent'):
+                    self.assertEqual(a.get_db().execute('SELECT category_id FROM users WHERE username=?',(username,)).fetchone()['category_id'],cat)
             page.evaluate('logout()')
             self.assertEqual(page.locator('form[data-batch]').count(),0)
             self.assertFalse(errors,errors)

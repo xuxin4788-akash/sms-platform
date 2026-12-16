@@ -2860,29 +2860,30 @@ async function showAddUserModal() {
 
 }
 
-// Cache de categorias para los formularios de usuario (solo admin las asigna).
-var _userCategoriesCache = null;
-async function loadUserCategories() {
-    if (_userCategoriesCache) return _userCategoriesCache;
-    try {
-        var d = await api('/api/user-categories');
-        _userCategoriesCache = d.categories || [];
-    } catch (e) {
-        _userCategoriesCache = [];
-    }
-    return _userCategoriesCache;
-}
-
-async function categoryFieldHtml(selectedId) {
+async function categoryFieldHtml(selectedId, batch = false) {
     if (state.user.role !== 'admin' && state.user.role !== 'team_admin') return '';
-    var cats = await loadUserCategories();
-    if (!cats.length) return '';
+    let cats;
+    const label = smsText('Categoría de empleado', '员工类别');
+    try {
+        cats = (await api('/api/user-categories')).categories;
+        if (!Array.isArray(cats)) throw new Error('Invalid categories');
+    } catch {
+        return '<div class="form-group" role="alert"><label>' + label + '</label>' +
+            smsText('Error al cargar. Vuelva a abrir el formulario para reintentar. Se mantiene la categoría actual o predeterminada.',
+                    '类别加载失败，请重新打开窗口重试。继续操作将保留原类别或使用默认类别。') + '</div>';
+    }
     var options = cats.map(function(c) {
         var sel = (parseInt(selectedId, 10) === c.id) ? ' selected' : '';
-        var label = c.name + ' (' + retentionLabel(c.retention_days) + ')';
+        var label = c.name + ' (' + smsText(retentionLabel(c.retention_days), c.retention_days + ' 天') + ')';
         return '<option value="' + c.id + '"' + sel + '>' + escapeHtml(label) + '</option>';
     }).join('');
-    return '<div class="form-group"><label>Categoria de empleado</label><select name="category_id"><option value="">Por defecto</option>' + options + '</select><small class="text-secondary">Define cuantos dias se conservan los contactos de este empleado. Se configura en "Retencion de Contactos".</small></div>';
+    const help = batch
+        ? smsText('Se aplica a toda la lista o al archivo Excel y define la retención de contactos.', '适用于本批粘贴或 Excel 上传的全部账户，决定联系人保留天数。')
+        : smsText('Define los días de retención de contactos.', '决定联系人保留天数。');
+    return '<div class="form-group"><label for="user-category">' + label +
+        '</label><select id="user-category" name="category_id"><option value="">' +
+        smsText('Por defecto','默认') + '</option>' + options + '</select><small class="text-secondary">' + help + '</small></div>';
+
 }
 
 var COUNTRY_LABELS_UI = {mx: 'Mexico', co: 'Colombia', pe: 'Peru', ar: 'Argentina'};
@@ -3002,7 +3003,7 @@ async function handleAddUser(event) {
     }
     var equipoSelect = form.querySelector('select[name="team_creator_id"]');
     if (equipoSelect) { body.team_creator_id = equipoSelect.value ? parseInt(equipoSelect.value) : null; }
-    try { await api('/api/users', { method: 'POST', body: body }); hideModal(); showToast('Usuario creado', 'success'); _userCategoriesCache = null; renderUsers(document.getElementById('page-content')); }
+    try { await api('/api/users', { method: 'POST', body: body }); hideModal(); showToast('Usuario creado', 'success'); renderUsers(document.getElementById('page-content')); }
     catch (err) { showToast(err.message, 'error'); }
 }
 
@@ -3075,7 +3076,7 @@ async function handleEditUser(event, id) {
         var equipoSelect = form.querySelector('select[name="team_creator_id"]');
         if (equipoSelect) { body.team_creator_id = equipoSelect.value ? parseInt(equipoSelect.value) : null; }
         await api('/api/users/' + id, { method: 'PUT', body: body });
-        hideModal(); showToast('Usuario actualizado', 'success'); _userCategoriesCache = null; renderUsers(document.getElementById('page-content'));
+        hideModal(); showToast('Usuario actualizado', 'success'); renderUsers(document.getElementById('page-content'));
     } catch (err) { showToast(err.message, 'error'); }
 }
 
@@ -3185,6 +3186,7 @@ async function showBulkCreateModal() {
 
 
 
+    const categoryHtml = await categoryFieldHtml(null, true);
     var defaultPwdMsg = myRole === 'admin'
         ? 'Se crearan Administradores de Equipo.'
         : 'Se crearan Miembros de Equipo bajo tu gestion.';
@@ -3201,6 +3203,7 @@ async function showBulkCreateModal() {
                 '<select id="bulk-country" style="max-width:280px;">' + agentOptions(myRole === 'admin') + '</select>' +
                 '<small class="text-secondary">'+smsText('El país de la fila tiene prioridad.','每行填写的国家优先。')+'</small>' +
             '</div>' +
+            categoryHtml +
             '<div class="form-group"><label>Lista de usuarios *</label>' +
                 '<textarea name="users_text" id="bulk-users-text" rows="10" style="width:100%;font-family:monospace;font-size:13px;" placeholder="usuario,contrasena,nombre_completo,pais&#10;jperez,,Juan Perez,mx&#10;mlopez,,Maria Lopez,pe&#10;garcia,,,AR" required></textarea>' +
                 '<small class="text-secondary">Formato: <strong>usuario,contrasena,nombre_completo,pais</strong> (una linea por usuario). Solo el <strong>usuario es obligatorio</strong>; contrasena, nombre y pais son opcionales. Use un país de la lista. Las <strong>extensiones no se indican aqui</strong>: se asignan automaticamente marcando la opcion inferior. ' +
@@ -3301,10 +3304,14 @@ function parseBulkUsersText(text, defaultPassword, defaultCountry) {
     var lines = text.split(/\r?\n/);
     var country = normalizeCountryInput(defaultCountry);
     lines.forEach(function(line, idx) {
-        var trimmed = line.trim();
-        if (!trimmed) return;
-        // Support comma or tab or semicolon separated
-        var parts = trimmed.split(/[,;\t]/).map(function(p) { return p.trim(); });
+        // A leading tab is an empty username cell. Trim only after splitting.
+        if (!line.trim()) return;
+        const delimiter = line.includes('\t') ? '\t' : line.includes(';') ? ';' : ',';
+        const parts = line.split(delimiter).map(p => p.trim());
+        if (parts.length > 4 || /[,;]/.test(parts[0]) || (delimiter === ';' && line.includes(','))) {
+            errors.push({ line: idx + 1, error: smsText('Revise las columnas y el separador.', '请检查列数和分隔符。') });
+            return;
+        }
         var username = parts[0] || '';
         var password = parts[1] || defaultPassword || '';
         // The 3rd field is the full name; the 4th (optional) is the country.
@@ -3312,7 +3319,7 @@ function parseBulkUsersText(text, defaultPassword, defaultCountry) {
         var full_name = parts[2] || '';
         var lineCountry = parts[3] ? (normalizeCountryInput(parts[3]) || parts[3]) : country;
         if (!username) {
-            errors.push({ line: idx + 1, error: 'Usuario vacio' });
+            errors.push({ line: idx + 1, error: smsText('Usuario vacío', '用户名不能为空') });
             return;
         }
         if (password && password.length < 6) {
@@ -3378,6 +3385,8 @@ async function handleBulkCreate(event) {
         var body = { users: parsed.users, assign_extensions: assignExtensions && state.user.role === 'team_admin' ? 'eligible' : assignExtensions };
         if (apiConfigId) body.api_config_id = apiConfigId;
         if (defaultCountry) body.country = defaultCountry;
+        const category = form.elements.category_id?.value;
+        if (category) body.category_id = Number(category);
         var result = await api('/api/users/bulk', { method: 'POST', body: body });
         if (!submitBtn.isConnected) return;
         var html = '<strong>Creacion completada.</strong> Creados: ' + result.created_count + '.';
@@ -3414,6 +3423,8 @@ async function handleBulkImport(event) {
     if (!fileInput.files || !fileInput.files.length) { showToast('Selecciona un archivo Excel', 'error'); return; }
     var formData = new FormData();
     formData.append('file', fileInput.files[0]);
+    const category = fileInput.form.elements.category_id?.value;
+    if (category) formData.append('category_id', category);
     var defaultPwd = document.getElementById('bulk-default-pwd').value.trim();
     if (defaultPwd) formData.append('default_password', defaultPwd);
     var apiConfig = document.getElementById('bulk-api-config');

@@ -4994,6 +4994,28 @@ def _team_available_for_assignment(db, leader_id):
                       (leader_id,)).fetchone() is not None
 
 
+def _username_key(name):
+    # Match the existing bulk policy. Storage and login keep the original case.
+    return name.strip().lower()
+
+
+def _live_username_keys(db, names):
+    # Lock before the snapshot, in stable order across overlapping batches.
+    # No schema change or rewriting older accounts that differ only by case.
+    if db.db_type == 'postgres':
+        keys = sorted({_username_key(name) for name in names})
+        if keys:
+            marks = ','.join('(?)' for _ in keys)
+            db.execute(f"""SELECT pg_advisory_xact_lock(73104, k)
+                           FROM (SELECT DISTINCT hashtext(v) AS k
+                                 FROM (VALUES {marks}) AS names(v) ORDER BY k) AS locks""",
+                       keys).fetchall()
+    elif not db.conn.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    return {_username_key(row['username']) for row in
+            db.execute("SELECT username FROM users WHERE deleted_at IS NULL").fetchall()}
+
+
 @app.route('/api/users', methods=['POST'])
 @manager_required
 def create_user():
@@ -5048,9 +5070,6 @@ def create_user():
     db = get_db()
     if role == 'data_agent' and (not team_creator_id or data.get('assign_extension')):
         return jsonify(error='Data Agent requiere un equipo y no admite extensión'), 400
-    existing = db.execute("SELECT id FROM users WHERE username=? AND deleted_at IS NULL", (username,)).fetchone()
-    if existing:
-        return jsonify({'error': 'El nombre de usuario ya existe'}), 409
     # Las extensiones NO se asignan manualmente: se elige automaticamente una
     # libre del pool configurado si el administrador marca "asignar telefono".
     assign_extension = bool(data.get('assign_extension', False))
@@ -5067,6 +5086,8 @@ def create_user():
         category_id = get_default_category_id()
     if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
         return jsonify({'error': 'El equipo seleccionado no existe'}), 400
+    if _username_key(username) in _live_username_keys(db, [username]):
+        return jsonify(error='El nombre de usuario ya existe'), 409
     if current['role'] == 'team_admin' and assign_extension:
         denial = business_policy.guard(db,current)
         if denial:
@@ -5371,7 +5392,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
 
     created = []
     errors = []
-    existing_users = set(r['username'].lower() for r in db.execute("SELECT username FROM users WHERE deleted_at IS NULL").fetchall())
+    existing_users = _live_username_keys(db, (row.get('username') or '' for row in users if isinstance(row, dict)))
     _extensions_seed_from_config(commit=False)
     use_catalog = _extensions_table_ready()
     pools = _free_extensions(db) if use_catalog else {
@@ -5437,7 +5458,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             errors.append({'index': idx, 'username': username, 'error': 'Contrasena minimo 6 caracteres'})
             continue
 
-        uname_lower = username.lower()
+        uname_lower = _username_key(username)
         if uname_lower in existing_users or uname_lower in seen_usernames:
             errors.append({'index': idx, 'username': username, 'error': 'El nombre de usuario ya existe'})
             continue
