@@ -4,6 +4,7 @@ import sqlite3
 import hashlib
 import sms_numbers
 import sms_audit
+import extension_keys
 import secrets
 import string
 import csv
@@ -55,7 +56,7 @@ app.config['COMPRESS_MIMETYPES'] = ['text/html', 'text/css', 'text/xml', 'applic
 app.config['COMPRESS_LEVEL'] = 6
 app.config['COMPRESS_MIN_SIZE'] = 500
 
-CORS(app, supports_credentials=True, origins=[
+CORS(app, resources={r'^/(?!api/(?:my-extension|users/refill-extensions|extensions)$).*': {}}, supports_credentials=True, origins=[
     r"^https?://localhost(:\d+)?$",
     r"^https?://127\.0\.0\.1(:\d+)?$",
     r"^capacitor://localhost$",
@@ -1256,6 +1257,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
             cur.execute("ALTER TABLE sms_records ADD COLUMN request_id VARCHAR(64) DEFAULT ''")
         cur.execute("SELECT * FROM sms_records LIMIT 0")
         _sms_dispatch_schema(cur.execute, {c[0] for c in cur.description})
+        cur.execute(extension_keys.SCHEMA)
         if not pg_column_exists('sms_records', 'billed_segments'):
             cur.execute("ALTER TABLE sms_records ADD COLUMN billed_segments INTEGER NOT NULL DEFAULT 1")
             # One-time backfill: re-rate historical rows with the commercial rule.
@@ -2428,6 +2430,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
                 db.commit()
                 db.execute("PRAGMA foreign_keys=ON")
             _sms_dispatch_schema(db.execute, table_columns('sms_records'))
+            db.execute(extension_keys.SCHEMA)
             db.commit()
         except Exception:
             db.rollback()
@@ -15038,7 +15041,8 @@ def list_extensions():
     db = get_db()
     rows = db.execute(
         "SELECT e.id, e.extnumber, e.country, e.assigned_to, e.created_at, "
-        "u.username AS agent_username, u.full_name AS agent_full_name "
+        "u.username AS agent_username, u.full_name AS agent_full_name, "
+        "EXISTS(SELECT 1 FROM extension_secrets s WHERE s.extension_id=e.id) AS has_password "
         "FROM extensions e "
         "LEFT JOIN users u ON u.id = e.assigned_to "
         "WHERE e.country = ? "
@@ -15070,20 +15074,15 @@ def list_extensions():
 @app.route('/api/extensions/template', methods=['GET'])
 @admin_required
 def download_extensions_template():
-    """Download an Excel template (.xlsx) listing extensions to upload.
-
-    The file has a single column 'Extension' with a few example rows. The
-    uploaded country is taken from the active tab, so the template itself
-    does not carry a country.
-    """
     import io
     from openpyxl import Workbook
     wb = Workbook()
     ws = wb.active
     ws.title = 'Extensiones'
-    ws.append(['Extension'])
-    for sample in ('8001', '8002', '8003'):
-        ws.append([sample])
+    ws.append(['Extension','Password'])
+    ws.column_dimensions['B'].width = 28
+    for col in ('A','B'):
+        ws.column_dimensions[col].number_format = '@'
     ws.column_dimensions['A'].width = 18
     buf = io.BytesIO()
     wb.save(buf)
@@ -15096,100 +15095,138 @@ def download_extensions_template():
     )
 
 
-def _parse_extensions_from_upload(file_storage):
-    """Parse an uploaded file (.xlsx/.xls/.csv/.txt) into a list of raw extension
-    strings. Raises ValueError with a user-facing Spanish message on failure.
-    """
-    filename = (file_storage.filename or '').lower()
-    if filename.endswith('.xlsx'):
-        try:
-            from openpyxl import load_workbook
-        except ImportError:
-            raise ValueError('El servidor no tiene openpyxl instalado')
-        try:
-            wb = load_workbook(file_storage, read_only=True, data_only=True)
-        except Exception as e:
-            raise ValueError('No se pudo leer el archivo Excel: %s' % e)
-        values = []
-        for ws in wb.worksheets:
-            for row in ws.iter_rows(values_only=True):
-                for cell in row:
-                    if cell is None:
-                        continue
-                    val = str(cell).strip()
-                    # Excel may store whole numbers as floats (8001.0)
-                    if val.endswith('.0') and val[:-2].isdigit():
-                        val = val[:-2]
-                    # A single cell may hold several comma/semicolon-separated values
-                    for piece in val.replace(';', ',').replace('\t', ',').split(','):
-                        values.append(piece)
-        return values
-    if filename.endswith('.xls'):
-        raise ValueError('El formato .xls (Excel antiguo) no es compatible. Guarde el archivo como .xlsx y vuelva a intentarlo.')
-    # .csv / .txt / any text
+def _phone_country(db, user):
+    team = user['team_creator_id']
+    leader = db.execute("""SELECT country FROM users WHERE id=? AND role='team_admin'
+        AND is_active=1 AND deleted_at IS NULL""",(team,)).fetchone()
+    if not leader or user['role'] != 'team_member':
+        return ''
+    home = normalize_country(leader['country'])
+    policy = business_policy.member(db,user)
+    cc = normalize_country(policy['voice_country'])
+    if not policy['voice'] or cc not in business_policy.countries(business_policy.load(db,team),'voice',home):
+        return ''
+    return cc
+
+
+@app.route('/api/my-extension')
+@login_required
+def my_extension():
+    db = get_db()
+    user = g.user
+    cc = _phone_country(db,user)
+    if not cc or not user['extnumber']:
+        return jsonify(error='Sin extensión autorizada / 暂无可用分机'),403
+    rows = db.execute("""SELECT e.id,e.extnumber,s.ciphertext FROM extensions e
+        JOIN users u ON u.id=e.assigned_to AND LOWER(TRIM(u.extnumber))=LOWER(TRIM(e.extnumber))
+        LEFT JOIN extension_secrets s ON s.extension_id=e.id
+        WHERE u.id=? AND e.country=? AND u.team_creator_id=? AND u.role='team_member'
+        AND u.is_active=1 AND u.deleted_at IS NULL AND u.session_token=?""",
+        (user['id'],cc,user['team_creator_id'],session['session_token'])).fetchall()
+    if len(rows)!=1 or business_policy.load(db,user['id']).get('extension',rows[0]['id'])!=rows[0]['id']:
+        return jsonify(error='Sin extensión autorizada / 暂无可用分机'),403
+    row = rows[0]
     try:
-        raw = file_storage.read()
-        text = raw.decode('utf-8-sig', errors='replace') if isinstance(raw, (bytes, bytearray)) else str(raw)
-    except Exception as e:
-        raise ValueError('No se pudo leer el archivo: %s' % e)
-    return text.replace(';', ',').replace('\n', ',').replace('\r', ',').replace('\t', ',').split(',')
+        password = extension_keys.reveal(row) if row['ciphertext'] else None
+    except Exception:
+        return jsonify(error='Clave no disponible / 分机密码暂不可用'),503
+    return jsonify(number=row['extnumber'],password=password,country=cc),200,{'Cache-Control':'private, no-store'}
 
 
-def _bulk_insert_extensions(country, candidates):
-    """Shared insertion logic for bulk-adding extensions.
-
-    Returns (added, duplicates, invalid). Each candidate is normalized,
-    de-duplicated (case-insensitive, globally across countries), and linked
-    to an existing active user that already holds the extension.
-    """
-    parsed = []
-    seen = set()
-    for c in candidates:
-        ext = _normalize_extnumber(c)
-        if not ext:
+@app.route('/api/users/refill-extensions',methods=['POST'])
+@manager_required
+def refill_extensions():
+    db = get_db()
+    if not request.is_json:
+        return jsonify(error='JSON requerido'),400
+    ids = json_body().get('ids')
+    if not isinstance(ids,list) or not 1<=len(ids)<=500 or any(type(i)!=int or not 0<i<2**31 for i in ids):
+        return jsonify(error='Selección inválida / 选择无效'),400
+    ids = list(dict.fromkeys(ids))
+    sql = "SELECT * FROM users WHERE id IN (" + ','.join('?' for _ in ids) + ") AND role='team_member' AND is_active=1 AND deleted_at IS NULL"
+    def members():
+        return {r['id']:dict(r) for r in db.execute(sql,ids).fetchall()}
+    before = members()
+    teams = {r['team_creator_id'] for r in before.values()}
+    root = g.user['role']=='admin'
+    if len(before)!=len(ids) or None in teams or not root and teams!={g.user['id']}:
+        return jsonify(error='Solo agentes activos de su equipo / 仅限所属团队的活跃员工'),403
+    denied = _lock_batch(db,set(ids)|teams)
+    if denied:
+        return denied
+    current = members()
+    actions = business_policy.user_actions(db,g.user)
+    if (not all(actions.get(k,True) for k in ('manage','voice')) or
+        any(i not in current or current[i]['team_creator_id']!=before[i]['team_creator_id'] for i in ids)):
+        db.rollback()
+        return jsonify(error='Sin autorización / 无权分配'),403
+    pools = _free_extensions(db)
+    assigned, shortage, skipped = 0, {}, 0
+    for uid in ids:
+        user = current[uid]
+        cc = _phone_country(db,user)
+        if not cc or user['extnumber'] or db.execute('SELECT id FROM extensions WHERE assigned_to=?',(uid,)).fetchone():
+            skipped += 1
             continue
+        if not pools.get(cc):
+            shortage[cc] = shortage.get(cc,0)+1
+            continue
+        number = pools[cc].pop()
+        if not _extensions_mark_assigned(number,uid,cc):
+            db.rollback()
+            return jsonify(error='Inventario cambiado, reintente / 库存已变化，请重试'),409
+        db.execute('UPDATE users SET extnumber=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',(number,uid))
+        ext = db.execute('SELECT id FROM extensions WHERE assigned_to=?',(uid,)).fetchone()
+        old = business_policy.load(db,uid)
+        business_policy.save(db,uid,user['team_creator_id'],dict(old,extension=ext['id'],voice_country=cc),old)
+        assigned += 1
+    db.commit()
+    return jsonify(assigned=assigned,shortage=shortage,skipped=skipped)
+
+
+def _bulk_insert_extensions(country, candidates, passwords):
+    db = get_db()
+    if passwords:
+        if not country:
+            raise ValueError()
+        extension_keys.cipher()
+    _extensions_seed_from_config(commit=False)
+    added, duplicates = [], []
+    seen = set()
+    for value in candidates:
+        ext = _normalize_extnumber(value)
         key = ext.lower()
-        if key in seen:
+        if not ext or key in seen:
             continue
         seen.add(key)
-        parsed.append(ext)
-    _extensions_seed_from_config()
-    db = get_db()
-    added = []
-    duplicates = []
-    invalid = []
-    for ext in parsed:
-        clash = db.execute(
-            "SELECT country FROM extensions WHERE LOWER(TRIM(extnumber))=LOWER(?)",
-            (ext,)
-        ).fetchone()
-        if clash:
-            duplicates.append({'extnumber': ext, 'country': (clash['country'] if not isinstance(clash, tuple) else clash[0])})
-            continue
-        owner = _find_user_by_extnumber(ext)
-        try:
-            db.execute(
-                "INSERT INTO extensions (extnumber, country, assigned_to) VALUES (?,?,?)",
-                (ext, country, owner['id'] if owner else None)
-            )
-            added.append({'extnumber': ext, 'auto_linked': bool(owner)})
-        except Exception as e:
-            invalid.append({'extnumber': ext, 'error': str(e)})
+        matches = db.execute("SELECT id,country FROM extensions WHERE LOWER(TRIM(extnumber))=LOWER(?)",
+                             (ext,)).fetchall()
+        if matches:
+            if key in passwords:
+                local = [r for r in matches if r['country']==country]
+                if len(local)!=1:
+                    raise ValueError()
+                row = local[0]
+            else:
+                duplicates.append(dict(extnumber=ext,country=matches[0]['country']))
+        else:
+            owner = _find_user_by_extnumber(ext)
+            db.execute("INSERT INTO extensions(extnumber,country,assigned_to) VALUES (?,?,?)",
+                       (ext,country,owner['id'] if owner else None))
+            row = db.execute('SELECT id FROM extensions WHERE extnumber=? AND country=?',(ext,country)).fetchone()
+            added.append(dict(extnumber=ext,auto_linked=bool(owner)))
+        if key in passwords:
+            extension_keys.store(db,row,passwords[key])
     db.commit()
-    return added, duplicates, invalid
+    return added, duplicates
 
 
 @app.route('/api/extensions', methods=['POST'])
 @admin_required
 def add_extensions():
-    """Bulk add extensions for a country.
-
-    Accepts either:
-      - multipart/form-data with an uploaded file (file=<...>) plus country;
-        supports .xlsx, .csv and .txt (one column/list of extensions).
-      - JSON {country, extensions: "8001, 8002"} or {country, extensions:[...]}.
-    Duplicates (within the request or already stored) are reported and skipped.
-    """
+    passwords = {}
+    if request.headers.get('Sec-Fetch-Site') in ('cross-site','same-site'):
+        return jsonify(error='Origen inválido'),403
     country = normalize_country(
         request.form.get('country') if request.files else (json_body()).get('country')
     )
@@ -15198,9 +15235,9 @@ def add_extensions():
         if not up or not up.filename:
             return jsonify({'error': 'No se selecciono ningun archivo'}), 400
         try:
-            candidates = _parse_extensions_from_upload(up)
-        except ValueError as ve:
-            return jsonify({'error': str(ve)}), 400
+            candidates,passwords = extension_keys.parse(up,_normalize_extnumber)
+        except Exception:
+            return jsonify(error='Revise la plantilla Extension, Password / 请检查分机和密码列及重复行'),400
     else:
         data = json_body()
         raw = data.get('extensions', '')
@@ -15208,17 +15245,21 @@ def add_extensions():
             candidates = [str(x) for x in raw]
         else:
             candidates = str(raw).replace(';', ',').replace('\n', ',').replace('\t', ',').split(',')
-    added, duplicates, invalid = _bulk_insert_extensions(country, candidates)
-    if not added and not duplicates and not invalid:
+    try:
+        added, duplicates = _bulk_insert_extensions(country, candidates, passwords)
+    except Exception:
+        get_db().rollback()
+        return jsonify(error='Revise país, duplicados y clave del servidor / 请检查国家、重复分机及服务器密钥'),409
+    if not added and not duplicates and not passwords:
         return jsonify({'error': 'Debe proporcionar al menos una extension valida'}), 400
     return jsonify({
-        'message': 'Extensiones procesadas',
+        'message': 'Extensiones procesadas', 'password_count': len(passwords),
         'added_count': len(added),
         'duplicate_count': len(duplicates),
-        'invalid_count': len(invalid),
+        'invalid_count': 0,
         'added': added,
         'duplicates': duplicates,
-        'invalid': invalid,
+        'invalid': [],
     }), 201 if added else 200
 
 
@@ -17647,6 +17688,7 @@ with app.app_context():
         if not role:
             raise RuntimeError('Invalid runtime database privileges')
         db.execute('SELECT quota_country FROM sms_attempts LIMIT 0')
+        db.execute('SELECT extension_id,ciphertext FROM extension_secrets LIMIT 0')
         db.execute('SELECT local_parts,carrier_parts FROM sms_carrier_audit LIMIT 0')
         db.execute('SELECT uid FROM business_access LIMIT 0')
         db.execute('SELECT billed_micros FROM email_records LIMIT 0')

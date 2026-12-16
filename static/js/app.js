@@ -66,6 +66,7 @@ const state = {
 let isHandlingSessionExpiry = false;
 
 async function handleSessionExpiry(message) {
+    clearExtensionPanel();
     if (isHandlingSessionExpiry) return;
     isHandlingSessionExpiry = true;
     state.user = null;
@@ -566,6 +567,88 @@ function applyMobileTableLabels(root) {
 // ============================================================
 // Modal
 // ============================================================
+function clearExtensionPanel() {
+    document.getElementById('own-extension')?.remove();
+}
+
+async function showOwnExtension() {
+    const viewer = state.user;
+    if (viewer?.role !== 'team_member') return;
+    showModal(smsText('Mi extensión', '我的分机'), '<div id="own-extension">…</div>');
+    const panel = document.getElementById('own-extension');
+    const current = () => panel.isConnected && state.user === viewer;
+    try {
+        const d = await api('/api/my-extension', {cache:'no-store'});
+        if (!current()) return;
+        panel.replaceChildren();
+        for (const [key, label] of [['number',smsText('Cuenta','分机账号')],['password',smsText('Contraseña','分机密码')]]) {
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0';
+            const value = document.createElement('input');
+            value.readOnly = true;
+            value.setAttribute('aria-label', label);
+            value.style.cssText = 'flex:1;min-width:120px;padding:8px';
+            value.type = key === 'password' ? 'password' : 'text';
+            value.value = d[key] || '';
+            value.placeholder = smsText('Sin cargar','尚未上传');
+            row.append(label, value);
+            function action(title, fn) {
+                const btn = document.createElement('button');
+                btn.className = 'btn btn-secondary btn-sm';
+                btn.textContent = title;
+                btn.onclick = fn;
+                row.append(btn);
+                btn.disabled = !d[key];
+            }
+            if (key === 'password') action(smsText('Mostrar','显示'), e => {
+                value.type = value.type === 'password' ? 'text' : 'password';
+                e.target.textContent = value.type === 'password' ? smsText('Mostrar','显示') : smsText('Ocultar','隐藏');
+            });
+            action(smsText('Copiar','复制'), async () => {
+                try {
+                    const fresh = await api('/api/my-extension', {cache:'no-store'});
+                    if (!current()) return;
+                    if (fresh.number !== d.number || fresh[key] !== d[key]) return showOwnExtension();
+                    try {
+                        await navigator.clipboard.writeText(fresh[key]);
+                    } catch {
+                        const temp = document.createElement('textarea');
+                        temp.style.cssText = 'position:fixed;opacity:0';
+                        temp.value = fresh[key];
+                        panel.append(temp);
+                        try {
+                            temp.select();
+                            if (!document.execCommand('copy')) throw Error();
+                        } finally { temp.remove(); }
+                    }
+                    showToast(smsText('Copiado','已复制'),'success');
+                } catch {
+                    if (current()) panel.textContent = smsText('Vuelva a abrir su extensión','请重新打开我的分机');
+                }
+            });
+            panel.append(row);
+        }
+        setTimeout(() => { if (current()) hideModal(); }, 60000);
+    } catch (err) { if (current()) panel.textContent = err.message; }
+}
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden && document.getElementById('own-extension')) hideModal();
+});
+
+async function refillPhones(container) {
+    const ids = getSelectedUsers().map(u => u.id);
+    if (!ids.length) return showToast(smsText('Seleccione agentes activos','请勾选活跃员工'));
+    if (!panelConfirm(smsText('Asignar por país a los agentes seleccionados sin extensión, hasta agotar existencias',
+        '按国家为已选且有话机权限的员工补分配，跳过已有分机，库存不足时按列表顺序分配') + ' (' + ids.length + ')')) return;
+    try {
+        const d = await api('/api/users/refill-extensions',{method:'POST',body:{ids}});
+        const need = Object.entries(d.shortage).map(([cc,n])=>cc.toUpperCase()+' '+n).join(', ');
+        alert(smsText('Asignadas ','已分配 ') + d.assigned + smsText(' · Omitidas ',' · 已跳过 ') + d.skipped +
+            (need ? smsText(' · Faltan ',' · 库存缺口 ') + need : ''));
+        renderUsers(container);
+    } catch (err) { showToast(err.message,'error'); }
+}
+
 function showModal(title, bodyHtml) {
     clearBatch();
     document.getElementById('modal-title').textContent = title;
@@ -574,6 +657,7 @@ function showModal(title, bodyHtml) {
 }
 
 function hideModal() {
+    clearExtensionPanel();
     if (document.querySelector('#modal-body form[data-batch] [data-busy]')) return;
     clearBatch();
     document.getElementById('modal-overlay').style.display = 'none';
@@ -636,6 +720,7 @@ function goLogin() {
 }
 
 function showLogin() {
+    clearExtensionPanel();
     document.querySelectorAll('dialog.sms-check').forEach(d=>d.close());
     clearBatch();
     document.getElementById('login-screen').style.display = 'flex';
@@ -643,9 +728,23 @@ function showLogin() {
 }
 
 function showMainApp() {
+    clearExtensionPanel();
     document.getElementById('login-screen').style.display = 'none';
     document.getElementById('main-layout').style.display = 'flex';
     document.getElementById('user-name').textContent = state.user.full_name || state.user.username;
+    const identity = document.getElementById('user-name');
+    const showPhone = state.user.role === 'team_member' && !window.Capacitor?.isNativePlatform?.();
+    identity.onclick = showPhone ? showOwnExtension : null;
+    identity.style.cursor = showPhone ? 'pointer' : '';
+    document.getElementById('my-extension-btn')?.remove();
+    if (showPhone) {
+        const btn = document.createElement('button');
+        btn.id = 'my-extension-btn';
+        btn.className = 'btn btn-ghost btn-sm';
+        btn.textContent = smsText('Mi extensión','我的分机');
+        btn.onclick = showOwnExtension;
+        identity.after(btn);
+    }
     var roleEl = document.getElementById('user-role');
     roleEl.textContent = state.user.role_label || state.user.role;
     var roleBadgeClass = {
@@ -711,6 +810,7 @@ document.addEventListener('visibilitychange', refreshManagerMenu);
 window.addEventListener('focus', refreshManagerMenu);
 
 async function logout() {
+    clearExtensionPanel();
     clearBatch();
     await api('/api/auth/logout', { method: 'POST' });
     state.user = null;
@@ -2502,6 +2602,10 @@ async function renderUsers(container, resetFilters = false) {
         container.dataset.usersQuery = qs;
         const actions = viewer.userActions = data.actions || {};
         function applyActions() {
+            const btn = container.querySelector('#refill-phones');
+            btn.style.display = actions.manage === false || actions.voice === false ? 'none' : '';
+            btn.textContent = smsText('Asignar extensiones pendientes','一键补分配分机');
+            btn.onclick = () => refillPhones(container);
             const visibility = {
                 showBulkCreateModal: actions.create, showBulkImportModal: actions.create,
                 showBulkPasswordModal: actions.manage !== false && actions.export !== false, bulkDeleteUsers: actions.manage,
@@ -2559,7 +2663,7 @@ async function renderUsers(container, resetFilters = false) {
         }
 
         var userCols = (myRole === 'admin' || myRole === 'team_admin') ? 11 : 10;
-        container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkImportModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg> Importar Excel</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Archivar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th><th>Extension</th><th>Pais</th>' + (userCols === 11 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
+        container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkImportModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg> Importar Excel</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-secondary btn-sm" id="refill-phones"></button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Archivar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th><th>Extension</th><th>Pais</th>' + (userCols === 11 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
         applyActions();
         window._users = data.users;
         if (myRole === 'admin') {
@@ -3486,6 +3590,7 @@ async function renderMyAccount(container) {
         var myBilled = myAcct.billed_segments != null ? myAcct.billed_segments : (myAcct.total || 0);
         var myCost = myAcct.total_cost != null ? Number(myAcct.total_cost) : (Number(myAcct.total || 0) * Number(data.unit_price || 0));
         var billingNote = Number(data.unit_price) > 0 ? ('Costo por SMS facturado: ' + formatPrice(data.unit_price)) : 'Costo por SMS no configurado';
+        if (state.user.role === 'team_member') filterHtml += '<button class="btn btn-secondary mb-4" onclick="showOwnExtension()">' + smsText('Mi extensión','我的分机') + '</button>';
         var html = filterHtml + '<div class="card mb-4"><div class="card-header card-header-wrap"><span style="font-size:20px;"></span><h3 style="margin:0;">Resumen de Cuenta</h3><span class="badge badge-primary header-badge" translate="no">' + escapeHtml(state.user.username) + '</span></div><div class="card-body"><div class="stats-grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));">' + statCard('Total SMS', myAcct.total || 0) + statCard('SMS Facturados', myBilled, '#0F766E') + statCard('Enviados', myAcct.sent || 0, 'var(--success)') + statCard('Fallidos', myAcct.failed || 0, 'var(--danger)') + statCard('Costo Total', formatCost(myCost), 'var(--primary)') + statCard('Tasa de Exito', myRate + '%') + '</div><table class="info-table"><tbody><tr><td class="info-label" data-ui>SMS Pendientes</td><td class="info-value">' + (myAcct.pending || 0) + '</td></tr><tr><td class="info-label" data-ui>Facturacion</td><td class="info-value" data-ui>' + billingNote + ' <span class="text-secondary">(se cobra por segmento: 70 con acentos o CJK, 160 sin acentos; exitoso o fallido)</span></td></tr></tbody></table></div></div>';
 
         if (window.MobileNative && MobileNative.getFloatingPlugin && MobileNative.getFloatingPlugin()) {
@@ -6785,10 +6890,13 @@ function renderExtensionSummaryBody(d) {
 }
 
 function loadExtensions() {
+    const pending = extState.request = {};
     api('/api/extensions?country=' + encodeURIComponent(extState.country)).then(function(d) {
+        if (pending !== extState.request || d.country !== extState.country) return;
         extState.data = d;
         renderExtensionsBody();
     }).catch(function(e) {
+        if (pending !== extState.request) return;
         var body = document.getElementById('ext-body');
         if (body) body.innerHTML = '<div class="alert alert-danger">' + escapeHtml(e.message || 'Error al cargar') + '</div>';
     });
@@ -6803,6 +6911,7 @@ function renderExtensionsBody() {
         var agent = assigned ? escapeHtml(e.agent_full_name || e.agent_username || ('#' + e.assigned_to)) : '';
         return '<tr>' +
             '<td style="font-weight:600;">' + escapeHtml(e.extnumber) + '</td>' +
+            '<td>' + (e.has_password ? smsText('Guardada','已保存') : smsText('Sin cargar','未上传')) + '</td>' +
             '<td>' + (assigned
                 ? '<span class="badge badge-green">Asignada</span>'
                 : '<span class="badge badge-gray">Libre</span>') + '</td>' +
@@ -6824,12 +6933,13 @@ function renderExtensionsBody() {
             '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">' +
                 '<div>' +
                     '<div style="font-weight:600;font-size:15px;">Cargar extensiones para ' + escapeHtml(d.country_label) + '</div>' +
-                    '<div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">Formatos admitidos: Excel (.xlsx), CSV, TXT. Una extension por fila o separadas por coma.</div>' +
+                    '<div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">' + smsText('Excel (.xlsx), CSV, TXT. Una extensión por fila.', 'Excel (.xlsx)、CSV、TXT，每行一个分机。') + '</div>' +
                 '</div>' +
                 '<a href="/api/extensions/template" class="btn btn-ghost btn-sm" download>' +
                     '<i data-lucide="download"></i> Descargar plantilla' +
                 '</a>' +
             '</div>' +
+            '<p>' + smsText('Plantilla Extension, Password. Use texto. Una clave nueva reemplaza la anterior. En blanco la conserva. Después, seleccione agentes en Usuarios para asignar extensiones pendientes.', '请用模板的 Extension、Password 两列，按文本填写。新密码覆盖旧密码，空白保留。补货后到用户页勾选员工，点击一键补分配分机。') + '</p>' +
             '<label id="ext-dropzone" class="ext-dropzone" for="ext-file">' +
                 '<input type="file" id="ext-file" accept=".xlsx,.xls,.csv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv,text/plain" style="display:none;">' +
                 '<div class="ext-dropzone-inner">' +
@@ -6842,7 +6952,7 @@ function renderExtensionsBody() {
         '</div>' +
 
         '<details class="ext-manual">' +
-            '<summary>Pegar extensiones manualmente</summary>' +
+            '<summary>' + smsText('Pegar solo números, sin contraseñas','手动粘贴仅限分机号，请勿粘贴密码') + '</summary>' +
             '<textarea id="ext-bulk" rows="4" style="width:100%;font-family:monospace;margin-top:10px;" placeholder="8001, 8002, 8003&#10;8004&#10;8005"></textarea>' +
             '<p style="font-size:12px;color:var(--text-secondary);margin:8px 0 12px;">Separe por comas, saltos de linea o espacios. Las extensiones duplicadas se omiten.</p>' +
             '<button type="button" id="ext-upload-btn" class="btn btn-primary">Subir extensiones</button>' +
@@ -6851,22 +6961,22 @@ function renderExtensionsBody() {
 
         '<div class="table-wrap">' +
             '<table class="data-table"><thead><tr>' +
-                '<th>Extension</th><th>Estado</th><th>Agente</th><th>Registrado (VE)</th><th style="text-align:right;">Acciones</th>' +
+                '<th>Extension</th><th>' + smsText('Contraseña','分机密码') + '</th><th>Estado</th><th>Agente</th><th>Registrado (VE)</th><th style="text-align:right;">Acciones</th>' +
             '</tr></thead><tbody>' +
-                (rows || '<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:24px;">No hay extensiones. Carguelas arriba.</td></tr>') +
+                (rows || '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:24px;">No hay extensiones. Carguelas arriba.</td></tr>') +
             '</tbody></table>' +
         '</div>';
 
     // Icons in freshly injected markup
     if (window.lucide) { try { window.lucide.createIcons(); } catch (e) {} }
 
-    wireExtensionsUpload();
+    wireExtensionsUpload(d.country);
     body.querySelectorAll('[data-del]').forEach(function(b) {
         b.addEventListener('click', function() { deleteExtension(b.dataset.del); });
     });
 }
 
-function wireExtensionsUpload() {
+function wireExtensionsUpload(country) {
     var fileInput = document.getElementById('ext-file');
     var dropzone = document.getElementById('ext-dropzone');
     var fileStatus = document.getElementById('ext-file-status');
@@ -6881,12 +6991,14 @@ function wireExtensionsUpload() {
         }
         var fd = new FormData();
         fd.append('file', file);
-        fd.append('country', extState.country);
+        fd.append('country', country);
         api('/api/extensions', { method: 'POST', body: fd }).then(function(d) {
             if (fileStatus) {
                 fileStatus.className = 'ext-file-status ext-status-ok';
                 var msg = 'Archivo: ' + file.name + ' — Agregadas: ' + d.added_count + ', duplicadas: ' + d.duplicate_count;
                 if (d.invalid_count) msg += ', invalidas: ' + d.invalid_count;
+                msg += smsText(' · Contraseñas guardadas ',' · 已保存密码 ') + d.password_count;
+                showToast(msg,'success');
                 fileStatus.textContent = msg;
             }
             fileInput.value = '';

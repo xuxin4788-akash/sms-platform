@@ -31,6 +31,18 @@ SQL
 echo '核对邮箱暂停、墨西哥 00 前缀及配置版本'
 before=$(snapshot)
 test -n "$before"
+# Persist one independent encryption key across image/container replacements.
+test -z "${EXTENSION_KEY+x}"
+test -f .env && test ! -L .env || exit 1
+chmod 600 .env
+if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?EXTENSION_KEY[[:space:]]*=' .env; then
+    test "$(db_read <<<"SELECT to_regclass('public.extension_secrets') IS NULL")" = t || {
+        echo '分机密钥缺失，请先从安全备份恢复 .env 中的 EXTENSION_KEY'; exit 1;
+    }
+    python3 -c 'import secrets; print("\nEXTENSION_KEY="+secrets.token_hex(32))' >> .env
+fi
+docker compose config --format json | python3 -c 'import json,re,sys
+if not re.fullmatch("[0-9a-f]{64}",json.load(sys.stdin)["services"]["app"]["environment"]["EXTENSION_KEY"]): sys.exit("分机密钥格式错误")'
 SMS_BUILD_REPORT_INDEXES=0 bash deploy/rollout-mail-billing.sh "$target"
 after=$(snapshot)
 [[ "$before" == "$after" ]] || { echo '配置或计费视图发生变化，请复核，勿重复部署' >&2; exit 1; }

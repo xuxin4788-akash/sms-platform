@@ -24,6 +24,10 @@ GRANT USAGE ON SCHEMA public TO sms_runtime;
 SET LOCAL search_path=public;
 -- Freeze the rate once for old sends. No rewrite or UPDATE of email history.
 SET LOCAL lock_timeout='5s';
+CREATE TABLE IF NOT EXISTS extension_secrets (
+    extension_id INTEGER PRIMARY KEY REFERENCES extensions(id) ON DELETE CASCADE,
+    ciphertext TEXT NOT NULL);
+GRANT SELECT, INSERT, UPDATE ON extension_secrets TO sms_runtime;
 CREATE TABLE IF NOT EXISTS sms_carrier_audit (
     record_id BIGINT NOT NULL, token TEXT NOT NULL, channel_id INTEGER NOT NULL,
     country TEXT NOT NULL, reserved_at TIMESTAMP NOT NULL, rate_micros BIGINT NOT NULL,
