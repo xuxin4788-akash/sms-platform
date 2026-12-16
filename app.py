@@ -791,6 +791,39 @@ def _init_mail_billing(db):
     db.commit()
 
 
+def _sqlite_login_index(db):
+    """Replace the legacy inline UNIQUE without changing IDs or foreign keys."""
+    db.commit()
+    fk = db.execute("PRAGMA foreign_keys").fetchone()[0]
+    db.execute("PRAGMA foreign_keys=OFF")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        ddl = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()[0]
+        updated = re.sub(r'\busername\s+TEXT\s+UNIQUE\s+NOT\s+NULL\b',
+                         'username TEXT NOT NULL', ddl, flags=re.I)
+        if updated != ddl:
+            objects = db.execute("""SELECT sql FROM sqlite_master WHERE tbl_name='users'
+                AND type IN ('index','trigger') AND sql IS NOT NULL""").fetchall()
+            seq = db.execute("SELECT seq FROM sqlite_sequence WHERE name='users'").fetchone()
+            db.execute('CREATE TABLE users_rebuild_login ' + updated[updated.index('('):])
+            db.execute('INSERT INTO users_rebuild_login SELECT * FROM users')
+            db.execute('DROP TABLE users')
+            db.execute('ALTER TABLE users_rebuild_login RENAME TO users')
+            if seq:
+                db.execute("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='users'", (seq[0],))
+            for item in objects:
+                db.execute(item[0])
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS users_live_username
+                      ON users(username) WHERE deleted_at IS NULL""")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        if fk:
+            db.execute("PRAGMA foreign_keys=ON")
+
+
 def init_db():
     """Initialize database schema. Supports both SQLite and PostgreSQL."""
     db_type = get_db_type()
@@ -826,7 +859,7 @@ def init_db():
 
             CREATE TABLE IF NOT EXISTS users (
                 id SERIAL PRIMARY KEY,
-                username VARCHAR(255) UNIQUE NOT NULL,
+                username VARCHAR(255) NOT NULL,
                 password_hash VARCHAR(255) NOT NULL,
                 full_name VARCHAR(255) NOT NULL DEFAULT '',
                 role VARCHAR(20) NOT NULL DEFAULT 'team_member',
@@ -1335,6 +1368,8 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
             cur.execute("ALTER TABLE users ADD COLUMN session_token TEXT DEFAULT ''")
         cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP")
         cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_by INTEGER")
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_live_username ON users(username) WHERE deleted_at IS NULL")
+        cur.execute("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_username_key")
         # role_permissions: add display label (custom roles created by admin)
         if not pg_column_exists('role_permissions', 'label'):
             cur.execute("ALTER TABLE role_permissions ADD COLUMN label VARCHAR(120) NOT NULL DEFAULT ''")
@@ -1641,7 +1676,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
 
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
+                username TEXT NOT NULL,
                 password_hash TEXT NOT NULL,
                 full_name TEXT NOT NULL DEFAULT '',
                 role TEXT NOT NULL DEFAULT 'team_member',
@@ -2199,7 +2234,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
                 db.execute("ALTER TABLE users RENAME TO users_old")
                 db.execute("""CREATE TABLE users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE NOT NULL,
+                    username TEXT NOT NULL,
                     password_hash TEXT NOT NULL,
                     full_name TEXT NOT NULL DEFAULT '',
                     role TEXT NOT NULL DEFAULT 'team_member' CHECK(role IN ('admin', 'team_admin', 'team_member')),
@@ -2657,7 +2692,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
             return (
                 'CREATE TABLE users ('
                 'id INTEGER PRIMARY KEY AUTOINCREMENT,'
-                'username TEXT UNIQUE NOT NULL,'
+                'username TEXT NOT NULL,'
                 'password_hash TEXT NOT NULL,'
                 'full_name TEXT NOT NULL DEFAULT \'\','
                 'role TEXT NOT NULL DEFAULT \'team_member\','
@@ -2720,6 +2755,8 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
         if 'deleted_by' not in user_cols:
             db.execute("ALTER TABLE users ADD COLUMN deleted_by INTEGER")
         db.commit()
+
+        _sqlite_login_index(db)
 
         # Self-healing: a failed users rebuild from an older migration could
         # leave several tables' FKs pointing at the dropped `users_old` table
@@ -4968,7 +5005,7 @@ def create_user():
     db = get_db()
     if role == 'data_agent' and (not team_creator_id or data.get('assign_extension')):
         return jsonify(error='Data Agent requiere un equipo y no admite extensión'), 400
-    existing = db.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
+    existing = db.execute("SELECT id FROM users WHERE username=? AND deleted_at IS NULL", (username,)).fetchone()
     if existing:
         return jsonify({'error': 'El nombre de usuario ya existe'}), 409
     # Las extensiones NO se asignan manualmente: se elige automaticamente una
@@ -5007,11 +5044,15 @@ def create_user():
         if not extnumber:
             label = {'mx': 'Mexico', 'co': 'Colombia', 'pe': 'Peru', 'ar': 'Argentina'}.get(country, 'el pool')
             return jsonify({'error': f'No hay extensiones disponibles para {label}. Pida al administrador del sistema que agregue mas extensiones en Configuracion de Voz.'}), 409
-    cur = db.execute(
-        "INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, country, category_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    inserted = db.execute(
+        """INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, country, category_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id""",
         (username, hash_password(password), full_name, role, team_creator_id, extnumber, country or None, category_id)
-    )
-    new_user_id = cur.lastrowid
+    ).fetchone()
+    if not inserted:
+        db.rollback()
+        return jsonify(error='El nombre de usuario ya existe'),409
+    new_user_id = inserted['id']
     if extnumber and not _extensions_mark_assigned(extnumber, new_user_id, country,
                                                    allow_legacy=not team_creator_id):
         db.rollback()
@@ -5287,7 +5328,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
 
     created = []
     errors = []
-    existing_users = set(r['username'].lower() for r in db.execute("SELECT username FROM users").fetchall())
+    existing_users = set(r['username'].lower() for r in db.execute("SELECT username FROM users WHERE deleted_at IS NULL").fetchall())
     _extensions_seed_from_config(commit=False)
     use_catalog = _extensions_table_ready()
     pools = _free_extensions(db) if use_catalog else {
@@ -5385,11 +5426,11 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             row_cat = resolve_category_id(u.get('category_id'))
             if row_cat is None:
                 row_cat = bulk_category_id
-            db.execute(
-                "INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, country, category_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            new_user_row = db.execute(
+                """INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, country, category_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
                 (username, hash_password(password), full_name, role, team_creator_id, extnumber, country or None, row_cat)
-            )
-            new_user_row = db.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
+            ).fetchone()
             new_user_id = new_user_row['id']
             if role == 'team_admin':
                 db.execute(

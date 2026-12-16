@@ -91,4 +91,23 @@ BEGIN
         EXECUTE format('GRANT USAGE ON SEQUENCE %s TO sms_runtime',seq);
     END LOOP;
 END $$;
+-- Keep archived names and IDs intact. Inactive, non-archived logins stay reserved.
+CREATE UNIQUE INDEX IF NOT EXISTS users_live_username ON users(username) WHERE deleted_at IS NULL;
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_username_key;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index i
+        WHERE i.indrelid='public.users'::regclass AND i.indexrelid='public.users_live_username'::regclass
+          AND i.indisunique AND i.indisvalid AND i.indnkeyatts=1
+          AND pg_get_indexdef(i.indexrelid,1,true)='username'
+          AND pg_get_expr(i.indpred,i.indrelid)='(deleted_at IS NULL)'
+    ) OR EXISTS (
+        SELECT 1 FROM pg_index i WHERE i.indrelid='public.users'::regclass
+          AND i.indisunique AND i.indpred IS NULL AND i.indnkeyatts=1
+          AND pg_get_indexdef(i.indexrelid,1,true)='username'
+    ) THEN
+        RAISE EXCEPTION 'Unexpected username uniqueness rule. Review users indexes.';
+    END IF;
+END $$;
 COMMIT;

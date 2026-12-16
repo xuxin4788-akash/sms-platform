@@ -7,6 +7,28 @@ import voice_test_util as V
 
 
 class ArchiveTest(unittest.TestCase):
+    def test_sqlite_upgrade(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript('''
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, deleted_at TIMESTAMP);
+            CREATE INDEX by_deleted ON users(deleted_at);
+            CREATE TABLE history(owner INTEGER REFERENCES users(id));
+            INSERT INTO users VALUES(17,'reused','2026-01-01');
+            INSERT INTO history VALUES(17);
+        ''')
+        V.A._sqlite_login_index(db)
+        V.A._sqlite_login_index(db)
+        db.execute("INSERT INTO users(username) VALUES ('reused')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO users(username) VALUES ('reused')")
+        self.assertEqual(db.execute("SELECT owner FROM history").fetchone(),(17,))
+        self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(),[])
+        self.assertEqual(db.execute('PRAGMA foreign_keys').fetchone(),(1,))
+        self.assertIn('by_deleted',[r[1] for r in db.execute('PRAGMA index_list(users)')])
+
     def test_sqlite(self):
         a = V.setup_db()
         self.addCleanup(V.teardown_db)
@@ -82,7 +104,6 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(staff.post('/api/auth/login', json=dict(username='first', password='sample123')).status_code, 401)
         self.assertEqual(root.put(f'/api/users/{first}', json={'is_active': True}).status_code, 404)
         self.assertEqual(root.delete(f'/api/users/{first}').status_code, 404)
-        self.assertEqual(root.post('/api/users', json=dict(username='first', password='sample123')).status_code, 409)
         result = manager.post('/api/users/bulk-delete', json={'ids': [second, second, other, leader]}).get_json()
         self.assertEqual((result['deleted_count'], result['error_count']), (1, 3))
         for client in (manager, root):
@@ -115,6 +136,50 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual((account['archived'], account['team_id'], account['mail_sent'],
                               account['voice_completed'], account['sms_segments']),
                              (True, leader, 1, 1, 2))
+        # Reuse through each creation path. The archive remains untouched.
+        from io import BytesIO
+        from openpyxl import Workbook
+        new = dict(username='first',password='newpass1',country='mx')
+        self.assertEqual(manager.post('/api/users',json=new).status_code,201)
+        self.assertEqual(manager.post('/api/users',json=new).status_code,409)
+        self.assertEqual(staff.post('/api/auth/login',json=dict(username='first',password='sample123')).status_code,401)
+        self.assertEqual(staff.post('/api/auth/login',json=new).status_code,200)
+        fresh = staff.get('/api/auth/me').json['user']['id']
+        self.assertNotEqual(first,fresh)
+        self.assertEqual(manager.put('/api/users/'+str(fresh),json=dict(is_active=False)).status_code,200)
+        self.assertEqual(manager.post('/api/users',json=new).status_code,409)
+        self.assertEqual(manager.delete('/api/users/'+str(fresh)).status_code,200)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("INSERT INTO extensions(country,extnumber) VALUES ('mx','99001')")
+            db.commit()
+        batch = manager.post('/api/users/bulk',json=dict(users=[new,new],assign_extensions='eligible'))
+        self.assertEqual(batch.status_code,409)  # shortage preflight, nothing allocated
+        batch = manager.post('/api/users/bulk',json=dict(users=[new],assign_extensions='eligible')).json
+        fresh_id = batch['created'][0]['id']
+        self.assertNotIn(fresh_id,(first,fresh))
+        book = Workbook()
+        book.active.append(['usuario','pais'])
+        book.active.append(['second','mx'])
+        f = BytesIO()
+        book.save(f)
+        f.seek(0)
+        imported = manager.post('/api/users/bulk-import',data={'file':(f,'users.xlsx')}).json
+        second_id = imported['created'][0]['id']
+        self.assertNotEqual(second_id,second)
+        with a.app.app_context():
+            a.init_db()
+            db = a.get_db()
+            self.assertEqual(db.execute("SELECT assigned_to FROM extensions WHERE extnumber='99001'").fetchone()['assigned_to'],fresh_id)
+            self.assertEqual(db.execute("SELECT COUNT(*) n FROM users WHERE username='first' AND deleted_at IS NULL").fetchone()['n'],1)
+            for table in ('sms_records','email_records','voice_records'):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) n FROM {table} WHERE created_by IN (?,?)",(fresh_id,second_id)).fetchone()['n'],0)
+        _,_,reused = report()
+        for key,value in after['summary'].items():
+            if key != 'member_count':
+                self.assertEqual(reused['summary'][key],value,key)
+        result = manager.post('/api/users/bulk-delete',json={'ids':[fresh_id,second_id]}).json
+        self.assertEqual(result['deleted_count'],2)
         self.assertEqual(root.delete(f'/api/users/{leader}').status_code, 200)
         self.assertEqual(report()[0], dict(team, member_count=0))
         self.assertEqual(root.post('/api/users', json=dict(username='fresh', team_creator_id=leader)).status_code, 400)
