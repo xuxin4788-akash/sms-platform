@@ -405,6 +405,10 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                     return jsonify(error='El equipo requiere gestión y asignación de datos / 团队需有账户管理及数据分配权限'), 403
                 if was_lead and not admin and not policy.allowed(team_policy,'manage'):
                     return jsonify(error='Se requiere gestionar cuentas'), 403
+                if was_lead and not promote:
+                    # Demotion releases the whole roster, even for clients posting old selections.
+                    # Ordinary read grants require a separate save against the empty snapshot.
+                    values = []
                 if promote:
                     # Never let partial, legacy report access authorize a password reset.
                     assigned = {}

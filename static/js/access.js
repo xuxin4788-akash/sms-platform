@@ -135,7 +135,10 @@ async function showPermModal(uid, onSaved) {
             const leadOption = check('group_lead',smsText(
                 'Líder de grupo · Puede restablecer contraseñas de los miembros seleccionados',
                 '组长 · 可重置下方已分配员工的登录密码'),data.group_lead,leadLock);
-            tab('Datos',leadOption+'<p data-exclusive hidden>'+smsText(
+            const releaseNotice = data.group_lead ? '<p role="alert" data-release hidden>'+smsText(
+                'Al guardar, la cuenta pasará a Data Agent sin miembros. Perderá el acceso a sus informes, exportaciones y restablecimiento de contraseñas.',
+                '保存后将转为普通 Data Agent，释放全部员工，并撤销相关查看、导出和重置密码权限。如需只读访问，请另行分配。')+'</p>' : '';
+            tab('Datos',leadOption+releaseNotice+'<div data-roster><p data-exclusive hidden>'+smsText(
                 'Cada miembro solo puede tener un líder. Quite la asignación anterior y guarde antes de reasignar.',
                 '每名员工只能归属一个组长。请先在原组长下取消勾选并保存，再分配给新组长。')+
                 '</p><p role="alert" data-conflict hidden>'+smsText('Hay miembros seleccionados con otro líder.',
@@ -144,8 +147,9 @@ async function showPermModal(uid, onSaved) {
                 '</p><input class="form-control" type="search" placeholder="Buscar agente">' +
                 '<button type="button" class="btn btn-secondary btn-sm" data-all="1" '+disabled('data')+'>Seleccionar visibles</button> ' +
                 '<button type="button" class="btn btn-secondary btn-sm" data-all="0" '+disabled('data')+'>Deseleccionar visibles</button>' +
-                '<div class="perm-scroll">'+rows.join('')+'</div>',disabled('data') || (data.group_lead && leadLock) ? null : form => {
-                    const rights = [...form.querySelectorAll('[name=member]')].flatMap(box => {
+                '<div class="perm-scroll">'+rows.join('')+'</div></div>',disabled('data') || (data.group_lead && leadLock) ? null : form => {
+                    const release = data.group_lead && !form.elements.group_lead.checked;
+                    const rights = release ? [] : [...form.querySelectorAll('[name=member]')].flatMap(box => {
                         if (box.indeterminate) return data.rights.filter(([k,id]) => id===box.value && bundle.includes(k));
                         return box.checked ? bundle.map(key => [key,box.value]) : [];
                     });
@@ -168,6 +172,11 @@ async function showPermModal(uid, onSaved) {
             function syncExtras() {
                 if (analyst && item.title === 'Datos') {
                     const exclusive = form.elements.group_lead.checked;
+                    const notice = form.querySelector('[data-release]');
+                    if (notice) {
+                        notice.hidden = exclusive;
+                        form.querySelector('[data-roster]').hidden = !exclusive;
+                    }
                     let conflict = false;
                     form.querySelector('[data-exclusive]').hidden = !exclusive;
                     for (const badge of form.querySelectorAll('[data-owner]')) {

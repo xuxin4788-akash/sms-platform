@@ -171,6 +171,10 @@ class GroupLeadTest(base.PolicyTest):
             db.commit()
         self.assertEqual(save(False,peer),200)
         self.assertEqual(reset(peer),403)
+        self.assertEqual(manager.get(path).json['rights'], [])
+        self.assertEqual(agent.get(report).json['rows'], [])
+        self.assertEqual(agent.get(report + '&member=' + str(peer) + '&export=1').status_code,403)
+        self.assertEqual(save(False,peer),200)
         self.assertNotIn('can_reset', agent.get(report).json['rows'][0])
 
         # Two ordinary observers may overlap. Promotion must recheck even a stale form.
@@ -195,6 +199,8 @@ class GroupLeadTest(base.PolicyTest):
         self.assertEqual(save(True,peer),409)
         self.assertEqual(save(False,peer),200)
         self.assertEqual(reset(peer),403)
+        self.assertEqual(agent.get(report).json['rows'], [])
+        self.assertEqual(save(False,peer),200)
         self.assertEqual(agent.get(report).json['rows'][0]['lead_name'],'second')
         self.assertTrue(login('second').get(report).json['rows'][0]['can_reset'])
 
@@ -221,6 +227,8 @@ class GroupLeadTest(base.PolicyTest):
         def assign(url, leader, *ids):
             self.assertEqual(manager.put(url, json=payload(url, leader, *ids)).status_code, 200)
 
+        assign(second_path, False, member, peer)
+        self.assertEqual(manager.get(second_path).json['rights'], [])
         assign(second_path, False, member, peer)
         assign(path, True, member, peer)
         observer = login('second')
