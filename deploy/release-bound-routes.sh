@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Invoke from the project root via git show <commit>:deploy/release-bound-routes.sh.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; echo "Release failed at line $LINENO (exit $rc)" >&2; exit "$rc"' ERR
 umask 022
 target=${1:?Pass the full release SHA}
 [[ $target =~ ^[0-9a-f]{40}$ && $(git branch --show-current) == main ]]
@@ -34,6 +35,7 @@ if [[ $mode == bind ]]; then
         git show "$target:deploy/check-bound-routes.sql" |
             docker compose exec -T app python -B -c "$binder" "$1" "${reviewed[@]}"
     }
+    echo 'Checking employee scope before binding'
     pin_routes apply
 fi
 if ! docker compose exec -T app grep -q 'def voice_bindings(' /app/business_policy.py </dev/null; then

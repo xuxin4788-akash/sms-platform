@@ -34,7 +34,7 @@ BEGIN
                 coalesce(own->>'voice_country',own->>'agent_country',home) AS old_voice
             FROM people
         )
-        SELECT team,id,old_sms,old_voice,
+        SELECT team,id,old_sms,old_voice,own,parent,
             (coalesce((own->>'sms')::boolean,true)
              AND (NOT (parent ? 'sms_countries') OR parent->'sms_countries' ? old_sms)
              AND EXISTS (SELECT FROM channels WHERE cc=old_sms AND

@@ -47,6 +47,38 @@ def save(cur, uid, team, old, patch):
                    VALUES (0,%s,%s,%s,%s)""",(uid,team,json.dumps(old),json.dumps(updated)))
 
 
+def compare_scope(cur, check, people):
+    """Use exactly the same eligible employees as the final release guard."""
+    query = check.partition('FOR r IN')[2].partition('\n    LOOP')[0].strip()
+    require(query.startswith('WITH channels AS') and query.endswith('FROM routes ORDER BY team,id'),
+            'Unexpected route query')
+    cur.execute(query)
+    extra, voice, excluded = [], [], defaultdict(list)
+    for row in cur.fetchall():
+        uid = row['id']
+        if row['voice_review']:
+            voice.append(uid)
+        if row['sms_review']:
+            if uid not in people:
+                extra.append(uid)
+            else:
+                _, team, cc, _ = people[uid]
+                require((row['team'], row['old_sms']) == (team, cc), f'Route drift {uid}')
+        elif uid not in people and row['own'].get('channel_id') is None:
+            cc = row['old_sms']
+            parent = row['parent']
+            if row['own'].get('sms') is False:
+                reason = 'personal SMS disabled'
+            elif 'sms_countries' in parent and cc not in parent['sms_countries']:
+                reason = 'outside team SMS countries'
+            else:
+                reason = 'no matching legacy route'
+            excluded[row['team'], reason].append(uid)
+    for key, ids in sorted(excluded.items()):
+        print('Unchanged unbound', *key, 'count', len(ids), 'IDs', ids)
+    require(not extra and not voice, f'Additional review required SMS IDs={extra} voice IDs={voice}')
+
+
 def pin(conn, people, guard, verify=False):
     """Caller owns the transaction. Run the release guard before allowing commit."""
     begin = 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;'
@@ -121,6 +153,7 @@ def pin(conn, people, guard, verify=False):
         for key, ids in sorted(summary.items()):
             print('team country channel country_cap shared_cap source',*key,'count',len(ids),'IDs',','.join(map(str,ids)))
         require(not verify or not changes, 'Bindings not complete')
+        compare_scope(cur, check, people)
         for uid,(team,patch) in changes.items():
             save(cur,uid,team,settings[uid],patch)
         cur.execute(check)

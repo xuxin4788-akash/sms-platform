@@ -96,11 +96,20 @@ class Binding(unittest.TestCase):
                     self.run_pin()
                 self.cur.execute('ROLLBACK TO before_change')
 
-    def test_extra_employee_rolls_back_every_binding(self):
+    def test_excluded_member_unchanged(self):
+        self.cur.execute("""INSERT INTO users(id,role,team_creator_id) VALUES(12,'team_member',2);
+            INSERT INTO business_access VALUES(12,2,'{"sms":false}',NULL)""")
+        self.assertIn('personal SMS disabled count 1 IDs [12]',self.run_pin()[1])
+        self.cur.execute("SELECT settings::jsonb FROM business_access WHERE uid=12")
+        self.assertEqual(self.cur.fetchone(),({'sms':False},))
+
+    def test_extra_employee_stops_before_writing(self):
         self.cur.execute("INSERT INTO users(id,role,team_creator_id) VALUES(12,'team_member',2)")
         self.cur.execute('SAVEPOINT before_pin')
-        with self.assertRaisesRegex(psycopg2.Error,'Review 1 employees'):
+        with self.assertRaisesRegex(ValueError,r'SMS IDs=\[12\]'):
             self.run_pin()
+        self.cur.execute('SELECT count(*) FROM access_history')
+        self.assertEqual(self.cur.fetchone(),(0,))
         self.cur.execute('ROLLBACK TO before_pin')
         self.cur.execute('SELECT count(*) FROM access_history')
         self.assertEqual(self.cur.fetchone(),(0,))

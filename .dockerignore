@@ -47,3 +47,8 @@ Thumbs.db
 *.apk
 .env.rotate-*
 docker-compose.override.yml
+
+# Local recovery artifacts must stay outside the application image.
+/backup/
+/app.py.bak
+/...
