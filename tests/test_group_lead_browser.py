@@ -92,6 +92,9 @@ class GroupLeadBrowser(unittest.TestCase):
             manager.wait_for_selector('#modal-overlay',state='hidden')
             manager.click(f'button[onclick="showPermModal({ids["lead"]})"]')
             switch = panel.locator('[name=group_lead]')
+            # The previous observer form can still be mounted during the async fetch.
+            panel.locator('[data-release]').wait_for(state='attached')
+            self.assertTrue(switch.is_checked())
             switch.uncheck()
             panel.locator('[data-release]').wait_for(state='visible')
             self.assertFalse(panel.locator('[name=member]').is_visible())
