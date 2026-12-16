@@ -4864,7 +4864,7 @@ def extension_availability():
 def _agent_choices(db, team, home, root):
     policy = business_policy.load(db,team)
     routes = {}
-    for cc in dict.fromkeys([home,'mx','pe']):
+    for cc in dict.fromkeys([home,'mx','pe','ar']):
         if not cc:
             continue
         flags = {ch: cc in business_policy.countries(policy,ch,home) and
@@ -5255,9 +5255,9 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
     are never returned elsewhere.
 
     When assign_extensions is True, each created user gets a free extension
-    auto-allocated from the pool of their country (u.country mx/co/pe, or the
+    auto-allocated from the pool of their country (u.country mx/co/pe/ar, or the
     global fallback pool). No manual assignment is allowed.
-    default_country (mx/co/pe/'') applies to rows that omit their own country.
+    default_country (mx/co/pe/ar/'') applies to rows that omit their own country.
     """
     db = get_db()
     requested_default = default_country
@@ -5471,7 +5471,7 @@ def _parse_excel_users(file_storage):
             return 'co'
         if s in ('pe', 'peru', 'perú', '51', '+51', '秘鲁'):
             return 'pe'
-        if s in ('ar', 'argentina', '54', '+54'):
+        if s in ('ar', 'argentina', '54', '+54', '阿根廷'):
             return 'ar'
         return s
 
@@ -5844,31 +5844,26 @@ def download_user_template():
     ws.cell(row=1, column=3).comment = Comment(
         'OPCIONAL. Nombre completo del usuario.', 'SMS Platform'
     )
-    ws.cell(row=1, column=4).comment = Comment(
-        'OPCIONAL. Pais del agente para asignar su extension: mx (Mexico), co (Colombia) o pe (Peru).',
-        'SMS Platform'
-    )
-
-    # Example rows
-    examples = [
-        ['juan.perez', 'Clave1234', 'Juan Perez', 'mx'],
-        ['maria.lopez', '', 'Maria Lopez', 'co'],
-        ['carlos.ruiz', '', 'Carlos Ruiz', 'pe'],
-    ]
-    for row in examples:
-        ws.append(row)
-
-    ws.column_dimensions['A'].width = 22
-    ws.column_dimensions['B'].width = 18
-    ws.column_dimensions['C'].width = 28
-    ws.column_dimensions['D'].width = 10
-
-    # Note row: extensions are assigned by the system, not from the file.
-    note_row = len(examples) + 3
-    note_cell = ws.cell(row=note_row, column=1,
-                        value='Nota: la columna "pais" define de que pool de extensiones se asigna (mx/co/pe). Las extensiones no se escriben en el archivo; se asignan automaticamente (marque "Asignar extension" al importar).')
-    note_cell.font = Font(italic=True, color='B45309')
-    ws.merge_cells(start_row=note_row, start_column=1, end_row=note_row, end_column=4)
+    # Keep all examples outside the data rows so uploading the template never
+    # creates example accounts or counts an instruction as an extra employee.
+    from openpyxl.worksheet.datavalidation import DataValidation
+    codes = [cc.upper() for cc in _SUPPORTED_COUNTRIES]
+    legend = ' · '.join(f'{cc.upper()} {COUNTRY_LABELS[cc]}' for cc in _SUPPORTED_COUNTRIES)
+    ws['D1'].comment = Comment(
+        legend + '\nOpcional. Use un país autorizado. En blanco se aplica el país predeterminado.'
+        '\n国家可选，请使用已授权的国家。留空使用默认国家。', 'SMS Platform')
+    ws['F1'] = legend
+    ws['F1'].font = Font(bold=True, color='2563EB')
+    ws.column_dimensions['F'].width = 68
+    for col, width in zip('ABCD', (22,18,28,14)):
+        ws.column_dimensions[col].width = width
+    ws.freeze_panes = 'A2'
+    countries = DataValidation(type='list', formula1='"' + ','.join(codes) + '"', allow_blank=True)
+    countries.promptTitle = 'País / 国家'
+    countries.prompt = legend
+    countries.showInputMessage = True
+    ws.add_data_validation(countries)
+    countries.add('D2:D501')
 
     buf = BytesIO()
     wb.save(buf)
@@ -5877,6 +5872,7 @@ def download_user_template():
         buf,
         as_attachment=True,
         download_name='plantilla_usuarios.xlsx',
+        max_age=0,
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
     )
 

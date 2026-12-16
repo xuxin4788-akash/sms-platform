@@ -76,3 +76,39 @@ class AgentCountry(base.PolicyTest):
             db.execute("UPDATE business_access SET settings=? WHERE uid=?",(json.dumps(dict(policy,cross=False)),team))
             db.commit()
         self.assertEqual(leader.post(url,json=dict(username='denied',country='pe')).status_code,403)
+
+
+class ArgentinaTemplate(base.PolicyTest):
+    def check_policy(self, a):
+        from openpyxl import load_workbook
+        from test_agent_extensions_policy import seed
+        team = seed(a)
+        c = a.app.test_client()
+        with c.session_transaction() as sess:
+            sess.update(user_id=team,session_token='test')
+        book = load_workbook(BytesIO(c.get('/api/users/template').data))
+        ws = book.active
+        self.assertIn('AR Argentina',ws['D1'].comment.text)
+        dropdown = ws.data_validations.dataValidation[0]
+        self.assertEqual(str(dropdown.sqref),'D2:D501')
+        self.assertIn('AR',dropdown.formula1.strip('"').split(','))
+        ws.append(['agent-ar','','','AR'])
+        def file():
+            data = BytesIO()
+            book.save(data)
+            data.seek(0)
+            return data,'agents.xlsx'
+        self.assertEqual(c.post('/api/users/extension-preview',data={'file':file()}).json,
+                         {'countries':['ar']})
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE business_access SET settings=? WHERE uid=?",
+                       (json.dumps(dict(voice_countries=['mx','ar'],sms_countries=['mx'])),team))
+            db.execute("INSERT INTO extensions(country,extnumber) VALUES ('ar','9001')")
+            db.commit()
+        result = c.post('/api/users/bulk-import',data=dict(file=file(),assign_extensions='eligible'))
+        self.assertEqual(result.status_code,200)
+        users = c.get('/api/users').json['users']
+        self.assertEqual([(u['country'],u['extnumber']) for u in users],[('ar','9001')])
+        with a.app.app_context():
+            self.assertFalse(a.business_policy.member(a.get_db(),users[0])['sms'])

@@ -3074,14 +3074,14 @@ async function showBulkCreateModal() {
     showModal('Creacion Masiva de Usuarios',
         '<form data-batch onsubmit="handleBulkCreate(event)">' + batchHint() +
             '<div style="margin-bottom:12px;">' +
-                '<a href="/api/users/template" download="plantilla_usuarios.xlsx" class="btn btn-secondary" style="font-size:13px;padding:6px 12px;">⬇ Descargar plantilla Excel</a>' +
+                '<a href="/api/users/template?v=ar1" download="plantilla_usuarios.xlsx" class="btn btn-secondary" style="font-size:13px;padding:6px 12px;">⬇ Descargar plantilla Excel</a>' +
             '</div>' +
             '<div class="form-group"><label>' + (myRole === 'admin' ? 'Pais por defecto * (obligatorio para administradores)' : 'Pais por defecto (para asignar extensiones)') + '</label>' +
                 '<select id="bulk-country" style="max-width:280px;">' + agentOptions(myRole === 'admin') + '</select>' +
                 '<small class="text-secondary">'+smsText('El país de la fila tiene prioridad.','每行填写的国家优先。')+'</small>' +
             '</div>' +
             '<div class="form-group"><label>Lista de usuarios *</label>' +
-                '<textarea name="users_text" id="bulk-users-text" rows="10" style="width:100%;font-family:monospace;font-size:13px;" placeholder="usuario,contrasena,nombre_completo,pais&#10;jperez,,Juan Perez,mx&#10;mlopez,,Maria Lopez,pe&#10;garcia,,," required></textarea>' +
+                '<textarea name="users_text" id="bulk-users-text" rows="10" style="width:100%;font-family:monospace;font-size:13px;" placeholder="usuario,contrasena,nombre_completo,pais&#10;jperez,,Juan Perez,mx&#10;mlopez,,Maria Lopez,pe&#10;garcia,,,AR" required></textarea>' +
                 '<small class="text-secondary">Formato: <strong>usuario,contrasena,nombre_completo,pais</strong> (una linea por usuario). Solo el <strong>usuario es obligatorio</strong>; contrasena, nombre y pais son opcionales. Use un país de la lista. Las <strong>extensiones no se indican aqui</strong>: se asignan automaticamente marcando la opcion inferior. ' +
                 '<br>Descargue la plantilla Excel o pegue datos desde Excel/CSV (use coma como separador).</small>' +
             '</div>' +
@@ -3151,7 +3151,7 @@ function normalizeCountryInput(val) {
     if (['mx', 'mexico', 'méxico', 'mex', '52', '+52', '墨西哥'].indexOf(v) >= 0) return 'mx';
     if (['co', 'colombia', 'col', '57', '+57'].indexOf(v) >= 0) return 'co';
     if (['pe', 'peru', 'perú', 'per', '51', '+51', '秘鲁'].indexOf(v) >= 0) return 'pe';
-    if (['ar', 'argentina', '54', '+54'].indexOf(v) >= 0) return 'ar';
+    if (['ar', 'argentina', '54', '+54', '阿根廷'].indexOf(v) >= 0) return 'ar';
     return '';
 }
 
@@ -3275,7 +3275,7 @@ async function showBulkImportModal() {
             '<div class="form-group">' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">' +
                     '<label style="margin:0;">Archivo Excel (.xlsx) *</label>' +
-                    '<a href="/api/users/template" download="plantilla_usuarios.xlsx" style="font-size:12px;font-weight:500;color:var(--primary);text-decoration:none;display:inline-flex;align-items:center;gap:4px;">' +
+                    '<a href="/api/users/template?v=ar1" download="plantilla_usuarios.xlsx" style="font-size:12px;font-weight:500;color:var(--primary);text-decoration:none;display:inline-flex;align-items:center;gap:4px;">' +
                         '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>' +
                         'Descargar plantilla' +
                     '</a>' +
