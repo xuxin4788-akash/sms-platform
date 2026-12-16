@@ -4868,7 +4868,7 @@ def _agent_choices(db, team, home, root):
         if not cc:
             continue
         flags = {ch: cc in business_policy.countries(policy,ch,home) and
-                 (root or business_policy.allowed(policy,ch)) for ch in ('sms','voice')}
+                 (root or business_policy.can_delegate(policy,ch)) for ch in ('sms','voice')}
         if cc == home or any(flags.values()):
             routes[cc] = flags
     return dict(home=home, routes=routes)
@@ -4987,6 +4987,10 @@ def create_user():
         category_id = get_default_category_id()
     if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
         return jsonify({'error': 'El equipo seleccionado no existe'}), 400
+    if current['role'] == 'team_admin' and assign_extension:
+        denial = business_policy.guard(db,current)
+        if denial:
+            return denial
     selected = {}
     if role == 'team_member':
         country, selected, err = _agent_selection(db,team_creator_id,data.get('country'),
@@ -5032,7 +5036,12 @@ def update_user(user_id):
     data = request.get_json()
     current = g.user
     db = get_db()
-    lock_user_row(db, user_id)
+    if current['role'] == 'team_admin' and (data.get('assign_extension') or data.get('release_extension')):
+        denial = _lock_batch(db,[user_id])
+        if denial:
+            return denial
+    else:
+        lock_user_row(db, user_id)
     user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
     if not user:
         return jsonify({'error': 'Usuario no encontrado'}), 404

@@ -46,10 +46,19 @@ class PhoneBrowser(unittest.TestCase):
                 return page
             page = login('leader')
             page.click('[data-page="users"]')
-            page.check(f'.user-row-check[data-id="{uid}"]')
+            page.wait_for_selector('#refill-phones',state='attached')
+            self.assertFalse(page.locator('#refill-phones').is_visible())
+            self.assertEqual(page.locator('.user-row-check').count(),0)
             self.assertFalse(page.locator('#bulk-delete-btn').is_visible())
             self.assertFalse(page.locator('[onclick="showBulkPasswordModal()"]').is_visible())
             self.assertFalse(page.locator('[onclick^="showEditUserModal("]').is_visible())
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute("UPDATE business_access SET settings=? WHERE uid=?",
+                           ('{"voice":true,"manage":true,"create":false}',team))
+                db.commit()
+            page.reload(wait_until='domcontentloaded')
+            page.check(f'.user-row-check[data-id="{uid}"]')
             page.on('dialog',lambda d:d.accept())
             page.evaluate('window.panelConfirm=()=>true')
             with page.expect_response('**/api/users/refill-extensions') as result:

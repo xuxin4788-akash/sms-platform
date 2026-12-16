@@ -83,11 +83,17 @@ def home_allowed(settings, channel, home):
     return channel + '_countries' not in settings or home in countries(settings, channel, home)
 
 
+def can_delegate(settings, key):
+    # Managing phones requires account management. Employee service access
+    # remains independent, including existing calls and assignments.
+    return allowed(settings, key) and (key != 'voice' or allowed(settings, 'manage'))
+
+
 def user_actions(db, user):
     if user['role'] != 'team_admin':
         return {}
     settings = load(db, user['id'])
-    flags = {key: allowed(settings, key) for key in MANAGEMENT}
+    flags = {key: can_delegate(settings, key) for key in MANAGEMENT}
     flags['auto_voice'] = flags['voice'] and home_allowed(settings, 'voice', (user.get('country') or '').lower())
     return flags
 
@@ -151,7 +157,7 @@ def guard(db, user):
         checks.append('mail' if body.get('type') == 'email' else 'sms')
     if endpoint in EXPORTS or request.args.get('export','').strip().lower() in ('1','true','yes'):
         checks.append('export')
-    if any(not allowed(settings, key) for key in checks):
+    if any(not can_delegate(settings, key) for key in checks):
         return jsonify(error='Operación no autorizada por el administrador'), 403
 
 
@@ -414,6 +420,10 @@ def install(api):
                         return jsonify(error='País no válido'), 400
             updated = {**config, **patch}
             if leader:
+                if patch.get('voice') and not allowed(updated,'manage'):
+                    return jsonify(error='Active Gestionar cuentas / 请先开启账户管理权限'), 400
+                if patch.get('manage') is False:
+                    updated['voice'] = False
                 newly_free = sorted(unlimited_routes(updated, home) - unlimited_routes(config, home))
                 if newly_free and body.get('confirm_unlimited') != newly_free:
                     return jsonify(error='Confirme los países sin límite de SMS.',
@@ -434,7 +444,7 @@ def install(api):
                                    ('mail',{'mail','mail_limit'})]:
                     if not fields.intersection(patch):
                         continue
-                    if not root and not allowed(parent, ch):
+                    if not root and not can_delegate(parent, ch):
                         return jsonify(error='Asignación no autorizada'), 403
                     if ch == 'voice' and patch.get('extension') == 0:
                         if patch.get('voice') is not False or 'voice_country' in patch:
@@ -486,7 +496,7 @@ def install(api):
                             ready=all((r[k] or '').strip() for k in ('domain','spid','api_pwd'))))
             for r in db.execute("""SELECT id,country,extnumber,assigned_to FROM extensions
                     WHERE assigned_to IS NULL OR assigned_to=? ORDER BY country,extnumber""",(uid,)).fetchall():
-                if r['country'] in countries(parent,'voice',home):
+                if (root or can_delegate(parent,'voice')) and r['country'] in countries(parent,'voice',home):
                     extensions.append(dict(id=r['id'],country=r['country'],number=r['extnumber'],mine=r['assigned_to']==uid))
         pages = [p['id'] for p in api.AVAILABLE_PAGES if p['id'] not in api.ADMIN_ONLY_PAGES
                  and (p['id'] != 'agent-report' or user['role'] == 'team_admin')]

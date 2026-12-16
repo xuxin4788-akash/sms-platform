@@ -9,7 +9,7 @@ async function showPermModal(uid, onSaved) {
         const self = uid === state.user.id;
         const data = analyst && d.active ? await api('/api/access/' + uid) : null;
         const flags = d.management;
-        const disabled = mode => (!d.active || self || !team || (!d.root && parent[mode] === false)) ? 'disabled' : '';
+        const disabled = mode => (!d.active || self || !team || (!d.root && (parent[mode] === false || (mode === 'voice' && parent.manage === false)))) ? 'disabled' : '';
         const check = (name, title, on, lock = '') =>
             '<label class="perm-line"><input type="checkbox" name="' + name + '" ' +
             (on ? 'checked ' : '') + lock + '>' + escapeHtml(title) + '</label>';
@@ -67,7 +67,7 @@ async function showPermModal(uid, onSaved) {
                         '\n' + newlyFree.map(cc => window.panelText(d.countries[cc])).join(', '))) return false;
                     return putPolicy(changes, newlyFree);
                 });
-            tab('Gestión','<p>La liquidación aparece al activar Ver costos del equipo y Consultar liquidación del equipo. El CSV requiere además Exportar datos.</p><div class="perm-grid">' +
+            tab('Gestión','<p>' + smsText('Para asignar extensiones también debe activar Gestionar cuentas.', '分配话机必须同时开启账户管理权限。') + '</p><p>La liquidación aparece al activar Ver costos del equipo y Consultar liquidación del equipo. El CSV requiere además Exportar datos.</p><div class="perm-grid">' +
                 Object.entries(flags).map(([k,v]) => check(k,v,k==='settlement' ? cfg[k]===true : cfg[k] !== false,disabled(k))).join('') + '</div>',
                 self || !d.active ? null : form => putPolicy(Object.fromEntries(Object.keys(flags).map(k=>[k,form.elements[k].checked]))));
         } else if (role === 'team_member') {
@@ -163,6 +163,9 @@ async function showPermModal(uid, onSaved) {
                     }
                 }
                 if (leader && item.title === 'Gestión') {
+                    const voice = form.elements.voice;
+                    voice.disabled = !!disabled('voice') || !form.elements.manage.checked;
+                    if (!form.elements.manage.checked) voice.checked = false;
                     const box = form.elements.settlement;
                     if (box) {
                         box.disabled = !!disabled('settlement') || !form.elements.cost.checked;

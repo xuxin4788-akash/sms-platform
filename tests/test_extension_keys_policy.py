@@ -41,9 +41,24 @@ class Credentials(base.PolicyTest):
                 db.commit()
         set_manager('{"voice":false,"manage":true}')
         self.assertEqual(fill(one).status_code,403)
-        set_manager('{"voice":true,"manage":false,"create":false,"voice_countries":["mx","pe"]}')
+        set_manager('{"voice":true,"manage":false,"create":true,"voice_countries":["mx","pe"]}')
         self.assertEqual(boss.post('/api/users/bulk-password',json=dict(ids=[one],preview=True)).status_code,403)
         self.assertEqual(boss.put('/api/users/'+str(one),json=dict(full_name='changed')).status_code,403)
+        self.assertEqual(fill(one).status_code,403)
+        self.assertFalse(boss.get('/api/users').json['actions']['voice'])
+        entry = '/api/users/'+str(one)+'/policy'
+        state = boss.get(entry).json
+        self.assertFalse(state['extensions'])
+        self.assertEqual(boss.put(entry,json=dict(previous=state['previous'],
+            changes=dict(voice=True,extension=1,voice_country='mx'))).status_code,403)
+        self.assertEqual(boss.post('/api/users',json=dict(username='blocked',country='mx',
+            assign_extension=True)).status_code,403)
+        self.assertEqual(boss.post('/api/users/bulk',json=dict(users=[dict(username='blocked')],
+            assign_extensions='eligible')).status_code,403)
+        from test_agent_extensions_policy import sheet
+        self.assertEqual(boss.post('/api/users/bulk-import',data=dict(file=sheet('mx'),
+            assign_extensions='eligible')).status_code,403)
+        set_manager('{"voice":true,"manage":true,"voice_countries":["mx","pe"]}')
         self.assertEqual(fill(one,other).status_code,403)
         self.assertEqual(agent.post(path,json=dict(ids=[one])).status_code,403)
         with a.app.app_context():

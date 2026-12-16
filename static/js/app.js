@@ -2603,7 +2603,7 @@ async function renderUsers(container, resetFilters = false) {
         const actions = viewer.userActions = data.actions || {};
         function applyActions() {
             const btn = container.querySelector('#refill-phones');
-            btn.style.display = actions.voice === false ? 'none' : '';
+            btn.style.display = actions.manage === false || actions.voice === false ? 'none' : '';
             btn.textContent = smsText('Asignar extensiones pendientes','一键补分配分机');
             btn.onclick = () => refillPhones(container);
             const visibility = {
@@ -2623,10 +2623,7 @@ async function renderUsers(container, resetFilters = false) {
             else if (myRole === 'team_admin') canEdit = ['team_member','data_agent'].includes(u.role) && u.team_creator_id === state.user.id;
             const canViewPolicy = myRole === 'admin' || canEdit;
             canEdit = canEdit && actions.manage !== false;
-            // Management and service delegation are independent.
-            const canRefill = canViewPolicy && actions.voice === true && u.role === 'team_member' &&
-                u.is_active && !u.deleted_at && !u.extnumber;
-            var checkbox = (canEdit || canRefill) ? '<input type="checkbox" class="user-row-check" data-id="' + u.id + '" data-username="' + escapeHtml(u.username) + '" onchange="onBulkUserSelect()" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;">' : '';
+            var checkbox = canEdit ? '<input type="checkbox" class="user-row-check" data-id="' + u.id + '" data-username="' + escapeHtml(u.username) + '" onchange="onBulkUserSelect()" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;">' : '';
             var editBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="showEditUserModal(' + u.id + ')" title="Editar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg></button>' : '';
             var roleBtn = u.role !== 'admin' && canViewPolicy
                 ? '<button class="btn btn-secondary btn-sm" onclick="showPermModal(' + u.id + ')">Permisos</button>' : '';
