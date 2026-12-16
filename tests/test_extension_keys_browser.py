@@ -19,6 +19,8 @@ class PhoneBrowser(unittest.TestCase):
         team = seed(a)
         with a.app.app_context():
             db = a.get_db()
+            db.execute("UPDATE business_access SET settings=? WHERE uid=?",
+                       ('{"voice":true,"manage":false,"create":false}', team))
             uid = db.execute("""INSERT INTO users(username,password_hash,role,team_creator_id,country)
                 VALUES ('newuser',?,'team_member',?,'mx')""",(a.hash_password('sample123'),team)).lastrowid
             row = db.execute("SELECT id FROM extensions WHERE extnumber='7001'").fetchone()
@@ -45,6 +47,9 @@ class PhoneBrowser(unittest.TestCase):
             page = login('leader')
             page.click('[data-page="users"]')
             page.check(f'.user-row-check[data-id="{uid}"]')
+            self.assertFalse(page.locator('#bulk-delete-btn').is_visible())
+            self.assertFalse(page.locator('[onclick="showBulkPasswordModal()"]').is_visible())
+            self.assertFalse(page.locator('[onclick^="showEditUserModal("]').is_visible())
             page.on('dialog',lambda d:d.accept())
             page.evaluate('window.panelConfirm=()=>true')
             with page.expect_response('**/api/users/refill-extensions') as result:

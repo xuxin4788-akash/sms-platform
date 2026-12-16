@@ -15169,9 +15169,8 @@ def refill_extensions():
     if denied:
         return denied
     current = members()
-    actions = business_policy.user_actions(db,g.user)
-    if (not all(actions.get(k,True) for k in ('manage','voice')) or
-        any(i not in current or current[i]['team_creator_id']!=before[i]['team_creator_id'] for i in ids)):
+    # _lock_batch rechecks the voice delegation after locking the manager.
+    if any(i not in current or current[i]['team_creator_id']!=before[i]['team_creator_id'] for i in ids):
         db.rollback()
         return jsonify(error='Sin autorización / 无权分配'),403
     pools = _free_extensions(db)

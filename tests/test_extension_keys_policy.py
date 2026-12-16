@@ -34,6 +34,16 @@ class Credentials(base.PolicyTest):
         path = '/api/users/refill-extensions'
         def fill(*ids):
             return boss.post(path,json=dict(ids=ids))
+        def set_manager(settings):
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute("UPDATE business_access SET settings=? WHERE uid=?",(settings,team))
+                db.commit()
+        set_manager('{"voice":false,"manage":true}')
+        self.assertEqual(fill(one).status_code,403)
+        set_manager('{"voice":true,"manage":false,"create":false,"voice_countries":["mx","pe"]}')
+        self.assertEqual(boss.post('/api/users/bulk-password',json=dict(ids=[one],preview=True)).status_code,403)
+        self.assertEqual(boss.put('/api/users/'+str(one),json=dict(full_name='changed')).status_code,403)
         self.assertEqual(fill(one,other).status_code,403)
         self.assertEqual(agent.post(path,json=dict(ids=[one])).status_code,403)
         with a.app.app_context():

@@ -120,6 +120,8 @@ def guard(db, user):
     if endpoint=='create_user' and body.get('role')=='data_agent' and body.get('assign_extension'):
         return jsonify(error='Data Agent no admite extensión'),400
     checks = []
+    if endpoint == 'refill_extensions':
+        checks.append('voice')
     if endpoint in EDITS:
         checks.append('manage')
     if endpoint in CREATES:
