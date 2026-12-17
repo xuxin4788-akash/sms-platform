@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from functools import wraps
 import access_policy
+import work_watch
 import business_policy
 import infinity_archive
 import report_refresh
@@ -1540,6 +1541,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
         access_policy.init_policy(DBWrapper(conn, "postgres"))
         _init_mail_billing(DBWrapper(conn, "postgres"))
         infinity_archive.init(DBWrapper(conn, "postgres"))
+        work_watch.init(DBWrapper(conn, "postgres"))
         # Release the bootstrap session-level advisory lock so the next worker
         # waiting on it can proceed (the connection close would also release it).
         try:
@@ -2776,6 +2778,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
         access_policy.init_policy(DBWrapper(db, "sqlite"))
         _init_mail_billing(DBWrapper(db, "sqlite"))
         infinity_archive.init(DBWrapper(db, "sqlite"))
+        work_watch.init(DBWrapper(db, "sqlite"))
         db.close()
 
 # ============================================================
@@ -3077,7 +3080,7 @@ def login_required(f):
             session.clear()
             return jsonify({'error': 'Sesion invalidada. Se ha iniciado sesion en otro dispositivo.'}), 401
         session['role'] = user['role']
-        if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password'):
+        if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch'):
             return jsonify(error='Acceso de solo lectura restringido'), 403
         g.user = user
         denial = business_policy.guard(get_db(), user)
@@ -5017,6 +5020,8 @@ def update_user(user_id):
             access_policy.audit(db, current['id'], user_id, user['team_creator_id'] or user_id, old_policy, {})
         db.execute('DELETE FROM business_access WHERE uid=?', (user_id,))
     if changed_scope or not is_active:
+        if user['role']=='team_member':
+            db.execute("UPDATE work_watch SET phase='off' WHERE uid=?", (user_id,))
         access_policy.revoke(db, user_id, current['id'])
         if not password:
             updates.append('session_token=NULL')
@@ -6942,6 +6947,7 @@ def create_contact():
             (name, phone, notes, remark, group_id, app_name, amount, discount_amount, payment_link, email,
              next_follow_up_at, follow_up_note, session.get('user_id'))
         )
+        work_watch.touch(db, 'contact')
         db.commit()
         return jsonify({'message': 'Contacto creado', 'phone': phone}), 201
     except Exception as e:
@@ -7046,6 +7052,8 @@ def quick_contacts():
             VALUES (?,?,?,?,?,?,?,?,?,?)""",
             (r['name'],r['phone'],r['app_name'],r['amount'] or '0',r['discount_amount'] or '0',
              r['email'],r['payment_link'],r['notes'],group,uid))
+    if result:
+        work_watch.touch(db, 'contact')
     db.commit()
     return jsonify(created=len(result)), 201
 
@@ -7102,6 +7110,8 @@ def import_device_contacts():
             (name, phone, notes, payload.get('remark', 'Contacto del dispositivo'), group_id, session.get('user_id'))
         )
         created += 1
+    if created:
+        work_watch.touch(db, 'contact')
     db.commit()
     return jsonify({'message': 'Contactos importados', 'created': created, 'skipped': skipped}), 201
 
@@ -7158,6 +7168,8 @@ def update_contact(contact_id):
         (name, phone, notes, remark, group_id, keep_app, app_name, amount, discount_amount, payment_link, email,
          next_follow_up_at, follow_up_note, contact_id)
     )
+    if follow_up_note and follow_up_note != (contact['follow_up_note'] or '').strip():
+        work_watch.touch(db, 'note')
     db.commit()
     return jsonify({'message': 'Contacto actualizado'})
 
@@ -7402,6 +7414,8 @@ def import_contacts():
                 (name, phone, notes, remark, row_group_id, app_name, amount, discount_amount, payment_link, email, owner_id)
             )
             imported += 1
+        if imported:
+            work_watch.touch(db, 'contact')
         db.commit()
         result = {'imported': imported}
         if errors:
@@ -7875,6 +7889,8 @@ def _sms_phase2_send(db, pending_rows, api_configured, sms_config):
             "UPDATE sms_records SET submitted_at=dispatch_at "
             f"WHERE id IN ({marks}) AND dispatch_token=? AND submitted_at IS NULL",
             (*ids, batch[0]['token']))
+        if request and request.endpoint == 'send_sms':
+            work_watch.touch(db, 'sms')
         db.commit()
 
     if api_configured and len(pending_rows) == 1:
@@ -14007,6 +14023,8 @@ def voice_place_call_route():
         )
         # Commit each call immediately: a fast Infinity CDR callback may arrive
         # before the whole batch finishes, and a late commit would drop it.
+        if status != 'failed':
+            work_watch.touch(db, 'dial')
         db.commit()
         results.append({'phone': phone, 'status': status, 'call_sid': res['call_sid'],
                         'extnumber': res.get('extnumber', ''),
@@ -17697,6 +17715,7 @@ def audit_member_routes():
         db.rollback()
 
 
+work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions, _real_infin8linx_rows, _parse_cdr_datetime)
 business_policy.install(sys.modules[__name__])
 access_policy.install(app, get_db, manager_required, login_required, lock_user_row,
                       ve_day_utc_bounds, _utc_to_ve, resolve_voice_config, lambda *args: infin8linx_get_record_url(*args),
@@ -17736,6 +17755,7 @@ with app.app_context():
         db.execute('SELECT uid FROM business_access LIMIT 0')
         db.execute('SELECT billed_micros FROM email_records LIMIT 0')
         _mail_baseline(db)
+        db.execute('SELECT uid,phase,last_ms FROM work_watch LIMIT 0')
         db.execute('SELECT call_key FROM infinity_cdr LIMIT 0')
     elif db_mode in ('legacy', 'migrate'):
         init_db()

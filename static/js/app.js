@@ -730,6 +730,7 @@ function goLogin() {
 }
 
 function showLogin() {
+    WorkWatch.clear();
     clearExtensionPanel();
     document.querySelectorAll('dialog.sms-check').forEach(d=>d.close());
     clearBatch();
@@ -738,6 +739,7 @@ function showLogin() {
 }
 
 function showMainApp() {
+    WorkWatch.mount(state.user);
     clearExtensionPanel();
     document.getElementById('login-screen').style.display = 'none';
     document.getElementById('main-layout').style.display = 'flex';
