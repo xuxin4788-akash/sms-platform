@@ -7,7 +7,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 WorkingDirectory=/opt/sms-platform
-ExecStart=/usr/bin/env docker compose run --no-deps --rm -T --name sms-work-watch app python -B app.py watch-work
+ExecStart=/usr/bin/env bash deploy/run-work-watch.sh
 ExecStop=-/usr/bin/env docker stop --time 10 sms-work-watch
 Restart=always
 RestartSec=10

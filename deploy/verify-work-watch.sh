@@ -62,3 +62,6 @@ with open(os.path.join(os.environ["WATCH_STATE_DIR"],"scanner.lock"),"rb") as f:
 '
 docker inspect --format '应用日志轮换 {{json .HostConfig.LogConfig}}' sms-platform-app
 docker compose ps
+limits=$(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.CpuShares}} {{.HostConfig.OomScoreAdj}}' sms-work-watch)
+echo "监控容器 NanoCPUs / 内存字节 / CPU 权重 / OOM 调整值 $limits"
+test "$limits" = "500000000 402653184 128 500"

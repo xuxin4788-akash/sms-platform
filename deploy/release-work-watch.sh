@@ -36,6 +36,7 @@ before=$(snapshot)
 echo "===== 2. 构建及隔离测试 ====="
 git merge --ff-only "$target"
 test "$(git rev-parse HEAD)" = "$target"
+bash deploy/run-work-watch.sh check
 docker compose build app
 image=$(docker compose config --format json | python3 -c '
 import json, sys

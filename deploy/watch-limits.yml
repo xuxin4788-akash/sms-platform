@@ -1,0 +1,10 @@
+# Last override for the one-off scanner only. Never apply to the web service.
+services:
+  app:
+    cpu_shares: 128
+    oom_score_adj: 500
+    deploy:
+      resources:
+        limits:
+          cpus: '0.50'
+          memory: 384M

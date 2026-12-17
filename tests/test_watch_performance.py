@@ -103,3 +103,19 @@ class ScannerAndLogs(unittest.TestCase):
                 AccessLogger.access(object.__new__(AccessLogger),SimpleNamespace(status=str(code)+' Test'),None,
                     {'REQUEST_METHOD':method,'PATH_INFO':'/api/work/'+path},0)
             self.assertEqual(log.call_count,4)
+
+    def test_yield_is_bounded_and_rechecks_pressure(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        app = SimpleNamespace(app_context=nullcontext)
+        db = Mock()
+        ticks = []
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ,WATCH_STATE_DIR=root), \
+                patch.object(work_watch, 'busy', side_effect=[True,True,True,False]), \
+                patch.object(work_watch, 'scan', side_effect=lambda *args: ticks.append(sleep.call_count)), \
+                patch.object(Path,'touch') as touch, \
+                patch.object(work_watch.time,'sleep',side_effect=[None]*5+[StopIteration]) as sleep:
+            with self.assertRaises(StopIteration):
+                work_watch.serve(app,lambda:db,None,None)
+            self.assertEqual(ticks,[0,3,5])
+            self.assertEqual(touch.call_count,3)

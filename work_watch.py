@@ -318,6 +318,14 @@ def statistics(db, people, lo, hi):
         row['offline']//=1000
 
 
+def busy(db):
+    # A single cheap snapshot. PostgreSQL exposes same-role activity to sms_runtime.
+    return db.execute("""SELECT count(*) >= 4 OR
+        coalesce(bool_or(wait_event_type='Lock'), false) AS busy
+        FROM pg_stat_activity WHERE datname=current_database()
+        AND pid<>pg_backend_pid() AND backend_type='client backend' AND state='active'""").fetchone()['busy']
+
+
 def serve(app, get_db, routes, parse_time):
     """One foreground worker per shared volume. systemd restarts on error."""
     import fcntl
@@ -327,14 +335,23 @@ def serve(app, get_db, routes, parse_time):
     root.mkdir(mode=0o700,parents=True,exist_ok=True)
     with (root/'scanner.lock').open('a') as lease:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        deferred = None
         while True:
             start = time.monotonic()
             with app.app_context():
                 db = get_db()
                 db.execute("SET LOCAL statement_timeout='45s'")
                 db.execute("SET LOCAL lock_timeout='5s'")
-                scan(db,routes,parse_time)
-            Path('/tmp/work-scan.ok').touch()
+                # Never defer the initial scan or more than two consecutive ticks.
+                if deferred is not None and deferred < 2 and busy(db):
+                    deferred += 1
+                    if deferred == 1:
+                        print('work-watch: database busy, yielding to business requests',flush=True)
+                else:
+                    db.execute("SET LOCAL max_parallel_workers_per_gather=0")
+                    scan(db,routes,parse_time)
+                    Path('/tmp/work-scan.ok').touch()
+                    deferred = 0
             time.sleep(max(1,15-(time.monotonic()-start)))
 
 
