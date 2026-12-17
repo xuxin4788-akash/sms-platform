@@ -199,6 +199,10 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, manager=False, s
     if export and (not people or not all(r['export'] for r in people.values())):
         raise PermissionError('Exportación no autorizada')
 
+    if not counts_only:
+        import work_watch
+        work_watch.statistics(db,{mid:r for mid,r in people.items()
+                                  if manager or set(MEMBER_BUNDLE)<=rights[mid]},lo,hi)
     for service in ('sms','mail'):
         cap = 'read_'+service
         if not any(cap in rights[mid] for mid in people):
@@ -325,6 +329,8 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
                    sms='SMS',sms_ok='SMS enviados',sms_failed='SMS fallidos',segments='Segmentos',
                    unique_sms='Números SMS únicos',mail='Correos',mail_ok='Correos enviados',mail_failed='Correos fallidos')
     columns['lead_name'] = 'Líder asignado'
+    columns.update(presence='Estado actual',warnings='Alertas de inactividad',logouts='Salidas voluntarias',
+                   drops='Desconexiones',offline='Sin conexión (s)')
     sheet.append(list(columns.values()))
     for row in rows:
         sheet.append([row.get(k) for k in columns])
@@ -483,6 +489,8 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             return jsonify(error='Acceso denegado'), 403
         db.execute("UPDATE users SET password_hash=?,session_token=NULL WHERE id=?",
                    (hash_password(password),mid))
+        import work_watch
+        work_watch.stop(db,mid)
         audit(db, uid, mid, team, [], [['lead_password_reset',str(mid)]])
         db.commit()
         return jsonify(ok=True)

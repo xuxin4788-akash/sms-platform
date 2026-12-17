@@ -23,6 +23,8 @@ class WatchBrowser(unittest.TestCase):
                 db.execute('INSERT INTO users(username,password_hash,role,team_creator_id) VALUES (?,?,?,?)',
                            (name,a.hash_password('sample123'),role,ids.get('boss')))
                 ids[name] = db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
+            a.access_policy.replace(db,ids['boss'],ids['observer'],ids['boss'],
+                [[k,str(ids['worker'])] for k in a.access_policy.MEMBER_BUNDLE])
             db.commit()
         server = make_server('127.0.0.1',0,a.app,threaded=True)
         self.addCleanup(server.server_close)
@@ -46,35 +48,27 @@ class WatchBrowser(unittest.TestCase):
             worker.click('.watch-dialog section button')
             worker.locator('.watch-dialog section button').nth(1).wait_for()
             self.assertFalse(worker.locator('.watch-list').count())
-            observer = login('observer')
-            observer.wait_for_selector('#main-layout',state='visible')
-            self.assertFalse(observer.locator('#work-watch').count())
             with a.app.app_context():
-                db = a.get_db()
-                db.execute('UPDATE work_watch SET last_ms=last_ms-185000,since_ms=since_ms-185000 WHERE uid=?',(ids['worker'],))
+                db=a.get_db()
+                db.execute('UPDATE work_watch SET last_ms=last_ms-370000,since_ms=since_ms-370000 WHERE uid=?',(ids['worker'],))
                 db.commit()
-            manager = login('watchadmin')
-            manager.evaluate("""() => {
-                window.messages = [];
-                speechSynthesis.speak = s => messages.push(s.text);
-                const delay = window.setTimeout;
-                window.setTimeout = (fn,ms,...args) => delay(fn,ms===10000 ? 150 : ms,...args);
-            }""")
-            manager.click('#work-watch')
-            manager.wait_for_selector('.watch-alert')
-            self.assertIn('worker',manager.locator('.watch-alert').inner_text())
-            manager.click('.watch-tools button')
-            manager.wait_for_function("messages.some(x=>x.includes('worker'))")
-            for _ in range(2):
-                with manager.expect_response('**/api/work/watch'):
-                    manager.wait_for_timeout(200)
-            self.assertEqual(manager.evaluate("messages.filter(x=>x.includes('worker')).length"),1)
-            manager.click('.watch-dialog header button')
+                a.work_watch.scan(db,a._real_infin8linx_rows,a._parse_cdr_datetime)
+            manager=login('watchadmin')
+            manager.wait_for_selector('#main-layout',state='visible')
+            self.assertFalse(manager.locator('#work-watch').count())
+            observer=login('observer')
+            observer.wait_for_selector('#work-watch b')
+            observer.click('#work-watch')
+            observer.wait_for_selector('.watch-msg.watch-new')
+            self.assertIn('worker',observer.locator('.watch-msg').inner_text())
+            observer.click('.watch-msg')
+            observer.wait_for_selector('#work-watch b',state='hidden')
+            observer.click('.watch-dialog header button')
+            observer.click('[data-warning]')
+            observer.wait_for_selector('.watch-msg')
+            self.assertEqual(observer.locator('.watch-msg').count(),1)
             with worker.expect_response('**/api/work/shift') as saved:
                 worker.locator('.watch-dialog section button').first.click()
             self.assertEqual(saved.value.json()['phase'],'break')
-            manager.click('#work-watch')
-            manager.wait_for_selector('.watch-list tbody tr')
-            self.assertEqual(manager.locator('.watch-alert').count(),0)
             self.assertFalse(errors)
             browser.close()

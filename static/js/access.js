@@ -357,7 +357,9 @@ async function renderAgentReport(container) {
     const active = () => form.isConnected && state.user === viewer;
     const esc = v => escapeHtml(String(v ?? '—'));
     const cols = {
-        name:'Cuenta',team:'Equipo',lead_name:'Líder asignado',country:'País',extensions:'Extensiones',calls:'Llamadas',
+        name:'Cuenta',team:'Equipo',presence:smsText('Estado actual','当前状态'),
+        warnings:smsText('Alertas de inactividad','无行为警告'),logouts:smsText('Salidas voluntarias','主动退出'),
+        drops:smsText('Desconexiones','异常掉线'),offline:smsText('Tiempo sin conexión','累计离线'),lead_name:'Líder asignado',country:'País',extensions:'Extensiones',calls:'Llamadas',
         answered:'Conectadas',missed:'Sin conexión',rate:'Conexión',seconds:'Duración',
         sms:'SMS',sms_ok:'SMS enviados',sms_failed:'SMS fallidos',segments:'Segmentos',
         mail:'Correos',mail_ok:'Correos enviados',mail_failed:'Correos fallidos',unique_calls:'Destinos únicos',
@@ -365,7 +367,10 @@ async function renderAgentReport(container) {
         first:'Primera llamada',last:'Última llamada'
     };
     const format = (k,v) => v == null || v === '' ? '—' : k==='rate' ? v.toFixed(2)+'%' :
-        ['seconds','average'].includes(k) ? voiceCdrClock(v) : esc(v);
+        k==='presence'?({online:smsText('En línea','在线'),off:smsText('Fuera de turno','未上班'),
+        break:smsText('Pausa','休息中'),stale:smsText('Sin señal','连接异常'),lost:smsText('Desconectado','掉线'),
+        logout:smsText('Sesión cerrada','已退出')})[v] :
+        ['seconds','average','offline'].includes(k) ? voiceCdrClock(v) : esc(v);
     container.innerHTML = `<div class="agent-overview">
         <h1>Resumen de agentes</h1><p>${scopeLabel}</p>
         <form class="card"><label>Desde<input type="date" name="start" required></label>
@@ -454,6 +459,10 @@ async function renderAgentReport(container) {
         const total = agentRollup(visible);
         const cards = {members:'Miembros',calls:'Llamadas',answered:'Conectadas',rate:'Conexión',
             seconds:'Duración',sms:'SMS',mail:'Correos'};
+        if (visible.some(r=>r.warnings!=null)) {
+            cards.warnings=cols.warnings;
+            total.warnings=visible.reduce((n,r)=>n+(r.warnings||0),0);
+        }
         total.members = visible.length;
         const keys = Object.keys(cols).filter(key=>!hiddenColumns.has(key));
         output.innerHTML = '<div class="agent-totals">'+Object.entries(cards).map(([k,label])=>
@@ -465,6 +474,8 @@ async function renderAgentReport(container) {
                 '<button type="button" data-sort="'+k+'">'+cols[k]+'</button></th>').join('')+
             '</tr></thead><tbody>'+visible.map((r,i)=>'<tr>'+keys.map(k=>{
                 const value = format(k,r[k]);
+                if (k==='warnings' && analyst && !viewer.group_lead && r.warnings>0)
+                    return '<td><button type="button" data-warning="'+r.id+'">'+value+'</button></td>';
                 if (k==='lead_name') return '<td translate="no">'+value+'</td>';
                 if (k==='name' && analyst && r.can_reset) return '<td>'+value+
                     ' <button type="button" data-lead-reset="'+i+'">'+smsText('Restablecer contraseña','重置密码')+'</button></td>';
@@ -472,6 +483,7 @@ async function renderAgentReport(container) {
                 return '<td>'+(clickable ? '<button data-row="'+i+'" data-field="'+k+'">'+value+'</button>' : value)+'</td>';
             }).join('')+'</tr>').join('')+'</tbody></table></div>' :
             '<p>'+(data.rows.length?'Sin coincidencias':'No hay miembros asignados.')+'</p>');
+        output.querySelectorAll('[data-warning]').forEach(b=>b.onclick=()=>WorkWatch.details(b.dataset.warning,data.start,data.end));
         output.querySelectorAll('[data-lead-reset]').forEach(b=>b.onclick=()=>resetPassword(visible[b.dataset.leadReset]));
         output.querySelectorAll('[data-sort]').forEach(b=>b.onclick=()=>{
             const key=b.dataset.sort;

@@ -833,7 +833,7 @@ window.addEventListener('focus', refreshManagerMenu);
 async function logout() {
     clearExtensionPanel();
     clearBatch();
-    await api('/api/auth/logout', { method: 'POST' });
+    await api('/api/auth/logout', { method: 'POST', headers:{'X-Work-Exit':'manual','X-Work-User':String(state.user.id)} });
     state.user = null;
     showLogin();
 }

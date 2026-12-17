@@ -1,0 +1,9 @@
+[Unit]
+Description=Check working shifts for lost connections and verified activity gaps
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/sms-platform
+ExecStart=/usr/bin/env docker compose exec -T app python -B app.py scan-work
+TimeoutStartSec=90s

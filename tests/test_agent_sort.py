@@ -19,7 +19,7 @@ class OverviewSort(unittest.TestCase):
             page.set_content('<main></main>')
             page.add_script_tag(path=str(Path(__file__).resolve().parents[1]/'static/js/access.js'))
             page.evaluate("""async () => {
-                window.state={user:{role:'admin'}};
+                window.smsText=(es,zh)=>es; window.state={user:{role:'admin'}};
                 window.todayLocalStr=()=> '2026-12-15';
                 window.escapeHtml=window.voiceCdrClock=String;
                 window.downloadCsvExport=url=>window.ids=new URL(url,'https://example.test').searchParams.getAll('member');
@@ -36,7 +36,7 @@ class OverviewSort(unittest.TestCase):
                 await renderAgentReport(document.querySelector('main'));
             }""")
             names = page.locator('tbody td:first-child')
-            self.assertEqual(page.locator('th [data-sort]').count(), 24)
+            self.assertEqual(page.locator('th [data-sort]').count(), 29)
             self.assertEqual(names.all_text_contents(), ['A1','A2','A10','B'])
             page.click('[data-sort=lead_name]')
             self.assertEqual(names.all_text_contents(), ['A10','B','A2','A1'])

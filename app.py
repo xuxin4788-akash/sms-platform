@@ -3082,6 +3082,8 @@ def login_required(f):
         session['role'] = user['role']
         if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch'):
             return jsonify(error='Acceso de solo lectura restringido'), 403
+        if request.headers.get('X-Work-User',str(user['id']))!=str(user['id']):
+            return jsonify(error='Cuenta cambiada'),409
         g.user = user
         denial = business_policy.guard(get_db(), user)
         if denial:
@@ -4221,6 +4223,7 @@ def login():
     if not changed.rowcount:
         session.clear()
         return jsonify({'error': 'Credenciales invalidas'}), 401
+    work_watch.pulse(db, user, work_watch.now_ms(), login=True)
     db.commit()
     return jsonify({
         'user': {
@@ -4234,6 +4237,18 @@ def login():
 
 @app.route('/api/auth/logout', methods=['POST'])
 def logout():
+    if session.get('user_id') and request.headers.get('X-Work-Exit')=='manual':
+        db = get_db()
+        uid = session['user_id']
+        if request.headers.get('X-Work-User',str(uid))!=str(uid):
+            return jsonify(error='Cuenta cambiada'),409
+        lock_user_row(db,uid)
+        user = db.execute('SELECT * FROM users WHERE id=? AND session_token=? AND is_active=1 AND deleted_at IS NULL',
+                          (uid,session.get('session_token'))).fetchone()
+        if user:
+            work_watch.pulse(db,user,work_watch.now_ms(),leaving=True)
+            db.execute('UPDATE users SET session_token=NULL WHERE id=?',(uid,))
+        db.commit()
     session.clear()
     return jsonify({'message': 'Sesion cerrada'})
 
@@ -5021,7 +5036,7 @@ def update_user(user_id):
         db.execute('DELETE FROM business_access WHERE uid=?', (user_id,))
     if changed_scope or not is_active:
         if user['role']=='team_member':
-            db.execute("UPDATE work_watch SET phase='off' WHERE uid=?", (user_id,))
+            work_watch.stop(db,user_id)
         access_policy.revoke(db, user_id, current['id'])
         if not password:
             updates.append('session_token=NULL')
@@ -5048,6 +5063,7 @@ def update_user(user_id):
     if password:
         if len(password) < 6:
             return jsonify({'error': 'La contrasena debe tener minimo 6 caracteres'}), 400
+        work_watch.stop(db,user_id)
         updates.append("password_hash=?")
         params.append(hash_password(password))
         updates.append("session_token=?")
@@ -5104,6 +5120,7 @@ def _archive_user(db, uid, actor_id):
     access_policy.revoke(db, uid, actor_id)
     # Caller locks and authorizes the row. Keep the id, username and team for
     # historical joins. Release only extensions still owned by this account.
+    work_watch.stop(db,uid)
     db.execute("""UPDATE users SET deleted_at=CURRENT_TIMESTAMP, deleted_by=?,
                   updated_at=CURRENT_TIMESTAMP, is_active=0, session_token=NULL, extnumber=NULL
                   WHERE id=? AND deleted_at IS NULL""", (actor_id, uid))
@@ -5617,6 +5634,7 @@ def bulk_update_passwords():
     if changed != len(rows):
         db.rollback()
         return jsonify(error='Selección modificada / 所选账户已变化'),409
+    work_watch.stop_many(db,[r['id'] for r in rows])
     return _batch_result('updated', rows, [])
 
 
@@ -17715,7 +17733,7 @@ def audit_member_routes():
         db.rollback()
 
 
-work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions, _real_infin8linx_rows, _parse_cdr_datetime)
+work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
 business_policy.install(sys.modules[__name__])
 access_policy.install(app, get_db, manager_required, login_required, lock_user_row,
                       ve_day_utc_bounds, _utc_to_ve, resolve_voice_config, lambda *args: infin8linx_get_record_url(*args),
@@ -17756,6 +17774,9 @@ with app.app_context():
         db.execute('SELECT billed_micros FROM email_records LIMIT 0')
         _mail_baseline(db)
         db.execute('SELECT uid,phase,last_ms FROM work_watch LIMIT 0')
+        db.execute('SELECT beat FROM work_presence LIMIT 0')
+        db.execute('SELECT issued FROM work_event LIMIT 0')
+        db.execute('SELECT seen FROM work_inbox LIMIT 0')
         db.execute('SELECT call_key FROM infinity_cdr LIMIT 0')
     elif db_mode in ('legacy', 'migrate'):
         init_db()
@@ -17771,6 +17792,11 @@ with app.app_context():
         sys.exit(infinity_archive.audit_day(sys.modules[__name__],day.isoformat()))
 
     # One-shot systemd job. Never start the other delivery/retention workers.
+    if __name__ == '__main__' and sys.argv[1:] == ['scan-work']:
+        if db_mode!='runtime':
+            raise RuntimeError('Runtime only')
+        work_watch.scan(get_db(),_real_infin8linx_rows,_parse_cdr_datetime)
+        sys.exit(0)
     if __name__ == '__main__' and sys.argv[1:] == ['sync-infinity']:
         sys.exit(report_refresh.scheduled(sys.modules[__name__]))
 

@@ -66,6 +66,15 @@ def audit(conn, reports):
     if not leads:
         log('尚无有效组长，生产环境只能验证未分配及普通授权')
     if reports:
+        import work_watch
+        # Freeze elapsed seconds for the report and its workbook in this one-shot audit.
+        cutoff = work_watch.now_ms()
+        work_watch.now_ms = lambda: cutoff
+        audience = work_watch.audiences(db)
+        for (tid,mid), recipients in audience.items():
+            check(members.get(mid)==tid and recipients<=agents-leads, '提醒接收角色或团队异常')
+            check(all(mid in visible[agent] for agent in recipients),'提醒接收人范围异常')
+        log('提醒覆盖员工数',len(audience),'普通 Data Agent 分配关系',sum(map(len,audience.values())))
         app = Flask(__name__)
         policy.install(app, api['get_db'], lambda f:f, lambda f:f, None,
                        api['ve_day_utc_bounds'], None, None, None, api['_real_infin8linx_rows'],
@@ -95,10 +104,14 @@ def audit(conn, reports):
             log('报表名单和组长一致',uid,len(rows))
             if uid==admin:
                 sheet = load_workbook(io.BytesIO(report(uid,export=1).data),read_only=True).active
-                check(sheet.max_column==24 and sheet['X1'].value=='Líder asignado','Excel 表头异常')
-                actual = [(r[0],r[23]) for r in sheet.iter_rows(min_row=2,values_only=True)]
+                check(sheet.max_column==29 and sheet['X1'].value=='Líder asignado','Excel 表头异常')
+                records=list(sheet.iter_rows(min_row=2,values_only=True))
+                actual = [(r[0],r[23]) for r in records]
+                for record,row in zip(records,rows):
+                    check(record[24:]==tuple(row[k] for k in ('presence','warnings','logouts','drops','offline')),
+                          'Excel 行为统计差异')
                 check(actual==[(r['name'],r['lead_name']) for r in rows],'Excel 账户或组长差异')
-                log('Excel 24 列及组长核对通过',len(actual))
+                log('Excel 29 列及组长核对通过',len(actual))
     digest = hashlib.sha256(json.dumps([grants,sorted(agents)],sort_keys=True).encode()).hexdigest()
     log('授权 SHA256',digest)
     print(digest)

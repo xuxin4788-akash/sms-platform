@@ -31,64 +31,172 @@ class WorkWatchTest(base.PolicyTest):
             return c
         board, shift = '/api/work/watch','/api/work/shift'
         employee, supervisor = client(uid), client(lead)
-        def row():
-            resp = supervisor.get(board)
+        reader = client(observer)
+        def inbox():
+            resp=reader.get(board)
             self.assertEqual(resp.status_code,200,resp.data)
-            self.assertEqual([r['id'] for r in resp.json['rows']],[uid])
-            return resp.json['rows'][0]
-        def change(phase,code=200):
+            return resp.json
+        def tick():
+            with a.app.app_context():
+                work_watch.scan(a.get_db(),a._real_infin8linx_rows,a._parse_cdr_datetime)
+        def change(phase, code=200):
             self.assertEqual(employee.post(shift,json={'phase':phase}).status_code,code)
-        self.assertEqual(client(observer).get(board).status_code,403)
-        self.assertEqual(employee.get(board).status_code,403)
+        def beat():
+            self.assertEqual(employee.post('/api/work/pulse').status_code,200)
+        report='/api/agent/report?kind=overview&day=2027-01-15'
+        def stats():
+            resp=reader.get(report)
+            self.assertEqual(resp.status_code,200,resp.data)
+            return resp.json['rows'][0]
+        for i in (admin,team,lead,uid):
+            self.assertEqual(client(i).get(board).status_code,403)
+        self.assertEqual(reader.get(board+'?member='+str(peer)).status_code,403)
         self.assertEqual(supervisor.post(shift,json={'phase':'working'}).status_code,403)
-        self.assertEqual(len(client(admin).get(board).json['rows']),3)
-        self.assertEqual({r['id'] for r in client(team).get(board).json['rows']},{uid,peer})
-        start = 1800000000000
-        with patch.object(work_watch,'now_ms',return_value=start) as clock:
-            self.assertEqual(row()['phase'],'off')
+        with patch.object(work_watch,'now_ms',return_value=1800000000000) as clock:
             change('working')
-            clock.return_value += 179999
             change('working',409)
-            self.assertFalse(row()['alert'])
-            clock.return_value += 1
-            self.assertTrue(row()['alert'])
+            clock.return_value+=60000
+            self.assertEqual(stats()['presence'],'stale')
+            beat()
+            for _ in range(2):
+                clock.return_value+=120000
+                beat()
+            clock.return_value+=59999
+            tick()
+            self.assertEqual(inbox()['total'],0)
+            clock.return_value+=1
+            tick()
+            tick()
+            self.assertEqual(stats()['warnings'],1)
+            self.assertEqual(inbox()['unread'],1)
+            eid=inbox()['rows'][0]['eid']
+            self.assertEqual(reader.post(board,json={'eid':eid}).json['changed'],1)
+            self.assertEqual(inbox()['unread'],0)
+            self.assertEqual(stats()['warnings'],1)
             self.assertEqual(employee.post('/api/contacts',json={'name':'A','phone':'+525511112222'}).status_code,201)
-            self.assertEqual(row()['kind'],'contact')
             with a.app.app_context():
-                cid = a.get_db().execute('SELECT id FROM contacts WHERE created_by=?',(uid,)).fetchone()['id']
-            clock.return_value += 180000
-            note = '/api/contacts/'+str(cid)
+                db=a.get_db()
+                cid=db.execute('SELECT id FROM contacts WHERE created_by=?',(uid,)).fetchone()['id']
+                def kind():
+                    return db.execute('SELECT kind FROM work_watch WHERE uid=?',(uid,)).fetchone()['kind']
+                self.assertEqual(kind(),'contact')
+            clock.return_value+=10000
+            note='/api/contacts/'+str(cid)
             self.assertEqual(employee.put(note,json={'follow_up_note':'hello'}).status_code,200)
-            self.assertEqual(row()['kind'],'note')
-            clock.return_value += 180000
+            clock.return_value+=110000
+            tick()
+            self.assertEqual(stats()['drops'],1)
+            beat()
+            self.assertEqual(stats()['offline'],180)
+            clock.return_value+=60000
             self.assertEqual(employee.put(note,json={'follow_up_note':' hello '}).status_code,200)
-            self.assertTrue(row()['alert'])
-            change('break')
-            clock.return_value += 600000
-            self.assertFalse(row()['alert'])
-            change('working')
-            self.assertEqual(row()['idle'],0)
-            clock.return_value += 240000
-            self.assertTrue(row()['alert'])
             with a.app.app_context():
-                db = a.get_db()
-                cfg = dict(country='mx',api_domain='example.invalid',voice_appid='test')
-                source = a.infinity_archive.source(cfg)
+                db=a.get_db()
+                r=db.execute('SELECT * FROM work_watch WHERE uid=?',(uid,)).fetchone()
+                self.assertEqual(r['kind'],'note')
+                self.assertEqual(r['last_ms'],clock.return_value-170000)
+            change('break')
+            clock.return_value+=600000
+            tick()
+            self.assertEqual(inbox()['total'],2)
+            change('working')
+            clock.return_value+=360000
+            with a.app.app_context():
+                db=a.get_db()
+                cfg=dict(country='mx',api_domain='example.invalid',voice_appid='test')
+                source=a.infinity_archive.source(cfg)
                 db.execute("""INSERT INTO voice_configs(name,country,provider,api_domain,voice_appid,voice_accesskey,is_active)
                     VALUES('mex','mx','infin8linx','example.invalid','test','secret',TRUE)
                     ON CONFLICT(country) DO UPDATE SET provider='infin8linx',api_domain='example.invalid',
                     voice_appid='test',voice_accesskey='secret',is_active=1""")
-                db.execute("INSERT INTO infinity_progress VALUES(?, 'mx','2027-01-15 00:00:00','2027-01-16 00:00:00')",(source,))
-                db.execute("""INSERT INTO infinity_cdr(source,call_key,country,started_at,extension,answered,seconds,raw_json,binding,account_id,team_id)
-                     VALUES(?,'one','mx','2027-01-15 08:20:00','51',1,60,'{"direction":2}','matched',?,?)""",
-                     (source,uid,team))
+                db.execute("INSERT INTO infinity_progress VALUES(?, 'mx','2027-01-15 00:00:00','2027-01-15 08:20:00')",(source,))
                 db.commit()
-            self.assertEqual(row()['kind'],'infinity')
-            self.assertEqual(row()['idle'],120)
-            change('off')
-            self.assertFalse(row()['alert'])
+            with patch.object(a.business_policy,'voice_bindings',return_value={uid:(1,'mx')}):
+                tick()
+                self.assertEqual(stats()['warnings'],1)
+                with a.app.app_context():
+                    db=a.get_db()
+                    db.execute("UPDATE infinity_progress SET through_utc='2027-01-16 00:00:00' WHERE source=?",(source,))
+                    db.execute("""INSERT INTO infinity_cdr(source,call_key,country,started_at,extension,answered,seconds,raw_json,binding,account_id,team_id)
+                        VALUES(?,'one','mx','2027-01-15 08:22:00','51',1,60,'{"direction":2}','matched',?,?)""",(source,uid,team))
+                    db.commit()
+                tick()
+                self.assertEqual(stats()['warnings'],1)
+            beat()
+            employee.post('/api/auth/logout',headers={'X-Work-Exit':'manual'})
+            self.assertEqual(stats()['logouts'],1)
+            clock.return_value+=200000
+            tick()
+            self.assertEqual(stats()['drops'],2)
+            self.assertEqual(stats()['offline'],740)
             with a.app.app_context():
-                db = a.get_db()
-                a.access_policy.replace(db,team,lead,team,[])
+                db=a.get_db()
+                a.access_policy.replace(db,team,observer,team,[])
                 db.commit()
-            self.assertEqual(supervisor.get(board).status_code,403)
+            self.assertEqual(inbox()['total'],0)
+            self.assertEqual(reader.post(board,json={'eid':'all'}).status_code,403)
+
+
+class MonitorLifecycle(base.PolicyTest):
+    def check_policy(self,a):
+        import io
+        from openpyxl import load_workbook
+        with a.app.app_context():
+            db=a.get_db()
+            def create(name,role,team=None):
+                return db.execute("""INSERT INTO users(username,role,team_creator_id,password_hash)
+                    VALUES(?,?,?,?) RETURNING id""",(name,role,team,a.hash_password('sample123'))).fetchone()['id']
+            team=create('team','team_admin')
+            worker=create('watcher','team_member',team)
+            create('otherworker','team_member',create('otherteam','team_admin'))
+            agents=[create(name,'data_agent',team) for name in ['first','second','partial']]
+            for i,agent in enumerate(agents):
+                caps=(*a.access_policy.MEMBER_BUNDLE,'read_export') if i<2 else ('read_sms',)
+                a.access_policy.replace(db,team,agent,team,[[cap,str(worker)] for cap in caps])
+            db.commit()
+
+        def login(name):
+            client=a.app.test_client()
+            self.assertEqual(client.post('/api/auth/login',json=dict(username=name,password='sample123')).status_code,200)
+            return client
+        def tick():
+            with a.app.app_context():
+                work_watch.scan(a.get_db(),a._real_infin8linx_rows,a._parse_cdr_datetime)
+        base_url='/api/work/watch'
+        with patch.object(work_watch,'now_ms',return_value=1800000000000) as clock:
+            first,second,partial=map(login,['first','second','partial'])
+            staff=login('watcher')
+            self.assertEqual(staff.post('/api/work/shift',json={'phase':'working','uid':5}).status_code,400)
+            self.assertEqual(staff.post('/api/work/shift',json={'phase':'working'}).status_code,200)
+            clock.return_value+=5000
+            active=login('watcher')
+            self.assertEqual(staff.post('/api/work/pulse').status_code,401)
+            staff.post('/api/auth/logout')
+            self.assertEqual(first.get(base_url).json['total'],0)
+            clock.return_value+=179999
+            tick()
+            self.assertEqual(first.get(base_url).json['total'],0)
+            clock.return_value+=1
+            tick()
+            self.assertEqual(first.get(base_url).json['unread'],1)
+            self.assertEqual(partial.get(base_url).json['total'],0)
+            self.assertEqual(first.post(base_url,json={'eid':'all'}).json['changed'],1)
+            self.assertEqual(second.get(base_url).json['unread'],1)
+            self.assertEqual(active.post('/api/work/pulse').status_code,200)
+            clock.return_value+=1000
+            active.post('/api/auth/logout',headers={'X-Work-Exit':'manual'})
+            clock.return_value+=10000
+            active=login('watcher')
+            self.assertEqual(active.post('/api/work/shift',json={'phase':'off'}).status_code,200)
+            clock.return_value+=999000
+            tick()
+            self.assertEqual(first.get(base_url).json['total'],2)
+            report='/api/agent/report?kind=overview&day=2027-01-15'
+            self.assertNotIn('warnings',partial.get(report).json['rows'][0])
+            sheet=load_workbook(io.BytesIO(first.get(report+'&export=1').data)).active
+            self.assertEqual(sheet.max_column,29)
+            self.assertEqual([c.value for c in sheet[2][-4:]],[0,1,1,190])
+            self.assertEqual(first.get(report.replace('01-15','01-16')).json['rows'][0]['offline'],0)
+            with a.app.app_context():
+                db=a.get_db()
+                self.assertEqual(db.execute("SELECT count(*) AS n FROM work_event WHERE kind='replace'").fetchone()['n'],1)

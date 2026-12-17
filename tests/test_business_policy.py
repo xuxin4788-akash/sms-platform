@@ -94,17 +94,23 @@ class BusinessPermissions(base.PolicyTest):
             for number in ('+573111111111','+523111111111','+541100000000'):
                 db.execute("INSERT INTO contacts(name,phone,created_by) VALUES ('Foreign',?,?)",(number,outsider))
             db.commit()
+        self.assertEqual(member.post('/api/work/shift',json={'phase':'working'}).status_code,200)
+        def activity():
+            with a.app.app_context():
+                return a.get_db().execute('SELECT kind FROM work_watch WHERE uid=?',(user,)).fetchone()['kind']
         payload = dict(phones=['3111111111'],content='{nombre} {telefono}')
         for kind, path_name in [('sms','sms/send'), ('voice','voice/call')]:
             stale = dict(payload,expected_country=previous_routes[kind+'_country'])
             self.assertEqual(member.post('/api/'+path_name,json=stale).status_code,409)
         self.assertEqual(member.get('/api/my/send-quota').json['sms']['used'],0)
+        self.assertEqual(activity(),'working')
         with patch.object(a,'sms_api_send_single',return_value=dict(code=0,data={'msgid':'fake'})) as submit:
             sent = member.post('/api/sms/send',json=payload)
             self.assertEqual(sent.status_code,200,sent.json)
             self.assertEqual(submit.call_args.args[2]['id'],channel)
             self.assertEqual(submit.call_args.args[0],'+573111111111')
             self.assertEqual(submit.call_args.args[1],'Own +573111111111')
+        self.assertEqual(activity(),'sms')
         with patch.object(a,'voice_place_call',return_value=dict(status='completed',duration=1,price=0,
                           call_sid='fake',error_msg='',extnumber='990099')) as call:
             placed = member.post('/api/voice/call',json={'phones':['1100000000'],'script':'{telefono}|{nombre}'})
@@ -115,6 +121,7 @@ class BusinessPermissions(base.PolicyTest):
         with a.app.app_context():
             row = a.get_db().execute("SELECT script,country FROM voice_records WHERE created_by=?", (user,)).fetchone()
             self.assertEqual((row['script'], row['country']), ('+541100000000|', 'ar'))
+        self.assertEqual(activity(),'dial')
         # The first CO send predates enabling caps and must still count.
         for actor in (root,leader):
             self.assertEqual(actor.post('/api/config/daily-limit',json={'limit':1}).status_code,410)
