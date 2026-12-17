@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS work_inbox (
     agent INTEGER NOT NULL REFERENCES users(id), eid TEXT NOT NULL REFERENCES work_event(eid),
     seen BIGINT, PRIMARY KEY(agent,eid)
 );
+CREATE INDEX IF NOT EXISTS work_inbox_unread ON work_inbox(agent,eid) WHERE seen IS NULL;
+CREATE INDEX IF NOT EXISTS work_event_open ON work_event(uid,team) WHERE recovered IS NULL AND kind IN ('lost','logout');
 GRANT SELECT, INSERT, UPDATE ON work_presence,work_event,work_inbox TO sms_runtime;
 
 CREATE TABLE IF NOT EXISTS extension_secrets (

@@ -21,10 +21,11 @@ timeout = int(os.environ.get('GUNICORN_TIMEOUT') or 120)
 keepalive = 5
 
 # Worker recycling (prevent memory leaks)
-max_requests = 1000
-max_requests_jitter = 50
+max_requests = 3000
+max_requests_jitter = 300
 
 # Logging
+logger_class = 'watch_logging.AccessLogger'
 accesslog = '-'
 errorlog = '-'
 loglevel = 'info'

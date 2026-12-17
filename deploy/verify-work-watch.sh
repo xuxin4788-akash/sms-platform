@@ -16,6 +16,13 @@ SELECT count(*)>0 AND bool_and(is_active IS FALSE) AS paused FROM email_config \
 \else
 SELECT 1/0;
 \endif
+SELECT count(*)=2 AS indexed FROM pg_indexes WHERE schemaname='public'
+  AND indexname IN ('work_inbox_unread','work_event_open') \gset
+\if :indexed
+\echo '监控索引存在'
+\else
+SELECT 1/0;
+\endif
 SELECT phase,count(*) FROM work_watch GROUP BY phase;
 SELECT kind,count(*) AS events,count(recovered) AS closed FROM work_event GROUP BY kind;
 SELECT count(*) AS notifications,count(*) FILTER(WHERE seen IS NULL) AS unread FROM work_inbox;
@@ -30,12 +37,28 @@ SELECT 1/0;
 \endif
 ROLLBACK;
 SQL
-for timer in sms-infinity sms-work-watch; do
-    cmp "deploy/$timer.timer" "/etc/systemd/system/$timer.timer"
-    systemctl is-enabled "$timer.timer"
-    systemctl is-active "$timer.timer"
-    systemctl show "$timer.service" -p Result -p ExecMainStatus -p ExecMainExitTimestamp
-done
+cmp deploy/sms-infinity.timer /etc/systemd/system/sms-infinity.timer
 cmp deploy/sms-work-watch.service /etc/systemd/system/sms-work-watch.service
-systemctl list-timers sms-{work-watch,infinity}.timer --no-pager
+systemctl is-enabled sms-infinity.timer sms-work-watch.service
+systemctl is-active sms-infinity.timer
+systemctl is-active sms-work-watch.service
+if systemctl is-active --quiet sms-work-watch.timer; then echo "旧定时器仍在运行"; exit 1; fi
+systemctl list-timers sms-infinity.timer --no-pager
+systemctl show sms-work-watch.service -p NRestarts -p ActiveEnterTimestamp
+docker compose exec -T nginx grep -F 'combined if=$watch_log' /etc/nginx/conf.d/default.conf
+test "$(docker inspect -f '{{.Image}}' sms-work-watch)" = "$(docker inspect -f '{{.Image}}' sms-platform-app)"
+docker exec sms-work-watch python -B -c '
+import os,time
+age=time.time()-os.stat("/tmp/work-scan.ok").st_mtime
+print("最近一次监控扫描距今秒数",round(age,1))
+if not 0<=age<90: raise SystemExit("扫描超时")
+'
+docker compose exec -T app python -B -c '
+import fcntl,os
+with open(os.path.join(os.environ["WATCH_STATE_DIR"],"scanner.lock"),"rb") as f:
+    try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError: print("常驻监控已持有共享卷锁")
+    else: raise SystemExit("监控未持锁")
+'
+docker inspect --format '应用日志轮换 {{json .HostConfig.LogConfig}}' sms-platform-app
 docker compose ps

@@ -72,3 +72,30 @@ class WatchBrowser(unittest.TestCase):
             self.assertEqual(saved.value.json()['phase'],'break')
             self.assertFalse(errors)
             browser.close()
+
+    def test_tabs_share_successful_pulses_only(self):
+        from pathlib import Path
+        script=(Path(__file__).resolve().parents[1]/'static/js/work-watch.js').read_text()
+        with sync_playwright() as pw:
+            browser=pw.chromium.launch(executable_path=shutil.which('chromium'))
+            ctx=browser.new_context()
+            ctx.route('**/*',lambda route:route.fulfill(content_type='text/html',body='<div class="topbar-right"></div>'))
+            pages=[ctx.new_page(),ctx.new_page()]
+            for page in pages:
+                page.goto('https://watch.test/')
+                page.evaluate("""() => {
+                    window.smsText=(es,zh)=>zh;
+                    window.pulses=0;
+                    window.api=async () => {pulses++; return {phase:'working'}};
+                    window.setTimeout=(fn,ms)=>{if(ms===15000) window.tick=fn};
+                }""")
+                page.add_script_tag(content=script)
+                page.evaluate("WorkWatch.mount({role:'team_member',id:8})")
+                page.wait_for_function('!!window.tick')
+            pages[0].evaluate("localStorage.clear()")
+            for page in pages:
+                page.evaluate('tick()')
+            self.assertEqual(sum(p.evaluate('pulses') for p in pages),3)
+            pages[1].evaluate("WorkWatch.mount({role:'team_member',id:9})")
+            self.assertEqual(pages[1].evaluate('pulses'),2)
+            browser.close()

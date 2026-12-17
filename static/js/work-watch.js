@@ -83,7 +83,26 @@ const WorkWatch = (() => {
             if (offset+30<(unread?data.unread:data.total)) action(pages,t('Siguiente','下一页')+' →',()=>{offset+=30;refresh()});
             area.scrollTop=scroll;
         }
-        async function refresh(value) {
+        // Coordinate regular pulses only. Shift changes and recovery bypass the lease.
+        async function pulse(regular, headers) {
+            const key='watch-beat:'+user.id;
+            const send=async()=>{
+                if (disposed) return null;
+                if (regular) {
+                    try {
+                        const last=JSON.parse(localStorage.getItem(key));
+                        const age=Date.now()-last.at;
+                        if (age>=0 && age<14000 && Object.hasOwn(phase,last.phase))
+                            return last;
+                    } catch (_) {} // storage disabled or missing
+                }
+                const res=await api('/api/work/pulse',{method:'POST',headers,body:{}});
+                try { localStorage.setItem(key,JSON.stringify({at:Date.now(),phase:res.phase})); } catch (_) {}
+                return res;
+            };
+            return navigator.locks && regular ? navigator.locks.request(key,send) : send();
+        }
+        async function refresh(value,regular=false) {
             if (disposed) return;
             clearTimeout(timer);
             const token=++seq;
@@ -92,8 +111,11 @@ const WorkWatch = (() => {
             const post=body=>({method:'POST',headers,body});
             try {
                 if (worker) {
-                    const data=await api('/api/work/'+(value?'shift':'pulse'),post(value?{phase:value}:{}));
-                    if (token===seq) shift(data.phase);
+                    const data=value ? await api('/api/work/shift',post({phase:value})) : await pulse(regular,headers);
+                    if (value) {
+                        try { localStorage.removeItem('watch-beat:'+user.id); } catch (_) {}
+                    }
+                    if (data && token===seq) shift(data.phase);
                 } else {
                     if (value) await api(watch+filter,post({eid:value}));
                     const data=await api(watch+(box.open?filter+'&offset='+offset+(unread?'&unread=1':''):'badge=1'),{headers});
@@ -113,7 +135,7 @@ const WorkWatch = (() => {
                 if (worker) btn.textContent=t('Verificar turno','核对班次');
                 else { badge.hidden=false; badge.textContent='!'; }
             } finally {
-                if (token===seq) timer=setTimeout(()=>refresh(),worker?15000:10000);
+                if (token===seq) timer=setTimeout(()=>refresh(undefined,true),worker?15000:10000);
             }
         }
         function open(query='') {

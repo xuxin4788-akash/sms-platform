@@ -8,7 +8,7 @@ test "$(git branch --show-current)" = main
 git diff --quiet HEAD --
 git merge-base --is-ancestor b0ac9eae979ba07072e48374d922b19608d88cde HEAD
 git merge-base --is-ancestor HEAD "$target"
-git merge-base --is-ancestor f6ad205 "$target"
+git merge-base --is-ancestor 004e072d301abfaff077d18397e1901429e0b74f "$target"
 exec 9>/run/sms-route-deploy.lock
 flock -n 9
 docker compose config -q
@@ -42,12 +42,12 @@ import json, sys
 d=json.load(sys.stdin)
 print(d["services"]["app"].get("image") or d["name"]+"-app")')
 docker run --rm --network none -e PYTHONPATH=/app:/app/tests "$image" \
-    python -B -m unittest -v test_work_watch test_group_lead_policy test_access_policy test_business_policy test_report_refresh_policy
+    python -B -m unittest -v test_work_watch test_watch_performance test_group_lead_policy test_access_policy test_business_policy test_report_refresh_policy
 docker compose exec -T nginx nginx -t
 check_unchanged
 
 echo "===== 3. 新增监控表并切换应用 ====="
-systemd-analyze verify deploy/sms-{infinity,work-watch}.{timer,service}
+systemd-analyze verify deploy/sms-infinity.{timer,service} deploy/sms-work-watch.service
 systemctl is-active sms-infinity.timer
 docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U sms_user -d sms_platform < deploy/work-watch.sql
 test "$(git rev-parse HEAD)" = "$target"
@@ -63,16 +63,37 @@ for n in {1..30}; do
     sleep 2
 done
 test "$ready" = 1
-docker compose exec -T nginx nginx -s reload
+# Render the mounted template again without recreating the HTTPS container.
+docker compose exec -T nginx sh -ec '
+    : "${DOMAIN:?missing DOMAIN}"
+    conf=/etc/nginx/conf.d/default.conf
+    cp "$conf" "$conf.watch-backup"
+    envsubst "\$DOMAIN" < /etc/nginx/templates/default.conf.template > "$conf.next"
+    mv "$conf.next" "$conf"
+    if ! nginx -t || ! nginx -s reload; then
+        mv "$conf.watch-backup" "$conf"
+        nginx -s reload
+        exit 1
+    fi
+'
 sleep 2
 
 echo "===== 4. 核验应用后安装定时任务 ====="
 bash deploy/verify-release.sh "$target"
 check_unchanged --report
-install -m 0644 deploy/sms-infinity.timer deploy/sms-work-watch.{timer,service} /etc/systemd/system/
+if systemctl cat sms-work-watch.timer >/dev/null 2>&1; then
+    systemctl disable --now sms-work-watch.timer
+fi
+if systemctl cat sms-work-watch.service >/dev/null 2>&1; then
+    systemctl stop sms-work-watch.service
+fi
+install -m 0644 deploy/sms-infinity.timer deploy/sms-work-watch.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable sms-work-watch.timer
-systemctl restart sms-infinity.timer sms-work-watch.timer
-systemctl start sms-work-watch.service
+systemctl restart sms-infinity.timer
+systemctl enable --now sms-work-watch.service
+for n in {1..45}; do
+    if docker exec sms-work-watch test -f /tmp/work-scan.ok 2>/dev/null; then break; fi
+    sleep 2
+done
 bash deploy/verify-work-watch.sh "$target"
 echo "员工行为提醒发布完成"

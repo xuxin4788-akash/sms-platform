@@ -2,9 +2,9 @@ name: Voice integration tests
 on:
   push:
     branches: [main]
-    paths: ['app.py', 'access_policy.py', 'business_policy.py', 'static/js/access.js', 'static/js/app.js', 'tests/**', 'requirements.txt', '.github/workflows/voice-tests.yml']
+    paths: ['app.py', 'access_policy.py', 'business_policy.py', 'static/js/access.js', 'static/js/app.js', 'work_watch.py', 'static/js/work-watch.js', 'watch_logging.py', 'tests/**', 'requirements.txt', '.github/workflows/voice-tests.yml']
   pull_request:
-    paths: ['app.py', 'access_policy.py', 'business_policy.py', 'static/js/access.js', 'static/js/app.js', 'tests/**', 'requirements.txt', '.github/workflows/voice-tests.yml']
+    paths: ['app.py', 'access_policy.py', 'business_policy.py', 'static/js/access.js', 'static/js/app.js', 'work_watch.py', 'static/js/work-watch.js', 'watch_logging.py', 'tests/**', 'requirements.txt', '.github/workflows/voice-tests.yml']
 
 permissions:
   contents: read
@@ -48,7 +48,7 @@ jobs:
           python tests/test_round6_fix.py
           python tests/test_user_archive.py
           python tests/test_access_policy.py
-          PYTHONPATH=.:tests python -m unittest test_work_watch test_report_refresh_policy
+          PYTHONPATH=.:tests python -m unittest test_work_watch test_watch_performance test_report_refresh_policy
           python tests/test_business_policy.py
       - name: Run voice regressions on SQLite and PostgreSQL
         run: |

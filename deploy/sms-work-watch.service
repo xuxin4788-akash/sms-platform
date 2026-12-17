@@ -1,9 +1,17 @@
 [Unit]
-Description=Check working shifts for lost connections and verified activity gaps
+Description=Resident employee activity scanner
 After=docker.service
+Wants=docker.service
+StartLimitIntervalSec=0
 
 [Service]
-Type=oneshot
+Type=simple
 WorkingDirectory=/opt/sms-platform
-ExecStart=/usr/bin/env docker compose exec -T app python -B app.py scan-work
-TimeoutStartSec=90s
+ExecStart=/usr/bin/env docker compose run --no-deps --rm -T --name sms-work-watch app python -B app.py watch-work
+ExecStop=-/usr/bin/env docker stop --time 10 sms-work-watch
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

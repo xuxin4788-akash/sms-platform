@@ -12,6 +12,11 @@
 # Rate limiting zone (http context; applied per location)
 limit_req_zone $binary_remote_addr zone=login_limit:10m rate=5r/m;
 
+map "$request_method:$uri:$status" $watch_log {
+    default 1;
+    "POST:/api/work/pulse:200" 0;
+}
+
 upstream app_server {
     server app:5000;
 }
@@ -112,6 +117,7 @@ server {
 
     # All other requests (API + the SPA index) go to Flask
     location / {
+        access_log /var/log/nginx/access.log combined if=$watch_log;
         proxy_pass http://app_server;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;

@@ -17792,6 +17792,12 @@ with app.app_context():
         sys.exit(infinity_archive.audit_day(sys.modules[__name__],day.isoformat()))
 
     # One-shot systemd job. Never start the other delivery/retention workers.
+    if __name__ == '__main__' and sys.argv[1:] == ['watch-work']:
+        if db_mode!='runtime':
+            raise RuntimeError('Runtime only')
+        close_db(None)
+        work_watch.serve(app,get_db,_real_infin8linx_rows,_parse_cdr_datetime)
+        sys.exit(0)
     if __name__ == '__main__' and sys.argv[1:] == ['scan-work']:
         if db_mode!='runtime':
             raise RuntimeError('Runtime only')

@@ -1,4 +1,6 @@
 """Current shifts, connection status and scoped incidents. No customer content."""
+import os
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -126,16 +128,24 @@ def current(db, user):
 # Match full assignments only. Both dispatch and read check current live membership.
 def audiences(db, agent=None):
     marks = ','.join('?' for _ in access_policy.MEMBER_BUNDLE)
-    scope = access_policy.AGENT_SCOPE
+    # Group grants before joining employees: avoid repeating the integer/text
+    # comparison for every individual capability. Keep the live scope checks.
+    where = 'AND a.subject_id=?' if agent is not None else ''
     args = (agent,) if agent is not None else ()
-    if agent is None:
-        scope = scope.replace('d.id=? AND ', '')
-    rows = db.execute("""SELECT d.id AS agent,t.id AS team,m.id AS member""" +
-        scope + f"""
-        AND a.capability IN ({marks}) AND NOT EXISTS
-        (SELECT 1 FROM access_grants l WHERE l.subject_id=d.id AND l.capability='group_lead')
-        GROUP BY d.id,t.id,m.id HAVING COUNT(DISTINCT a.capability)=?""",
-        (*args,*access_policy.MEMBER_BUNDLE,len(access_policy.MEMBER_BUNDLE))).fetchall()
+    rows = db.execute(f"""WITH bundled AS (
+        SELECT a.subject_id,a.team_id,a.resource FROM access_grants a
+        WHERE a.capability IN ({marks}) {where}
+        GROUP BY a.subject_id,a.team_id,a.resource HAVING COUNT(DISTINCT a.capability)=?
+    )
+    SELECT d.id AS agent,t.id AS team,m.id AS member FROM bundled b
+    JOIN users d ON d.id=b.subject_id AND d.team_creator_id=b.team_id
+    JOIN users t ON t.id=b.team_id
+    JOIN users m ON m.team_creator_id=t.id AND CAST(m.id AS TEXT)=b.resource
+    WHERE d.role='data_agent' AND d.is_active=1 AND d.deleted_at IS NULL
+      AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
+      AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM access_grants l WHERE l.subject_id=d.id AND l.capability='group_lead')""",
+        (*access_policy.MEMBER_BUNDLE,*args,len(access_policy.MEMBER_BUNDLE))).fetchall()
     out = {}
     for r in rows:
         out.setdefault((r['team'],r['member']),set()).add(r['agent'])
@@ -155,7 +165,47 @@ def emit(db, uid, team, kind, anchor, issued, recipients=None):
         db.execute('INSERT INTO work_inbox(agent,eid) VALUES(?,?)',(agent,eid))
 
 
-def pulse(db, user, now, reset=False, login=False, leaving=False):
+# One local Compose volume shared by all Gunicorn workers and the scanner.
+# A hint is valid only for one exact committed heartbeat, never another shift.
+def cache_dir():
+    location = os.environ.get('WATCH_STATE_DIR')
+    return Path(location) if location else None
+
+
+def latest(uid, team, beat):
+    root = cache_dir()
+    if not root or not beat:
+        return beat
+    try:
+        saved_team, base, at = map(int, (root / str(uid)).read_text().split())
+        if saved_team == team and base == beat and beat < at < beat + 30000:
+            return at
+    except (ValueError, OSError):
+        pass
+    return beat
+
+
+def remember(uid, team, beat, now):
+    root = cache_dir()
+    if not root or not beat or not 0 <= now-beat < 30000:
+        return False
+    import fcntl
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (root / (str(uid)+'.lock')).open('a') as mutex:
+            fcntl.flock(mutex, fcntl.LOCK_EX)
+            if latest(uid, team, beat) >= now:
+                return True
+            with tempfile.NamedTemporaryFile(dir=root, mode='w', delete=False) as f:
+                f.write(f'{team} {beat} {now}')
+            os.replace(f.name, root / str(uid))
+        return True
+    except OSError:
+        # Degrade to the original synchronous database write.
+        return False
+
+
+def pulse(db, user, now, reset=False, login=False, leaving=False, regular=False):
     """Caller serializes on the user. Never treat a heartbeat as work."""
     uid, team = user['id'], user['team_creator_id']
     if user['role']!='team_member' or not team:
@@ -167,12 +217,14 @@ def pulse(db, user, now, reset=False, login=False, leaving=False):
     if not working and not reset:
         return
     if working and not reset:
-        if not p['exit_ms'] and now-p['beat']>=180000:
-            emit(db,uid,team,'lost',p['beat'],p['beat']+180000)
-        if login and not p['exit_ms'] and now-p['beat']<60000:
+        beat = latest(uid,team,p['beat'])
+        if not p['exit_ms'] and now-beat>=180000:
+            emit(db,uid,team,'lost',beat,beat+180000)
+        if login and not p['exit_ms'] and now-beat<60000:
             emit(db,uid,team,'replace',now,now)
-        db.execute("""UPDATE work_event SET recovered=? WHERE uid=? AND team=?
-            AND kind IN ('lost','logout') AND recovered IS NULL""",(now,uid,team))
+        if not regular or p['exit_ms'] or now-beat >= 180000:
+            db.execute("""UPDATE work_event SET recovered=? WHERE uid=? AND team=?
+                AND kind IN ('lost','logout') AND recovered IS NULL""",(now,uid,team))
         if leaving:
             emit(db,uid,team,'logout',now,now)
     db.execute("""INSERT INTO work_presence(uid,team,beat,exit_ms) VALUES(?,?,?,?)
@@ -219,8 +271,9 @@ def scan(db,routes,parse_time):
                        (uid,team,old['since_ms'])).fetchone()
         if not r:
             continue
-        if not r['exit_ms'] and now-r['beat']>=180000:
-            emit(db,uid,team,'lost',r['beat'],r['beat']+180000,recipients)
+        beat = latest(uid,team,r['beat'])
+        if not r['exit_ms'] and now-beat>=180000:
+            emit(db,uid,team,'lost',beat,beat+180000,recipients)
         if uid not in due or r['last_ms']!=old['last_ms']:
             continue
         anchor = due[uid]['last_ms']
@@ -242,13 +295,13 @@ def statistics(db, people, lo, hi):
     marks = ','.join('?' for _ in people)
     for row in people.values():
         row.update(presence='off',warnings=0,logouts=0,drops=0,offline=0)
-    for r in db.execute(f"""SELECT w.uid,w.phase,p.beat,p.exit_ms FROM work_watch w
+    for r in db.execute(f"""SELECT w.uid,w.team,w.phase,p.beat,p.exit_ms FROM work_watch w
         JOIN users m ON w.uid=m.id AND w.team=m.team_creator_id
         LEFT JOIN work_presence p ON p.uid=w.uid AND p.team=w.team WHERE w.uid IN ({marks})""",
         tuple(people)).fetchall():
         status = r['phase']
         if status=='working':
-            age = now-(r['beat'] or 0)
+            age = now-(latest(r['uid'],r['team'],r['beat']) or 0)
             status = 'logout' if r['exit_ms'] else 'lost' if age>=180000 else 'stale' if age>=60000 else 'online'
         people[r['uid']]['presence'] = status
     for e in db.execute(f"""SELECT e.* FROM work_event e JOIN users m
@@ -263,6 +316,26 @@ def statistics(db, people, lo, hi):
             row['offline']+=max(0,min(end,e['recovered'] or now)-max(start,e['anchor']))
     for row in people.values():
         row['offline']//=1000
+
+
+def serve(app, get_db, routes, parse_time):
+    """One foreground worker per shared volume. systemd restarts on error."""
+    import fcntl
+    root = cache_dir()
+    if not root:
+        raise RuntimeError('WATCH_STATE_DIR required')
+    root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with (root/'scanner.lock').open('a') as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        while True:
+            start = time.monotonic()
+            with app.app_context():
+                db = get_db()
+                db.execute("SET LOCAL statement_timeout='45s'")
+                db.execute("SET LOCAL lock_timeout='5s'")
+                scan(db,routes,parse_time)
+            Path('/tmp/work-scan.ok').touch()
+            time.sleep(max(1,15-(time.monotonic()-start)))
 
 
 def install(app, get_db, login, lock, permissions):
@@ -288,10 +361,18 @@ def install(app, get_db, login, lock, permissions):
         user, db = g.user,get_db()
         if user['role']!='team_member':
             return jsonify(error='Acceso denegado'),403
-        lock(db,user['id'])
+        uid, team = user['id'], user['team_creator_id']
+        state = db.execute('''SELECT w.phase,p.beat,p.exit_ms FROM work_watch w
+            LEFT JOIN work_presence p ON w.uid=p.uid AND w.team=p.team
+            WHERE w.uid=? AND w.team=?''',(uid,team)).fetchone()
+        if not state or state['phase']!='working':
+            return jsonify(phase=state['phase'] if state else 'off')
+        if not state['exit_ms'] and remember(uid,team,state['beat'],now_ms()):
+            return jsonify(phase='working')
+        lock(db,uid)
         if not current(db,user):
             return jsonify(error='Sesión expirada'),401
-        pulse(db,user,now_ms())
+        pulse(db,user,now_ms(),regular=True)
         phase = db.execute('SELECT phase FROM work_watch WHERE uid=? AND team=?',
                            (user['id'],user['team_creator_id'])).fetchone()
         db.commit()
@@ -303,7 +384,8 @@ def install(app, get_db, login, lock, permissions):
         user,db = g.user,get_db()
         uid = user['id']
         if (user['role']!='data_agent' or 'agent-report' not in permissions(user)
-                or access_policy.LEAD in access_policy.grants(db,uid)):
+                or db.execute("SELECT 1 FROM access_grants WHERE subject_id=? AND capability='group_lead' AND resource=''",
+                              (uid,)).fetchone()):
             return jsonify(error='Acceso denegado'),403
         team = user['team_creator_id']
         ids = [mid for (tid,mid),agents in audiences(db,uid).items() if tid==team and uid in agents]
@@ -339,16 +421,21 @@ def install(app, get_db, login, lock, permissions):
                 (now_ms(),uid,*args,*(() if not filt else (eid,)))).rowcount
             db.commit()
             return jsonify(changed=changed)
+        if 'badge' in request.args:
+            # The bell shows 99+. Never fetch message bodies or count read history.
+            unread = db.execute("SELECT COUNT(*) AS n FROM (SELECT 1"+scope+
+                " AND i.seen IS NULL LIMIT 100) pending",args).fetchone()['n']
+            response = jsonify(unread=unread)
+            response.headers['Cache-Control']='private, no-store'
+            return response
         counts = db.execute("SELECT COUNT(*) AS total,COUNT(i.seen) AS viewed"+scope,args).fetchone()
-        rows = []
-        if 'badge' not in request.args:
-            offset = request.args.get('offset',0,type=int)
-            if not 0<=offset<=2147483647:
-                return jsonify(error='Página inválida'),400
-            if 'unread' in request.args:
-                scope+=' AND i.seen IS NULL'
-            rows = db.execute("""SELECT e.eid,e.kind,e.uid,m.username,e.anchor,e.issued,e.recovered,i.seen"""
-                +scope+' ORDER BY e.issued DESC,e.eid LIMIT 30 OFFSET ?',(*args,offset)).fetchall()
+        offset = request.args.get('offset',0,type=int)
+        if not 0<=offset<=2147483647:
+            return jsonify(error='Página inválida'),400
+        if 'unread' in request.args:
+            scope+=' AND i.seen IS NULL'
+        rows = db.execute("""SELECT e.eid,e.kind,e.uid,m.username,e.anchor,e.issued,e.recovered,i.seen"""
+            +scope+' ORDER BY e.issued DESC,e.eid LIMIT 30 OFFSET ?',(*args,offset)).fetchall()
         result = jsonify(rows=[dict(r) for r in rows],total=counts['total'],unread=counts['total']-counts['viewed'])
         result.headers['Cache-Control']='private, no-store'
         return result
