@@ -6,6 +6,7 @@ cd /opt/sms-platform
 exec 9>>/run/sms-route-deploy.lock
 flock -n 9 || { echo '部署锁被占用'; exit 1; }
 base=431b76342d40ad0cbd66dccb46c7e078dbae7e45
+previous=93eb4db789c5579f6bb862f053f7eab2a70c945b
 target=${1:?target commit}
 tpl=nginx/templates/default.conf.template
 ng(){ docker exec sms-platform-nginx "$@" </dev/null; }
@@ -27,6 +28,10 @@ print(*r)' </dev/null 2>/dev/null
 verify(){
     local path
     test "$(http -o /dev/null -w '%{http_code} %{redirect_url}' https://pagoserve.com/)" = '302 https://pagoserve.com/home' || return 1
+    ng grep -Fq 'limit_conn public_home 10;' /etc/nginx/conf.d/default.conf || return 1
+    for path in home/ static/pagoserve/home.html; do
+        test "$(http -o /dev/null -w '%{http_code} %{redirect_url}' "https://pagoserve.com/$path")" = '302 https://pagoserve.com/home' || return 1
+    done
     for path in login panel; do
         http "https://pagoserve.com/$path" | grep -F 'js/app.js' >/dev/null || return 1
     done
@@ -50,12 +55,20 @@ recover(){
 trap 'echo "发布停止，行号 $LINENO" >&2' ERR
 test "$(git branch --show-current)" = main
 test "$(git rev-parse "$target^{commit}")" = "$target"
-test "$(git rev-parse "$target^")" = "$base"
-git diff --quiet "$base" "$target" -- . ':(exclude)static/pagoserve/*' ':(exclude)nginx/templates/default.conf.template' ':(exclude)deploy/check-public-pages.py' ':(exclude)deploy/release-public-pages.sh'
+test "$(git rev-parse "$target^")" = "$previous"
+git diff --quiet "$base" "$target" -- . ':(exclude)static/pagoserve/*' ':(exclude)nginx/templates/default.conf.template' ':(exclude)deploy/check-public-pages.py' ':(exclude)deploy/test-home-limit.py' ':(exclude)deploy/release-public-pages.sh'
 git diff --cached --quiet
 git diff --quiet HEAD -- "$tpl" static/pagoserve
 ng sh -ec 'test "$DOMAIN" = pagoserve.com; envsubst "\$DOMAIN" </etc/nginx/templates/default.conf.template | cmp - /etc/nginx/conf.d/default.conf'
 ng nginx -t
+identity(){
+    docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.State.Running}}' sms-platform-app sms-platform-db sms-work-watch
+}
+workers=$(identity)
+test "$(grep -c ' true$' <<<"$workers")" = 3
+for entry in login panel; do
+    http "https://pagoserve.com/$entry" | grep -F 'js/app.js' >/dev/null
+done
 before=$(mail)
 echo "邮箱已暂停，总量/已发送/待发送 $before"
 if [[ $(git rev-parse HEAD) == "$target" ]]; then
@@ -63,8 +76,11 @@ if [[ $(git rev-parse HEAD) == "$target" ]]; then
     echo '已部署并通过验收'
     exit 0
 fi
-test "$(git rev-parse HEAD)" = "$base"
-test ! -e static/pagoserve
+case "$(git rev-parse HEAD)" in
+    "$base") test ! -e static/pagoserve ;;
+    "$previous") test -d static/pagoserve ;;
+    *) echo '生产版本未匹配，未切换'; exit 1 ;;
+esac
 backup=$(mktemp -d /opt/sms-platform-backup/public-XXXXXXXX)
 echo "备份 $backup"
 cp "$tpl" "$backup/template"
@@ -74,13 +90,16 @@ trap recover ERR
 trap 'false' INT TERM
 git merge --ff-only "$target"
 chmod 755 static/pagoserve
-chmod 644 static/pagoserve/* "$tpl"
+git ls-files -z static/pagoserve | xargs -0 chmod 644
+chmod 644 "$tpl"
 ng cat /etc/nginx/templates/default.conf.template | cmp - "$tpl"
 ng sh -ec 'cd /etc/nginx/conf.d; envsubst "\$DOMAIN" </etc/nginx/templates/default.conf.template >.pg-new; mv .pg-new default.conf'
 ng nginx -t
 ng nginx -s reload
 sleep 2
 verify
+test "$(identity)" = "$workers"
+echo '主应用、数据库、监控容器均保持运行且未重启'
 after=$(mail)
 test "$after" = "$before"
 trap - ERR INT TERM

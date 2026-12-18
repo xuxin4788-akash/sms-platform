@@ -12,6 +12,9 @@
 # Rate limiting zone (http context; applied per location)
 limit_req_zone $binary_remote_addr zone=login_limit:10m rate=5r/m;
 
+# Share the homepage budget across workers and client addresses.
+limit_conn_zone $server_name zone=public_home:1m;
+
 map "$request_method:$uri:$status" $watch_log {
     default 1;
     "POST:/api/work/pulse:200" 0;
@@ -70,7 +73,35 @@ server {
     client_max_body_size 20m;
 
     # Public information only. Login, API and signed links stay with Flask.
-    location = /home { default_type text/html; charset utf-8; alias /app/static/pagoserve/home.html; }
+    # Keep the public root out of the application worker pool. Other hosts
+    # retain the existing Flask entry point, including the test environment.
+    location = / {
+        if ($host ~* ^(www[.])?pagoserve[.]com$) {
+            return 302 /home$is_args$args;
+        }
+        proxy_pass http://app_server;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /home/ { return 302 /home$is_args$args; }
+    location = /static/pagoserve/home.html { return 302 /home$is_args$args; }
+    location = /home {
+        limit_conn public_home 10;
+        limit_conn_status 429;
+        limit_conn_log_level notice;
+        error_page 429 = @home_busy;
+        default_type text/html;
+        charset utf-8;
+        alias /app/static/pagoserve/home.html;
+    }
+    location @home_busy {
+        default_type text/plain;
+        charset utf-8;
+        return 429 "La página de inicio está ocupada. Inténtalo de nuevo en unos segundos.\n";
+    }
     location = /privacy { default_type text/html; charset utf-8; alias /app/static/pagoserve/privacy.html; }
     location = /terms { default_type text/html; charset utf-8; alias /app/static/pagoserve/terms.html; }
     location = /acceptable-use { default_type text/html; charset utf-8; alias /app/static/pagoserve/acceptable-use.html; }
