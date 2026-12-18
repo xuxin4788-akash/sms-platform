@@ -431,13 +431,14 @@ def scan(db,routes,parse_time):
     db.commit()
 
 
-def statistics(db, people, lo, hi):
+def statistics(db, people, lo, hi, *, routes=None, parse_time=None):
     if not people:
         return
     start,end,now = epoch(lo),epoch(hi),now_ms()
     marks = ','.join('?' for _ in people)
     for row in people.values():
-        row.update(presence='off',warnings=0,logouts=0,drops=0,offline=0)
+        row.update(presence='off',warnings=0,logouts=0,drops=0,offline=0,
+                   idle_notices=0,idle_warnings=0,idle_intervals=0,idle_seconds=0)
     day, cutoff, _ = shift_window(now)
     for r in db.execute(f"""SELECT w.uid,w.team,w.phase,w.since_ms,p.beat,p.exit_ms,b.settings FROM work_watch w
         JOIN business_access b ON b.uid=w.team AND b.team_id=w.team
@@ -457,12 +458,18 @@ def statistics(db, people, lo, hi):
         (e.recovered IS NULL OR e.recovered>?)))""",(*people,end,start,start)).fetchall():
         row = people[e['uid']]
         field = {'idle':'warnings','idle_warning':'warnings','logout':'logouts','lost':'drops'}.get(e['kind'])
+        if start<=e['issued']<end and e['kind'] in ('idle_notice','idle_warning'):
+            row['idle_notices' if e['kind']=='idle_notice' else 'idle_warnings'] += 1
         if field and start<=e['issued']<end:
             row[field]+=1
         if e['kind'] in ('lost','logout'):
             row['offline']+=max(0,min(end,e['recovered'] or now,shift_window(e['anchor'])[1])-max(start,e['anchor']))
-    for row in people.values():
+    from scripts.idle_intervals import INTERVAL_MS, report_counts
+    counts = report_counts(db,people,lo,hi,now,routes,parse_time) if routes is not None else {}
+    for mid,row in people.items():
         row['offline']//=1000
+        row['idle_intervals'] = counts.get(mid,0)
+        row['idle_seconds'] = row['idle_intervals'] * (INTERVAL_MS // 1000)
 
 
 def busy(db):

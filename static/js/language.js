@@ -90,8 +90,9 @@
         [/^(\d+) \/ pág$/,null,'每页 $1 条'],
         [/^([\d-]+ → [\d-]+) · Cobertura de llamadas \(VE\) · (.*)$/,null,'$1 · 通话覆盖范围（委内瑞拉）· $2']
     ];
+    const publicHome = document.documentElement.hasAttribute('data-public-home');
     let lang = 'es';
-    try { if (localStorage.getItem(key)==='zh') lang='zh'; } catch {}
+    try { if (!publicHome && localStorage.getItem(key)==='zh') lang='zh'; } catch {}
     function translate(text) {
         const s = text.trim();
         if (!s) return text;
@@ -182,7 +183,7 @@
     }
     for (const picker of controls) picker.addEventListener('change',()=>{
         lang=picker.value;
-        try { localStorage.setItem(key,lang); } catch {}
+        try { if (!publicHome) localStorage.setItem(key,lang); } catch {}
         apply();
     });
     apply();

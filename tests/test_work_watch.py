@@ -200,10 +200,12 @@ class MonitorLifecycle(base.PolicyTest):
             tick()
             self.assertEqual(first.get(base_url).json['total'],2)
             report='/api/agent/report?kind=overview&day=2027-01-15'
-            self.assertNotIn('warnings',partial.get(report).json['rows'][0])
+            limited=partial.get(report).json['rows'][0]
+            for key in ('warnings','idle_notices','idle_warnings','idle_intervals','idle_seconds'):
+                self.assertNotIn(key,limited)
             sheet=load_workbook(io.BytesIO(first.get(report+'&export=1').data)).active
-            self.assertEqual(sheet.max_column,29)
-            self.assertEqual([c.value for c in sheet[2][-4:]],[0,1,1,190])
+            self.assertEqual(sheet.max_column,33)
+            self.assertEqual([c.value for c in sheet[2][25:29]],[0,1,1,190])
             self.assertEqual(first.get(report.replace('01-15','01-16')).json['rows'][0]['offline'],0)
             with a.app.app_context():
                 db=a.get_db()
@@ -248,6 +250,10 @@ class TieredInactivity(base.PolicyTest):
             from openpyxl import load_workbook
             sheet=load_workbook(io.BytesIO(reader.get(report+'&export=1').data)).active
             self.assertEqual(sheet['Z2'].value,count)
+            row=reader.get(report).json['rows'][0]
+            for key,kind,col in [('idle_notices','idle_notice','AD2'),('idle_warnings','idle_warning','AE2')]:
+                self.assertEqual(row[key],types.count(kind))
+                self.assertEqual(sheet[col].value,row[key])
             self.assertEqual(supervisor.get(path).status_code,403)
 
         with patch.object(work_watch,'now_ms',return_value=start) as clock:
@@ -311,6 +317,19 @@ class ThreeMinuteSource(base.PolicyTest):
                     VALUES(?,?,'x',?,'test') RETURNING id""",(name,role,team)).fetchone()['id']
             team=add('watchteam','team_admin')
             uid=add('watchstaff','team_member',team)
+            admin=add('statboss','admin')
+            boss=a.app.test_client()
+            with boss.session_transaction() as session:
+                session.update(user_id=admin,session_token='test')
+            def verify(n):
+                import io
+                from openpyxl import load_workbook
+                url=f'/api/agent/report?kind=overview&day=2027-01-14&end=2027-01-15&member={uid}'
+                row=boss.get(url).json['rows'][0]
+                self.assertEqual((row['idle_intervals'],row['idle_seconds']),(n,n*180))
+                sheet=load_workbook(io.BytesIO(boss.get(url+'&export=1').data)).active
+                self.assertEqual(sheet['AF2'].value,n)
+                self.assertEqual(sheet['AG2'].value.total_seconds(),n*180)
             db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
                        (team,team,'{"work_watch":true}'))
             db.commit()
@@ -330,6 +349,7 @@ class ThreeMinuteSource(base.PolicyTest):
             self.assertEqual([r[3]-start for r in data],[0,180000,360000,540000])
             self.assertEqual([r[-1] for r in data],['verified']*3+['pending_delay'])
             self.assertEqual(data,rows(720000))
+            verify(3)
             self.assertEqual(client.post('/api/contacts',json={'name':'test','phone':'+525511112222'}).status_code,201)
             self.assertEqual(len(rows(960000)),5)
             phase('lunch')
@@ -339,6 +359,28 @@ class ThreeMinuteSource(base.PolicyTest):
             db.execute("""INSERT INTO infinity_cdr(source,call_key,country,started_at,extension,answered,seconds,raw_json,binding,account_id,team_id)
                 VALUES('mock','call','mx','2027-01-15 08:04:00','51',1,120,'{"direction":2}','matched',?,?)""",(uid,team))
             self.assertEqual([r[3]-start for r in rows(1800000)],[0,360000,540000,720000])
+            verify(4)
+            other=add('newboss','team_admin')
+            db.execute('UPDATE users SET team_creator_id=? WHERE id=?',(other,uid))
+            verify(0)
+            db.execute('UPDATE users SET team_creator_id=? WHERE id=?',(team,uid))
+            verify(4)
             db.execute("UPDATE work_activity_mark SET phone_country='mx'")
+            verify(0)
             self.assertTrue(all(r[-1]=='pending_cdr' for r in rows(1800000)))
             self.assertEqual(list(intervals(db,'2027-01-16',start+2*work_watch.DAY,lambda:[],a._parse_cdr_datetime)),[])
+
+class PublicHome(base.PolicyTest):
+    def check_policy(self,a):
+        client=a.app.test_client()
+        for host in ('pagoserve.com','www.pagoserve.com'):
+            r=client.get('/?src=site',base_url='https://'+host)
+            self.assertEqual((r.status_code,r.location),(302,'/home?src=site'))
+        landing=client.get('/home').data
+        self.assertIn(b'href="/login"',landing)
+        self.assertIn(b'lang="es" data-public-home',landing)
+        for path in ('/panel','/login'):
+            response=client.get(path)
+            self.assertIn(b'js/app.js',response.data)
+            self.assertTrue(response.cache_control.no_store)
+        self.assertEqual(client.get('/api/agent/report?kind=overview').status_code,401)

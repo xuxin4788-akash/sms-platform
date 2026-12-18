@@ -31,15 +31,31 @@ class GroupLeadBrowser(unittest.TestCase):
         errors = []
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+            url = f'http://127.0.0.1:{server.server_port}'
+            home = browser.new_page()
+            home.route('https://**/*',lambda r:r.abort())
+            home.add_init_script("localStorage.setItem('panel.language','zh')")
+            home.goto(url+'/home')
+            self.assertEqual(home.locator('html').get_attribute('lang'),'es')
+            home.select_option('.language-picker','zh')
+            self.assertEqual(home.locator('html').get_attribute('lang'),'zh-CN')
+            home.reload()
+            self.assertEqual(home.locator('html').get_attribute('lang'),'es')
+            home.goto(url+'/home?src=saved#/agent-report')
+            home.wait_for_url(url+'/login?src=saved#/agent-report',timeout=5000)
+            self.assertEqual(home.locator('html').get_attribute('lang'),'zh-CN')
+            home.close()
             def login(name):
                 page = browser.new_page()
                 page.set_default_timeout(5000)
                 page.on('pageerror',lambda e: errors.append(str(e)))
                 page.route('https://**/*', lambda route: route.abort())
-                page.goto(f'http://127.0.0.1:{server.server_port}/',wait_until='domcontentloaded')
+                page.goto(url+'/panel',wait_until='domcontentloaded')
+                page.wait_for_url(url+'/login')
                 page.fill('#login-username',name)
                 page.fill('#login-password','sample123')
                 page.press('#login-password','Enter')
+                page.wait_for_url(url+'/panel*')
                 return page
             editor = login('role_editor')
             editor.click('[data-page="role-permissions"]')

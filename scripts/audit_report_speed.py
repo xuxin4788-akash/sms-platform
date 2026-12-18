@@ -104,7 +104,7 @@ def run():
             (
                 "overview",
                 lambda: access_policy.agent_overview(
-                    db, uid, None, lo, hi, x, y, a._real_infin8linx_rows, True, manager=True
+                    db, uid, None, lo, hi, x, y, a._real_infin8linx_rows, True, manager=True, parse_time=a._parse_cdr_datetime
                 ),
             ),
             ("teams", env["get_unified_stats"]),

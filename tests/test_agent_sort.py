@@ -28,16 +28,21 @@ class OverviewSort(unittest.TestCase):
                     modes.push(options.headers['X-Report-Refresh']);
                     return {start:todayLocalStr(),end:todayLocalStr(),coverage:[],
                             syncState:modes.length===2?'running':'complete',rows:[
-                    {id:1,name:'A10',lead_name:'Ana',calls:2,team:'T',export:true},
-                    {id:2,name:'A2',lead_name:'Zed',calls:10,team:'T',export:true},
+                    {id:1,name:'A10',lead_name:'Ana',calls:2,idle_notices:2,idle_warnings:2,idle_intervals:2,idle_seconds:360,team:'T',export:true},
+                    {id:2,name:'A2',lead_name:'Zed',calls:10,idle_notices:10,idle_warnings:10,idle_intervals:10,idle_seconds:1800,team:'T',export:true},
                     {id:3,name:'B',lead_name:'Ana',team:'X',export:true},
-                    {id:4,name:'A1',calls:0,team:'T',export:true}
+                    {id:4,name:'A1',calls:0,idle_notices:0,idle_warnings:0,idle_intervals:0,idle_seconds:0,team:'T',export:true}
                 ]}};
                 await renderAgentReport(document.querySelector('main'));
             }""")
             names = page.locator('tbody td:first-child')
-            self.assertEqual(page.locator('th [data-sort]').count(), 29)
+            self.assertEqual(page.locator('th [data-sort]').count(), 33)
             self.assertEqual(names.all_text_contents(), ['A1','A2','A10','B'])
+            for key in ('idle_notices','idle_warnings','idle_intervals','idle_seconds'):
+                for order in (['2','1','4','3'],['4','1','2','3']):
+                    page.click(f'[data-sort={key}]')
+                    page.click('[data-export]')
+                    self.assertEqual(page.evaluate('ids'),order)
             page.click('[data-sort=lead_name]')
             self.assertEqual(names.all_text_contents(), ['A10','B','A2','A1'])
             page.select_option('[name=lead]', '@Ana')

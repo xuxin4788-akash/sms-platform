@@ -146,7 +146,7 @@ MANAGER_SCOPE = """ FROM users m JOIN users t ON t.id=m.team_creator_id
             AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
 
 
-def overview_data(db, uid, team, lo, hi, routes, can_export, *, manager=False, selected=(), export=False, counts_only=False):
+def overview_data(db, uid, team, lo, hi, routes, can_export, *, parse_time=None, manager=False, selected=(), export=False, counts_only=False):
     """Only service activity for currently assigned members, no settlement fields."""
     import infinity_archive as archive
     from collections import defaultdict
@@ -202,7 +202,8 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, manager=False, s
     if not counts_only:
         import work_watch
         work_watch.statistics(db,{mid:r for mid,r in people.items()
-                                  if manager or set(MEMBER_BUNDLE)<=rights[mid]},lo,hi)
+                                  if manager or set(MEMBER_BUNDLE)<=rights[mid]},lo,hi,
+                              routes=routes,parse_time=parse_time)
     for service in ('sms','mail'):
         cap = 'read_'+service
         if not any(cap in rights[mid] for mid in people):
@@ -295,13 +296,13 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, manager=False, s
     return people, coverage, windows
 
 
-def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, manager=False):
+def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, manager=False, parse_time=None):
     export = 'export' in request.args
     selected = request.args.getlist('member')
     try:
         people, coverage, windows = overview_data(
             db, uid, team, lo, hi, routes, can_export, manager=manager,
-            selected=selected, export=export)
+            selected=selected, export=export, parse_time=parse_time)
     except PermissionError as exc:
         return jsonify(error=str(exc)), 403
     rows = sorted(people.values(),key=lambda r:r['name'].lower())
@@ -330,10 +331,16 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
                    unique_sms='Números SMS únicos',mail='Correos',mail_ok='Correos enviados',mail_failed='Correos fallidos')
     columns['lead_name'] = 'Líder asignado'
     columns.update(presence='Estado actual',warnings='Alertas de inactividad',logouts='Salidas voluntarias',
-                   drops='Desconexiones',offline='Sin conexión (s)')
+                   drops='Desconexiones',offline='Sin conexión (s)',
+                   idle_notices='Avisos de 3 min',idle_warnings='Alertas de 10 min',
+                   idle_intervals='Intervalos de 3 min',idle_seconds='Inactividad acumulada')
     sheet.append(list(columns.values()))
     for row in rows:
         sheet.append([row.get(k) for k in columns])
+        if 'idle_seconds' in row:
+            duration = sheet.cell(sheet.max_row,len(columns))
+            duration.value = timedelta(seconds=row['idle_seconds'])
+            duration.number_format = '[h]:mm:ss'
         for cell in sheet[sheet.max_row]:
             if isinstance(cell.value,str):
                 cell.data_type = 's'
@@ -351,7 +358,7 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
                     headers={'Content-Disposition':f'attachment; filename="resumen-{start}-{end}.xlsx"'})
 
 
-def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record, routes, permissions, hash_password):
+def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record, routes, permissions, hash_password, parse_time):
     import business_policy as policy
     @app.route('/api/access/<int:uid>', methods=['GET', 'PUT'])
     @manager_required
@@ -534,7 +541,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
         except (ValueError,OverflowError):
             return jsonify(error='Fecha no válida'),400
         if key == 'overview':
-            return agent_overview(db,uid,team,lo,hi,day,end,routes,can_export,manager=manager)
+            return agent_overview(db,uid,team,lo,hi,day,end,routes,can_export,manager=manager,parse_time=parse_time)
         member = request.args.get('member', type=int)
         page = request.args.get('page', 1, type=int)
         summary = request.args.get('member') == 'all'

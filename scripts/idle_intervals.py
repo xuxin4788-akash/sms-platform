@@ -13,23 +13,7 @@ import work_watch as watch
 INTERVAL_MS = 180000
 
 
-def intervals(db, day, now, routes, parse_time):
-    # Each marker belongs to its original membership and shift, never to a renamed account.
-    midnight = datetime.strptime(day,'%Y-%m-%d') + timedelta(hours=4)
-    begin = watch.epoch(midnight) + 2*watch.HOUR
-    end = min(now, begin + 16*watch.HOUR)
-    if end <= begin:
-        return
-    timelines = defaultdict(list)
-    for r in db.execute("""SELECT * FROM work_activity_mark WHERE at_ms>=? AND at_ms<=?
-            ORDER BY at_ms""",(begin,end)).fetchall():
-        timelines[r['uid'],r['team'],r['shift_ms']].append(r)
-    if not timelines:
-        return
-    def stamp(ms):
-        return infinity_archive.stamp(datetime.fromtimestamp(ms/1000,timezone.utc).replace(tzinfo=None))
-    lo,hi = stamp(begin),stamp(end)
-    calls = defaultdict(list)
+def coverage_spans(db, routes):
     spans = defaultdict(list)
     for cfg in routes():
         source, cc = infinity_archive.source(cfg),cfg['country']
@@ -37,6 +21,60 @@ def intervals(db, day, now, routes, parse_time):
             WHERE source=? AND country=?""",(source,cc)).fetchone()
         if span and span['first_start'] and span['through_utc']:
             spans[cc.lower()].append((watch.epoch(span['first_start']),watch.epoch(span['through_utc'])))
+    return spans
+
+
+def report_counts(db, people, lo, hi, now, routes, parse_time):
+    """Aggregate the same verified slots as the daily export, in scoped batches."""
+    counts = Counter()
+    if not people:
+        return counts
+    first, stop = watch.epoch(lo), min(now + 1, watch.epoch(hi))
+    if first >= stop:
+        return counts
+    ids = tuple(people)
+    scope = ','.join('?' for _ in ids)
+    # Only visit dates with marks. Use integer division on both PostgreSQL and SQLite.
+    days = db.execute(f"""SELECT DISTINCT (a.at_ms-14400000)/86400000 AS day_id
+        FROM work_activity_mark a JOIN users u ON u.id=a.uid AND u.team_creator_id=a.team
+        WHERE a.at_ms>=? AND a.at_ms<? AND a.uid IN ({scope})""", (first,stop,*ids)).fetchall()
+    if not days:
+        return counts
+    spans = coverage_spans(db, routes)
+    for r in days:
+        day = (datetime(1970,1,1)+timedelta(days=int(r['day_id']))).date().isoformat()
+        for uid,_,_,_,_,status in intervals(db,day,now,routes,parse_time,members=ids,spans=spans):
+            if status == 'verified':
+                counts[uid] += 1
+    return counts
+
+
+def intervals(db, day, now, routes, parse_time, *, members=None, spans=None):
+    # Each marker belongs to its original membership and shift, never to a renamed account.
+    midnight = datetime.strptime(day,'%Y-%m-%d') + timedelta(hours=4)
+    begin = watch.epoch(midnight) + 2*watch.HOUR
+    end = min(now, begin + 16*watch.HOUR)
+    if end <= begin:
+        return
+    timelines = defaultdict(list)
+    query = "SELECT a.* FROM work_activity_mark a"
+    if members is not None:
+        if not members:
+            return
+        query += " JOIN users u ON u.id=a.uid AND u.team_creator_id=a.team"
+    query += " WHERE a.at_ms>=? AND a.at_ms<=?"
+    if members is not None:
+        query += " AND a.uid IN (" + ",".join("?" for _ in members) + ")"
+    for r in db.execute(query+" ORDER BY a.at_ms",(begin,end,*(members or ()))).fetchall():
+        timelines[r['uid'],r['team'],r['shift_ms']].append(r)
+    if not timelines:
+        return
+    def stamp(ms):
+        return infinity_archive.stamp(datetime.fromtimestamp(ms/1000,timezone.utc).replace(tzinfo=None))
+    lo,hi = stamp(begin),stamp(end)
+    calls = defaultdict(list)
+    if spans is None:
+        spans = coverage_spans(db, routes)
     staff = sorted({uid for uid, _, _ in timelines})
     params = ','.join('?' for _ in staff)
     for c in db.execute(f"""SELECT account_id, team_id, started_at, seconds, answered, raw_json

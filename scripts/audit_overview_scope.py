@@ -317,7 +317,7 @@ def check(conn, *, simulate_teams=False, compare=False, date=None, split=None):
     resolve = api['_resolve_user_permissions']
     access_policy.install(app, api['get_db'], identity, identity, None,
                           api['ve_day_utc_bounds'], None, None, None,
-                          api['_real_infin8linx_rows'], resolve)
+                          api['_real_infin8linx_rows'], resolve, None, api['_parse_cdr_datetime'])
 
     def report(user, **args):
         with app.test_request_context('/api/agent/report',

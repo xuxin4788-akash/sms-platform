@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="es" data-public-home>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -11,7 +11,7 @@
     <link rel="stylesheet" href="/static/css/landing.css?v=20261205l1">
     <link rel="stylesheet" href="/static/css/language.css?v=1">
     <script defer src="/static/js/labels.js?v=3"></script>
-    <script defer src="/static/js/language.js?v=3"></script>
+    <script defer src="/static/js/language.js?v=4"></script>
 </head>
 <body>
     {% if app_environment == 'test' %}
@@ -33,7 +33,7 @@
             <nav class="nav-links">
                 <a href="#funciones">Funciones</a>
                 <a href="#cobertura">Cobertura</a>
-                <a href="/panel" class="btn btn-primary">Entrar al Panel</a>
+                <a href="/login" class="btn btn-primary">Entrar al Panel</a>
             </nav>
             <select class="language-picker" aria-label="Idioma / 语言" translate="no">
                 <option lang="es" value="es">Español</option>
@@ -53,7 +53,7 @@
                 <h1>La comunicacion con tus clientes en <em>un solo panel</em></h1>
                 <p class="lead">Pagoserve centraliza envio de SMS, llamadas de voz y campanas de correo para tu equipo de cobranza. Organiza contactos, mide resultados y automatiza el seguimiento.</p>
                 <div class="hero-cta">
-                    <a href="/panel" class="btn btn-primary btn-lg">Comenzar ahora</a>
+                    <a href="/login" class="btn btn-primary btn-lg">Comenzar ahora</a>
                     <a href="#funciones" class="btn btn-outline btn-lg">Ver funciones</a>
                 </div>
                 <p class="hero-note"><span class="dot">●</span> Sin instalaciones, acceso desde cualquier dispositivo</p>
@@ -153,7 +153,7 @@
             <div class="cta-band">
                 <h2>Listo para comunicar mejor?</h2>
                 <p>Accede al panel y empieza a gestionar tus campanas hoy mismo.</p>
-                <a href="/panel" class="btn btn-primary btn-lg">Entrar al Panel</a>
+                <a href="/login" class="btn btn-primary btn-lg">Entrar al Panel</a>
             </div>
         </div>
     </section>
@@ -166,7 +166,7 @@
                 Pagoserve
             </div>
             <div class="footer-links">
-                <a href="/panel">Acceso al panel</a>
+                <a href="/login">Acceso al panel</a>
                 <a href="#funciones">Funciones</a>
                 <a href="#cobertura">Cobertura</a>
             </div>
@@ -175,12 +175,12 @@
     </footer>
 
     <!-- Fallback: if an anonymous visitor opens a saved #/deep-link, the SPA
-         must render, so bounce them to /panel keeping the hash fragment. -->
+         must render, so bounce them to /login keeping the hash fragment. -->
     <script>
         (function () {
             var h = window.location.hash || '';
             if (h.indexOf('#/') === 0) {
-                window.location.replace('/panel' + h);
+                window.location.replace('/login' + location.search + h);
             }
         })();
     </script>

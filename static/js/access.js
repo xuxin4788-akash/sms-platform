@@ -363,7 +363,12 @@ async function renderAgentReport(container) {
     const esc = v => escapeHtml(String(v ?? '—'));
     const cols = {
         name:'Cuenta',team:'Equipo',presence:smsText('Estado actual','当前状态'),
-        warnings:smsText('Alertas de inactividad','无行为警告'),logouts:smsText('Salidas voluntarias','主动退出'),
+        warnings:smsText('Alertas de inactividad','无行为警告'),
+        idle_notices:smsText('Avisos de 3 min','3分钟提醒次数'),
+        idle_warnings:smsText('Alertas de 10 min','10分钟警告次数'),
+        idle_intervals:smsText('Intervalos de 3 min','3分钟无行为区间数'),
+        idle_seconds:smsText('Inactividad acumulada','累计无行为时长'),
+        logouts:smsText('Salidas voluntarias','主动退出'),
         drops:smsText('Desconexiones','异常掉线'),offline:smsText('Tiempo sin conexión','累计离线'),lead_name:'Líder asignado',country:'País',extensions:'Extensiones',calls:'Llamadas',
         answered:'Conectadas',missed:'Sin conexión',rate:'Conexión',seconds:'Duración',
         sms:'SMS',sms_ok:'SMS enviados',sms_failed:'SMS fallidos',segments:'Segmentos',
@@ -375,7 +380,7 @@ async function renderAgentReport(container) {
         k==='presence'?({online:smsText('En línea','在线'),off:smsText('Fuera de turno','未上班'),
         break:smsText('Almuerzo','午休中'),stale:smsText('Sin señal','连接异常'),lost:smsText('Desconectado','掉线'),
         logout:smsText('Sesión cerrada','已退出')})[v] :
-        ['seconds','average','offline'].includes(k) ? voiceCdrClock(v) : esc(v);
+        ['seconds','average','offline','idle_seconds'].includes(k) ? voiceCdrClock(v) : esc(v);
     container.innerHTML = `<div class="agent-overview">
         <h1>Resumen de agentes</h1><p>${scopeLabel}</p>
         <form class="card"><label>Desde<input type="date" name="start" required></label>
@@ -474,6 +479,9 @@ async function renderAgentReport(container) {
             '<div class="card">'+label+'<strong>'+format(k,total[k])+'</strong></div>').join('')+'</div>'+
             '<p>'+esc(data.start)+' → '+esc(data.end)+' · Cobertura de llamadas (VE) · '+
             (data.coverage.map(esc).join(' / ') || 'Sin cobertura confirmada')+'</p>'+
+            (visible.some(r=>r.idle_intervals!=null) ? '<p>'+smsText(
+                'Solo intervalos completos verificados. Las alertas de inactividad incluyen las históricas y las de 10 min.',
+                '仅统计已核实的完整区间。无行为警告包含旧版警告和10分钟警告，请勿重复相加。')+'</p>' : '')+
             (visible.length ? '<div class="card agent-grid"><table><thead><tr>'+keys.map(k=>
                 '<th aria-sort="'+(sort===k?(sign>0?'ascending':'descending'):'none')+'">'+
                 '<button type="button" data-sort="'+k+'">'+cols[k]+'</button></th>').join('')+

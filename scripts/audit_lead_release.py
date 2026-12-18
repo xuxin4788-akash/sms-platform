@@ -78,7 +78,7 @@ def audit(conn, reports):
         app = Flask(__name__)
         policy.install(app, api['get_db'], lambda f:f, lambda f:f, None,
                        api['ve_day_utc_bounds'], None, None, None, api['_real_infin8linx_rows'],
-                       api['_resolve_user_permissions'], None)
+                       api['_resolve_user_permissions'], None, api['_parse_cdr_datetime'])
 
         def report(uid, **params):
             with app.test_request_context('/api/agent/report', query_string=dict(
@@ -104,14 +104,17 @@ def audit(conn, reports):
             log('报表名单和组长一致',uid,len(rows))
             if uid==admin:
                 sheet = load_workbook(io.BytesIO(report(uid,export=1).data),read_only=True).active
-                check(sheet.max_column==29 and sheet['X1'].value=='Líder asignado','Excel 表头异常')
+                check(sheet.max_column==33 and sheet['X1'].value=='Líder asignado','Excel 表头异常')
                 records=list(sheet.iter_rows(min_row=2,values_only=True))
                 actual = [(r[0],r[23]) for r in records]
                 for record,row in zip(records,rows):
-                    check(record[24:]==tuple(row[k] for k in ('presence','warnings','logouts','drops','offline')),
+                    check(record[24:29]==tuple(row[k] for k in ('presence','warnings','logouts','drops','offline')),
                           'Excel 行为统计差异')
+                    check(record[29:32]==tuple(row[k] for k in ('idle_notices','idle_warnings','idle_intervals'))
+                          and record[32].total_seconds()==row['idle_seconds']==row['idle_intervals']*180,
+                          'Excel 无行为区间或提醒差异')
                 check(actual==[(r['name'],r['lead_name']) for r in rows],'Excel 账户或组长差异')
-                log('Excel 29 列及组长核对通过',len(actual))
+                log('Excel 33 列及组长核对通过',len(actual))
     digest = hashlib.sha256(json.dumps([grants,sorted(agents)],sort_keys=True).encode()).hexdigest()
     log('授权 SHA256',digest)
     print(digest)

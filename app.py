@@ -4151,7 +4151,7 @@ def refresh_current_report(response):
 def add_cache_headers(response):
     """Add cache headers: HTML must not be cached (so asset version bumps take effect);
     static files under /static/ use 1 hour cache with ETag validation."""
-    if request.path == '/' or request.path.startswith('/api/'):
+    if request.path in ('/', '/home', '/login', '/panel') or request.path.startswith('/api/'):
         response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
         response.headers['Pragma'] = 'no-cache'
         response.headers['Expires'] = '0'
@@ -4161,8 +4161,9 @@ def add_cache_headers(response):
 
 @app.route('/')
 def index():
-    # Root always renders the SPA (login card when anonymous, panel when a
-    # session exists) — pagoserve.com is the SMS Marketing entry point.
+    if request.host.partition(':')[0].lower() in ('pagoserve.com', 'www.pagoserve.com'):
+        query = '?' + request.query_string.decode('latin1') if request.query_string else ''
+        return redirect('/home' + query, code=302)
     return render_template(
         'index.html',
         app_environment=app.config['APP_ENVIRONMENT'],
@@ -4171,6 +4172,7 @@ def index():
 
 
 @app.route('/panel')
+@app.route('/login')
 def panel():
     return render_template(
         'index.html',
@@ -17879,7 +17881,7 @@ work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_per
 business_policy.install(sys.modules[__name__])
 access_policy.install(app, get_db, manager_required, login_required, lock_user_row,
                       ve_day_utc_bounds, _utc_to_ve, resolve_voice_config, lambda *args: infin8linx_get_record_url(*args),
-                      lambda: _real_infin8linx_rows(), _resolve_user_permissions, hash_password)
+                      lambda: _real_infin8linx_rows(), _resolve_user_permissions, hash_password, _parse_cdr_datetime)
 
 # init_db() runs migrations that query schema via get_db()/table_columns(),
 # which require a Flask app context (they read flask.g). At import time there

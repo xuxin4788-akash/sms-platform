@@ -758,12 +758,19 @@ function showLogin() {
     document.querySelectorAll('dialog.sms-check').forEach(d=>d.close());
     clearBatch();
     if (document.body.classList.contains('embed-body')) return renderEmbedLogin();
+    if (['/', '/panel'].includes(location.pathname) && /^https?:$/.test(location.protocol) &&
+        !window.Capacitor?.isNativePlatform?.()) {
+        history.replaceState(history.state, '', '/login' + location.search + location.hash);
+    }
     document.getElementById('login-screen').style.display = 'flex';
     document.getElementById('main-layout').style.display = 'none';
 }
 
 function showMainApp() {
     if (WorkWatch.required(state.user)) return;
+    if (location.pathname === '/login') {
+        history.replaceState(history.state, '', '/panel' + location.search + location.hash);
+    }
     WorkWatch.mount(state.user);
     clearExtensionPanel();
     document.getElementById('login-screen').style.display = 'none';
@@ -6133,7 +6140,7 @@ async function embedLogin(ev) {
 function renderQuickSendEmbed() {
     if (WorkWatch.required(state.user)) return;
     if (state.user.role === 'data_agent') {
-        window.location.replace('/');
+        window.location.replace('/panel');
         return;
     }
     document.body.className = 'embed-body';

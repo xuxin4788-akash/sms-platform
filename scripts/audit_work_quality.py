@@ -54,7 +54,7 @@ def reports(conn, day):
         quality = api['admin_work_quality']().get_json()
     with app.test_request_context('/'):
         overview = access_policy.agent_overview(db,None,None,lo,hi,day,day,
-                    api['_real_infin8linx_rows'],False,manager=True).get_json()['rows']
+                    api['_real_infin8linx_rows'],False,manager=True,parse_time=api['_parse_cdr_datetime']).get_json()['rows']
     rows = {r['user_id']:r for r in quality['accounts']}
     ref = {r['id']:r for r in overview}
     require(len(rows)==len(quality['accounts']) and rows.keys()==members.keys(),'quality accounts')
