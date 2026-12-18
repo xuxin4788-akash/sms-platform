@@ -6109,7 +6109,7 @@ function renderEmbedLogin() {
     document.body.innerHTML =
         '<div class="embed-shell">' +
             '<div class="embed-head">' +
-                '<div class="embed-title">SMS Marketing</div>' +
+                '<div class="embed-title">Pagoserve SMS</div>' +
                 '<button class="embed-close" onclick="MobileNative && MobileNative.closePanel && MobileNative.closePanel()" aria-label="Cerrar">×</button>' +
             '</div>' +
             '<form class="embed-form" onsubmit="embedLogin(event)">' +
