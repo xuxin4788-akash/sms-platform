@@ -83,6 +83,43 @@ INSERT INTO mail_billing_baseline(id,micros)
     VALUES (1,CAST(ROUND(COALESCE((SELECT unit_price FROM email_config ORDER BY id LIMIT 1),0)*1000000) AS BIGINT))
     ON CONFLICT(id) DO NOTHING;
 GRANT SELECT ON mail_billing_baseline TO sms_runtime;
+-- BEGIN MAIL GUARD
+CREATE TABLE IF NOT EXISTS email_feedback_events (
+    event_key TEXT PRIMARY KEY, notice_id TEXT NOT NULL, ses_id TEXT NOT NULL,
+    record_id BIGINT, email TEXT NOT NULL, kind TEXT NOT NULL, subtype TEXT NOT NULL,
+    diagnostic TEXT NOT NULL, occurred TEXT NOT NULL, received_at TIMESTAMP NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mail_feedback_id ON email_feedback_events(ses_id,email);
+CREATE INDEX IF NOT EXISTS mail_feedback_time ON email_feedback_events(received_at);
+CREATE TABLE IF NOT EXISTS email_recipient_blocks (
+    email TEXT NOT NULL, reason TEXT NOT NULL, hits INTEGER NOT NULL,
+    created_at TIMESTAMP NOT NULL, expires_at TIMESTAMP, PRIMARY KEY(email,reason)
+);
+CREATE TABLE IF NOT EXISTS email_guard_sync (
+    scope TEXT PRIMARY KEY, checked_at TIMESTAMP NOT NULL, state TEXT NOT NULL, scanned INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS email_permissions (
+    contact_id BIGINT PRIMARY KEY, email TEXT NOT NULL, borrower TEXT NOT NULL, loan TEXT NOT NULL,
+    evidence TEXT NOT NULL, decision TEXT NOT NULL, checked_at TIMESTAMP NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mail_permission_identity ON email_permissions(borrower,loan);
+CREATE TABLE IF NOT EXISTS email_loan_holds (
+    borrower TEXT NOT NULL, loan TEXT NOT NULL, held_at TIMESTAMP NOT NULL,
+    PRIMARY KEY (borrower,loan)
+);
+CREATE TABLE IF NOT EXISTS email_dispatch (
+    record_id BIGINT PRIMARY KEY, contact_id BIGINT, borrower TEXT NOT NULL, loan TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, evidence TEXT, valid_until TIMESTAMP, claim_at TIMESTAMP, retry_at TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS email_frequency (
+    scope TEXT PRIMARY KEY, last_at TIMESTAMP NOT NULL, record_id BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mail_dispatch_loan ON email_dispatch(borrower,loan);
+CREATE INDEX IF NOT EXISTS mail_outbox_pending ON email_records(lower(recipient_email)) WHERE status='pending';
+-- END MAIL GUARD
+GRANT SELECT, INSERT ON email_feedback_events TO sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON email_recipient_blocks,email_dispatch,email_guard_sync,email_frequency TO sms_runtime;
+GRANT SELECT ON email_permissions,email_loan_holds TO sms_runtime;
 -- BEGIN INFINITY TABLES
 CREATE TABLE IF NOT EXISTS infinity_bindings (
     observed_at TIMESTAMP PRIMARY KEY, bindings TEXT NOT NULL

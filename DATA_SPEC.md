@@ -141,6 +141,8 @@
 
 ## 4. 邮件（`/api/email/records` + `/api/email/statistics`）
 
+SES 反馈单独记录在 `email_feedback_events`，按 SES 消息、地址和事件类型区分最终结果。SMTP 接受不等于收件箱送达。异步退信和投诉不改写已提交记录和计费。未关联事件禁止按地址猜测历史记录。禁发原因、授权和提交检查见 [SES 上线检查](deploy/SES-GUARD.md)。
+
 ### 4.1 状态统计口径
 | 指标 | 口径 |
 |------|------|

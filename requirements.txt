@@ -9,3 +9,4 @@ openpyxl>=3.1.0
 XlsxWriter==3.2.9
 phonenumberslite==9.0.22
 cryptography>=44.0.3
+boto3>=1.36,<2

@@ -3,6 +3,8 @@ import re
 import sqlite3
 import hashlib
 import sms_numbers
+import mail_guard
+import ses_feedback
 import sms_audit
 import sms_billing
 import extension_keys
@@ -1541,6 +1543,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
         access_policy.init_policy(DBWrapper(conn, "postgres"))
         _init_mail_billing(DBWrapper(conn, "postgres"))
         infinity_archive.init(DBWrapper(conn, "postgres"))
+        mail_guard.init(DBWrapper(conn, "postgres"))
         work_watch.init(DBWrapper(conn, "postgres"))
         # Release the bootstrap session-level advisory lock so the next worker
         # waiting on it can proceed (the connection close would also release it).
@@ -2778,6 +2781,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
         access_policy.init_policy(DBWrapper(db, "sqlite"))
         _init_mail_billing(DBWrapper(db, "sqlite"))
         infinity_archive.init(DBWrapper(db, "sqlite"))
+        mail_guard.init(DBWrapper(db, "sqlite"))
         work_watch.init(DBWrapper(db, "sqlite"))
         db.close()
 
@@ -15591,6 +15595,8 @@ def send_email_via_smtp(cfg, to_email, subject, body_html, from_email=None, from
         server.login(cfg['username'].strip(), cfg.get('password') or '')
         if email_paused(get_email_config()):
             raise RuntimeError(EMAIL_PAUSED)
+        if not _test_recipient_allowed(cfg,to_email):
+            raise RuntimeError('Destinatario de prueba no permitido')
         server.send_message(msg)
     finally:
         try:
@@ -15676,6 +15682,15 @@ def save_email_config_api():
     return jsonify({'message': 'Configuracion de correo guardada'})
 
 
+def _test_recipient_allowed(cfg,to_email):
+    addr = to_email.strip().lower()
+    if mail_guard.strict(cfg):
+        allowed = {s.strip().lower() for s in os.getenv('MAIL_TEST_ADDRESSES','').split(',')}
+        if addr not in allowed or mail_guard.held(addr) or not mail_guard.ready(get_db(),cfg):
+            return False
+    return not mail_guard.blocked(get_db(),addr)
+
+
 @app.route('/api/config/email/test', methods=['POST'])
 @admin_required
 def test_email_config_api():
@@ -15688,6 +15703,8 @@ def test_email_config_api():
     to = (data.get('to') or cfg.get('from_email') or '').strip()
     if not EMAIL_RE.match(to or ''):
         return jsonify({'error': 'Correo de prueba invalido'}), 400
+    if not _test_recipient_allowed(cfg,to):
+        return jsonify(error='Destinatario de prueba no permitido'), 409
     # Optional APP: the test goes out with that APP's sender address so an
     # admin can verify the exact mailbox a real bulk send would use. Without
     # it the test always uses the global default From.
@@ -16422,9 +16439,10 @@ def email_sender_preview():
     if terr:
         return jsonify({'error': terr[0]}), terr[1]
     db = get_db()
-    suppressed_set = {row['email'].lower() for row in db.execute(
-        "SELECT LOWER(email) AS email FROM email_suppressions").fetchall()}
+    suppressed_set = mail_guard.blocked_targets(db,targets)
     cfg = get_email_config()
+    if is_email_configured(cfg) and mail_guard.strict(cfg):
+        mail_guard.eligible(db,targets,suppressed_set)
     resolve_sender = _make_email_sender_resolver(db, g.user, cfg)
     default_from = ((cfg.get('from_email') or '').strip()) if cfg else ''
     per_sender = {}
@@ -16524,6 +16542,7 @@ def send_email():
     mode = data.get('mode', 'contacts')
     contact_ids = data.get('contact_ids') or []
     group_id = data.get('group_id')
+    # Non-SES relay only. For SES the guard below requires a fixed template.
     # Fixed (locked) email template is OPTIONAL: the sender decides per-send via
     # `use_fixed_template` (the "Usar plantilla fija" switch). When the flag is
     # true AND the template is enabled+non-empty, the server IGNORES any free-form
@@ -16561,9 +16580,21 @@ def send_email():
     # Suppression list (SES bounces/complaints + manual) is skipped, not failed.
     # NB: alias + dict access — PG rows are RealDictRow and do not support
     # row[0] (raised KeyError: 0 as soon as the table had its first row).
-    suppressed_set = {row['email'].lower() for row in db.execute(
-        "SELECT LOWER(email) AS email FROM email_suppressions").fetchall()}
+    suppressed_set = mail_guard.blocked_targets(db,targets)
 
+    cfg = get_email_config()
+    if email_paused(cfg):
+        return jsonify({'error': EMAIL_PAUSED}), 503
+    simulated = not is_email_configured(cfg)
+    guarded = not simulated and mail_guard.strict(cfg)
+    grants = {}
+    if guarded:
+        if not fixed_used:
+            return jsonify(error='Se requiere la plantilla aprobada de cobranza.'), 400
+        if not mail_guard.ready(db,cfg):
+            return jsonify(error='SES pendiente de verificacion de estado y lista de supresion.'), 503
+        mail_guard.lock(db,'guarded-enqueue')
+        grants = mail_guard.eligible(db,targets,suppressed_set)
     # ---- Limite diario de correos (miembros y roles personalizados) ----
     # El valor mas estricto (menor positivo) entre el limite del equipo y el
     # global. Las direcciones en lista de supresion no consumen envio.
@@ -16580,10 +16611,6 @@ def send_email():
                              % (used_emails, eff_email_limit, sendable)
                 }), 429
 
-    cfg = get_email_config()
-    if email_paused(cfg):
-        return jsonify({'error': EMAIL_PAUSED}), 503
-    simulated = not is_email_configured(cfg)
     # Per-APP sender override, resolved per recipient's team: a contact whose
     # APP has a mapping in ITS team goes out through that team's mailbox; if
     # the team has no mapping (or for a global NULL-team sender) the global
@@ -16626,7 +16653,7 @@ def send_email():
             db.execute(
                 "INSERT INTO email_records (recipient_email, contact_name, subject, body, from_email, app_name, "
                 "status, error_msg, created_by, job_id, attempts, created_at, sent_at) "
-                "VALUES (?,?,?,?,?,?,'suppressed','En lista de supresion (bounce/queja)',?,?,0,?,?)",
+                "VALUES (?,?,?,?,?,?,'suppressed','Bloqueado por politica de envio',?,?,0,?,?)",
                 (email, c.get('name') or '', subj, html, from_email, app_name, uid, job_id, now, now)
             )
             suppressed_count += 1
@@ -16639,12 +16666,15 @@ def send_email():
                 (email, c.get('name') or '', subj, html, from_email, app_name, uid, job_id, now, now)
             )
         else:
-            db.execute(
+            inserted = db.execute(
                 "INSERT INTO email_records (recipient_email, contact_name, subject, body, from_email, app_name, "
                 "status, error_msg, created_by, job_id, attempts, created_at, sent_at, sender_display_name) "
-                "VALUES (?,?,?,?,?,?,'pending','',?,?,0,?,NULL,?)",
+                "VALUES (?,?,?,?,?,?,'pending','',?,?,0,?,NULL,?) RETURNING id",
                 (email, c.get('name') or '', subj, html, from_email, app_name, uid, job_id, now, _sender_name)
             )
+            record_id = inserted.fetchone()['id']
+            if guarded:
+                mail_guard.remember(db,record_id,grants[email.lower()],mail_guard.fingerprint(fixed_tpl))
         queued += 1
 
     total = len(targets)
@@ -16704,7 +16734,7 @@ EMAIL_RATE_PER_SEC = max(1, int(os.environ.get('EMAIL_RATE_PER_SEC', '12') or 12
 
 class _PersistentSmtp:
     """One authenticated SMTP connection reused across many messages, with
-    transparent reconnect after a dropped socket."""
+    no automatic replay after an ambiguous SMTP result."""
     def __init__(self, cfg):
         import smtplib
         self._smtplib = smtplib
@@ -16738,22 +16768,52 @@ class _PersistentSmtp:
             app.logger.exception('SMTP state unavailable, deferring delivery')
             return False
 
-    def send(self, msg):
-        last = None
-        for _ in range(2):
-            try:
-                if self.server is None:
-                    if not self._still_active():
-                        return False
-                    self._connect()
-                if not self._still_active():
-                    return False
-                self.server.send_message(msg)
-                return True
-            except Exception as e:  # reconnect once on a stale connection
-                last = e
-                self.close()
-        raise last
+    def send(self, msg, rid, addr):
+        if self.server is None:
+            if not self._still_active():
+                return 'deferred'
+            self._connect()
+        with self._status_lock, app.app_context():
+            db = get_db()
+            current = get_email_config()
+            if not is_email_configured(current) or current['updated_at'] != self.cfg['updated_at']:
+                return 'deferred'
+            operator = db.execute(
+                "SELECT b.settings FROM email_records r JOIN business_access b ON b.uid=r.created_by "
+                "WHERE r.id=?", (rid,)).fetchone()
+            if operator and json.loads(operator['settings']).get('mail') is False:
+                return 'suppressed'
+            decision = mail_guard.claim(db, rid, addr, current, get_email_fixed_template())
+            if decision != 'claimed':
+                db.rollback()
+                return decision
+            db.commit()
+        # The peer may have accepted DATA even when the final ACK was lost.
+        # Never reconnect and resubmit an ambiguous delivery.
+        try:
+            self.server.send_message(msg)
+        except (self._smtplib.SMTPDataError, self._smtplib.SMTPRecipientsRefused) as exc:
+            # Apply explicit mailbox/policy rejects immediately, even without SNS.
+            if isinstance(exc, self._smtplib.SMTPRecipientsRefused):
+                code, detail = next(iter(exc.recipients.values()), (0, b''))
+            else:
+                code, detail = exc.smtp_code, exc.smtp_error
+            if 500 <= code < 600:
+                diagnostic = str(detail).upper()
+                reason = None
+                if 'HM08' in diagnostic or '5.7.1' in diagnostic:
+                    reason = mail_guard.reason_for('Bounce', {}, diagnostic)
+                elif '5.1.1' in diagnostic:
+                    reason = 'bounce'
+                elif '5.2.2' in diagnostic:
+                    reason = 'full'
+                if reason:
+                    with app.app_context():
+                        db = get_db()
+                        mail_guard.add_block(db, addr.strip().lower(), reason)
+                        db.commit()
+            raise
+        return 'sent'
 
     def close(self):
         if self.server is not None:
@@ -16775,12 +16835,19 @@ def _unsub_signature(email: str) -> str:
 def _unsub_url(email: str) -> str:
     """Absolute one-click unsubscribe URL for a recipient. '' when the public
     base URL is unknown (no SHORT_LINK_BASE_URL env and no request context)."""
-    from urllib.parse import quote
     base = _short_link_base()
     email = (email or '').strip().lower()
     if not base or not email:
         return ''
-    return f"{base}/api/email/unsubscribe?e={quote(email)}&s={_unsub_signature(email)}"
+    token = _unsub_cipher().encrypt(email.encode()).decode()
+    return f"{base}/api/email/unsubscribe?t={token}"
+
+
+def _unsub_cipher():
+    import base64
+    from cryptography.fernet import Fernet
+    key = hashlib.sha256(b'unsubscribe-v1\0' + app.secret_key.encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(key))
 
 
 def _build_email_message(cfg, to_email, subject, body_html, from_email=None, from_name=None):
@@ -16865,12 +16932,16 @@ def _process_email_queue_once():
             return 0
         # _still_active checks the same config revision before SMTP submission.
         billed_micros = round(float(cfg['unit_price'] or 0) * 1000000)
+        if mail_guard.strict(cfg) and not mail_guard.ready(db,cfg):
+            return 0
         pending = db.execute(
-            "SELECT r.id, r.created_by, r.recipient_email, r.subject, r.body, r.from_email, r.sender_display_name, r.attempts, "
+            "SELECT r.id, r.job_id, r.created_by, r.recipient_email, r.subject, r.body, r.from_email, r.sender_display_name, r.attempts, "
             "CASE WHEN s.email IS NOT NULL THEN 1 ELSE 0 END AS blocked "
             "FROM email_records r "
             "LEFT JOIN email_suppressions s ON LOWER(s.email) = LOWER(r.recipient_email) "
-            "WHERE r.status='pending' ORDER BY r.id LIMIT 200"
+            "LEFT JOIN email_dispatch d ON d.record_id=r.id "
+            "WHERE r.status='pending' AND (d.retry_at IS NULL OR d.retry_at<=?) ORDER BY r.id LIMIT 200",
+            (mail_guard.now(),)
         ).fetchall()
         if not pending:
             return 0
@@ -16879,12 +16950,11 @@ def _process_email_queue_once():
         # these rows to 'suppressed' up front so they are not handed to SMTP.
         blocked_rows = [r for r in pending if r['blocked']]
         if blocked_rows:
-            now_b = datetime.utcnow()
             for r in blocked_rows:
                 db.execute(
                     "UPDATE email_records SET status='suppressed', "
-                    "error_msg='Direccion en lista negra (queja/rebote)', sent_at=? WHERE id=?",
-                    (now_b, r['id']))
+                    "error_msg='Direccion en lista negra (queja/rebote)' WHERE id=? AND status='pending'",
+                    (r['id'],))
         revoked = {r['uid'] for r in db.execute('SELECT uid,settings FROM business_access').fetchall()
                    if json.loads(r['settings']).get('mail') is False}
         to_send = []
@@ -16896,12 +16966,11 @@ def _process_email_queue_once():
                            "WHERE id=? AND status='pending'", (r['id'],))
             else:
                 to_send.append(r)
-        # Snapshot of blocked addresses for a final in-worker guard.
-        blocked_set = {r['recipient_email'].strip().lower() for r in blocked_rows}
         sendable = to_send
         # Mark job as processing.
         db.execute("UPDATE email_jobs SET status='processing', started_at=COALESCE(started_at, ?) "
-                   "WHERE status='queued'", (datetime.utcnow(),))
+                   "WHERE status='queued' AND job_id IN (" + ','.join('?' for _ in pending) + ")",
+                   [datetime.utcnow()] + [r['job_id'] for r in pending])
         db.commit()
 
         import threading
@@ -16910,10 +16979,12 @@ def _process_email_queue_once():
         gate = threading.Lock()
         next_slot = [time.time()]
         local = threading.local()
+        transports = []
 
         def get_smtp():
             if not hasattr(local, 'smtp'):
                 local.smtp = _PersistentSmtp(cfg)
+                transports.append(local.smtp)
             return local.smtp
 
         def deliver(rec):
@@ -16924,9 +16995,6 @@ def _process_email_queue_once():
             attempts = rec['attempts'] or 0
             from_email = (rec['from_email'] or '').strip() or cfg['from_email'].strip()
             from_name = rec['sender_display_name']
-            # Final in-worker guard against the black list.
-            if (to_email or '').strip().lower() in blocked_set:
-                return rid, 'suppressed', 'Direccion en lista negra (queja/rebote)', attempts
             # Simple global rate limiter (token start-time spacing).
             with gate:
                 now = time.time()
@@ -16934,18 +17002,27 @@ def _process_email_queue_once():
                 if wait > 0:
                     time.sleep(wait)
                 next_slot[0] = max(now, next_slot[0]) + rate_interval
-            err = ''
+            import smtplib
+            smtp = get_smtp()
             try:
                 msg = _build_email_message(cfg, to_email, subject, html,
                                            from_email=from_email, from_name=from_name)
-                if get_smtp().send(msg) is False:
-                    return rid, 'deferred', '', attempts
-                return rid, 'sent', '', attempts + 1
-            except Exception as e:
-                err = str(e)[:500]
-                nxt = attempts + 1
-                status = 'failed' if nxt >= EMAIL_MAX_ATTEMPTS else 'pending'
-                return rid, status, err, nxt
+                if msg.get('X-SES-CONFIGURATION-SET'):
+                    msg['X-SES-MESSAGE-TAGS'] = 'platform_record=' + str(rid)
+                decision = smtp.send(msg,rid,to_email)
+                if decision == 'unknown':
+                    return rid, 'failed', 'Resultado SMTP desconocido: revisar antes de reenviar', attempts
+                return rid, decision, '', attempts + int(decision=='sent')
+            except Exception as exc:
+                smtp.close()
+                code = getattr(exc,'smtp_code',0)
+                if isinstance(exc,smtplib.SMTPRecipientsRefused):
+                    code = next(iter(exc.recipients.values()),(0,))[0]
+                nxt = attempts+1
+                retry = 400<=code<500 and nxt<EMAIL_MAX_ATTEMPTS
+                err = ('SMTP '+str(code)) if code else 'Resultado desconocido: revisar antes de reenviar'
+                app.logger.warning('mail dispatch record=%s error=%s code=%s',rid,type(exc).__name__,code)
+                return rid, 'pending' if retry else 'failed', err, nxt
 
         results = []
         try:
@@ -16954,8 +17031,8 @@ def _process_email_queue_once():
                     if r[1] != 'deferred':
                         results.append(r)
         finally:
-            # Best-effort close of this thread's connection; pool threads die here.
-            pass
+            for transport in transports:
+                transport.close()
 
         now = datetime.utcnow()
         sent = failed = 0
@@ -16966,43 +17043,26 @@ def _process_email_queue_once():
                            (att, now, billed_micros, rid))
                 sent += 1
             elif status == 'failed':
-                db.execute("UPDATE email_records SET status='failed', error_msg=?, attempts=? WHERE id=?",
+                db.execute("UPDATE email_records SET status='failed', error_msg=?, attempts=? WHERE id=? AND status='pending'",
                            (err, att, rid))
                 failed += 1
             elif status == 'suppressed':
-                # Caught by the final guard; ensure it is not sent.
-                db.execute("UPDATE email_records SET status='suppressed', error_msg=?, attempts=? WHERE id=?",
-                           (err, att, rid))
-            else:  # retry later, exponential-ish backoff via attempts; remains pending
-                db.execute("UPDATE email_records SET error_msg=?, attempts=? WHERE id=?", (err, att, rid))
+                db.execute("UPDATE email_records SET status='suppressed', error_msg=? WHERE id=? AND status='pending'",
+                           ('Bloqueado por politica de envio',rid))
+            else:
+                retry_at = now + timedelta(minutes=min(60,2 ** min(att,6)))
+                db.execute("UPDATE email_dispatch SET claim_at=NULL, retry_at=? WHERE record_id=?", (retry_at,rid))
+                db.execute("UPDATE email_records SET error_msg=?, attempts=? WHERE id=? AND status='pending'",
+                           (err,att,rid))
         # Roll up counters for every affected job (native ? placeholders are
         # translated to %s for PostgreSQL by the wrapper).
-        job_rows = db.execute(
-            "SELECT DISTINCT job_id FROM email_records WHERE id IN (" +
-            ','.join(['?'] * len(pending)) + ")", [r['id'] for r in pending]
-        ).fetchall()
-        for jr in job_rows:
-            jid = jr['job_id']
-            agg = db.execute(
-                "SELECT COUNT(*) total, "
-                "COALESCE(SUM(CASE WHEN status='sent' OR status='simulated' THEN 1 ELSE 0 END),0) sent, "
-                "COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0) failed, "
-                "COALESCE(SUM(CASE WHEN status='suppressed' THEN 1 ELSE 0 END),0) suppressed, "
-                "COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END),0) pending "
-                "FROM email_records WHERE job_id=?", (jid,)).fetchone()
-            total, jsent, jfail, jsup, jpend = (agg['total'], agg['sent'], agg['failed'],
-                                                agg['suppressed'], agg['pending'])
-            if jpend > 0:
-                jstatus = 'processing'
-            elif jfail > 0:
-                jstatus = 'completed_with_errors'
-            else:
-                jstatus = 'completed'
-            db.execute("UPDATE email_jobs SET total=?, sent=?, failed=?, suppressed=?, status=?, finished_at=? "
-                       "WHERE job_id=?", (total, jsent, jfail, jsup, jstatus,
-                                          now if jstatus != 'processing' else None, jid))
+        for jid in sorted({r['job_id'] for r in pending if r['job_id']}):
+            mail_guard.refresh_job(db,jid)
         db.commit()
         return len(results)
+    except Exception:
+        db.rollback()
+        raise
     finally:
         try:
             _release_lock()
@@ -17038,10 +17098,21 @@ def email_unsubscribe():
     from markupsafe import escape as _esc
     email = (request.values.get('e') or '').strip().lower()
     sig = (request.values.get('s') or '').strip()
-    if (not email or not sig or not EMAIL_RE.match(email)
+    token = request.args.get('t')
+    if token:
+        from cryptography.fernet import InvalidToken
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,1024}={0,2}', token):
+            return ('', 404)
+        try:
+            email = _unsub_cipher().decrypt(token.encode()).decode()
+            sig = _unsub_signature(email)
+        except (InvalidToken, UnicodeError):
+            return ('',404)
+    if (not email or not sig or not sig.isascii() or not EMAIL_RE.match(email)
             or not _hmac.compare_digest(sig, _unsub_signature(email))):
         return ('', 404)  # uniform 404: never leak which addresses are valid
-    _add_suppression(email, 'unsubscribe', 'List-Unsubscribe one-click')
+    if not _add_suppression(email, 'unsubscribe', 'List-Unsubscribe one-click'):
+        return ('',503)
     if request.method == 'POST':
         return ('', 200)
     return ("""<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
@@ -17060,15 +17131,18 @@ def _add_suppression(email, reason, detail=''):
         return False
     db = get_db()
     try:
+        mail_guard.lock(db,email)
         db.execute(
             "INSERT INTO email_suppressions (email, reason, detail, created_at) VALUES (?,?,?,?) "
-            "ON CONFLICT(email) DO UPDATE SET reason=EXCLUDED.reason, "
-            "detail=EXCLUDED.detail, created_at=EXCLUDED.created_at",
+            "ON CONFLICT(email) DO NOTHING",
             (email, reason, (detail or '')[:500], datetime.utcnow())
         )
+        mail_guard.add_block(db,email,reason)
         db.commit()
         return True
     except Exception:
+        db.rollback()
+        app.logger.exception('Failed to persist mail suppression')
         return False
 
 
@@ -17099,7 +17173,8 @@ def email_suppressions_add():
     if not EMAIL_RE.match(email or ''):
         return jsonify({'error': 'Correo invalido'}), 400
     reason = data.get('reason') if data.get('reason') in ('bounce', 'complaint', 'manual') else 'manual'
-    _add_suppression(email, reason, data.get('detail') or 'Alta manual')
+    if not _add_suppression(email, reason, data.get('detail') or 'Alta manual'):
+        return jsonify(error='Error al guardar'), 503
     return jsonify({'message': 'Correo agregado a la lista de supresion'})
 
 
@@ -17107,65 +17182,41 @@ def email_suppressions_add():
 @admin_required
 def email_suppressions_delete(sid):
     db = get_db()
-    db.execute("DELETE FROM email_suppressions WHERE id=?", (sid,))
+    row = db.execute("SELECT email,reason FROM email_suppressions WHERE id=?", (sid,)).fetchone()
+    if row:
+        mail_guard.lock(db,row['email'])
+        if row['reason']!='manual' or db.execute("""SELECT 1 FROM email_recipient_blocks
+                WHERE email=? AND reason<>'manual' AND (expires_at IS NULL OR expires_at>?)""",
+                (row['email'],mail_guard.now())).fetchone():
+            return jsonify(error='Requiere revision de cumplimiento'),409
+        db.execute("UPDATE email_recipient_blocks SET expires_at=? WHERE email=? AND reason='manual'",
+                   (mail_guard.now(),row['email']))
+        db.execute("DELETE FROM email_suppressions WHERE id=? AND reason='manual'", (sid,))
     db.commit()
     return jsonify({'message': 'Correo retirado de la lista de supresion'})
 
 
 @app.route('/api/email/sns/callback', methods=['POST'])
 def email_sns_callback():
-    """Amazon SES SNS webhook: subscription confirmation + bounce/complaint
-    notifications. Public (SNS signs messages; we validate shape, not the
-    AWS signature). Addresses are added to the suppression list and their
-    most recent in-flight email record is marked failed."""
-    import json as _json
+    from cryptography.exceptions import InvalidSignature
+    payload = request.get_json(force=True,silent=True) or {}
     try:
-        payload = request.get_json(force=True, silent=True) or {}
+        ses_feedback.verify(payload)
+    except (InvalidSignature,ValueError,KeyError,TypeError):
+        return jsonify(error='Invalid SNS notification'),403
     except Exception:
-        return jsonify({'error': 'bad payload'}), 400
-    mtype = payload.get('Type')
-    if mtype == 'SubscriptionConfirmation':
-        url = payload.get('SubscribeURL')
-        if url and url.startswith('https://'):
-            try:
-                urllib.request.urlopen(url, timeout=10).read()
-            except Exception:
-                pass
-        return jsonify({'message': 'subscribed'})
-    if mtype != 'Notification':
-        return jsonify({'message': 'ignored'})
+        app.logger.exception('SNS verification unavailable')
+        return jsonify(error='Try later'),503
+    db = get_db()
     try:
-        msg = _json.loads(payload.get('Message') or '{}')
+        ses_feedback.process(db,payload)
     except Exception:
-        return jsonify({'error': 'bad message'}), 400
-    ntype = msg.get('notificationType')
-    recipients = []
-    reason = 'bounce'
-    detail = ntype or ''
-    if ntype == 'Bounce':
-        reason = 'bounce'
-        recipients = [b.get('emailAddress') for b in
-                      (msg.get('bounce') or {}).get('bouncedRecipients', [])]
-        detail = (msg.get('bounce') or {}).get('bounceType', 'Bounce')
-    elif ntype == 'Complaint':
-        reason = 'complaint'
-        recipients = [c.get('emailAddress') for c in
-                      (msg.get('complaint') or {}).get('complainedRecipients', [])]
-        detail = 'Complaint'
-    if recipients:
-        with app.app_context():
-            db = get_db()
-            for addr in recipients:
-                if _add_suppression(addr, reason, detail):
-                    db.execute(
-                        "UPDATE email_records SET status='failed', "
-                        "error_msg=COALESCE(NULLIF(error_msg,''), ?) WHERE recipient_email=? AND status='sent'",
-                        (f'SES {detail}', addr.strip().lower()))
-            db.commit()
-    return jsonify({'message': 'ok'})
+        db.rollback()
+        app.logger.exception('SES feedback not persisted')
+        return jsonify(error='Try later'),503
+    return jsonify(message='ok')
 
 
-# ----- Inbound email replies (SES Email receiving -> SNS) ------------------
 def _parse_inbound_email(raw_mime):
     """Parse a raw RFC-822 message (str or bytes) delivered by SES inbound via
     SNS 'content'. Return a dict with sender email/name, recipient, subject,
@@ -17793,6 +17844,14 @@ access_policy.install(app, get_db, manager_required, login_required, lock_user_r
 # application context" and the users table is left missing login-columns,
 # breaking login with a 500.
 with app.app_context():
+    if __name__ == '__main__' and sys.argv[1:] == ['import-mail-permissions']:
+        # Maintenance identity, never the public sender or the runtime role.
+        db = get_db()
+        for line in sys.stdin:
+            mail_guard.import_permission(db, json.loads(line))
+            db.commit()  # Release address and loan locks before reading the next line.
+        sys.exit(0)
+
     db_mode = os.environ.get('SMS_DB_MODE', 'legacy')
     audit_voice = __name__ == '__main__' and sys.argv[1:2] == ['audit-infinity']
     audit_routes = __name__ == '__main__' and sys.argv[1:2] == ['audit-routes']
@@ -17819,6 +17878,7 @@ with app.app_context():
         db.execute('SELECT local_parts,carrier_parts FROM sms_carrier_audit LIMIT 0')
         db.execute('SELECT uid FROM business_access LIMIT 0')
         db.execute('SELECT billed_micros FROM email_records LIMIT 0')
+        db.execute('SELECT claim_at FROM email_dispatch LIMIT 0')
         _mail_baseline(db)
         db.execute('SELECT uid,phase,last_ms FROM work_watch LIMIT 0')
         db.execute('SELECT beat FROM work_presence LIMIT 0')
@@ -17837,6 +17897,13 @@ with app.app_context():
     if audit_voice:
         day = (datetime.utcnow()-timedelta(hours=4)).date() if len(sys.argv)==2 else datetime.fromisoformat(sys.argv[2]).date()
         sys.exit(infinity_archive.audit_day(sys.modules[__name__],day.isoformat()))
+
+    if __name__ == '__main__' and sys.argv[1:] == ['sync-ses']:
+        import boto3
+        client = boto3.client('sesv2', region_name=os.getenv('SES_GUARD_REGION','us-east-1'))
+        state, scanned = mail_guard.sync(get_db(), client)
+        print(state, scanned)
+        sys.exit(0 if state == 'HEALTHY' else 2)
 
     # One-shot systemd job. Never start the other delivery/retention workers.
     if __name__ == '__main__' and sys.argv[1:] == ['watch-work']:
