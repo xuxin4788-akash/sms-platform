@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS work_watch (
     kind TEXT NOT NULL
 );
 GRANT SELECT, INSERT, UPDATE ON work_watch TO sms_runtime;
+CREATE TABLE IF NOT EXISTS work_activity_mark (
+    uid INTEGER NOT NULL, team INTEGER NOT NULL, shift_ms BIGINT NOT NULL,
+    at_ms BIGINT NOT NULL, kind TEXT NOT NULL, phone_country TEXT NOT NULL,
+    PRIMARY KEY(uid,team,shift_ms,at_ms,kind)
+);
+CREATE INDEX IF NOT EXISTS activity_mark_day ON work_activity_mark(at_ms,team,uid);
+GRANT SELECT, INSERT ON work_activity_mark TO sms_runtime;
 CREATE TABLE IF NOT EXISTS work_presence (
     uid INTEGER PRIMARY KEY REFERENCES users(id),
     team INTEGER NOT NULL, beat BIGINT NOT NULL, exit_ms BIGINT

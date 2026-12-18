@@ -298,3 +298,47 @@ class TieredInactivity(base.PolicyTest):
                 db.commit()
             scan(1690000,1690000)
             check(['idle_notice','idle_notice','idle_warning','idle_notice','idle'],2)
+
+
+class ThreeMinuteSource(base.PolicyTest):
+    def check_policy(self,a):
+        from scripts.idle_intervals import intervals
+        start=1800000000000
+        with a.app.app_context(), patch.object(work_watch,'now_ms',return_value=start) as clock:
+            db=a.get_db()
+            def add(name,role,team=None):
+                return db.execute("""INSERT INTO users(username,role,password_hash,team_creator_id,session_token)
+                    VALUES(?,?,'x',?,'test') RETURNING id""",(name,role,team)).fetchone()['id']
+            team=add('watchteam','team_admin')
+            uid=add('watchstaff','team_member',team)
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                       (team,team,'{"work_watch":true}'))
+            db.commit()
+            client=a.app.test_client()
+            with client.session_transaction() as session:
+                session.update(user_id=uid,session_token='test')
+            def rows(age):
+                clock.return_value=start+age
+                return list(intervals(db,'2027-01-15',clock.return_value,lambda:[],a._parse_cdr_datetime))
+            def phase(value):
+                r=client.post('/api/work/shift',json={'phase':value})
+                self.assertEqual(r.status_code,200,r.json)
+            phase('working')
+            self.assertEqual(rows(179999),[])
+            self.assertEqual(rows(180000)[0][-1],'pending_delay')
+            data=rows(720000)
+            self.assertEqual([r[3]-start for r in data],[0,180000,360000,540000])
+            self.assertEqual([r[-1] for r in data],['verified']*3+['pending_delay'])
+            self.assertEqual(data,rows(720000))
+            self.assertEqual(client.post('/api/contacts',json={'name':'test','phone':'+525511112222'}).status_code,201)
+            self.assertEqual(len(rows(960000)),5)
+            phase('lunch')
+            self.assertEqual(len(rows(1800000)),5)
+            self.assertEqual(rows(1800000)[-1][-1],'verified')
+            self.assertEqual(db.execute('SELECT count(*) AS n FROM work_inbox').fetchone()['n'],0)
+            db.execute("""INSERT INTO infinity_cdr(source,call_key,country,started_at,extension,answered,seconds,raw_json,binding,account_id,team_id)
+                VALUES('mock','call','mx','2027-01-15 08:04:00','51',1,120,'{"direction":2}','matched',?,?)""",(uid,team))
+            self.assertEqual([r[3]-start for r in rows(1800000)],[0,360000,540000,720000])
+            db.execute("UPDATE work_activity_mark SET phone_country='mx'")
+            self.assertTrue(all(r[-1]=='pending_cdr' for r in rows(1800000)))
+            self.assertEqual(list(intervals(db,'2027-01-16',start+2*work_watch.DAY,lambda:[],a._parse_cdr_datetime)),[])

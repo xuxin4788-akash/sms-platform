@@ -92,6 +92,21 @@ def guard():
                        shift_required=True,phase=g.watch_phase),403
 
 
+def record_mark(db, ids, at, kind):
+    # One marker per successful work transition. No timer or heartbeat writes.
+    day, end, _ = shift_window(at)
+    if not ids or at >= end:
+        return
+    marks = ','.join('?' for _ in ids)
+    db.execute(f"""INSERT INTO work_activity_mark(uid,team,shift_ms,at_ms,kind,phone_country)
+        SELECT w.uid,w.team,w.since_ms,?,?,CASE WHEN trim(coalesce(u.extnumber,''))='' THEN ''
+            ELSE coalesce((SELECT lower(e.country) FROM extensions e WHERE e.assigned_to=u.id
+                AND e.extnumber=u.extnumber ORDER BY e.id LIMIT 1),'unknown') END
+        FROM work_watch w JOIN users u ON u.id=w.uid
+        WHERE w.uid IN ({marks}) AND w.phase='working' AND w.since_ms>=? AND w.since_ms<=?
+        ON CONFLICT DO NOTHING""",(at,kind,*ids,day,at))
+
+
 def touch(db, kind):
     user = getattr(g, 'user', None)
     if not user or user['role'] != 'team_member' or not getattr(g,'watch_enabled',False):
@@ -100,9 +115,11 @@ def touch(db, kind):
     start, end, _ = shift_window(at)
     if at >= end or (getattr(g,'watch_start',None) or 0) < start:
         return
-    db.execute("""UPDATE work_watch SET last_ms=?,kind=? WHERE uid=? AND team=?
+    changed = db.execute("""UPDATE work_watch SET last_ms=?,kind=? WHERE uid=? AND team=?
         AND phase='working' AND last_ms<?""",
         (at, kind, user['id'], user['team_creator_id'], at))
+    if changed.rowcount:
+        record_mark(db,[user['id']],at,kind)
 
 
 def shift(db, user, target, lock):
@@ -125,6 +142,7 @@ def shift(db, user, target, lock):
         return jsonify(error='Fuera del horario de control / 监控已停止'),409
     if target=='lunch':
         from flask import session
+        record_mark(db,[uid],now,'stop')
         db.execute("UPDATE work_watch SET phase='break',kind='lunch',since_ms=?,last_ms=? WHERE uid=? AND team=?",
                    (now,now,uid,team))
         db.execute("UPDATE users SET session_token=NULL WHERE id=?",(uid,))
@@ -143,6 +161,7 @@ def shift(db, user, target, lock):
         VALUES (?,?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET team=excluded.team,
         phase=excluded.phase,since_ms=excluded.since_ms,last_ms=excluded.last_ms,kind=excluded.kind""",
         (uid,team,target,now,now,'resume' if phase=='break' and target=='working' else target))
+    record_mark(db,[uid],now,'start')
     db.commit()
     return jsonify(phase=target)
 
@@ -345,6 +364,7 @@ def stop_many(db,ids):
     if not ids:
         return
     marks = ','.join('?' for _ in ids)
+    record_mark(db,ids,now_ms(),'stop')
     db.execute(f"UPDATE work_watch SET phase='off' WHERE uid IN ({marks}) AND phase<>'off'",tuple(ids))
     db.execute(f"""UPDATE work_event SET recovered=? WHERE uid IN ({marks}) AND recovered IS NULL
         AND kind IN ('lost','logout')""",(now_ms(),*ids))

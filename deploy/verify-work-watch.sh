@@ -5,6 +5,11 @@ cd "$(dirname "$0")/.."
 target=${1:?commit required}
 test "$(git rev-parse HEAD)" = "$target"
 bash deploy/verify-release.sh "$target"
+for file in scripts/idle_intervals.py scripts/audit_overview_scope.py; do
+    ref=$(git show "$target:$file" | sha256sum | cut -d' ' -f1)
+    actual=$(docker compose exec -T app sha256sum "/app/$file" | cut -d' ' -f1)
+    test "$ref" = "$actual"
+done
 docker compose exec -T app python -B - --report < scripts/audit_lead_release.py
 docker compose exec -T db psql -X -P pager=off -v ON_ERROR_STOP=1 -U sms_user -d sms_platform <<'SQL'
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -35,6 +40,8 @@ SELECT team,kind,count(*) AS events,
        round(min(issued-anchor)/60000.0,2) AS min_minutes,
        count(*) FILTER (WHERE kind='idle_warning') AS new_formal_warnings
 FROM work_event WHERE kind IN ('idle_notice','idle_warning') GROUP BY team,kind ORDER BY team,kind;
+SELECT team, count(*) AS activity_marks FROM work_activity_mark
+WHERE at_ms >= extract(epoch FROM now()-interval '24 hours')*1000 GROUP BY team;
 SELECT phase,count(*) FROM work_watch GROUP BY phase;
 SELECT kind,count(*) AS events,count(recovered) AS closed FROM work_event GROUP BY kind;
 SELECT count(*) AS notifications,count(*) FILTER(WHERE seen IS NULL) AS unread FROM work_inbox;
