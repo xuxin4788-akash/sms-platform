@@ -479,7 +479,7 @@ async function renderAgentReport(container) {
                 '<button type="button" data-sort="'+k+'">'+cols[k]+'</button></th>').join('')+
             '</tr></thead><tbody>'+visible.map((r,i)=>'<tr>'+keys.map(k=>{
                 const value = format(k,r[k]);
-                if (k==='warnings' && analyst && !viewer.group_lead && r.warnings>0)
+                if (k==='warnings' && analyst && viewer.work_inbox===true && r.warnings>0)
                     return '<td><button type="button" data-warning="'+r.id+'">'+value+'</button></td>';
                 if (k==='lead_name') return '<td translate="no">'+value+'</td>';
                 if (k==='name' && analyst && r.can_reset) return '<td>'+value+

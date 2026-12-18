@@ -142,7 +142,7 @@ class TeamClock(base.PolicyTest):
         self.assertEqual(member.post('/api/auth/login',json=dict(username='clockmember',password='sample123')).status_code,200)
         blocked()
         phase('working')
-        time.return_value+=360000
+        time.return_value+=780000
         tick()
         self.assertEqual(stats()['warnings'],1)
         for new_team,expected in ((team,1),(other,0)):
@@ -151,4 +151,4 @@ class TeamClock(base.PolicyTest):
                 self.assertEqual(r.status_code,200,r.json)
             self.assertEqual(stats()['warnings'],expected)
         with a.app.app_context():
-            self.assertEqual(a.get_db().execute("SELECT count(*) AS n FROM work_event WHERE uid=? AND team=? AND kind='idle'",(worker,team)).fetchone()['n'],1)
+            self.assertEqual(a.get_db().execute("SELECT count(*) AS n FROM work_event WHERE uid=? AND team=? AND kind='idle_warning'",(worker,team)).fetchone()['n'],1)

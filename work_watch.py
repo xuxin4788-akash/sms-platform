@@ -15,6 +15,23 @@ import infinity_archive
 
 TRANSITIONS = {'off': ('working',), 'break': ('working',), 'working': ('lunch',)}
 LUNCH_MS = 70 * 60 * 1000
+VERIFY_MS = 180000
+REMINDER_MS = 180000
+WARNING_MS = 600000
+# Internal policy only. Neither clients nor team settings can select an audience.
+INBOX_ROLE = 'data_agent'
+
+
+def inbox_allowed(user, is_lead, pages):
+    role = 'group_lead' if is_lead else 'data_agent'
+    return user['role']=='data_agent' and 'agent-report' in pages and role==INBOX_ROLE
+
+
+def inactivity_level(elapsed, covered):
+    # A delayed scan sends only the highest verified level, never a burst of two.
+    for threshold, kind in ((WARNING_MS,'idle_warning'),(REMINDER_MS,'idle_notice')):
+        if elapsed >= threshold + VERIFY_MS and covered >= threshold:
+            return kind
 
 
 def init(db):
@@ -206,6 +223,9 @@ def audiences(db, agent=None):
     # comparison for every individual capability. Keep the live scope checks.
     where = 'AND a.subject_id=?' if agent is not None else ''
     args = (agent,) if agent is not None else ()
+    if INBOX_ROLE not in ('data_agent','group_lead'):
+        return {}
+    exclude = 'NOT' if INBOX_ROLE=='data_agent' else ''
     rows = db.execute(f"""WITH bundled AS (
         SELECT a.subject_id,a.team_id,a.resource FROM access_grants a
         WHERE a.capability IN ({marks}) {where}
@@ -218,7 +238,7 @@ def audiences(db, agent=None):
     WHERE d.role='data_agent' AND d.is_active=1 AND d.deleted_at IS NULL
       AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
       AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM access_grants l WHERE l.subject_id=d.id AND l.capability='group_lead')""",
+      AND {exclude} EXISTS (SELECT 1 FROM access_grants l WHERE l.subject_id=d.id AND l.capability='group_lead' AND l.resource='')""",
         (*access_policy.MEMBER_BUNDLE,*args,len(access_policy.MEMBER_BUNDLE))).fetchall()
     out = {}
     for r in rows:
@@ -228,9 +248,15 @@ def audiences(db, agent=None):
 
 def emit(db, uid, team, kind, anchor, issued, recipients=None):
     eid = uuid.uuid4().hex
+    # Do not reissue a legacy warning or send a lower level after escalation.
+    guard = ''
+    args = (eid,uid,team,kind,anchor,issued)
+    if kind in ('idle_notice','idle_warning'):
+        guard = """ WHERE NOT EXISTS (SELECT 1 FROM work_event
+            WHERE uid=? AND team=? AND anchor=? AND kind IN ('idle','idle_warning'))"""
+        args += (uid,team,anchor)
     inserted = db.execute("""INSERT INTO work_event(eid,uid,team,kind,anchor,issued)
-        VALUES(?,?,?,?,?,?) ON CONFLICT(uid,team,kind,anchor) DO NOTHING""",
-        (eid,uid,team,kind,anchor,issued))
+        SELECT ?,?,?,?,?,?""" + guard + ' ON CONFLICT(uid,team,kind,anchor) DO NOTHING',args)
     if not inserted.rowcount or kind in ('replace','lunch'):
         return
     if recipients is None:
@@ -342,9 +368,9 @@ def scan(db,routes,parse_time):
           OR (w.phase='break' AND w.kind='lunch' AND w.since_ms<?
               AND NOT EXISTS (SELECT 1 FROM work_event e WHERE e.uid=w.uid AND e.team=w.team
                   AND e.kind='lunch_late' AND e.anchor=w.since_ms)))""",
-        (day,now-360000,now-180000,now-LUNCH_MS)).fetchall()
+        (day,now-REMINDER_MS-VERIFY_MS,now-180000,now-LUNCH_MS)).fetchall()
     candidates = [r for r in candidates if enabled(r['settings'])]
-    due = {r['uid']:dict(r) for r in candidates if r['phase']=='working' and now-r['last_ms']>=360000}
+    due = {r['uid']:dict(r) for r in candidates if r['phase']=='working' and now-r['last_ms']>=REMINDER_MS+VERIFY_MS}
     spans = calls(db,due,routes,now,parse_time)
     phones = business_policy.voice_bindings(db) if due else {}
     recipients = audiences(db) if candidates else {}
@@ -371,14 +397,17 @@ def scan(db,routes,parse_time):
         if uid not in due or r['last_ms']!=old['last_ms']:
             continue
         anchor = due[uid]['last_ms']
-        if now-anchor<360000:
-            continue
+        elapsed = now-anchor
+        covered = elapsed
         phone = phones.get(uid)
         if phone or old['extnumber']:
             span = spans.get(phone[1]) if phone else None
-            if not span or span[0]>anchor or span[1]<anchor+180000:
+            if not span or span[0]>anchor:
                 continue
-        emit(db,uid,team,'idle',anchor,now,recipients)
+            covered = span[1]-anchor
+        level = inactivity_level(elapsed, covered)
+        if level:
+            emit(db,uid,team,level,anchor,now,recipients)
     db.commit()
 
 
@@ -407,7 +436,7 @@ def statistics(db, people, lo, hi):
         AND e.anchor<? AND (e.issued>=? OR (e.kind IN ('lost','logout') AND
         (e.recovered IS NULL OR e.recovered>?)))""",(*people,end,start,start)).fetchall():
         row = people[e['uid']]
-        field = {'idle':'warnings','logout':'logouts','lost':'drops'}.get(e['kind'])
+        field = {'idle':'warnings','idle_warning':'warnings','logout':'logouts','lost':'drops'}.get(e['kind'])
         if field and start<=e['issued']<end:
             row[field]+=1
         if e['kind'] in ('lost','logout'):
@@ -503,9 +532,9 @@ def install(app, get_db, login, lock, permissions):
     def work_watch():
         user,db = g.user,get_db()
         uid = user['id']
-        if (user['role']!='data_agent' or 'agent-report' not in permissions(user)
-                or db.execute("SELECT 1 FROM access_grants WHERE subject_id=? AND capability='group_lead' AND resource=''",
-                              (uid,)).fetchone()):
+        if user['role']!='data_agent' or not inbox_allowed(
+                user, bool(db.execute("SELECT 1 FROM access_grants WHERE subject_id=? AND capability='group_lead' AND resource=''",
+                                      (uid,)).fetchone()), permissions(user)):
             return jsonify(error='Acceso denegado'),403
         team = user['team_creator_id']
         ids = [mid for (tid,mid),agents in audiences(db,uid).items() if tid==team and uid in agents]
@@ -528,7 +557,7 @@ def install(app, get_db, login, lock, permissions):
                 hi = epoch(datetime.strptime(request.args['end'],'%Y-%m-%d')+timedelta(days=1,hours=4))
             except (ValueError,KeyError,OverflowError):
                 return jsonify(error='Fecha no válida'),400
-            scope+=" AND e.kind='idle' AND e.issued>=? AND e.issued<?"
+            scope+=" AND e.kind IN ('idle','idle_warning') AND e.issued>=? AND e.issued<?"
             args+= (lo,hi)
         if request.method=='POST':
             data = request.get_json(silent=True)

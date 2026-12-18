@@ -68,12 +68,13 @@ class WorkWatchTest(base.PolicyTest):
             clock.return_value+=1
             tick()
             tick()
-            self.assertEqual(stats()['warnings'],1)
+            self.assertEqual(stats()['warnings'],0)
+            self.assertEqual(inbox()['rows'][0]['kind'],'idle_notice')
             self.assertEqual(inbox()['unread'],1)
             eid=inbox()['rows'][0]['eid']
             self.assertEqual(reader.post(board,json={'eid':eid}).json['changed'],1)
             self.assertEqual(inbox()['unread'],0)
-            self.assertEqual(stats()['warnings'],1)
+            self.assertEqual(stats()['warnings'],0)
             self.assertEqual(employee.post('/api/contacts',json={'name':'A','phone':'+525511112222'}).status_code,201)
             with a.app.app_context():
                 db=a.get_db()
@@ -119,7 +120,7 @@ class WorkWatchTest(base.PolicyTest):
                 db.commit()
             with patch.object(a.business_policy,'voice_bindings',return_value={uid:(1,'mx')}):
                 tick()
-                self.assertEqual(stats()['warnings'],1)
+                self.assertEqual(stats()['warnings'],0)
                 with a.app.app_context():
                     db=a.get_db()
                     db.execute("UPDATE infinity_progress SET through_utc='2027-01-16 00:00:00' WHERE source=?",(source,))
@@ -127,7 +128,7 @@ class WorkWatchTest(base.PolicyTest):
                         VALUES(?,'one','mx','2027-01-15 08:22:00','51',1,60,'{"direction":2}','matched',?,?)""",(source,uid,team))
                     db.commit()
                 tick()
-                self.assertEqual(stats()['warnings'],1)
+                self.assertEqual(stats()['warnings'],0)
             beat()
             employee.post('/api/auth/logout',headers={'X-Work-Exit':'manual'})
             self.assertEqual(stats()['logouts'],1)
@@ -207,3 +208,93 @@ class MonitorLifecycle(base.PolicyTest):
             with a.app.app_context():
                 db=a.get_db()
                 self.assertEqual(db.execute("SELECT count(*) AS n FROM work_event WHERE kind='replace'").fetchone()['n'],1)
+
+
+class TieredInactivity(base.PolicyTest):
+    def check_policy(self, a):
+        start = 1800000000000
+        with a.app.app_context():
+            db = a.get_db()
+            def add(name, role, team=None):
+                return db.execute("""INSERT INTO users(username,role,team_creator_id,password_hash,session_token)
+                    VALUES(?,?,?,'x','test') RETURNING id""",(name,role,team)).fetchone()['id']
+            team = add('tiers','team_admin')
+            worker = add('staff','team_member',team)
+            agent = add('observer','data_agent',team)
+            lead = add('leader','data_agent',team)
+            grants = [[k,str(worker)] for k in a.access_policy.MEMBER_BUNDLE]
+            a.access_policy.replace(db,team,agent,team,grants+[['read_export',str(worker)]])
+            a.access_policy.replace(db,team,lead,team,grants+[a.access_policy.LEAD])
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                       (team,team,'{"work_watch":true}'))
+            db.execute("INSERT INTO work_watch VALUES(?,?,'working',?,?,'working')",(worker,team,start,start))
+            db.execute("INSERT INTO work_presence(uid,team,beat) VALUES(?,?,?)",(worker,team,start))
+            db.commit()
+
+        def client(uid):
+            c=a.app.test_client()
+            with c.session_transaction() as s:
+                s.update(user_id=uid,session_token='test')
+            return c
+        reader,supervisor=client(agent),client(lead)
+        path='/api/work/watch'
+        details=path+f'?member={worker}&day=2027-01-15&end=2027-01-15'
+        report='/api/agent/report?kind=overview&day=2027-01-15'
+        def check(types, count):
+            self.assertEqual([r['kind'] for r in reader.get(path).json['rows']],types)
+            self.assertEqual(reader.get(details).json['total'],count)
+            self.assertEqual(reader.get(report).json['rows'][0]['warnings'],count)
+            import io
+            from openpyxl import load_workbook
+            sheet=load_workbook(io.BytesIO(reader.get(report+'&export=1').data)).active
+            self.assertEqual(sheet['Z2'].value,count)
+            self.assertEqual(supervisor.get(path).status_code,403)
+
+        with patch.object(work_watch,'now_ms',return_value=start) as clock:
+            def scan(age, coverage):
+                clock.return_value=start+age
+                with a.app.app_context(), patch.object(a.business_policy,'voice_bindings',return_value={worker:(1,'mx')}), \
+                     patch.object(work_watch,'calls',return_value={'mx':(start,start+coverage)}):
+                    db=a.get_db()
+                    db.execute('UPDATE work_presence SET beat=? WHERE uid=?',(clock.return_value,worker))
+                    work_watch.scan(db,None,None)
+            self.assertTrue(reader.get('/api/auth/me').json['user']['work_inbox'])
+            self.assertFalse(supervisor.get('/api/auth/me').json['user']['work_inbox'])
+            scan(359999,180000)
+            scan(360000,179999)
+            check([],0)
+            scan(360000,180000)
+            scan(779999,600000)
+            check(['idle_notice'],0)
+            scan(780000,599999)
+            check(['idle_notice'],0)
+            scan(780000,600000)
+            scan(900000,600000)
+            scan(910000,180000)
+            check(['idle_warning','idle_notice'],1)
+            self.assertEqual(reader.post(details,json={'eid':'all'}).json['changed'],1)
+            self.assertEqual(reader.get(path+'?unread=1').json['rows'][0]['kind'],'idle_notice')
+            with patch.object(work_watch,'INBOX_ROLE','group_lead'), a.app.app_context():
+                self.assertEqual(work_watch.audiences(a.get_db())[(team,worker)],{lead})
+                self.assertEqual(reader.get(path).status_code,403)
+                self.assertEqual(supervisor.get(path).json['total'],0)
+            with a.app.app_context():
+                db=a.get_db()
+                work_watch.emit(db,worker,team,'idle',start-1000,start+359000)
+                for kind in ('idle_notice','idle_warning'):
+                    work_watch.emit(db,worker,team,kind,start-1000,start+900000)
+                db.commit()
+            check(['idle_warning','idle_notice','idle'],2)
+
+            # New work cancels the outstanding escalation and starts a fresh window.
+            with a.app.app_context():
+                db=a.get_db()
+                db.execute('UPDATE work_watch SET last_ms=? WHERE uid=?',(start+910000,worker))
+                db.commit()
+            scan(1270000,1270000)
+            with a.app.app_context():
+                db=a.get_db()
+                db.execute('UPDATE work_watch SET last_ms=? WHERE uid=?',(start+1280000,worker))
+                db.commit()
+            scan(1690000,1690000)
+            check(['idle_notice','idle_notice','idle_warning','idle_notice','idle'],2)

@@ -60,7 +60,7 @@ const WorkWatch = (() => {
         const bar = document.querySelector('.topbar-right, .embed-head');
         const worker = user.role === 'team_member';
         if (worker && (!user.work_watch || user.watch_end<=user.server_ms)) return;
-        if (!bar || (!worker && !(user.role === 'data_agent' && !user.group_lead &&
+        if (!bar || (!worker && !(user.role === 'data_agent' && user.work_inbox===true &&
             user.permissions.includes('agent-report')))) return;
         const t = smsText, btn = document.createElement('button'), box = document.createElement('dialog');
         const title = worker ? t('Mi turno','我的班次') : t('Avisos de actividad','行为提醒');
@@ -81,7 +81,10 @@ const WorkWatch = (() => {
         document.body.append(box);
         let timer, seq=0, disposed=false, filter='', unread=false, offset=0;
         const phase={off:t('Fuera de turno','未上班'),working:t('En turno','上班中'),break:t('Almuerzo','午休中')};
-        const labels={lunch_late:t('Almuerzo de más de 70 minutos','午休超过 70 分钟'),idle:t('Sin actividad registrada durante 6 minutos o más','连续 6 分钟以上无业务记录'),
+        const labels={
+            idle_notice:t('Recordatorio · 3 min sin actividad + 3 min de verificación. No cuenta como alerta.', '一级提醒 · 3 分钟无活动，已核实 3 分钟，不计入警告'),
+            idle_warning:t('Alerta · 10 min sin actividad + 3 min de verificación. Cuenta en el informe.', '二级警告 · 10 分钟无活动，已核实 3 分钟，计入正式统计'),
+            lunch_late:t('Almuerzo de más de 70 minutos','午休超过 70 分钟'),idle:t('Sin actividad registrada durante 6 minutos o más','连续 6 分钟以上无业务记录'),
             logout:t('Salida voluntaria durante el turno','上班期间主动退出登录'),
             lost:t('Sin conexión durante 3 minutos o más','连接中断超过 3 分钟')};
         function action(parent,label,fn) {
@@ -116,12 +119,13 @@ const WorkWatch = (() => {
             for (const r of data.rows) {
                 const msg=action(area,'',()=>refresh(r.eid));
                 msg.className='watch-msg'+(r.seen?'':' watch-new');
+                msg.dataset.kind=r.kind;
                 const who=document.createElement('strong'), when=document.createElement('small');
                 who.textContent=r.username;
                 when.textContent=date(r.issued)+' VE';
                 msg.append(who,when,document.createElement('br'),labels[r.kind]);
                 const sub=document.createElement('div');
-                sub.textContent=(r.kind==='idle'?t('Desde ','起算 '):t('Inicio ','开始 '))+date(r.anchor)+
+                sub.textContent=(r.kind.startsWith('idle')?t('Desde ','起算 '):t('Inicio ','开始 '))+date(r.anchor)+
                     (r.recovered?(r.kind==='lunch_late'?t(' · Regreso ',' · 返岗 '):t(' · Reconexión ',' · 恢复 '))+date(r.recovered):'');
                 msg.append(sub);
             }

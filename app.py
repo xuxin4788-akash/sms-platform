@@ -4266,10 +4266,12 @@ def logout():
 @login_required
 def get_me():
     if g.user['role'] == 'data_agent':
+        is_lead = access_policy.LEAD in access_policy.grants(get_db(), g.user['id'])
+        pages = _agent_pages()
         return jsonify(user=dict(id=g.user['id'], username=g.user['username'],
                             full_name=g.user['full_name'], role='data_agent',
-                            group_lead=access_policy.LEAD in access_policy.grants(get_db(), g.user['id']),
-                            role_label='Data Agent', permissions=_agent_pages(), permsConfigured=True,
+                            group_lead=is_lead, work_inbox=work_watch.inbox_allowed(g.user,is_lead,pages),
+                            role_label='Data Agent', permissions=pages, permsConfigured=True,
                             agent_voice=bool(access_policy.voice_members(get_db(), g.user['id'])),
                             sidebar=_role_menu('data_agent')))
     db = get_db()

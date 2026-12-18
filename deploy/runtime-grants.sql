@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS work_presence (
 );
 CREATE TABLE IF NOT EXISTS work_event (
     eid TEXT PRIMARY KEY, uid INTEGER NOT NULL REFERENCES users(id), team INTEGER NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('idle','logout','lost','replace','lunch','lunch_late')),
+    kind TEXT NOT NULL CHECK(kind IN ('idle','idle_notice','idle_warning','logout','lost','replace','lunch','lunch_late')),
     anchor BIGINT NOT NULL, issued BIGINT NOT NULL, recovered BIGINT,
     UNIQUE(uid,team,kind,anchor)
 );

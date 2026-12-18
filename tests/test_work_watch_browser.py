@@ -61,8 +61,10 @@ class WatchBrowser(unittest.TestCase):
             self.assertFalse(worker.locator('.watch-list').count())
             with a.app.app_context():
                 db=a.get_db()
-                db.execute('UPDATE work_watch SET last_ms=last_ms-370000,since_ms=since_ms-370000 WHERE uid=?',(ids['worker'],))
+                db.execute('UPDATE work_watch SET last_ms=last_ms-790000,since_ms=since_ms-790000 WHERE uid=?',(ids['worker'],))
                 db.commit()
+                with patch.object(a.work_watch,'now_ms',return_value=a.work_watch.now_ms()-420000):
+                    a.work_watch.scan(db,a._real_infin8linx_rows,a._parse_cdr_datetime)
                 a.work_watch.scan(db,a._real_infin8linx_rows,a._parse_cdr_datetime)
             manager=login('watchadmin')
             manager.wait_for_selector('#main-layout',state='visible')
@@ -74,13 +76,18 @@ class WatchBrowser(unittest.TestCase):
             observer.wait_for_selector('#work-watch b')
             observer.click('#work-watch')
             observer.wait_for_selector('.watch-msg.watch-new')
-            self.assertIn('worker',observer.locator('.watch-msg').inner_text())
-            observer.click('.watch-msg')
+            self.assertEqual(observer.locator('.watch-msg').count(),2)
+            for level in ('idle_notice','idle_warning'):
+                msg=observer.locator(f'.watch-msg[data-kind="{level}"]')
+                self.assertIn('worker',msg.inner_text())
+                msg.click()
+                observer.wait_for_selector(f'.watch-msg.watch-new[data-kind="{level}"]',state='hidden')
             observer.wait_for_selector('#work-watch b',state='hidden')
             observer.click('.watch-dialog header button')
             observer.click('[data-warning]')
             observer.wait_for_selector('.watch-msg')
             self.assertEqual(observer.locator('.watch-msg').count(),1)
+            self.assertEqual(observer.locator('.watch-msg').get_attribute('data-kind'),'idle_warning')
             with worker.expect_response('**/api/work/shift') as saved:
                 worker.locator('.watch-dialog section button').first.click()
             self.assertEqual(saved.value.status,200)

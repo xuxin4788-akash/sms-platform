@@ -23,12 +23,24 @@ SELECT count(*)=2 AS indexed FROM pg_indexes WHERE schemaname='public'
 \else
 SELECT 1/0;
 \endif
+SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='work_event'::regclass
+    AND conname='work_event_kind_check' AND pg_get_constraintdef(oid) LIKE '%idle_notice%'
+    AND pg_get_constraintdef(oid) LIKE '%idle_warning%') AS tiers_ready \gset
+\if :tiers_ready
+\echo '两级事件类型已支持'
+\else
+DO $$ BEGIN RAISE EXCEPTION 'Missing work_event tiers'; END $$;
+\endif
+SELECT team,kind,count(*) AS events,
+       round(min(issued-anchor)/60000.0,2) AS min_minutes,
+       count(*) FILTER (WHERE kind='idle_warning') AS new_formal_warnings
+FROM work_event WHERE kind IN ('idle_notice','idle_warning') GROUP BY team,kind ORDER BY team,kind;
 SELECT phase,count(*) FROM work_watch GROUP BY phase;
 SELECT kind,count(*) AS events,count(recovered) AS closed FROM work_event GROUP BY kind;
 SELECT count(*) AS notifications,count(*) FILTER(WHERE seen IS NULL) AS unread FROM work_inbox;
 SELECT country, max(through_utc) - interval '4 hours' AS coverage_ve FROM infinity_progress GROUP BY country;
 SELECT count(*)=0 AS valid FROM work_event WHERE
-  (kind='idle' AND issued-anchor<360000) OR (kind='lost' AND issued-anchor<180000)
+  (kind IN ('idle','idle_notice') AND issued-anchor<360000) OR (kind='idle_warning' AND issued-anchor<780000) OR (kind='lost' AND issued-anchor<180000)
   OR (kind='lunch_late' AND issued-anchor<=4200000)
   OR recovered<anchor \gset
 \if :valid
