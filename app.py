@@ -15622,6 +15622,20 @@ def email_providers():
     return jsonify({'providers': [{'key': k, **v} for k, v in EMAIL_PROVIDER_PRESETS.items()]})
 
 
+@app.route('/api/config/email/frequency', methods=['GET', 'PUT'])
+@admin_required
+def email_frequency_config():
+    if request.method == 'GET':
+        return jsonify(**mail_guard.frequency_limits(get_db()), inbound_configured=bool(mail_guard.inbound_topics()))
+    limits = request.get_json(silent=True)
+    if not mail_guard.valid_limits(limits):
+        return jsonify(error='Usa de 1 a 3 correos y de 1 a 24 horas, en números enteros.'), 400
+    _setting_set(mail_guard.FREQUENCY_KEY, json.dumps(limits))
+    app.logger.info('SES frequency admin=%s max_per_24h=%s interval_hours=%s',
+                    g.user['id'], limits['max_per_24h'], limits['interval_hours'])
+    return jsonify(limits)
+
+
 @app.route('/api/config/email', methods=['GET'])
 @admin_required
 def get_email_config_api():
@@ -16441,9 +16455,10 @@ def email_sender_preview():
     db = get_db()
     suppressed_set = mail_guard.blocked_targets(db,targets)
     cfg = get_email_config()
-    if is_email_configured(cfg) and mail_guard.strict(cfg):
-        mail_guard.eligible(db,targets,suppressed_set)
     resolve_sender = _make_email_sender_resolver(db, g.user, cfg)
+    if is_email_configured(cfg) and mail_guard.strict(cfg):
+        sender = resolve_sender(targets[0][0])[0] if len(targets) == 1 else None
+        mail_guard.eligible(db, targets, suppressed_set, sender)
     default_from = ((cfg.get('from_email') or '').strip()) if cfg else ''
     per_sender = {}
     unmatched_apps = {}
@@ -16577,9 +16592,7 @@ def send_email():
     if terr:
         return jsonify({'error': terr[0]}), terr[1]
 
-    # Suppression list (SES bounces/complaints + manual) is skipped, not failed.
-    # NB: alias + dict access — PG rows are RealDictRow and do not support
-    # row[0] (raised KeyError: 0 as soon as the table had its first row).
+    # Skip suppressed recipients before counting daily usage.
     suppressed_set = mail_guard.blocked_targets(db,targets)
 
     cfg = get_email_config()
@@ -16587,6 +16600,9 @@ def send_email():
         return jsonify({'error': EMAIL_PAUSED}), 503
     simulated = not is_email_configured(cfg)
     guarded = not simulated and mail_guard.strict(cfg)
+    # Resolve team and fallback senders as in preview, including simulation.
+    resolve_sender = _make_email_sender_resolver(db, user, cfg)
+
     grants = {}
     if guarded:
         if not fixed_used:
@@ -16594,7 +16610,8 @@ def send_email():
         if not mail_guard.ready(db,cfg):
             return jsonify(error='SES pendiente de verificacion de estado y lista de supresion.'), 503
         mail_guard.lock(db,'guarded-enqueue')
-        grants = mail_guard.eligible(db,targets,suppressed_set)
+        sender = resolve_sender(targets[0][0])[0] if len(targets) == 1 else None
+        grants = mail_guard.eligible(db, targets, suppressed_set, sender)
     # ---- Limite diario de correos (miembros y roles personalizados) ----
     # El valor mas estricto (menor positivo) entre el limite del equipo y el
     # global. Las direcciones en lista de supresion no consumen envio.
@@ -16610,14 +16627,6 @@ def send_email():
                     'error': 'Limite diario de correos alcanzado: ya enviaste %s de %s correos hoy. Este envio requiere %s destinatario(s) valido(s).'
                              % (used_emails, eff_email_limit, sendable)
                 }), 429
-
-    # Per-APP sender override, resolved per recipient's team: a contact whose
-    # APP has a mapping in ITS team goes out through that team's mailbox; if
-    # the team has no mapping (or for a global NULL-team sender) the global
-    # default applies; otherwise the global SMTP From address. Shared with the
-    # sender-preview endpoint; loaded even in simulation mode so records
-    # preview the real mailbox.
-    resolve_sender = _make_email_sender_resolver(db, user, cfg)
 
     # Short-link cache: one DB upsert per distinct payment URL per job.
     _link_cache = {}
@@ -17280,6 +17289,16 @@ def _parse_inbound_email(raw_mime):
     body = body.strip()
 
     return {
+        'human_reply': bool(
+            (em.get('In-Reply-To') or em.get('References')) and body
+            and len(em.get_all('From', [])) == 1
+            and em.get('Auto-Submitted', 'no').strip().lower() == 'no'
+            and em.get('Precedence', '').lower() not in ('bulk', 'list', 'junk')
+            and not any(em.get(h) for h in ('List-Id', 'X-Autoreply', 'X-Autorespond'))
+            and em.get_content_type() != 'multipart/report'
+            and em.get('Return-Path', '').strip() != '<>'
+            and not saddr.lower().startswith(('mailer-daemon@', 'postmaster@'))
+        ),
         'sender_email': (saddr or '').strip(),
         'sender_name': (sname or '').strip(),
         'recipient_email': rcpt.strip(),
@@ -17289,7 +17308,7 @@ def _parse_inbound_email(raw_mime):
     }
 
 
-def _store_email_reply(db, info):
+def _store_email_reply(db, info, verified=None):
     """Insert one inbound reply, correlating to the most recent outbound record
     from this sender and inheriting its owner scope. Idempotent by message_id.
 
@@ -17301,6 +17320,7 @@ def _store_email_reply(db, info):
     sender = info['sender_email'].lower()
     if not sender:
         return None
+    mail_guard.lock(db, sender)
     if info['message_id']:
         dup = db.execute(
             "SELECT id FROM email_replies WHERE message_id=?",
@@ -17358,12 +17378,15 @@ def _store_email_reply(db, info):
     cur = db.execute(
         "INSERT INTO email_replies (sender_email, sender_name, recipient_email, subject, body, "
         "original_record_id, created_by, contact_id, is_read, message_id, created_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
         (info['sender_email'], info['sender_name'], info['recipient_email'],
          info['subject'][:500], info['body'], original_record_id, created_by,
          contact_id, False, info['message_id'], now))
+    rid = cur.fetchone()['id']
+    if verified:
+        mail_guard.register_reply(db, info, *verified)
     db.commit()
-    return getattr(cur, 'lastrowid', None)
+    return rid
 
 
 @app.route('/api/email/inbound/sns', methods=['POST'])
@@ -17375,26 +17398,47 @@ def email_inbound_sns():
         payload = request.get_json(force=True, silent=True) or {}
     except Exception:
         return jsonify({'error': 'bad payload'}), 400
+    from cryptography.exceptions import InvalidSignature
+    if not isinstance(payload, dict):
+        return jsonify(error='Invalid envelope'), 400
     mtype = payload.get('Type')
+    topics = mail_guard.inbound_topics()
+    verified = None
+    if topics:
+        try:
+            ses_feedback.verify(payload, topics=topics)
+        except (InvalidSignature, ValueError, KeyError, TypeError):
+            return jsonify(error='Invalid inbound notification'), 403
+        except Exception:
+            return jsonify(error='Verification unavailable'), 503
     if mtype == 'SubscriptionConfirmation':
-        url = payload.get('SubscribeURL')
-        if url and url.startswith('https://'):
-            try:
-                urllib.request.urlopen(url, timeout=10).read()
-            except Exception:
-                pass
-        return jsonify({'message': 'subscribed'})
+        # SNS permits token-only confirmation. Never fetch a caller-supplied URL.
+        if not topics:
+            return jsonify(message='Confirm the inbound subscription in SNS'), 200
+        import boto3
+        from botocore import UNSIGNED
+        from botocore.config import Config
+        try:
+            boto3.client('sns', region_name=payload['TopicArn'].split(':')[3],
+                         config=Config(signature_version=UNSIGNED)).confirm_subscription(
+                             TopicArn=payload['TopicArn'], Token=payload['Token'])
+        except Exception:
+            return jsonify(error='Confirmation unavailable'), 503
+        return jsonify(message='subscribed')
     if mtype != 'Notification':
         return jsonify({'message': 'ignored'})
-
-    content = payload.get('content')
-    if not content:
-        # Some configurations wrap the raw mail inside the SNS Message JSON.
-        try:
-            inner = _json.loads(payload.get('Message') or '{}')
-            content = inner.get('content') or inner.get('rawMessage')
-        except Exception:
-            content = None
+    try:
+        inner = _json.loads(payload.get('Message') or '{}')
+    except (ValueError, TypeError):
+        inner = {}
+    if not isinstance(inner, dict):
+        return jsonify(error='Invalid inbound message'), 400
+    # Only Message is signed. Preserve legacy inbox delivery without credits until configured.
+    content = inner.get('content') or inner.get('rawMessage')
+    if topics:
+        verified = (inner, payload['MessageId'])
+    else:
+        content = content or payload.get('content')
     if not content:
         return jsonify({'error': 'no content'}), 400
 
@@ -17425,7 +17469,7 @@ def email_inbound_sns():
 
     with app.app_context():
         db = get_db()
-        rid = _store_email_reply(db, info)
+        rid = _store_email_reply(db, info, verified)
     return jsonify({'message': 'stored' if rid else 'duplicate', 'id': rid})
 
 

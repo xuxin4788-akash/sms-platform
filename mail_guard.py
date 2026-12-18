@@ -267,34 +267,206 @@ def ingest(db, notice, msg):
             add_block(db, addr, reason_for(kind, data, diag))
 
 
-def eligible(db, targets, blocked_set):
+FREQUENCY_KEY = "ses_email_frequency"
+# Keep the legacy email: key as the latest claim, including after a rollback.
+# Three bounded slots suffice for every allowed rolling cap. Old borrower:
+# rows are deliberately ignored. They never veto a different mailbox.
+SLOTS = ("email:", "email2:", "email3:")
+
+
+def valid_limits(value):
+    return (
+        isinstance(value, dict)
+        and set(value) == {"max_per_24h", "interval_hours"}
+        and type(value["max_per_24h"]) is int
+        and 1 <= value["max_per_24h"] <= len(SLOTS)
+        and type(value["interval_hours"]) is int
+        and 1 <= value["interval_hours"] <= 24
+    )
+
+
+def frequency_limits(db):
+    row = db.execute("SELECT value FROM system_settings WHERE key=?", (FREQUENCY_KEY,)).fetchone()
+    if row:
+        try:
+            limits = json.loads(row["value"])
+            if valid_limits(limits):
+                return limits
+        except (TypeError, ValueError):
+            pass
+    return {"max_per_24h": 1, "interval_hours": 4}
+
+
+def inbound_topics():
+    return {t.strip() for t in os.getenv("SES_INBOUND_TOPICS", "").split(",") if t.strip()}
+
+
+def register_reply(db, info, envelope, notice):
+    """Only called for verified SNS content. Bind the credit to the actual outbound mailbox."""
+    receipt = envelope.get("receipt") or {}
+    mail = envelope.get("mail") or {}
+    addr = info["sender_email"].strip().lower()
+    to = info["recipient_email"].strip().lower()
+    if (
+        not info.get("human_reply")
+        or not info["message_id"]
+        or not mail.get("messageId")
+        or not addr
+        or not to
+        or addr == to
+        or envelope.get("notificationType") != "Received"
+        or to not in [r.strip().lower() for r in receipt.get("recipients", [])]
+        or any(
+            (receipt.get(k) or {}).get("status") != "PASS"
+            for k in ("spamVerdict", "virusVerdict", "dmarcVerdict")
+        )
+    ):
+        return
+    try:
+        when = datetime.fromisoformat(mail["timestamp"].replace("Z", "+00:00"))
+        if not when.tzinfo:
+            return
+        when = when.astimezone(timezone.utc).replace(tzinfo=None)
+    except (KeyError, ValueError, AttributeError):
+        return
+    if not now() - timedelta(hours=24) < when <= now() or blocked(db, addr):
+        return
+    original = db.execute(
+        """SELECT id FROM email_records WHERE status='sent'
+        AND lower(trim(recipient_email))=? AND lower(trim(from_email))=? AND sent_at<=?
+        ORDER BY sent_at DESC,id DESC LIMIT 1""",
+        (addr, to, when),
+    ).fetchone()
+    if not original:
+        return
+    db.execute(
+        """INSERT INTO email_feedback_events
+        (event_key,notice_id,ses_id,record_id,email,kind,subtype,diagnostic,occurred,received_at)
+        VALUES(?,?,?,?,?,'CustomerReply','','',?,?) ON CONFLICT(event_key) DO NOTHING""",
+        (
+            digest(["CustomerReply", addr, info["message_id"]]),
+            notice,
+            mail["messageId"],
+            original["id"],
+            addr,
+            mail["timestamp"],
+            when,
+        ),
+    )
+
+
+def reply_credit(db, addr, sender, stamp, cutoff, rid=None):
+    """A single customer response can cover one individual reply, never a mailing."""
+    if not sender or not inbound_topics():
+        return None
+    row = db.execute(
+        """SELECT e.event_key FROM email_feedback_events e
+        JOIN email_records r ON r.id=e.record_id
+        LEFT JOIN email_frequency f ON f.scope='reply:'||e.event_key
+        WHERE e.kind='CustomerReply' AND e.email=? AND lower(trim(r.from_email))=?
+          AND e.received_at>? AND e.received_at<=?
+          AND (f.record_id IS NULL OR f.record_id=?)
+        ORDER BY (f.record_id IS NOT NULL) DESC,e.received_at,e.event_key LIMIT 1""",
+        (addr, sender.strip().lower(), stamp - timedelta(hours=24), cutoff, rid),
+    ).fetchone()
+    return row["event_key"] if row else None
+
+
+def recent_claims(db, emails, limits, stamp, retry_id=None):
+    """Fetch up to three reservations per mailbox with one indexed query per batch."""
+    scopes = [prefix + addr for addr in emails for prefix in (*SLOTS, "reply-gap:")]
+    ph = ",".join("?" for _ in scopes)
+    rows = db.execute(
+        f"""SELECT scope, record_id, last_at, last_at>? AS within_gap
+            FROM email_frequency WHERE scope IN ({ph}) AND last_at>?
+            ORDER BY last_at DESC""",
+        [stamp - timedelta(hours=limits["interval_hours"]), *scopes, stamp - timedelta(hours=24)],
+    ).fetchall()
+    history = {}
+    for row in rows:
+        # An explicit 4xx retry reuses its own reservation.
+        if row["record_id"] != retry_id:
+            addr = row["scope"].split(":", 1)[1]
+            history.setdefault(addr, []).append(row)
+    return history
+
+
+def rate_limited(rows, limits):
+    count = sum(not r["scope"].startswith("reply-gap:") for r in rows)
+    return count >= limits["max_per_24h"] or any(row["within_gap"] for row in rows)
+
+
+def reserve(db, addr, rid, stamp):
+    """Called under the address lock, in the same transaction as the final claim."""
+    if inbound_topics():
+        msg = db.execute(
+            """SELECT r.from_email, r.created_at FROM email_records r
+            JOIN email_jobs j ON j.job_id=r.job_id WHERE r.id=? AND j.total=1""",
+            (rid,),
+        ).fetchone()
+        credit = msg and reply_credit(db, addr, msg["from_email"], stamp, msg["created_at"], rid)
+        if credit:
+            # Claim and consume under the same address lock. Only the original 4xx retry may reuse it.
+            if not db.execute(
+                """INSERT INTO email_frequency(scope,last_at,record_id)
+                    VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET last_at=excluded.last_at
+                    WHERE email_frequency.record_id=excluded.record_id""",
+                ("reply:" + credit, stamp, rid),
+            ).rowcount:
+                return False
+            db.execute(
+                """INSERT INTO email_frequency(scope,last_at,record_id) VALUES(?,?,?)
+                ON CONFLICT(scope) DO UPDATE SET last_at=excluded.last_at,record_id=excluded.record_id""",
+                ("reply-gap:" + addr, stamp, rid),
+            )
+            return True
+    limits = frequency_limits(db)
+    rows = recent_claims(db, [addr], limits, stamp, rid).get(addr, [])
+    if rate_limited(rows, limits):
+        return False
+    rows = [r for r in rows if not r["scope"].startswith("reply-gap:")]
+    entries = [(stamp, rid)] + [(r["last_at"], r["record_id"]) for r in rows]
+    # Write the latest and the still-active history atomically. At most three rows.
+    values = ",".join("(?,?,?)" for _ in entries)
+    params = []
+    for prefix, (at, record) in zip(SLOTS, entries):
+        params.extend([prefix + addr, at, record])
+    db.execute(
+        f"""INSERT INTO email_frequency(scope,last_at,record_id) VALUES {values}
+            ON CONFLICT(scope) DO UPDATE SET last_at=excluded.last_at, record_id=excluded.record_id""",
+        params,
+    )
+    return True
+
+
+def eligible(db, targets, blocked_set, sender=None):
     """Batch filter for both preview and enqueue. Final claim remains authoritative."""
     result = {}
     # One query for the active queue, not a scan per target. The caller
     # serializes guarded enqueues in PostgreSQL. Claim checks again at send.
     pending = db.execute(
-        """SELECT lower(r.recipient_email) AS email,d.borrower FROM email_records r
+        """SELECT lower(trim(r.recipient_email)) AS email FROM email_records r
         JOIN email_dispatch d ON r.id=d.record_id WHERE r.status='pending' AND d.valid_until>?""",
         (now(),),
     ).fetchall()
-    borrowers = {r["borrower"] for r in pending}
+    limits = frequency_limits(db)
+    stamp = now()
     queued = {r["email"] for r in pending}
-    for start in range(0, len(targets), 400):
-        batch = targets[start : start + 400]
+    for start in range(0, len(targets), 200):
+        batch = targets[start : start + 200]
+        history = recent_claims(db, [e.strip().lower() for _, e in batch], limits, stamp)
         ids = [c["id"] for c, _ in batch]
         ph = ",".join("?" for _ in ids)
         rows = db.execute(
             f"""SELECT p.* FROM email_permissions p WHERE contact_id IN ({ph})
             AND decision='due' AND evidence<>'' AND checked_at>? AND checked_at<=?
             AND NOT EXISTS (SELECT 1 FROM email_loan_holds h WHERE h.borrower=p.borrower
-                            AND h.loan=p.loan AND h.held_at>=p.checked_at)
-            AND NOT EXISTS (SELECT 1 FROM email_frequency f
-                            WHERE f.scope IN ('email:'||p.email,'borrower:'||p.borrower) AND last_at>?)""",
-            ids + [now() - timedelta(minutes=15), now(), now() - timedelta(hours=24)],
+                            AND h.loan=p.loan AND h.held_at>=p.checked_at)""",
+            ids + [stamp - timedelta(minutes=15), stamp],
         ).fetchall()
         grants = {r["contact_id"]: r for r in rows}
         for contact, address in batch:
-            addr = address.lower()
+            addr = address.strip().lower()
             grant = grants.get(contact["id"])
             if (
                 addr in queued
@@ -302,12 +474,15 @@ def eligible(db, targets, blocked_set):
                 or held(addr)
                 or not grant
                 or grant["email"] != addr
-                or grant["borrower"] in borrowers
+                or (
+                    rate_limited(history.get(addr, []), limits)
+                    and not (len(targets) == 1 and reply_credit(db, addr, sender, stamp, stamp))
+                )
             ):
                 blocked_set.add(addr)
                 continue
             result[addr] = grant
-            borrowers.add(grant["borrower"])
+            queued.add(addr)
     return result
 
 
@@ -459,15 +634,8 @@ def claim(db, rid, addr, cfg, tpl):
             ).fetchone()
         ):
             return "suppressed"
-        # Reserve both keys in one transaction. Roll back both on either conflict.
-        for key in ("email:" + addr, "borrower:" + d["borrower"]):
-            if not db.execute(
-                """INSERT INTO email_frequency(scope,last_at,record_id) VALUES(?,?,?)
-                ON CONFLICT(scope) DO UPDATE SET last_at=excluded.last_at,record_id=excluded.record_id
-                WHERE email_frequency.record_id=excluded.record_id OR email_frequency.last_at<=?""",
-                (key, stamp, rid, stamp - timedelta(hours=24)),
-            ).rowcount:
-                return "suppressed"
+        if not reserve(db, addr, rid, stamp):
+            return "suppressed"
     db.execute("UPDATE email_dispatch SET claim_at=? WHERE record_id=?", (stamp, rid))
     return "claimed"
 

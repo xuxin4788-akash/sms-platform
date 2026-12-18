@@ -23,10 +23,11 @@ def certificate(url):
     return x509.load_pem_x509_certificate(response.content)
 
 
-def verify(p):
+def verify(p, *, topics=None):
     arn = p["TopicArn"]
     region = os.getenv("SES_GUARD_REGION", "us-east-1")
-    if arn not in mail_guard.trusted_topics() or not arn.startswith("arn:aws:sns:" + region + ":"):
+    allowed = mail_guard.trusted_topics() if topics is None else topics
+    if arn not in allowed or not arn.startswith("arn:aws:sns:" + region + ":"):
         raise ValueError("Unexpected topic")
     url = p["SigningCertURL"]
     if not re.fullmatch(

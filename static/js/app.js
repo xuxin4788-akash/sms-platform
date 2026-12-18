@@ -8151,6 +8151,44 @@ function clearEmailRepliesFilters() {
 }
 
 // ---- Admin SMTP config ----
+function emailFrequencyForm(limits) {
+    if (!limits) return '<div class="alert alert-error">No se pudo cargar la frecuencia de envío. Vuelve a cargar la página.</div>';
+    return '<div class="card mb-4"><div class="card-header"><h2 style="margin:0;">Frecuencia por dirección de correo</h2></div>' +
+        '<form class="card-body" onsubmit="saveEmailFrequency(event)">' +
+        '<p class="text-secondary text-sm mb-3">Cada dirección tiene su propio límite, compartido por todos los equipos. Se cuentan las últimas 24 horas, sin reinicio a medianoche.</p>' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px">' +
+        '<div class="form-group"><label for="em-freq-limit">Máximo en 24 horas</label><select id="em-freq-limit" name="max_per_24h">' +
+        [1,2,3].map(n => '<option value="' + n + '"' + (limits.max_per_24h === n ? ' selected' : '') + '>' + n + (n === 1 ? ' correo' : ' correos') + '</option>').join('') +
+        '</select></div><div class="form-group"><label for="em-freq-gap">Intervalo mínimo en horas (1 a 24)</label>' +
+        '<input id="em-freq-gap" name="interval_hours" type="number" required min="1" max="24" step="1" value="' + Number(limits.interval_hours) + '"></div></div>' +
+        '<p class="text-secondary text-sm mb-3">Se aplican ambas reglas. Los cambios también afectan a los envíos pendientes. Los correos bloqueados se omiten.</p>' +
+        (limits.inbound_configured ?
+            '<p class="text-secondary text-sm mb-3">Cada respuesta verificada permite una contestación individual adicional desde el mismo remitente durante 24 horas. No se reinicia el cupo ni se levantan los bloqueos.</p>' :
+            '<p class="alert alert-warning">Para habilitar una contestación adicional por respuesta, configura el tema SNS de correo entrante (SES_INBOUND_TOPICS).</p>') +
+        '<button type="submit" class="btn btn-primary">Guardar frecuencia</button> <span role="status"></span></form></div>';
+}
+
+async function saveEmailFrequency(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const status = form.querySelector('[role="status"]');
+    const button = form.querySelector('button');
+    const body = {
+        max_per_24h: Number(form.elements.max_per_24h.value),
+        interval_hours: Number(form.elements.interval_hours.value)
+    };
+    button.disabled = true;
+    status.textContent = 'Guardando…';
+    try {
+        await api('/api/config/email/frequency', {method: 'PUT', body});
+        status.textContent = 'Frecuencia guardada.';
+    } catch (err) {
+        status.textContent = err.message;
+    } finally {
+        button.disabled = false;
+    }
+}
+
 async function renderEmailConfig(container) {
     container.innerHTML = loadingHtml();
     try {
@@ -8158,7 +8196,8 @@ async function renderEmailConfig(container) {
             api('/api/config/email/providers'),
             api('/api/config/email'),
             api('/api/config/email/senders').catch(function() { return { senders: [] }; }),
-            api('/api/email/fixed-template').catch(function() { return { exists: false, enabled: false, subject: '', body: '', updated_by: '' }; })
+            api('/api/email/fixed-template').catch(function() { return { exists: false, enabled: false, subject: '', body: '', updated_by: '' }; }),
+            api('/api/config/email/frequency').catch(() => null)
         ]);
         var prov = results[0], cfg = results[1] || {}, sendersData = results[2] || {}, ft = results[3] || {};
         window._emailProviders = prov.providers || [];
@@ -8199,6 +8238,7 @@ async function renderEmailConfig(container) {
                 '<div style="display:flex;gap:8px;flex-wrap:wrap;"><button type="submit" class="btn btn-primary">Guardar configuracion</button><button type="button" class="btn btn-secondary" onclick="handleTestEmailConfig()" ' + (cfg.is_active === false ? 'disabled' : '') + '>Enviar correo de prueba</button></div>' +
               '</form>' +
             '</div></div>' +
+            emailFrequencyForm(results[4]) +
             '<div class="card"><div class="card-body"><h3 style="margin-bottom:8px;">Proveedores soportados</h3><p class="text-secondary text-sm" style="margin-bottom:8px;">Microsoft 365 / Google Workspace usan autenticacion de aplicacion: en Google activa la verificacion en 2 pasos y crea una "contrasena de aplicacion"; en Microsoft usa una cuenta con SMTP AUTH habilitado. Amazon SES, Mailgun y SendGrid generan credenciales SMTP dedicadas en su consola.</p></div></div>' +
             '<div class="card mb-4"><div class="card-header"><h2 style="margin:0;">Plantilla fija (obligatoria)</h2></div><div class="card-body">' +
               '<p class="text-secondary text-sm" style="margin-bottom:10px;">Al activarla, <strong>ningun usuario podra redactar correos libres</strong>: el servidor fuerza este asunto y mensaje en todos los envios (asi se evitan textos de cobro agresivos que disparan quejas y el reinicio de la probation de SES). Las variables de contacto (por ej. {nombre}, {payment_link}) se siguen completando por destinatario.</p>' +

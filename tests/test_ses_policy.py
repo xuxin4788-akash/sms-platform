@@ -250,26 +250,26 @@ class DeliveryControls(base.PolicyTest):
                     cli.post("/api/config/email/test", json={"to": "2@example.org"}).status_code, 409
                 )
             allow(3, borrower="1")
-            enqueue(1, 3)
+            self.assertEqual(enqueue(1, 3).json["queued"], 1)
             a._process_email_queue_once()
-            self.assertEqual(submitted.call_count, 1)
+            self.assertEqual(submitted.call_count, 2)
             submitted.side_effect = smtplib.SMTPDataError(554, b"5.7.1 [HM08]")
             enqueue(4)
             for _ in range(3):
                 a._process_email_queue_once()
-            self.assertEqual(submitted.call_count, 2)
+            self.assertEqual(submitted.call_count, 3)
             self.assertTrue(guard.blocked(db, "4@example.org"))
             submitted.side_effect = smtplib.SMTPDataError(450, b"retry")
             enqueue(5)
             a._process_email_queue_once()
             self.assertEqual(a._process_email_queue_once(), 0)
-            self.assertEqual(submitted.call_count, 3)
+            self.assertEqual(submitted.call_count, 4)
             self.assertTrue(a._add_suppression("5@example.org", "complaint"))
             enqueue(6)
             sql("UPDATE email_fixed_template SET body='Changed'")
             db.commit()
             a._process_email_queue_once()
-            self.assertEqual(submitted.call_count, 3)
+            self.assertEqual(submitted.call_count, 4)
             self.assertEqual(enqueue(7).json["queued"], 1)
             sql(
                 "UPDATE email_dispatch SET valid_until=? WHERE contact_id=?",
@@ -277,7 +277,7 @@ class DeliveryControls(base.PolicyTest):
             )
             db.commit()
             a._process_email_queue_once()
-            self.assertEqual(submitted.call_count, 3)
+            self.assertEqual(submitted.call_count, 4)
             self.assertFalse(guard.ready(db, dict(host="email-smtp.eu-west-1.amazonaws.com")))
             ses.get_account.side_effect = RuntimeError("unavailable")
             with self.assertRaises(RuntimeError):
@@ -306,7 +306,7 @@ class ConcurrentClaims(base.PolicyTest):
             client.list_suppressed_destinations.return_value = {"SuppressedDestinationSummaries": []}
             guard.sync(db, client)
             for i in range(2):
-                addr = f"concurrent{i}@example.org"
+                addr = "concurrent@example.org"
                 cid = db.execute(
                     "INSERT INTO contacts(name,phone,email) VALUES ('Demo',?,?) RETURNING id",
                     (str(i), addr),
@@ -314,7 +314,7 @@ class ConcurrentClaims(base.PolicyTest):
                 entry = dict(
                     contact_id=cid,
                     email=addr,
-                    borrower="same",
+                    borrower=f"borrower-{i}",
                     loan=str(i),
                     evidence="proof",
                     verified=True,
@@ -350,7 +350,7 @@ class ConcurrentClaims(base.PolicyTest):
             self.assertCountEqual(pool.map(submit, records), ["claimed", "suppressed"])
         with a.app.app_context():
             self.assertEqual(
-                a.get_db().execute("SELECT COUNT(*) n FROM email_frequency").fetchone()["n"], 2
+                a.get_db().execute("SELECT COUNT(*) n FROM email_frequency").fetchone()["n"], 1
             )
 
 
