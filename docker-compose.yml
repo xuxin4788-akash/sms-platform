@@ -57,6 +57,7 @@ services:
       - MAIL_REQUIRE_PERMISSION=${MAIL_REQUIRE_PERMISSION:-0}
       - SES_GUARD_REGION=${SES_GUARD_REGION:-us-east-1}
       - SES_FEEDBACK_TOPICS=${SES_FEEDBACK_TOPICS:-}
+      - SES_MX_FEEDBACK_TOPIC=${SES_MX_FEEDBACK_TOPIC:-}
       - SES_INBOUND_TOPICS=${SES_INBOUND_TOPICS:-}
       # AI Assist (ChatGPT). OPENAI_BASE_URL defaults to api.openai.com/v1;
       # OPENAI_MODEL defaults to gpt-4o-mini. Without OPENAI_API_KEY the panel

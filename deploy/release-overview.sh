@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 022
 cd /opt/sms-platform
-unset COMPOSE_FILE SES_FEEDBACK_TOPICS MAIL_REQUIRE_PERMISSION SES_INBOUND_TOPICS
+unset COMPOSE_FILE SES_MX_FEEDBACK_TOPIC SES_FEEDBACK_TOPICS MAIL_REQUIRE_PERMISSION SES_INBOUND_TOPICS
 target=${1:?full commit required}
 base=$(git rev-parse HEAD)
 # Optional operator-pinned local SES overlay. Never publish the local blob.
@@ -21,7 +21,7 @@ check_local() {
     test -f ses_feedback.py && test ! -L ses_feedback.py &&
     test "$(sha256sum ses_feedback.py | cut -d' ' -f1)" = "$ses"
 }
-git diff --quiet "$base" "$target" -- ses_feedback.py mail_guard.py docker-compose.yml requirements.txt
+git diff --quiet "$base" "$target" -- ses_feedback.py mail_guard.py requirements.txt
 live=sms-platform-app
 watch=sms-work-watch
 trap 'echo "发布停止，第 $LINENO 行，退出码 $?" >&2' ERR
@@ -64,7 +64,12 @@ if [[ -n "$ses" ]]; then
         docker run --network none --rm "$rollback" cat "/app/$f" | cmp -s - "$f"
     done
 fi
-for file in .env docker-compose.override.yml docker-compose.code.yml; do
+git show "$target:deploy/overview-env.py" > "$d/env.py"
+git show "$target:docker-compose.yml" > "$d/compose.yml"
+sed '/- SES_MX_FEEDBACK_TOPIC=/d' "$d/compose.yml" | cmp - <(sed '/- SES_MX_FEEDBACK_TOPIC=/d' docker-compose.yml)
+test ! -L .env
+cp -p .env "$d/"
+for file in docker-compose.override.yml docker-compose.code.yml; do
     if test -f "$file"; then cp -p "$file" "$d/"; sha256sum "$file"; fi
 done > "$d/config.sha"
 mail() {
@@ -83,31 +88,10 @@ SQL
 grants() { docker exec -i "$live" python -B - --report < scripts/audit_lead_release.py; }
 config_check() {
     sha256sum --quiet -c "$d/config.sha"
-    python3 - "${1:-}" <<'PY'
-import json,subprocess,sys
-def read(*x):
-    return json.loads(subprocess.check_output(x))
-app=read('docker','compose','config','--format','json')['services']['app']
-if app.get('image','sms-platform-app') not in ('sms-platform-app','sms-platform-app:latest'):
-    sys.exit('非标准镜像配置')
-expected=app['environment']
-if expected.get('SMS_DB_MODE')!='runtime':
-    sys.exit('数据库模式异常')
-for c in read('docker','inspect','sms-platform-app','sms-work-watch'):
-    env=dict(x.split('=',1) for x in c['Config']['Env'])
-    keys=set(expected)|{k for k in env if k.startswith(('AWS_','SES_','MAIL_','EMAIL_'))}
-    if any((env.get(k) or '')!=(expected.get(k) or '') for k in keys):
-        sys.exit('容器环境与 Compose 不一致')
-    mounts={m['Destination'] for m in c['Mounts']}
-    allowed={'/app/logs'}
-    if sys.argv[1]=='overlay' and c['Name']=='/sms-platform-app':
-        allowed.update('/app/'+f for f in ('app.py','mail_guard.py','ses_feedback.py','templates/index.html','static/js/app.js'))
-    if '/app/logs' not in mounts or mounts-allowed:
-        sys.exit('挂载不一致')
-PY
+    python3 "$d/env.py" "$d" "${1:-post}" "${ses:+overlay}"
 }
 echo '===== 1. 配置、计费版本及授权预检 ====='
-config_check "${ses:+overlay}"
+config_check pre
 docker compose exec -T nginx nginx -t
 systemctl is-active sms-work-watch.service sms-infinity.timer
 version=$(docker compose exec -T db psql -XqAt -v ON_ERROR_STOP=1 -U sms_user -d sms_platform <<'SQL'
@@ -145,7 +129,7 @@ done > "$d/files"
 docker run --network none --rm -i "$id" sha256sum -c - < "$d/files"
 git show "$target:deploy/test-mail-image.sh" > "$d/test.sh"
 bash "$d/test.sh" "$id" 2>&1 | tee "$d/tests.log"
-config_check "${ses:+overlay}"
+config_check pre
 test "$(mail)" = "$m"
 test "$(grants)" = "$g"
 test "$(git rev-parse HEAD)" = "$base"
@@ -174,7 +158,11 @@ watch_ready() {
 }
 activate() {
     docker tag "$1" sms-platform-app:latest
-    docker compose up -d --no-deps --no-build --pull never --force-recreate app
+    local files=()
+    if [[ -n "${2:-}" ]]; then
+        files=(-f docker-compose.yml -f docker-compose.override.yml -f "$d/rollback.json")
+    fi
+    docker compose "${files[@]}" up -d --no-deps --no-build --pull never --force-recreate app
     reload_web
     if [[ -n "${2:-}" ]]; then docker tag "$2" sms-platform-app:latest; fi
     systemctl restart sms-work-watch.service
@@ -189,6 +177,7 @@ restore() {
             git read-tree -m -u "$target" "$base" &&
             git update-ref HEAD "$base" "$target" || echo "代码已变动，需要人工检查" >&2
     fi
+    python3 "$d/env.py" "$d" restore "${ses:+overlay}" || echo "保留外部修改的配置，请核查"
     activate "$rollback" "$oldwatch"
     docker inspect -f '{{.Name}} {{.Image}} {{.State.Status}}' "$live" "$watch"
     mail
@@ -200,6 +189,9 @@ git merge --ff-only "$target"
 trap restore EXIT
 trap 'exit 1' INT TERM HUP
 check_local
+python3 "$d/env.py" "$d" apply "${ses:+overlay}"
+docker compose config -q
+bash deploy/run-work-watch.sh check
 activate "$id"
 config_check
 for c in "$live" "$watch"; do
