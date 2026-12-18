@@ -4663,6 +4663,10 @@ def list_teams():
     return jsonify({'teams': teams})
 
 
+_DIRECTORY_LEAD = """EXISTS(SELECT 1 FROM access_grants a WHERE a.subject_id=u.id AND a.team_id=u.team_creator_id
+                      AND a.capability='group_lead' AND a.resource='' AND u.role='data_agent')"""
+
+
 def _directory_filter(current):
     clauses = ["u.deleted_at IS NULL", "u.id != ?"]
     params = [current['id']]
@@ -4671,11 +4675,14 @@ def _directory_filter(current):
         params.append(current['id'])
     role = request.args.get('role', '').strip()
     search = request.args.get('search', '').strip()
-    if role:
+    if role in ('group-lead', 'data_agent'):
+        clauses.append("u.role = 'data_agent'")
+        clauses.append(_DIRECTORY_LEAD if role == 'group-lead' else 'NOT ' + _DIRECTORY_LEAD)
+    elif role:
         clauses.append("u.role = ?")
         params.append(role)
     if search:
-        clauses.append("(u.username LIKE ? OR u.full_name LIKE ?)")
+        clauses.append("(LOWER(u.username) LIKE LOWER(?) OR LOWER(u.full_name) LIKE LOWER(?))")
         params.extend([f'%{search}%'] * 2)
     return " WHERE " + " AND ".join(clauses) + " ORDER BY u.created_at DESC, u.id DESC", params
 
@@ -4685,7 +4692,7 @@ def _directory_filter(current):
 def list_users():
     db = get_db()
     current = g.user
-    base_select = """
+    base_select = f"""
         SELECT u.id, u.username, u.full_name, u.role, u.permissions, u.team_creator_id,
                u.is_active, u.created_at, u.updated_at,
                u.last_login_ip, u.last_login_at, u.extnumber, u.country,
@@ -4694,8 +4701,7 @@ def list_users():
                c.name AS category_name, c.retention_days AS category_retention_days,
                tc.username AS team_creator_name, tc.full_name AS team_creator_fullname,
                tc.role AS team_creator_role, tc.country AS team_creator_country,
-               EXISTS(SELECT 1 FROM access_grants a WHERE a.subject_id=u.id AND a.team_id=u.team_creator_id
-                      AND a.capability='group_lead' AND a.resource='' AND u.role='data_agent') AS group_lead
+               {_DIRECTORY_LEAD} AS group_lead
         FROM users u
         LEFT JOIN users tc ON u.team_creator_id = tc.id
         LEFT JOIN user_categories c ON u.category_id = c.id
@@ -4707,7 +4713,7 @@ def list_users():
     result = []
     for u in users:
         ud = dict(u)
-        ud['role_label'] = ROLE_LABELS.get(ud['role'], ud['role'])
+        ud['role_label'] = 'Líder de grupo' if ud['group_lead'] else ROLE_LABELS.get(ud['role'], ud['role'])
         ud['country'] = normalize_country(ud.get('country'))
         ud['country_label'] = COUNTRY_LABELS.get(ud['country'], '') if ud['country'] else ''
         # Parse permissions
@@ -5663,8 +5669,9 @@ def _users_for_export(current_user, *, directory=False):
     db = get_db()
     if directory or current_user['role'] == 'admin':
         where, params = _directory_filter(current_user) if directory else (' WHERE u.deleted_at IS NULL ORDER BY u.id', ())
-        rows = db.execute("""
+        rows = db.execute(f"""
             SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
+                   {_DIRECTORY_LEAD} AS group_lead,
                    u.team_creator_id, u.last_login_ip, u.last_login_at, u.extnumber, u.country,
                    c.username as creator_username, b.settings
             FROM users u LEFT JOIN users c ON u.team_creator_id=c.id
@@ -5738,7 +5745,7 @@ def _build_users_workbook(rows, viewer_role='admin'):
             r['id'],
             r['username'],
             r['full_name'] or '',
-            role_labels.get(r['role'], r['role']),
+            'Líder de grupo' if r.get('group_lead') else role_labels.get(r['role'], r['role']),
             r.get('extnumber') or '',
             COUNTRY_LABELS.get(agent_country, '') if agent_country else '',
             team_field,

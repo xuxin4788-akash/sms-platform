@@ -111,6 +111,18 @@ class GroupLeadTest(base.PolicyTest):
         self.assertEqual(rows[0]['lead_name'],'lead')
         from openpyxl import load_workbook
         from io import BytesIO
+        for actor in (admin, manager):
+            for query,expected in [('role=group-lead&search=LEAD', {'lead','newlead','adminlead'}),
+                                   ('role=data_agent', {'second'})]:
+                directory = actor.get('/api/users?'+query).json['users']
+                self.assertEqual({u['username'] for u in directory},expected)
+                export = actor.get('/api/users/export?'+query)
+                self.assertEqual(export.status_code,200)
+                records = list(load_workbook(BytesIO(export.data)).active.values)[1:]
+                self.assertEqual([(r[0],r[1]) for r in records], [(u['id'],u['username']) for u in directory])
+                if 'group-lead' in query:
+                    self.assertTrue(all(r[3]=='Líder de grupo' for r in records))
+        self.assertEqual(login('other').get('/api/users?role=group-lead').json['users'],[])
         sheet = load_workbook(BytesIO(agent.get(report+'&export=1').data)).active
         self.assertEqual(sheet['X1'].value,'Líder asignado')
         self.assertEqual(sheet['X2'].value,'lead')

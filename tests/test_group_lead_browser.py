@@ -77,6 +77,12 @@ class GroupLeadBrowser(unittest.TestCase):
             self.assertEqual(created.value.status,201)
             with a.app.app_context():
                 ids['lead'] = a.get_db().execute("SELECT id FROM users WHERE username='lead'").fetchone()['id']
+            for role, name in [('data_agent','observer'),('group-lead','lead')]:
+                with manager.expect_response('**/api/users?role='+role):
+                    manager.select_option('#user-role-filter',role)
+                manager.wait_for_function('name => window._users.length===1 && window._users[0].username===name',arg=name)
+            manager.select_option('#user-role-filter','')
+            manager.wait_for_function('window._users.length===3')
             manager.click(f'button[onclick="showPermModal({ids["lead"]})"]')
             panel = manager.locator('#perm-panel')
             panel.locator('[data-all="1"]').click()
