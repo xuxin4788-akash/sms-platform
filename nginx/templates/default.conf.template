@@ -69,6 +69,13 @@ server {
     # Client upload limit (CSV contacts imports, contact database)
     client_max_body_size 20m;
 
+    # Public information only. Login, API and signed links stay with Flask.
+    location = /home { default_type text/html; charset utf-8; alias /app/static/pagoserve/home.html; }
+    location = /privacy { default_type text/html; charset utf-8; alias /app/static/pagoserve/privacy.html; }
+    location = /terms { default_type text/html; charset utf-8; alias /app/static/pagoserve/terms.html; }
+    location = /acceptable-use { default_type text/html; charset utf-8; alias /app/static/pagoserve/acceptable-use.html; }
+    location = /contact { default_type text/html; charset utf-8; alias /app/static/pagoserve/contact.html; }
+
     # Static files served directly by nginx
     location /static/ {
         alias /app/static/;
