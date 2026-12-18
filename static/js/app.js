@@ -80,6 +80,20 @@ async function handleSessionExpiry(message) {
     isHandlingSessionExpiry = false;
 }
 
+let employeeExpiryTimer, employeeExpiryAt;
+function scheduleEmployeeExpiry(user) {
+    clearTimeout(employeeExpiryTimer);
+    employeeExpiryAt = 0;
+    if (user?.role !== 'team_member' || !user.logout_at) return;
+    const delay = Math.max(0,user.logout_at-user.server_ms);
+    employeeExpiryAt = Date.now()+delay;
+    // Recheck the signed session, never log out a new login in a different tab.
+    employeeExpiryTimer = setTimeout(()=>location.reload(),delay);
+}
+document.addEventListener('visibilitychange',()=>{
+    if (!document.hidden && employeeExpiryAt && Date.now()>=employeeExpiryAt) location.reload();
+});
+
 async function api(url, options = {}) {
     const defaults = { headers: { 'Content-Type': 'application/json' }, credentials: 'include' };
     const config = { ...defaults, ...options };
@@ -94,6 +108,13 @@ async function api(url, options = {}) {
         handleSessionExpiry(data.error);
         throw new Error(data.error || 'Sesion expirada');
     }
+    if (res.status===403 && (data.shift_required || data.watch_disabled)) {
+        if (data.watch_disabled || !state.user?.work_watch) location.reload();
+        else if (!document.getElementById('shift-required')) {
+            state.user.work_phase=data.phase;
+            WorkWatch.required(state.user);
+        }
+    }
     if (!res.ok) {
         var detail = (data && data.error) || (data && data.message) || 'Error en la solicitud';
         const error = new Error('HTTP ' + res.status + ': ' + detail);
@@ -105,6 +126,7 @@ async function api(url, options = {}) {
         data.readTime = res.headers.get('Date');
         data.syncFinished = Number(res.headers.get('X-Report-Finished'));
     }
+    if (url==='/api/auth/me') scheduleEmployeeExpiry(data.user);
     return data;
 }
 
@@ -730,15 +752,18 @@ function goLogin() {
 }
 
 function showLogin() {
+    scheduleEmployeeExpiry(null);
     WorkWatch.clear();
     clearExtensionPanel();
     document.querySelectorAll('dialog.sms-check').forEach(d=>d.close());
     clearBatch();
+    if (document.body.classList.contains('embed-body')) return renderEmbedLogin();
     document.getElementById('login-screen').style.display = 'flex';
     document.getElementById('main-layout').style.display = 'none';
 }
 
 function showMainApp() {
+    if (WorkWatch.required(state.user)) return;
     WorkWatch.mount(state.user);
     clearExtensionPanel();
     document.getElementById('login-screen').style.display = 'none';
@@ -894,6 +919,7 @@ function renderAccessDenied(content) {
 }
 
 function navigateTo(page) {
+    if (document.getElementById('shift-required')) return;
     clearTimeout(_userSearchTimer);
     ++_userListRequest;
     // A late response from a previous route may only update its detached view.
@@ -6098,6 +6124,7 @@ async function embedLogin(ev) {
 }
 
 function renderQuickSendEmbed() {
+    if (WorkWatch.required(state.user)) return;
     if (state.user.role === 'data_agent') {
         window.location.replace('/');
         return;
@@ -6128,6 +6155,7 @@ function renderQuickSendEmbed() {
                 '<button class="btn btn-primary w-full" id="quick-send-btn" onclick="submitQuickSend()">Enviar SMS</button>' +
             '</div>' +
         '</div>';
+    if (state.user.work_watch) WorkWatch.mount(state.user);
     quickSendPhones = [];
     quickIds.clear();
     renderQuickSend();

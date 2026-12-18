@@ -15,10 +15,20 @@ CREATE TABLE IF NOT EXISTS work_presence (
 );
 CREATE TABLE IF NOT EXISTS work_event (
     eid TEXT PRIMARY KEY, uid INTEGER NOT NULL REFERENCES users(id), team INTEGER NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('idle','logout','lost','replace')),
+    kind TEXT NOT NULL CHECK(kind IN ('idle','logout','lost','replace','lunch','lunch_late')),
     anchor BIGINT NOT NULL, issued BIGINT NOT NULL, recovered BIGINT,
     UNIQUE(uid,team,kind,anchor)
 );
+DO $migration$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='work_event'::regclass
+        AND conname='work_event_kind_check' AND pg_get_constraintdef(oid) NOT LIKE '%lunch_late%') THEN
+        ALTER TABLE work_event DROP CONSTRAINT work_event_kind_check;
+        ALTER TABLE work_event ADD CONSTRAINT work_event_kind_check
+            CHECK (kind IN ('idle','logout','lost','replace','lunch','lunch_late'));
+    END IF;
+END
+$migration$;
 CREATE INDEX IF NOT EXISTS work_event_range ON work_event(team,uid,issued);
 CREATE TABLE IF NOT EXISTS work_inbox (
     agent INTEGER NOT NULL REFERENCES users(id), eid TEXT NOT NULL REFERENCES work_event(eid),

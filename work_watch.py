@@ -1,4 +1,5 @@
 """Current shifts, connection status and scoped incidents. No customer content."""
+import json
 import os
 import tempfile
 import time
@@ -12,7 +13,8 @@ import access_policy
 import business_policy
 import infinity_archive
 
-TRANSITIONS = {'off': ('working',), 'break': ('working', 'off'), 'working': ('break', 'off')}
+TRANSITIONS = {'off': ('working',), 'break': ('working',), 'working': ('lunch',)}
+LUNCH_MS = 70 * 60 * 1000
 
 
 def init(db):
@@ -27,11 +29,60 @@ def now_ms():
     return time.time_ns() // 1000000
 
 
+HOUR = 3600000
+DAY = 24 * HOUR
+
+
+def shift_window(at):
+    # Caracas 02:00 is 06:00 UTC. The login day spans midnight.
+    start = at - (at - 6 * HOUR) % DAY
+    return start, start + 16 * HOUR, start + DAY
+
+
+def enabled(settings):
+    return bool(settings) and json.loads(settings).get('work_watch') is True
+
+
+def session_user(db, uid):
+    # Read the current team, its policy and this exact membership's shift together.
+    row = db.execute("""SELECT u.*, b.settings AS watch_settings, CASE WHEN w.phase='break' AND w.kind='lunch' THEN 'lunch'
+            ELSE w.phase END AS watch_phase,w.since_ms AS watch_start
+        FROM users u LEFT JOIN business_access b ON b.uid=u.team_creator_id
+        AND b.team_id=u.team_creator_id AND u.role='team_member'
+        LEFT JOIN work_watch w ON w.uid=u.id AND w.team=u.team_creator_id
+        WHERE u.id=? AND u.is_active=1 AND u.deleted_at IS NULL""",(uid,)).fetchone()
+    if not row:
+        return None
+    user = dict(row)
+    g.watch_enabled = enabled(user.pop('watch_settings'))
+    phase = user.pop('watch_phase')
+    g.watch_start = user.pop('watch_start')
+    g.watch_now = now_ms()
+    start, g.watch_end, g.logout_at = shift_window(g.watch_now)
+    if not g.watch_start or g.watch_start < start:
+        phase = 'off'
+    g.watch_phase = (phase or 'off') if g.watch_enabled else None
+    return user
+
+
+def guard():
+    if not g.watch_enabled:
+        if request.endpoint in ('work_shift','work_pulse'):
+            return jsonify(error='Control desactivado / 未开启班次监控',watch_disabled=True),403
+        return
+    if request.endpoint not in ('get_me','work_shift','work_pulse') and g.watch_phase!='working':
+        return jsonify(error='Inicie o reanude el turno / 请先签到或结束休息',
+                       shift_required=True,phase=g.watch_phase),403
+
+
 def touch(db, kind):
     user = getattr(g, 'user', None)
-    if not user or user['role'] != 'team_member':
+    if not user or user['role'] != 'team_member' or not getattr(g,'watch_enabled',False):
         return
     at = now_ms()
+    start, end, _ = shift_window(at)
+    if at >= end or (getattr(g,'watch_start',None) or 0) < start:
+        return
     db.execute("""UPDATE work_watch SET last_ms=?,kind=? WHERE uid=? AND team=?
         AND phase='working' AND last_ms<?""",
         (at, kind, user['id'], user['team_creator_id'], at))
@@ -42,11 +93,34 @@ def shift(db, user, target, lock):
     lock(db, uid)
     if not current(db, user):
         return jsonify(error='Sesión expirada'),401
-    row = db.execute('SELECT phase FROM work_watch WHERE uid=? AND team=?', (uid,team)).fetchone()
-    phase = row['phase'] if row else 'off'
-    if target not in TRANSITIONS[phase]:
-        return jsonify(error='Actualice el turno / 请刷新班次状态'), 409
+    # Serialize with the administrator's policy update.
+    lock(db, team)
+    if business_policy.load(db,team).get('work_watch') is not True:
+        return jsonify(error='Control desactivado',watch_disabled=True),403
+    row = db.execute('SELECT phase,kind,since_ms FROM work_watch WHERE uid=? AND team=?', (uid,team)).fetchone()
     now = now_ms()
+    day, end, _ = shift_window(now)
+    phase = row['phase'] if row and row['since_ms'] >= day else 'off'
+    lunch = phase=='break' and row['kind']=='lunch'
+    if target not in TRANSITIONS[phase] or (lunch and target!='working'):
+        return jsonify(error='Actualice el turno / 请刷新班次状态'), 409
+    if target=='lunch' and now >= end:
+        return jsonify(error='Fuera del horario de control / 监控已停止'),409
+    if target=='lunch':
+        from flask import session
+        db.execute("UPDATE work_watch SET phase='break',kind='lunch',since_ms=?,last_ms=? WHERE uid=? AND team=?",
+                   (now,now,uid,team))
+        db.execute("UPDATE users SET session_token=NULL WHERE id=?",(uid,))
+        emit(db,uid,team,'lunch',now,now)
+        db.commit()
+        session.clear()
+        return jsonify(phase='lunch',deadline=now+LUNCH_MS)
+    if lunch:
+        start = row['since_ms']
+        if now-start>LUNCH_MS and now < end:
+            emit(db,uid,team,'lunch_late',start,start+LUNCH_MS+1)
+        db.execute("""UPDATE work_event SET recovered=? WHERE uid=? AND team=? AND anchor=?
+            AND kind IN ('lunch','lunch_late') AND recovered IS NULL""",(now,uid,team,start))
     pulse(db, user, now, reset=phase!="working")
     db.execute("""INSERT INTO work_watch(uid,team,phase,since_ms,last_ms,kind)
         VALUES (?,?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET team=excluded.team,
@@ -157,7 +231,7 @@ def emit(db, uid, team, kind, anchor, issued, recipients=None):
     inserted = db.execute("""INSERT INTO work_event(eid,uid,team,kind,anchor,issued)
         VALUES(?,?,?,?,?,?) ON CONFLICT(uid,team,kind,anchor) DO NOTHING""",
         (eid,uid,team,kind,anchor,issued))
-    if not inserted.rowcount or kind=='replace':
+    if not inserted.rowcount or kind in ('replace','lunch'):
         return
     if recipients is None:
         recipients = audiences(db)
@@ -210,10 +284,15 @@ def pulse(db, user, now, reset=False, login=False, leaving=False, regular=False)
     uid, team = user['id'], user['team_creator_id']
     if user['role']!='team_member' or not team:
         return
-    p = db.execute("""SELECT w.phase,p.beat,p.exit_ms FROM work_watch w
+    day, end, _ = shift_window(now)
+    if now >= end:
+        return
+    if (login or leaving) and business_policy.load(db,team).get('work_watch') is not True:
+        return
+    p = db.execute("""SELECT w.phase,w.since_ms,p.beat,p.exit_ms FROM work_watch w
         JOIN work_presence p ON w.uid=p.uid AND w.team=p.team
         WHERE w.uid=? AND w.team=?""",(uid,team)).fetchone()
-    working = p and p['phase']=='working'
+    working = p and p['phase']=='working' and p['since_ms']>=day
     if not working and not reset:
         return
     if working and not reset:
@@ -248,14 +327,24 @@ def stop_many(db,ids):
 def scan(db,routes,parse_time):
     """Scheduled job independent of browsers. Recheck the shift after taking row locks."""
     now = now_ms()
-    candidates = db.execute("""SELECT w.*,p.beat,p.exit_ms,m.extnumber FROM work_watch w
+    day, end, _ = shift_window(now)
+    if now >= end:
+        db.commit()
+        return
+    candidates = db.execute("""SELECT w.*,p.beat,p.exit_ms,m.extnumber,b.settings FROM work_watch w
+        JOIN business_access b ON b.uid=w.team AND b.team_id=w.team
         JOIN work_presence p ON p.uid=w.uid AND p.team=w.team
         JOIN users m ON m.id=w.uid AND m.team_creator_id=w.team
         JOIN users t ON t.id=w.team AND t.role='team_admin'
-        WHERE w.phase='working' AND t.deleted_at IS NULL AND t.is_active=1
+        WHERE t.deleted_at IS NULL AND t.is_active=1
         AND m.is_active=1 AND m.deleted_at IS NULL AND m.role='team_member'
-        AND (w.last_ms<=? OR (p.exit_ms IS NULL AND p.beat<=?))""",(now-360000,now-180000)).fetchall()
-    due = {r['uid']:dict(r) for r in candidates if now-r['last_ms']>=360000}
+        AND w.since_ms>=? AND ((w.phase='working' AND (w.last_ms<=? OR (p.exit_ms IS NULL AND p.beat<=?)))
+          OR (w.phase='break' AND w.kind='lunch' AND w.since_ms<?
+              AND NOT EXISTS (SELECT 1 FROM work_event e WHERE e.uid=w.uid AND e.team=w.team
+                  AND e.kind='lunch_late' AND e.anchor=w.since_ms)))""",
+        (day,now-360000,now-180000,now-LUNCH_MS)).fetchall()
+    candidates = [r for r in candidates if enabled(r['settings'])]
+    due = {r['uid']:dict(r) for r in candidates if r['phase']=='working' and now-r['last_ms']>=360000}
     spans = calls(db,due,routes,now,parse_time)
     phones = business_policy.voice_bindings(db) if due else {}
     recipients = audiences(db) if candidates else {}
@@ -265,11 +354,16 @@ def scan(db,routes,parse_time):
                 'SELECT id FROM users WHERE id=? FOR UPDATE SKIP LOCKED',(uid,)).fetchone():
             continue
         sql = """SELECT w.last_ms,p.beat,p.exit_ms FROM work_watch w JOIN work_presence p
-            ON p.uid=w.uid AND p.team=w.team WHERE w.uid=? AND w.team=? AND w.phase='working'
+            ON p.uid=w.uid AND p.team=w.team WHERE w.uid=? AND w.team=? AND w.phase=?
             AND w.since_ms=?"""
         r = db.execute(sql+(' FOR UPDATE' if db.db_type=='postgres' else ''),
-                       (uid,team,old['since_ms'])).fetchone()
+                       (uid,team,old['phase'],old['since_ms'])).fetchone()
         if not r:
+            continue
+        if now_ms() >= end:
+            break
+        if old['phase']=='break':
+            emit(db,uid,team,'lunch_late',old['since_ms'],old['since_ms']+LUNCH_MS+1,recipients)
             continue
         beat = latest(uid,team,r['beat'])
         if not r['exit_ms'] and now-beat>=180000:
@@ -295,10 +389,14 @@ def statistics(db, people, lo, hi):
     marks = ','.join('?' for _ in people)
     for row in people.values():
         row.update(presence='off',warnings=0,logouts=0,drops=0,offline=0)
-    for r in db.execute(f"""SELECT w.uid,w.team,w.phase,p.beat,p.exit_ms FROM work_watch w
+    day, cutoff, _ = shift_window(now)
+    for r in db.execute(f"""SELECT w.uid,w.team,w.phase,w.since_ms,p.beat,p.exit_ms,b.settings FROM work_watch w
+        JOIN business_access b ON b.uid=w.team AND b.team_id=w.team
         JOIN users m ON w.uid=m.id AND w.team=m.team_creator_id
         LEFT JOIN work_presence p ON p.uid=w.uid AND p.team=w.team WHERE w.uid IN ({marks})""",
         tuple(people)).fetchall():
+        if now >= cutoff or r['since_ms'] < day or not enabled(r['settings']):
+            continue
         status = r['phase']
         if status=='working':
             age = now-(latest(r['uid'],r['team'],r['beat']) or 0)
@@ -313,7 +411,7 @@ def statistics(db, people, lo, hi):
         if field and start<=e['issued']<end:
             row[field]+=1
         if e['kind'] in ('lost','logout'):
-            row['offline']+=max(0,min(end,e['recovered'] or now)-max(start,e['anchor']))
+            row['offline']+=max(0,min(end,e['recovered'] or now,shift_window(e['anchor'])[1])-max(start,e['anchor']))
     for row in people.values():
         row['offline']//=1000
 
@@ -368,8 +466,7 @@ def install(app, get_db, login, lock, permissions):
             if not isinstance(data,dict) or set(data)!={'phase'}:
                 return jsonify(error='Solicitud inválida'),400
             return shift(db,user,data['phase'],lock)
-        row = db.execute('SELECT phase FROM work_watch WHERE uid=? AND team=?',(uid,team)).fetchone()
-        return jsonify(phase=row['phase'] if row else 'off')
+        return jsonify(phase=g.watch_phase)
 
 
     @app.post('/api/work/pulse')
@@ -379,10 +476,16 @@ def install(app, get_db, login, lock, permissions):
         if user['role']!='team_member':
             return jsonify(error='Acceso denegado'),403
         uid, team = user['id'], user['team_creator_id']
-        state = db.execute('''SELECT w.phase,p.beat,p.exit_ms FROM work_watch w
+        if g.watch_now >= g.watch_end:
+            return jsonify(phase='closed')
+        if g.watch_phase=='off':
+            return jsonify(phase='off')
+        state = db.execute('''SELECT w.phase,w.since_ms,p.beat,p.exit_ms FROM work_watch w
             LEFT JOIN work_presence p ON w.uid=p.uid AND w.team=p.team
             WHERE w.uid=? AND w.team=?''',(uid,team)).fetchone()
         if not state or state['phase']!='working':
+            if g.watch_phase=='lunch':
+                return jsonify(phase='lunch',deadline=g.watch_start+LUNCH_MS)
             return jsonify(phase=state['phase'] if state else 'off')
         if not state['exit_ms'] and remember(uid,team,state['beat'],now_ms()):
             return jsonify(phase='working')

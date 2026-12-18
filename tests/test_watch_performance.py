@@ -20,6 +20,7 @@ class CoalescedPresence(base.PolicyTest):
                 return db.execute("""INSERT INTO users(username,role,team_creator_id,password_hash,session_token)
                   VALUES(?,?,?,'x','test') RETURNING id""",(name,role,team)).fetchone()['id']
             team=create('testteam','team_admin')
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",(team,team,'{"work_watch":true}'))
             uid=create('testuser','team_member',team)
             agent=create('testreader','data_agent',team)
             a.access_policy.replace(db,team,agent,team,[[k,str(uid)] for k in a.access_policy.MEMBER_BUNDLE])
@@ -71,7 +72,7 @@ class CoalescedPresence(base.PolicyTest):
             clock.return_value+=15000
             with patch.object(work_watch.os,'replace',side_effect=OSError('unavailable')):
                 self.assertEqual(beat(),clock.return_value)
-            shift('break')
+            shift('lunch')
             clock.return_value+=200000
             scan()
             self.assertEqual(status()['drops'],1)

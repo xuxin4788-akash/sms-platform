@@ -3069,7 +3069,7 @@ def login_required(f):
     def decorated(*args, **kwargs):
         if 'user_id' not in session:
             return jsonify({'error': 'No autorizado'}), 401
-        user_row = get_db().execute("SELECT * FROM users WHERE id=? AND is_active=1 AND deleted_at IS NULL", (session['user_id'],)).fetchone()
+        user_row = work_watch.session_user(get_db(),session['user_id'])
         if not user_row:
             session.clear()
             return jsonify({'error': 'Sesion expirada'}), 401
@@ -3079,13 +3079,22 @@ def login_required(f):
         if not user.get('session_token') or session.get('session_token') != user.get('session_token'):
             session.clear()
             return jsonify({'error': 'Sesion invalidada. Se ha iniciado sesion en otro dispositivo.'}), 401
+        if user['role']=='team_member':
+            issued = session.get('login_ms')
+            if issued is None:
+                # Sessions issued before this release have a UTC login in users.
+                issued = work_watch.epoch(user['last_login_at']) if user.get('last_login_at') else g.watch_now
+                session['login_ms'] = issued
+            if issued < g.logout_at - work_watch.DAY:
+                session.clear()
+                return jsonify(error='Sesión vencida a las 02:00 / 已于凌晨 2 点下线'),401
         session['role'] = user['role']
         if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch'):
             return jsonify(error='Acceso de solo lectura restringido'), 403
         if request.headers.get('X-Work-User',str(user['id']))!=str(user['id']):
             return jsonify(error='Cuenta cambiada'),409
         g.user = user
-        denial = business_policy.guard(get_db(), user)
+        denial = work_watch.guard() or business_policy.guard(get_db(), user)
         if denial:
             return denial
         return f(*args, **kwargs)
@@ -4213,6 +4222,7 @@ def login():
     session['user_id'] = user['id']
     session['role'] = user['role']
     session['session_token'] = session_token
+    session['login_ms'] = work_watch.now_ms()
 
     # Record login IP and rotate session token
     login_ip = request.headers.get('X-Forwarded-For', request.remote_addr or '').split(',')[0].strip()
@@ -4393,6 +4403,12 @@ def get_me():
             'role_label': ROLE_LABELS.get(g.user['role'], g.user['role']),
             'permissions': [p for p in permissions if p not in RETIRED_PAGE_IDS],
             'permsConfigured': perms_configured,
+            'work_watch': g.watch_enabled,
+            'server_ms': g.watch_now,
+            'watch_end': g.watch_end if g.watch_enabled else None,
+            'logout_at': g.logout_at if role=='team_member' else None,
+            'work_phase': g.watch_phase,
+            'lunch_deadline': g.watch_start + work_watch.LUNCH_MS if g.watch_phase=='lunch' else None,
             'team_settlement': can_settle,
             'team_export': can_export_settlement,
             'blocked_pages': blocked_pages,

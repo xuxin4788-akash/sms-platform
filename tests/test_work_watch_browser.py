@@ -15,6 +15,12 @@ class WatchBrowser(unittest.TestCase):
     def test_shift_and_warning(self):
         import voice_test_util as V
         a = V.setup_db()
+        from unittest.mock import patch
+        from datetime import datetime, timedelta, timezone
+        day = datetime.now(timezone.utc) - timedelta(hours=4)
+        clock=patch.object(a.work_watch,'now_ms',return_value=int(day.replace(hour=14).timestamp()*1000))
+        clock.start()
+        self.addCleanup(clock.stop)
         self.addCleanup(V.teardown_db)
         with a.app.app_context():
             db = a.get_db()
@@ -23,6 +29,7 @@ class WatchBrowser(unittest.TestCase):
                 db.execute('INSERT INTO users(username,password_hash,role,team_creator_id) VALUES (?,?,?,?)',
                            (name,a.hash_password('sample123'),role,ids.get('boss')))
                 ids[name] = db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",(ids['boss'],ids['boss'],'{"work_watch":true}'))
             a.access_policy.replace(db,ids['boss'],ids['observer'],ids['boss'],
                 [[k,str(ids['worker'])] for k in a.access_policy.MEMBER_BUNDLE])
             db.commit()
@@ -44,9 +51,13 @@ class WatchBrowser(unittest.TestCase):
                 page.press('#login-password','Enter')
                 return page
             worker = login('worker')
+            worker.wait_for_selector('#shift-required')
+            worker.keyboard.press('Escape')
+            self.assertTrue(worker.is_visible('#shift-required'))
+            worker.click('#shift-required .btn-primary')
             worker.click('#work-watch')
-            worker.click('.watch-dialog section button')
-            worker.locator('.watch-dialog section button').nth(1).wait_for()
+            worker.locator('.watch-dialog section button').first.wait_for()
+            self.assertEqual(worker.locator('.watch-dialog section button').count(),1)
             self.assertFalse(worker.locator('.watch-list').count())
             with a.app.app_context():
                 db=a.get_db()
@@ -56,6 +67,9 @@ class WatchBrowser(unittest.TestCase):
             manager=login('watchadmin')
             manager.wait_for_selector('#main-layout',state='visible')
             self.assertFalse(manager.locator('#work-watch').count())
+            manager.evaluate('uid=>showPermModal(uid)',ids['boss'])
+            manager.locator('#perm-panel nav button').filter(has_text='Turnos').click()
+            self.assertTrue(manager.is_checked('#perm-panel [name=work_watch]'))
             observer=login('observer')
             observer.wait_for_selector('#work-watch b')
             observer.click('#work-watch')
@@ -69,7 +83,31 @@ class WatchBrowser(unittest.TestCase):
             self.assertEqual(observer.locator('.watch-msg').count(),1)
             with worker.expect_response('**/api/work/shift') as saved:
                 worker.locator('.watch-dialog section button').first.click()
-            self.assertEqual(saved.value.json()['phase'],'break')
+            self.assertEqual(saved.value.status,200)
+            worker.wait_for_selector('#login-username',state='visible')
+            worker.fill('#login-username','worker')
+            worker.fill('#login-password','sample123')
+            worker.press('#login-password','Enter')
+            worker.wait_for_selector('#shift-required')
+            self.assertIn('70',worker.inner_text('#shift-required'))
+            worker.click('#shift-required .btn-primary')
+            worker.wait_for_selector('#work-watch')
+            # Exercise the actual team editor and both languages, with no unrelated policy fields.
+            manager.evaluate("localStorage.setItem('panel.language','zh')")
+            manager.reload(wait_until='domcontentloaded')
+            manager.wait_for_selector('#main-layout',state='visible')
+            manager.evaluate("navigateTo('users')")
+            manager.locator(f'button[onclick="showPermModal({ids["boss"]})"]').click()
+            manager.locator('#perm-panel nav button').filter(has_text='签到监控').click()
+            manager.locator('#perm-panel [name=work_watch]').uncheck()
+            with manager.expect_response(lambda r: r.request.method=='PUT' and r.url.endswith('/policy')) as changed:
+                manager.locator('#perm-panel button[type=submit]').click()
+            self.assertEqual(changed.value.status,200)
+            self.assertEqual(changed.value.request.post_data_json['changes'],{'work_watch':False})
+            manager.wait_for_selector('#perm-panel',state='hidden')
+            manager.evaluate('uid=>showPermModal(uid)',ids['boss'])
+            manager.locator('#perm-panel nav button').filter(has_text='签到监控').click()
+            self.assertFalse(manager.is_checked('#perm-panel [name=work_watch]'))
             self.assertFalse(errors)
             browser.close()
 
@@ -90,12 +128,15 @@ class WatchBrowser(unittest.TestCase):
                     window.setTimeout=(fn,ms)=>{if(ms===15000) window.tick=fn};
                 }""")
                 page.add_script_tag(content=script)
-                page.evaluate("WorkWatch.mount({role:'team_member',id:8})")
+                page.evaluate("WorkWatch.mount({role:'team_member',work_watch:false,id:8})")
+                self.assertEqual(page.evaluate('pulses'),0)
+                self.assertFalse(page.locator('#work-watch').count())
+                page.evaluate("WorkWatch.mount({role:'team_member',work_watch:true,id:8})")
                 page.wait_for_function('!!window.tick')
             pages[0].evaluate("localStorage.clear()")
             for page in pages:
                 page.evaluate('tick()')
             self.assertEqual(sum(p.evaluate('pulses') for p in pages),3)
-            pages[1].evaluate("WorkWatch.mount({role:'team_member',id:9})")
+            pages[1].evaluate("WorkWatch.mount({role:'team_member',work_watch:true,id:9})")
             self.assertEqual(pages[1].evaluate('pulses'),2)
             browser.close()

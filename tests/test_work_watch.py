@@ -13,6 +13,7 @@ class WorkWatchTest(base.PolicyTest):
                     VALUES(?,?,?,'x','test','["agent-report"]') RETURNING id""",(name,role,team)).fetchone()['id']
             admin = seed('watchadmin','admin')
             team = seed('boss','team_admin')
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",(team,team,'{"work_watch":true}'))
             outside = seed('other','team_admin')
             lead = seed('watchlead','data_agent',team)
             observer = seed('reader','data_agent',team)
@@ -95,10 +96,15 @@ class WorkWatchTest(base.PolicyTest):
                 r=db.execute('SELECT * FROM work_watch WHERE uid=?',(uid,)).fetchone()
                 self.assertEqual(r['kind'],'note')
                 self.assertEqual(r['last_ms'],clock.return_value-170000)
-            change('break')
+            change('lunch')
             clock.return_value+=600000
             tick()
             self.assertEqual(inbox()['total'],2)
+            with a.app.app_context():
+                db=a.get_db()
+                db.execute("UPDATE users SET session_token='test' WHERE id=?",(uid,))
+                db.commit()
+            employee=client(uid)
             change('working')
             clock.return_value+=360000
             with a.app.app_context():
@@ -147,6 +153,7 @@ class MonitorLifecycle(base.PolicyTest):
                 return db.execute("""INSERT INTO users(username,role,team_creator_id,password_hash)
                     VALUES(?,?,?,?) RETURNING id""",(name,role,team,a.hash_password('sample123'))).fetchone()['id']
             team=create('team','team_admin')
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",(team,team,'{"work_watch":true}'))
             worker=create('watcher','team_member',team)
             create('otherworker','team_member',create('otherteam','team_admin'))
             agents=[create(name,'data_agent',team) for name in ['first','second','partial']]
@@ -187,7 +194,7 @@ class MonitorLifecycle(base.PolicyTest):
             active.post('/api/auth/logout',headers={'X-Work-Exit':'manual'})
             clock.return_value+=10000
             active=login('watcher')
-            self.assertEqual(active.post('/api/work/shift',json={'phase':'off'}).status_code,200)
+            self.assertEqual(active.post('/api/work/shift',json={'phase':'lunch'}).status_code,200)
             clock.return_value+=999000
             tick()
             self.assertEqual(first.get(base_url).json['total'],2)

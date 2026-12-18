@@ -75,6 +75,11 @@ async function showPermModal(uid, onSaved) {
                         '\n' + newlyFree.map(cc => window.panelText(d.countries[cc])).join(', '))) return false;
                     return putPolicy(changes, newlyFree);
                 });
+            if (d.root) tab(smsText('Turnos','签到监控'),
+                check('work_watch', smsText('Exigir inicio de turno y verificar conexión','强制签到并开启在线心跳'), cfg.work_watch === true, d.active ? '' : 'disabled') +
+                '<p>'+smsText('Solo para miembros de este equipo. Al activar, deben iniciar turno antes de trabajar. El almuerzo cierra la sesión y suspende la supervisión durante la pausa. Si supera los 70 minutos se avisa al Data Agent asignado.',
+                '仅对本团队员工生效。开启后须先签到，午休签退会退出登录并暂停监控，超过 70 分钟提醒管辖的 Data Agent。')+'</p><p>'+smsText('Venezuela · El control termina a las 18:00. A las 02:00 se cierra la sesión de los empleados de todos los equipos, incluso sin control.', '委内瑞拉时间 18:00 停止监控。每天凌晨 2 点所有团队普通员工自动下线，未开启监控的团队也适用。')+'</p>',
+                d.active ? form => putPolicy({work_watch:form.elements.work_watch.checked}) : null);
             tab('Gestión','<p>' + smsText('Para asignar extensiones también debe activar Gestionar cuentas.', '分配话机必须同时开启账户管理权限。') + '</p><p>La liquidación aparece al activar Ver costos del equipo y Consultar liquidación del equipo. El CSV requiere además Exportar datos.</p><div class="perm-grid">' +
                 Object.entries(flags).map(([k,v]) => check(k,v,k==='settlement' ? cfg[k]===true : cfg[k] !== false,disabled(k))).join('') + '</div>',
                 self || !d.active ? null : form => putPolicy(Object.fromEntries(Object.keys(flags).map(k=>[k,form.elements[k].checked]))));
@@ -167,7 +172,7 @@ async function showPermModal(uid, onSaved) {
             const item = tabs[index];
             panel.querySelectorAll('nav button').forEach((b,i)=>b.classList.toggle('btn-primary',index===i));
             area.innerHTML = '<form>'+item.html+'<div class="modal-footer"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cerrar</button>' +
-                (item.save ? '<button type="submit" class="btn btn-primary">Guardar '+item.title+'</button>' : '') + '</div></form>';
+                (item.save ? '<button type="submit" class="btn btn-primary">'+(item.title==='签到监控'?'保存签到监控':'Guardar '+item.title)+'</button>' : '') + '</div></form>';
             const form = area.querySelector('form');
             function syncExtras() {
                 if (analyst && item.title === 'Datos') {
@@ -368,7 +373,7 @@ async function renderAgentReport(container) {
     };
     const format = (k,v) => v == null || v === '' ? '—' : k==='rate' ? v.toFixed(2)+'%' :
         k==='presence'?({online:smsText('En línea','在线'),off:smsText('Fuera de turno','未上班'),
-        break:smsText('Pausa','休息中'),stale:smsText('Sin señal','连接异常'),lost:smsText('Desconectado','掉线'),
+        break:smsText('Almuerzo','午休中'),stale:smsText('Sin señal','连接异常'),lost:smsText('Desconectado','掉线'),
         logout:smsText('Sesión cerrada','已退出')})[v] :
         ['seconds','average','offline'].includes(k) ? voiceCdrClock(v) : esc(v);
     container.innerHTML = `<div class="agent-overview">

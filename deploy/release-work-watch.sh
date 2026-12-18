@@ -30,6 +30,11 @@ check_unchanged() {
 
 echo "===== 1. 只读预检 ====="
 git log -1 --oneline
+check_team_watch() {
+    git show "$target:deploy/check-team-watch.sql" |
+        docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -v preflight="$1" -U sms_user -d sms_platform
+}
+if [[ ${2:-} == --initial-ak-mx ]]; then check_team_watch true; fi
 before=$(snapshot)
 [[ "$before" =~ ^[a-f0-9]{64}$ ]]
 
@@ -43,7 +48,7 @@ import json, sys
 d=json.load(sys.stdin)
 print(d["services"]["app"].get("image") or d["name"]+"-app")')
 docker run --rm --network none -e PYTHONPATH=/app:/app/tests "$image" \
-    python -B -m unittest -v test_work_watch test_watch_performance test_group_lead_policy test_access_policy test_business_policy test_report_refresh_policy
+    python -B -m unittest -v test_team_clock test_work_watch test_watch_performance test_group_lead_policy test_access_policy test_business_policy test_report_refresh_policy
 docker compose exec -T nginx nginx -t
 check_unchanged
 
@@ -97,4 +102,9 @@ for n in {1..45}; do
     sleep 2
 done
 bash deploy/verify-work-watch.sh "$target"
+if [[ ${2:-} == --initial-ak-mx ]]; then
+    docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U sms_user -d sms_platform < deploy/initial-team-watch.sql
+    check_team_watch false
+    check_unchanged --report
+fi
 echo "员工行为提醒发布完成"

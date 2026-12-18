@@ -29,6 +29,7 @@ SELECT count(*) AS notifications,count(*) FILTER(WHERE seen IS NULL) AS unread F
 SELECT country, max(through_utc) - interval '4 hours' AS coverage_ve FROM infinity_progress GROUP BY country;
 SELECT count(*)=0 AS valid FROM work_event WHERE
   (kind='idle' AND issued-anchor<360000) OR (kind='lost' AND issued-anchor<180000)
+  OR (kind='lunch_late' AND issued-anchor<=4200000)
   OR recovered<anchor \gset
 \if :valid
 \echo '未发现提前预警或异常离线区间'

@@ -1,4 +1,5 @@
 """Integration with the real user, voice, SMS, quota and reporting endpoints."""
+from itertools import count
 import unittest
 from unittest.mock import patch
 
@@ -7,6 +8,9 @@ import test_access_policy as base
 
 class BusinessPermissions(base.PolicyTest):
     def check_policy(self, a):
+        clock=patch.object(a.work_watch,"now_ms",side_effect=count(1800000000000))
+        clock.start()
+        self.addCleanup(clock.stop)
         with a.app.app_context():
             db = a.get_db()
             db.execute("UPDATE users SET session_token='root' WHERE role='admin'")
@@ -94,6 +98,7 @@ class BusinessPermissions(base.PolicyTest):
             for number in ('+573111111111','+523111111111','+541100000000'):
                 db.execute("INSERT INTO contacts(name,phone,created_by) VALUES ('Foreign',?,?)",(number,outsider))
             db.commit()
+        change(root,team,work_watch=True)
         self.assertEqual(member.post('/api/work/shift',json={'phase':'working'}).status_code,200)
         def activity():
             with a.app.app_context():
@@ -122,6 +127,7 @@ class BusinessPermissions(base.PolicyTest):
             row = a.get_db().execute("SELECT script,country FROM voice_records WHERE created_by=?", (user,)).fetchone()
             self.assertEqual((row['script'], row['country']), ('+541100000000|', 'ar'))
         self.assertEqual(activity(),'dial')
+        change(root,team,work_watch=False)
         # The first CO send predates enabling caps and must still count.
         for actor in (root,leader):
             self.assertEqual(actor.post('/api/config/daily-limit',json={'limit':1}).status_code,410)

@@ -1,10 +1,65 @@
 // A heartbeat only proves connectivity. All warning decisions are made on the server.
 const WorkWatch = (() => {
     let clear = () => {}, details = () => {};
+    function notify(user) {
+        try {
+            localStorage.removeItem('watch-beat:'+user.id);
+            localStorage.setItem('watch-change:'+user.id,String(Date.now()));
+        } catch (_) {}
+    }
+    function required(user) {
+        if (user.role!=='team_member' || !user.work_watch || user.work_phase==='working') return false;
+        clear();
+        const dialog=document.createElement('dialog'), head=document.createElement('header');
+        dialog.id='shift-required';
+        dialog.className='watch-dialog';
+        dialog.oncancel=e=>e.preventDefault();
+        const resume=user.work_phase==='lunch';
+        const title=resume?smsText('Registrar regreso del almuerzo','午休结束，签到上班'):smsText('Iniciar turno','签到上班');
+        head.textContent=user.username+' · '+title;
+        const note=document.createElement('p'), error=document.createElement('p');
+        note.textContent=smsText('Para trabajar, inicia o reanuda tu turno. Se verifica la conexión y la actividad de trabajo. Los Data Agents asignados reciben avisos.',
+            '开始工作前请先签到或结束休息。上班期间会检测在线状态和业务活动，提醒仅发送给管辖你的 Data Agent。');
+        const controls=document.createElement('div');
+        controls.className='watch-tools';
+        function button(label,fn) {
+            const b=document.createElement('button');
+            b.type='button'; b.textContent=label;b.className='btn btn-secondary';
+            b.onclick=async()=>{
+                for(const item of controls.children) item.disabled=true;
+                try {await fn()} catch(e) {error.textContent=e.message}
+                finally {for(const item of controls.children) item.disabled=false}
+            };
+            controls.append(b);
+            return b;
+        }
+        button(smsText('Salir','退出登录'),logout);
+        const change=async phase=>{
+            await api('/api/work/shift',{method:'POST',headers:{'Content-Type':'application/json','X-Work-User':String(user.id)},body:{phase}});
+            notify(user);
+            location.reload();
+        };
+        if (resume && user.lunch_deadline) {
+            const limit=new Date(user.lunch_deadline).toLocaleString();
+            note.textContent=smsText('Registra tu regreso antes de la hora indicada (70 min). Si te retrasas puedes volver a trabajar y se avisará a tu Data Agent. Hora local · ',
+                '午休限时 70 分钟。超时仍可签到，系统会提醒管辖你的 Data Agent。本机时间截止于 ')+limit;
+        }
+        button(title,()=>change('working')).className='btn btn-primary';
+        dialog.append(head,note,error,controls);
+        document.body.append(dialog);
+        const sync=e=>{
+            if (e.key==='watch-change:'+user.id) location.reload();
+        };
+        window.addEventListener('storage',sync);
+        clear=()=>{window.removeEventListener('storage',sync);dialog.remove()};
+        dialog.showModal();
+        return true;
+    }
     function mount(user) {
         clear();
-        const bar = document.querySelector('.topbar-right');
+        const bar = document.querySelector('.topbar-right, .embed-head');
         const worker = user.role === 'team_member';
+        if (worker && (!user.work_watch || user.watch_end<=user.server_ms)) return;
         if (!bar || (!worker && !(user.role === 'data_agent' && !user.group_lead &&
             user.permissions.includes('agent-report')))) return;
         const t = smsText, btn = document.createElement('button'), box = document.createElement('dialog');
@@ -25,8 +80,8 @@ const WorkWatch = (() => {
         const area=box.querySelector('section');
         document.body.append(box);
         let timer, seq=0, disposed=false, filter='', unread=false, offset=0;
-        const phase={off:t('Fuera de turno','未上班'),working:t('En turno','上班中'),break:t('En pausa','休息中')};
-        const labels={idle:t('Sin actividad registrada durante 6 minutos o más','连续 6 分钟以上无业务记录'),
+        const phase={off:t('Fuera de turno','未上班'),working:t('En turno','上班中'),break:t('Almuerzo','午休中')};
+        const labels={lunch_late:t('Almuerzo de más de 70 minutos','午休超过 70 分钟'),idle:t('Sin actividad registrada durante 6 minutos o más','连续 6 分钟以上无业务记录'),
             logout:t('Salida voluntaria durante el turno','上班期间主动退出登录'),
             lost:t('Sin conexión durante 3 minutos o más','连接中断超过 3 分钟')};
         function action(parent,label,fn) {
@@ -43,15 +98,10 @@ const WorkWatch = (() => {
             if (!box.open || area.dataset.phase===status) return;
             area.dataset.phase=status;
             area.innerHTML='<h3>'+phase[status]+'</h3><p>'+t(
-                'En turno se verifica la conexión y la última actividad (contactos, notas, llamadas y SMS). Data Agent recibe avisos de inactividad, desconexión y salida. Cerrar la página no finaliza el turno.',
-                '上班期间检测连接及最近的联系人录入、催记、拨号和短信活动。无活动、掉线和退出提醒发给管辖你的 Data Agent。关闭页面不会下班。')+'</p>';
+                'En turno se verifica la conexión y la última actividad (contactos, notas, llamadas y SMS). Data Agent recibe avisos de inactividad, desconexión y salida. Control hasta las 18:00 y cierre de sesión a las 02:00 (Venezuela).',
+                '上班期间检测连接及最近的联系人录入、催记、拨号和短信活动。无活动、掉线和退出提醒发给管辖你的 Data Agent。委内瑞拉时间 18:00 停止监控，次日 02:00 自动退出。')+'</p>';
             const set=target=>()=>{area.replaceChildren(); delete area.dataset.phase; refresh(target);};
-            if (status==='off') action(area,t('Iniciar turno','上班'),set('working'));
-            else {
-                if (status==='working') action(area,t('Pausa','休息'),set('break'));
-                else action(area,t('Reanudar','继续工作'),set('working'));
-                action(area,t('Finalizar turno','下班'),set('off'));
-            }
+            action(area,t('Salir a almorzar · 70 min','午休签退 · 70 分钟'),set('lunch'));
         }
         const date=ms=>new Date(ms).toLocaleString('sv-SE',{timeZone:'America/Caracas'});
         function draw(data) {
@@ -72,7 +122,7 @@ const WorkWatch = (() => {
                 msg.append(who,when,document.createElement('br'),labels[r.kind]);
                 const sub=document.createElement('div');
                 sub.textContent=(r.kind==='idle'?t('Desde ','起算 '):t('Inicio ','开始 '))+date(r.anchor)+
-                    (r.recovered?t(' · Reconexión ',' · 恢复 ')+date(r.recovered):'');
+                    (r.recovered?(r.kind==='lunch_late'?t(' · Regreso ',' · 返岗 '):t(' · Reconexión ',' · 恢复 '))+date(r.recovered):'');
                 msg.append(sub);
             }
             if (!data.rows.length) area.append(t('Sin avisos','暂无消息'));
@@ -113,9 +163,23 @@ const WorkWatch = (() => {
                 if (worker) {
                     const data=value ? await api('/api/work/shift',post({phase:value})) : await pulse(regular,headers);
                     if (value) {
-                        try { localStorage.removeItem('watch-beat:'+user.id); } catch (_) {}
+                        notify(user);
+                        if (data.phase==='lunch') {
+                            clear();
+                            location.reload();
+                            return;
+                        }
                     }
-                    if (data && token===seq) shift(data.phase);
+                    if (data && token===seq) {
+                        if (data.phase==='closed') {clear();return;}
+                        if (data.phase!=='working') {
+                            user.work_phase=data.phase;
+                            user.lunch_deadline=data.deadline;
+                            required(user);
+                            return;
+                        }
+                        shift(data.phase);
+                    }
                 } else {
                     if (value) await api(watch+filter,post({eid:value}));
                     const data=await api(watch+(box.open?filter+'&offset='+offset+(unread?'&unread=1':''):'badge=1'),{headers});
@@ -135,7 +199,7 @@ const WorkWatch = (() => {
                 if (worker) btn.textContent=t('Verificar turno','核对班次');
                 else { badge.hidden=false; badge.textContent='!'; }
             } finally {
-                if (token===seq) timer=setTimeout(()=>refresh(undefined,true),worker?15000:10000);
+                if (!disposed && token===seq) timer=setTimeout(()=>refresh(undefined,true),worker?15000:10000);
             }
         }
         function open(query='') {
@@ -149,15 +213,20 @@ const WorkWatch = (() => {
         box.onclose=()=>{filter='';area.replaceChildren();delete area.dataset.phase;refresh()};
         if (!worker) details=(mid,day,end)=>open(new URLSearchParams({member:mid,day,end}).toString());
         const wake=()=>{if (!document.hidden) refresh()};
+        const sync=e=>{if (worker && e.key==='watch-change:'+user.id) refresh()};
+        window.addEventListener('storage',sync);
         document.addEventListener('visibilitychange',wake);
         window.addEventListener('online',wake);
+        const stopTimer=worker && user.watch_end ? setTimeout(()=>clear(),user.watch_end-user.server_ms) : null;
         clear=()=>{
+            clearTimeout(stopTimer);
             disposed=true; ++seq; clearTimeout(timer); details=()=>{};
             document.removeEventListener('visibilitychange',wake);
             window.removeEventListener('online',wake);
+            window.removeEventListener('storage',sync);
             btn.remove(); box.remove();
         };
         refresh();
     }
-    return {mount,clear:()=>clear(),details:(...args)=>details(...args)};
+    return {mount,required,clear:()=>clear(),details:(...args)=>details(...args)};
 })();
