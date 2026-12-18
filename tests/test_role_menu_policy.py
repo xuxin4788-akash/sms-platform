@@ -42,7 +42,11 @@ class SidebarTest(base.PolicyTest):
                 if role == 'data_agent':
                     self.assertEqual(perms,['agent-report'])
         for role in admin.get(url).json['roles']:
-            self.assertEqual(role['menu'],pages)
+            if role['role'] == 'group-lead':
+                self.assertTrue(role['is_builtin'])
+                self.assertCountEqual(role['menu'], ['voice-cdr','agent-report'])
+            else:
+                self.assertEqual(role['menu'],pages)
         with a.app.app_context():
             db = a.get_db()
             db.execute("UPDATE users SET permissions='[]' WHERE role='team_member'")

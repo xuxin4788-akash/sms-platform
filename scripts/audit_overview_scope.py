@@ -19,7 +19,7 @@ PAGE = 'agent-report'
 
 def helpers(db_conn):
     # Load only the deployed pure definitions. Importing app would start workers.
-    wanted = set("""DBWrapper CursorWrapper _voice_server_tz_hours parse_infinity_time _parse_cdr_datetime _resolve_user_permissions _agent_pages
+    wanted = set("""DBWrapper CursorWrapper _voice_server_tz_hours parse_infinity_time _parse_cdr_datetime _resolve_user_permissions _agent_pages _is_group_lead
         _setting_get _role_menu _sidebar_key _real_infin8linx_rows ve_day_utc_bounds
         AVAILABLE_PAGES ADMIN_ONLY_PAGES DEFAULT_ROLE_PERMISSIONS AUTO_GRANT_PAGES
         RETIRED_PAGE_IDS ROLE_MENU_KEY""".split())

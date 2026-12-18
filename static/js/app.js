@@ -5670,6 +5670,8 @@ async function saveGlobalEmailLimit() {
 }
 
 function menuRestriction(role, id) {
+    if (role === 'group-lead') return ['agent-report','voice-cdr'].includes(id)
+        ? 'Según asignación' : smsText('Sin acceso', '无访问权限');
     if (role === 'admin') return '';
     if (id === 'agent-report') return role === 'data_agent' ? 'Según asignación' : role === 'team_admin' ? '' : 'Solo gestión';
     if (role === 'data_agent') return ['records','email-records','voice-cdr','voice-cdr-stats','extension-stats'].includes(id) ? 'Según asignación' : 'Solo informe';
@@ -5727,7 +5729,8 @@ async function renderRolePermissions(container, selectedRole) {
         const data = await api('/api/role-permissions');
         const roles = data.roles;
         if (!container.isConnected) return;
-        const heading = role => escapeHtml(role.role_label || role.role);
+        const heading = role => escapeHtml(role.role === 'group-lead'
+            ? smsText('Líder de grupo','组长') : role.role_label || role.role);
         container.innerHTML = `<section class="role-center">
             <div class="flex-between"><h1>Permisos por Rol</h1>
                 <button class="btn btn-primary" id="role-create">+ Crear rol</button></div>
@@ -5762,9 +5765,12 @@ async function renderRolePermissions(container, selectedRole) {
         function show(i) {
             const r = roles[i], pages = roleMenuCatalog;
             tabs.forEach((button,k) => button.setAttribute('aria-pressed',String(k===i)));
-            find('.role-center h2').textContent = r.role_label;
+            find('.role-center h2').textContent = tabs[i].textContent;
             find('.role-help').textContent = r.role === 'admin'
                 ? 'Ocultar páginas conserva el acceso de administrador. Para volver, usa #/role-permissions.'
+                : r.role === 'group-lead' ? smsText(
+                    'Solo el resumen y las llamadas están disponibles para los miembros asignados. El restablecimiento de contraseñas requiere acceso al resumen. Los demás menús no conceden acceso.',
+                    '组长仅可查看已分配员工的综合报表和话单。重置员工密码需要开启综合报表。勾选其他菜单不会授予访问权限。')
                 : r.role === 'data_agent' ? 'Este perfil usa el resumen de agentes y, con permiso de voz, el registro de llamadas. Los permisos se administran en Usuarios → Datos.'
                 : 'Los enlaces restringidos se muestran bloqueados. Cada usuario conserva su ámbito de datos.';
             remove.hidden = r.role === 'data_agent' || r.is_builtin;
@@ -5812,7 +5818,7 @@ async function renderRolePermissions(container, selectedRole) {
                         state.user.sidebar = r.menu;
                         applyRoleSidebar(r.role,r.menu,state.user.permissions);
                     }
-                    showToast('Menú guardado · ' + r.role_label);
+                    showToast('Menú guardado · ' + tabs[i].textContent);
                 } catch (err) { showToast(err.message,'error'); }
                 if (tabs[i].getAttribute('aria-pressed') === 'true') update();
                 else tabs[i].classList.toggle('dirty',drafts[i].size !== r.menu.length || r.menu.some(k => !drafts[i].has(k)));

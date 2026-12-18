@@ -1,5 +1,8 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  "Líder de grupo": "组长",
+  "Sin acceso": "无访问权限",
+  "Solo el resumen y las llamadas están disponibles para los miembros asignados. El restablecimiento de contraseñas requiere acceso al resumen. Los demás menús no conceden acceso.": "组长仅可查看已分配员工的综合报表和话单。重置员工密码需要开启综合报表。勾选其他菜单不会授予访问权限。",
   "Líder asignado": "所属组长",
   "Actualización automática": "自动刷新",
   "Desactivada": "关闭",

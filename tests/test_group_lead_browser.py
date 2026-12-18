@@ -19,7 +19,7 @@ class GroupLeadBrowser(unittest.TestCase):
         with a.app.app_context():
             db = a.get_db()
             ids = {}
-            for name, role in [('boss','team_admin'),('worker','team_member'),('observer','data_agent')]:
+            for name, role in [('role_editor','admin'),('boss','team_admin'),('worker','team_member'),('observer','data_agent')]:
                 db.execute('INSERT INTO users(username,password_hash,role,team_creator_id) VALUES (?,?,?,?)',
                            (name,a.hash_password('sample123'),role,ids.get('boss')))
                 ids[name] = db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
@@ -41,6 +41,29 @@ class GroupLeadBrowser(unittest.TestCase):
                 page.fill('#login-password','sample123')
                 page.press('#login-password','Enter')
                 return page
+            editor = login('role_editor')
+            editor.click('[data-page="role-permissions"]')
+            tab = editor.locator('.role-switch button').filter(has_text='Líder de grupo')
+            tab.click()
+            self.assertEqual(editor.locator('.role-grid input').count(),31)
+            self.assertFalse(editor.locator('#role-delete').is_visible())
+            language = editor.locator('.topbar .language-picker')
+            language.select_option('zh')
+            editor.locator('.role-center h2',has_text='组长').wait_for()
+            editor.locator('.role-help',has_text='已分配员工').wait_for()
+            language.select_option('es')
+            editor.locator('.role-center h2',has_text='Líder de grupo').wait_for()
+            voice = editor.locator('.role-grid input[value="voice-cdr"]')
+            voice.uncheck()
+            with editor.expect_response('**/api/role-permissions/group-lead') as response:
+                editor.click('#role-save')
+            self.assertTrue(response.value.ok)
+            editor.reload()
+            tab.click()
+            self.assertFalse(voice.is_checked())
+            voice.check()
+            with editor.expect_response('**/api/role-permissions/group-lead'):
+                editor.click('#role-save')
             manager = login('boss')
             manager.click('[data-page="users"]')
             manager.click('[onclick="showAddUserModal()"]')

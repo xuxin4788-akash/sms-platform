@@ -3159,7 +3159,7 @@ def _resolve_user_permissions(user):
     uid = user.get('id')
     permissions = []
     if role == 'data_agent':
-        return _agent_pages()
+        return _agent_pages(_is_group_lead(uid))
     if role == 'admin':
         return [p['id'] for p in AVAILABLE_PAGES] + ['role-permissions']
     # user-level override
@@ -4266,14 +4266,16 @@ def logout():
 @login_required
 def get_me():
     if g.user['role'] == 'data_agent':
-        is_lead = access_policy.LEAD in access_policy.grants(get_db(), g.user['id'])
-        pages = _agent_pages()
+        is_lead = _is_group_lead(g.user['id'])
+        menu = _role_menu('group-lead' if is_lead else 'data_agent')
+        pages = _agent_pages(is_lead)
         return jsonify(user=dict(id=g.user['id'], username=g.user['username'],
                             full_name=g.user['full_name'], role='data_agent',
                             group_lead=is_lead, work_inbox=work_watch.inbox_allowed(g.user,is_lead,pages),
-                            role_label='Data Agent', permissions=pages, permsConfigured=True,
-                            agent_voice=bool(access_policy.voice_members(get_db(), g.user['id'])),
-                            sidebar=_role_menu('data_agent')))
+                            role_label='Líder de grupo' if is_lead else 'Data Agent', permissions=pages, permsConfigured=True,
+                            agent_voice=(not is_lead or 'voice-cdr' in menu) and bool(
+                                access_policy.voice_members(get_db(), g.user['id'])),
+                            sidebar=menu))
     db = get_db()
     # Permissions resolution: per-user overrides (assigned by an admin via the
     # user page) -> role_permissions -> role defaults.
@@ -6008,13 +6010,23 @@ def _sidebar_key(role):
     return 'sidebar.v2.' + role if role in ('admin','data_agent') else ROLE_MENU_KEY + role
 
 
-def _agent_pages():
-    menu = _role_menu('data_agent')
+def _is_group_lead(uid):
+    return bool(get_db().execute(
+        "SELECT 1 FROM access_grants WHERE subject_id=? AND capability='group_lead' AND resource=''",
+        (uid,)).fetchone())
+
+
+def _agent_pages(is_lead=False):
+    menu = _role_menu('group-lead' if is_lead else 'data_agent')
     return ['agent-report'] if menu is None or 'agent-report' in menu else []
 
 
 def _role_menu(role):
     raw = _setting_get(_sidebar_key(role), None)
+    # Virtual menu only. The hyphen cannot collide with a custom account role.
+    if raw is None and role == 'group-lead':
+        # Preserve the previously shared report setting and assignment-based voice access.
+        return [*_agent_pages(), 'voice-cdr']
     if raw is None and role in ('admin','data_agent'):
         # Legacy menus could not express a choice for the report.
         legacy = _setting_get(ROLE_MENU_KEY + role)
@@ -6052,7 +6064,7 @@ def get_role_permissions():
 
     by_role = {r['role']: dict(r) for r in roles}
     role_perms = []
-    for key in dict.fromkeys([*DEFAULT_ROLE_PERMISSIONS, 'data_agent', *by_role]):
+    for key in dict.fromkeys([*DEFAULT_ROLE_PERMISSIONS, 'group-lead', 'data_agent', *by_role]):
         row = by_role.get(key, {})
         label = row.get('label') or ''
         raw = row.get('permissions')
@@ -6066,13 +6078,16 @@ def get_role_permissions():
         permissions = [k for k in valid if k in stored]
         if key == 'admin':
             permissions = DEFAULT_ROLE_PERMISSIONS['admin']
+        elif key == 'group-lead':
+            permissions = _agent_pages(True)
+            label = 'Líder de grupo'
         elif key == 'data_agent':
             permissions = _agent_pages()
             label = 'Data Agent'
         menu = _role_menu(key)
         role_perms.append(dict(menu=menu if menu is not None else _default_sidebar(key, permissions),
                                role=key, role_label=ROLE_LABELS.get(key, label or key),
-                               is_builtin=key in DEFAULT_ROLE_PERMISSIONS,
+                               is_builtin=key in DEFAULT_ROLE_PERMISSIONS or key == 'group-lead',
                                label=label, permissions=permissions))
     return jsonify(available_pages=[dict(p, admin_only=p['id'] in ADMIN_ONLY_PAGES,
                                          automatic=p['id'] in AUTO_GRANT_PAGES)
@@ -6091,16 +6106,21 @@ def update_role_permissions(role):
         menu = data['menu']
         if not _valid_menu(menu):
             return jsonify(error='Menú inválido'), 400
-        if role not in DEFAULT_ROLE_PERMISSIONS and not db.execute(
+        if role != 'group-lead' and role not in DEFAULT_ROLE_PERMISSIONS and not db.execute(
                 'SELECT 1 FROM role_permissions WHERE role=?', (role,)).fetchone():
             return jsonify(error='Rol no encontrado'), 404
+        if role == 'data_agent':
+            # Freeze the old shared default once, without overwriting a concurrent lead edit.
+            db.execute('''INSERT INTO system_settings (key,value,updated_at)
+                          VALUES (?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO NOTHING''',
+                       (_sidebar_key('group-lead'), json.dumps(_role_menu('group-lead'))))
         _setting_set(_sidebar_key(role), json.dumps(menu), commit=False)
-        if role in ('admin', 'data_agent'):
+        if role in ('admin', 'data_agent', 'group-lead'):
             db.commit()
             return jsonify(success=True, role=role, menu=menu)
         permissions = [p['id'] for p in AVAILABLE_PAGES if p['id'] in menu]
     else:
-        if role == 'data_agent':
+        if role in ('data_agent','group-lead'):
             return jsonify(error='Rol reservado. Use Usuarios → Accesos.'), 403
         permissions = data.get('permissions', [])
         db.execute("UPDATE system_settings SET value='', updated_at=CURRENT_TIMESTAMP WHERE key=?", (_sidebar_key(role),))
@@ -6172,7 +6192,7 @@ def create_role_permission():
 @app.route('/api/role-permissions/<role>', methods=['DELETE'])
 @admin_required
 def delete_role_permission(role):
-    if role == 'data_agent':
+    if role in ('data_agent','group-lead'):
         return jsonify(error='Rol reservado. Use Usuarios → Accesos.'), 403
     db = get_db()
     if role in ('admin', 'team_admin', 'team_member'):
@@ -13263,6 +13283,8 @@ def admin_voice_report():
 @login_required
 def agent_voice(report):
     if g.user['role'] != 'data_agent':
+        return jsonify(error='Acceso denegado'), 403
+    if _is_group_lead(g.user['id']) and 'voice-cdr' not in _role_menu('group-lead'):
         return jsonify(error='Acceso denegado'), 403
     members = access_policy.voice_members(get_db(), g.user['id'])
     team = g.user['team_creator_id']
