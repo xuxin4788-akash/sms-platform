@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run against a disposable database on loopback only. Never pass host env files.
+set -euo pipefail
+image=${1:?candidate image}
+pg=$(docker run -d --rm --network none --memory 384m --cpus 0.6   --tmpfs /var/lib/postgresql/data:rw,size=200m   -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16-alpine)
+trap 'docker stop -t 3 "$pg" >/dev/null || true' EXIT
+for i in {1..45}; do
+  if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi
+  sleep 1
+done
+docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres
+cases=(test_ses_policy test_email_policy test_mail_billing_policy test_group_lead_policy
+  test_role_menu_policy test_access_policy test_business_policy test_work_watch test_team_clock test_sms_charge_policy)
+if [[ ${2:-} != --baseline ]]; then
+  cases+=(test_email_frequency_policy)
+  # Copy only tracked candidate files from the image, never the server directory.
+  docker run --rm --network none "$image" tar -cf - tests static templates |
+    docker run -i --rm --network none --memory 384m --cpus 1 -w /tmp/qa node:22-alpine       sh -ec 'tar -xf - && node --check static/js/app.js && node --test tests/test_email_frequency.js'
+fi
+docker run --rm --network "container:$pg" --memory 768m --cpus 1   -e TEST_POSTGRES_URL=postgresql://postgres@127.0.0.1:5432/postgres   -e AWS_EC2_METADATA_DISABLED=true -e PYTHONPATH=/app:/app/tests   "$image" python -B -m unittest -v "${cases[@]}"
