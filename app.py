@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from functools import wraps
 import access_policy
+import staff
 import work_watch
 import business_policy
 import infinity_archive
@@ -3093,7 +3094,7 @@ def login_required(f):
                 session.clear()
                 return jsonify(error='Sesión vencida a las 02:00 / 已于凌晨 2 点下线'),401
         session['role'] = user['role']
-        if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch'):
+        if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory'):
             return jsonify(error='Acceso de solo lectura restringido'), 403
         if request.headers.get('X-Work-User',str(user['id']))!=str(user['id']):
             return jsonify(error='Cuenta cambiada'),409
@@ -17877,6 +17878,7 @@ def audit_member_routes():
         db.rollback()
 
 
+staff.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
 work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
 business_policy.install(sys.modules[__name__])
 access_policy.install(app, get_db, manager_required, login_required, lock_user_row,

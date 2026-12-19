@@ -145,6 +145,12 @@ GRANT SELECT, INSERT ON access_history, send_logs, explicit_menu TO sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON users, email_config, email_fixed_template, email_records,
     email_replies, email_jobs, system_settings, sms_config, short_links, team_config,
     voice_config, voice_records TO sms_runtime;
+DO $$
+BEGIN
+    IF to_regclass('public.staff_profiles') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE ON staff_profiles,staff_bindings,staff_requests TO sms_runtime;
+    END IF;
+END $$;
 GRANT SELECT, INSERT, UPDATE, DELETE ON access_grants, business_access, user_categories,
     contact_groups, contacts, templates, sms_billing_prices, email_app_senders,
     email_suppressions, sms_records, stats_cache, sms_api_configs, role_permissions,

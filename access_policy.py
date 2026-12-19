@@ -1,6 +1,7 @@
 """Delegation settings and isolated, read-only Data Agent reports."""
 import csv
 import io
+import staff
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -8,6 +9,7 @@ from flask import Response, g, jsonify, request
 
 
 def init_policy(db):
+    staff.init(db)
     db.execute("""CREATE TABLE IF NOT EXISTS business_access (
         uid INTEGER PRIMARY KEY REFERENCES users(id), team_id INTEGER NOT NULL REFERENCES users(id),
         settings TEXT NOT NULL, voice_country TEXT)""")
@@ -50,6 +52,8 @@ def audit(db, actor, uid, team, previous, rights):
 
 
 def revoke(db, uid, actor):
+    staff.release(db, uid, actor, "account_change")
+    staff.forget_lead(db, uid)
     # Called inside the lifecycle transaction, before team/role changes.
     rows = db.execute("""SELECT DISTINCT subject_id,team_id FROM access_grants
         WHERE subject_id=? OR team_id=? OR (capability LIKE 'read_%' AND resource=?)""",
@@ -419,6 +423,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 if was_lead and not admin and not policy.allowed(team_policy,'manage'):
                     return jsonify(error='Se requiere gestionar cuentas'), 403
                 if was_lead and not promote:
+                    staff.forget_lead(db, uid)
                     # Demotion releases the whole roster, even for clients posting old selections.
                     # Ordinary read grants require a separate save against the empty snapshot.
                     values = []
