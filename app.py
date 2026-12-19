@@ -24,7 +24,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from functools import wraps
 import access_policy
-import staff
+from staff import api as staff_api
+from staff import schema as staff_schema
 import work_watch
 import business_policy
 import infinity_archive
@@ -1541,6 +1542,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
                 # A missing table/column shouldn't block startup.
                 print(f"Index warning: {e}")
         conn.commit()
+        staff_schema.init(DBWrapper(conn, "postgres"))
         access_policy.init_policy(DBWrapper(conn, "postgres"))
         _init_mail_billing(DBWrapper(conn, "postgres"))
         infinity_archive.init(DBWrapper(conn, "postgres"))
@@ -2779,6 +2781,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
             print(f"Normalise SMS country (SQLite) warning: {e}")
             db.rollback()
 
+        staff_schema.init(DBWrapper(db, "sqlite"))
         access_policy.init_policy(DBWrapper(db, "sqlite"))
         _init_mail_billing(DBWrapper(db, "sqlite"))
         infinity_archive.init(DBWrapper(db, "sqlite"))
@@ -17878,11 +17881,9 @@ def audit_member_routes():
         db.rollback()
 
 
-import staff_documents
-staff_documents.install(app, get_db, admin_required, lock_user_row)
-staff.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
+staff_api.install(app, get_db, login_required, admin_required, lock_user_row, _resolve_user_permissions)
 work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
-business_policy.install(sys.modules[__name__])
+business_policy.install(sys.modules[__name__], infinity_archive.report)
 access_policy.install(app, get_db, manager_required, login_required, lock_user_row,
                       ve_day_utc_bounds, _utc_to_ve, resolve_voice_config, lambda *args: infin8linx_get_record_url(*args),
                       lambda: _real_infin8linx_rows(), _resolve_user_permissions, hash_password, _parse_cdr_datetime)

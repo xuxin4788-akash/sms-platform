@@ -1,107 +1,13 @@
-"""Employee numbers are company identities, never login credentials."""
+"""Staff HTTP endpoints. Serialize roster changes with the existing account locks."""
 import re
 from datetime import datetime
-from pathlib import Path
 from uuid import uuid4
 
 from flask import g, jsonify, request
 
-
-
-def init(db):
-    script = Path(__file__).with_name('deploy').joinpath('install-staff.sql').read_text()
-    schema = script.split('-- BEGIN SHARED SCHEMA')[1].split('-- END SHARED SCHEMA')[0]
-    for sql in schema.split(';'):
-        if sql.strip():
-            db.execute(sql)
-
-
-def release(db, account, actor, reason, binding=None):
-    """Caller holds the account lock. Keep closed assignments for future attribution."""
-    row = db.execute('SELECT id FROM staff_bindings WHERE account_id=? AND ended_at IS NULL',
-                     (account,)).fetchone()
-    if not row or (binding and row['id'] != binding):
-        return False
-    close_bindings(db, [row['id']], actor, reason)
-    return True
-
-
-def close_bindings(db, ids, actor, reason):
-    now = datetime.utcnow()
-    for start in range(0, len(ids), 400):
-        batch = ids[start:start+400]
-        marks = ','.join('?' for _ in batch)
-        db.execute(f"""UPDATE staff_requests SET decided_at=?,decided_by=?,decision='closed'
-                       WHERE binding_id IN ({marks}) AND decision IS NULL""", (now,actor,*batch))
-        db.execute(f"""UPDATE staff_bindings SET ended_at=?,ended_by=?,end_reason=?
-                       WHERE id IN ({marks}) AND ended_at IS NULL""", (now,actor,reason,*batch))
-
-
-def release_roster(db, uid, actor, removed=None):
-    """Only the originating lead's active links, never a read-only analyst's scope."""
-    rows = db.execute("""SELECT id,account_id FROM staff_bindings
-                         WHERE bound_by=? AND ended_at IS NULL""", (uid,)).fetchall()
-    close_bindings(db, [r['id'] for r in rows if removed is None or str(r['account_id']) in removed],
-                   actor, 'lead_removed')
-
-
-def forget_lead(db, uid):
-    db.execute('UPDATE staff_profiles SET lead_id=NULL,revision=revision+1 WHERE lead_id=?', (uid,))
-
-
-def teams(db, user, permissions):
-    import business_policy
-    role = user['role']
-    if role == 'admin':
-        return [dict(r) for r in db.execute("""SELECT id,username FROM users WHERE role='team_admin'
-                    AND deleted_at IS NULL AND is_active=1 ORDER BY username""").fetchall()]
-    lead = role == 'data_agent'
-    if not lead and role != 'team_admin':
-        return []
-    team = user['team_creator_id'] if lead else user['id']
-    if not team or ('agent-report' if lead else 'users') not in permissions(user):
-        return []
-    settings = business_policy.load(db, team)
-    if not business_policy.allowed(settings, 'manage'):
-        return []
-    if lead and (not business_policy.allowed(settings, 'data') or not db.execute(
-            """SELECT 1 FROM access_grants WHERE subject_id=? AND team_id=?
-               AND capability='group_lead' AND resource=''""",(user['id'],team)).fetchone()):
-        return []
-    return [dict(r) for r in db.execute("""SELECT id,username FROM users WHERE id=? AND role='team_admin'
-                AND deleted_at IS NULL AND is_active=1""",(team,)).fetchall()]
-
-
-def leaders(db, team):
-    return [dict(r) for r in db.execute("""SELECT u.id,u.username FROM users u JOIN access_grants a
-        ON a.subject_id=u.id AND a.team_id=u.team_creator_id AND a.capability='group_lead' AND a.resource=''
-        WHERE u.team_creator_id=? AND u.role='data_agent' AND u.is_active=1 AND u.deleted_at IS NULL
-        ORDER BY u.username""",(team,)).fetchall()]
-
-
-def directory(db, team, lead):
-    import access_policy
-    scope = access_policy.lead_members(db,lead,team) if lead else None
-    profiles = {r['id']:dict(r, bindings=[]) for r in db.execute(
-        """SELECT id,number,full_name,enabled,lead_id,revision FROM staff_profiles WHERE team_id=?"""
-        + (' AND lead_id=? AND enabled=1' if lead else '') + ' ORDER BY number',
-        (team,lead) if lead else (team,)).fetchall()}
-    for r in db.execute("""SELECT b.id,b.profile_id,b.account_id,u.username,b.started_at,
-                q.id AS pending, a.username AS requester FROM staff_bindings b
-                JOIN staff_profiles p ON p.id=b.profile_id JOIN users u ON u.id=b.account_id
-                LEFT JOIN staff_requests q ON q.binding_id=b.id AND q.decision IS NULL
-                LEFT JOIN users a ON a.id=q.requested_by
-                WHERE p.team_id=? AND u.team_creator_id=p.team_id AND b.ended_at IS NULL
-                ORDER BY b.started_at""",(team,)).fetchall():
-        if r['profile_id'] in profiles and (not lead or r['account_id'] in scope):
-            profiles[r['profile_id']]['bindings'].append(dict(r,started_at=str(r['started_at'])))
-    free = []
-    if lead:
-        free = [dict(r) for r in db.execute("""SELECT u.id,u.username FROM users u
-            WHERE u.team_creator_id=? AND u.is_active=1 AND u.deleted_at IS NULL AND u.role='team_member'
-            AND NOT EXISTS (SELECT 1 FROM staff_bindings b WHERE b.account_id=u.id AND b.ended_at IS NULL)
-            ORDER BY u.username""",(team,)).fetchall() if r['id'] in scope]
-    return dict(profiles=list(profiles.values()), accounts=free, leaders=[] if lead else leaders(db,team))
+from .bindings import release
+from .directory import directory, leaders, teams
+from access_policy import lead_members
 
 
 FIELDS = {
@@ -116,7 +22,6 @@ FIELDS = {
 
 
 def install(app, get_db, login_required, lock, permissions):
-    import access_policy
     @app.route('/api/staff', methods=['GET','POST'])
     @login_required
     def staff_directory():
@@ -166,7 +71,7 @@ def install(app, get_db, login_required, lock, permissions):
             if not db.execute("""SELECT 1 FROM users WHERE id=? AND team_creator_id=? AND role='team_member'
                                  AND is_active=1 AND deleted_at IS NULL""",(account,team)).fetchone():
                 return denied
-            if lead and account not in access_policy.lead_members(db,lead,team):
+            if lead and account not in lead_members(db,lead,team):
                 return denied
         pid = data.get('profile')
         if pid:

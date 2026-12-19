@@ -136,6 +136,9 @@ class GroupLeadBrowser(unittest.TestCase):
             manager.evaluate('hideModal()')
             manager.wait_for_selector('#modal-overlay',state='hidden')
             # Keep employee records separate from account creation and lead permissions.
+            # The ordinary manager path must work without the private document UI.
+            self.assertFalse(manager.evaluate("performance.getEntriesByType('resource').some(r=>r.name.includes('/staff/directory.js'))"))
+            manager.route('**/staff/documents.js*',lambda r:r.abort())
             manager.click('[data-staff]')
             manager.click('[data-action=new]')
             manager.fill('dialog [name=number]', '0007')
@@ -144,6 +147,7 @@ class GroupLeadBrowser(unittest.TestCase):
             manager.press('dialog [name=full_name]','Enter')
             manager.locator('dialog tbody',has_text='0007').wait_for()
             self.assertEqual(manager.locator('[data-action=docs]').count(),0)
+            self.assertFalse(manager.evaluate("performance.getEntriesByType('resource').some(r=>r.name.includes('/staff/documents.js'))"))
             import io
             import os
             from unittest.mock import patch

@@ -2765,8 +2765,10 @@ async function renderUsers(container, resetFilters = false) {
         const actions = viewer.userActions = data.actions || {};
         function applyActions() {
             const btn = container.querySelector('#refill-phones');
-            if (!container.querySelector('[data-staff]')) btn.insertAdjacentHTML('beforebegin',staffButton());
-            container.querySelector('[data-staff]').hidden = actions.manage === false;
+            if (window.StaffUI) {
+                if (!container.querySelector('[data-staff]')) btn.insertAdjacentHTML('beforebegin', StaffUI.button());
+                container.querySelector('[data-staff]').hidden = actions.manage === false;
+            }
             btn.style.display = actions.manage === false || actions.voice === false ? 'none' : '';
             btn.textContent = smsText('Asignar extensiones pendientes','一键补分配分机');
             btn.onclick = () => refillPhones(container);

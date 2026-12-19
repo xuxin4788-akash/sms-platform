@@ -1,6 +1,5 @@
 """On-demand identity documents. No plaintext values or filenames in the directory or audit."""
 import base64
-import io
 import os
 import re
 from datetime import datetime
@@ -9,26 +8,8 @@ from uuid import uuid4
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from flask import g, jsonify, request
-from PIL import Image, ImageOps
 
 PHOTOS = {'portrait', 'front', 'back'}
-LIMIT = 4 * 1024 * 1024
-
-
-def photo(upload):
-    raw = upload.read(LIMIT + 1)
-    if len(raw) > LIMIT:
-        raise ValueError
-    with Image.open(io.BytesIO(raw), formats=['JPEG', 'PNG', 'WEBP']) as image:
-        if image.width * image.height > 16_000_000 or getattr(image, 'is_animated', False):
-            raise ValueError
-        image.draft('RGB', (2000, 2000))
-        image.thumbnail((2000, 2000))
-        clean = ImageOps.exif_transpose(image).convert('RGB')
-        clean.info.clear()
-        out = io.BytesIO()
-        clean.save(out, format='JPEG', quality=90)
-        return out.getvalue()
 
 
 def install(app, get_db, admin_required, lock):
@@ -63,8 +44,11 @@ def install(app, get_db, admin_required, lock):
                 changes['identity'] = number.encode()
             try:
                 for key, upload in request.files.items():
-                    changes[key] = photo(upload)
-            except (ValueError,OSError,SyntaxError,Image.DecompressionBombError,OverflowError):
+                    from .photos import normalize
+                    changes[key] = normalize(upload)
+            except ImportError:
+                return jsonify(error='Servicio de imágenes no disponible / 图片服务不可用'),503
+            except ValueError:
                 return jsonify(error='Imagen no válida (4 MB, 16 MP) / 图片无效或超过 4 MB、1600 万像素'),400
             if not changes:
                 return invalid

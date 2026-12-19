@@ -383,7 +383,7 @@ async function renderAgentReport(container) {
         ['seconds','average','offline','idle_seconds'].includes(k) ? voiceCdrClock(v) : esc(v);
     container.innerHTML = `<div class="agent-overview">
         <h1>Resumen de agentes</h1><p>${scopeLabel}</p>
-        ${viewer.group_lead ? staffButton() : ""}
+        ${viewer.group_lead && window.StaffUI ? StaffUI.button() : ""}
         <form class="card"><label>Desde<input type="date" name="start" required></label>
         <label>Hasta<input type="date" name="end" required></label>
         ${viewer.role === 'admin' ? '<label>Equipo<select name="team"><option value="">Todos</option></select></label>' : ''}

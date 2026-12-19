@@ -9,7 +9,7 @@ from pathlib import Path
 
 from flask import g, jsonify, request
 
-import access_policy
+from account_grants import MEMBER_BUNDLE
 import business_policy
 import infinity_archive
 
@@ -237,7 +237,7 @@ def current(db, user):
 
 # Match full assignments only. Both dispatch and read check current live membership.
 def audiences(db, agent=None):
-    marks = ','.join('?' for _ in access_policy.MEMBER_BUNDLE)
+    marks = ','.join('?' for _ in MEMBER_BUNDLE)
     # Group grants before joining employees: avoid repeating the integer/text
     # comparison for every individual capability. Keep the live scope checks.
     where = 'AND a.subject_id=?' if agent is not None else ''
@@ -258,7 +258,7 @@ def audiences(db, agent=None):
       AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
       AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL
       AND {exclude} EXISTS (SELECT 1 FROM access_grants l WHERE l.subject_id=d.id AND l.capability='group_lead' AND l.resource='')""",
-        (*access_policy.MEMBER_BUNDLE,*args,len(access_policy.MEMBER_BUNDLE))).fetchall()
+        (*MEMBER_BUNDLE,*args,len(MEMBER_BUNDLE))).fetchall()
     out = {}
     for r in rows:
         out.setdefault((r['team'],r['member']),set()).add(r['agent'])

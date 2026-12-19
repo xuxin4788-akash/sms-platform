@@ -3,7 +3,7 @@ import sms_numbers
 import hashlib
 import json
 from flask import g, jsonify, request
-from access_policy import COUNTRIES, audit, grants, replace
+from account_grants import COUNTRIES, audit, grants, replace
 
 MANAGEMENT = {
     'create': 'Crear miembros', 'create_data': 'Crear Data Agents',
@@ -331,7 +331,7 @@ def bulk_staff_policy(api, db, body):
     return jsonify(changed=len(pending))
 
 
-def install_operations(api):
+def install_operations(api, archive_report):
     @api.app.put('/api/admin/operations/staff')
     @api.admin_required
     def update_staff():
@@ -361,8 +361,7 @@ def install_operations(api):
             return jsonify(rows=rows, mail_paused=api.email_paused(api.get_email_config()))
         page = request.args.get('page',1,type=int)
         if view == 'archive' and 1 <= page <= 100000:
-            from infinity_archive import report
-            return jsonify(report(api,db,lo,hi,page,request.args.get('q','').strip().lower()[:100]))
+            return jsonify(archive_report(api,db,lo,hi,page,request.args.get('q','').strip().lower()[:100]))
         if view != 'audit' or not 1 <= page <= 100000:
             return jsonify(error='Filtro no válido'),400
         search = request.args.get('q','').strip().lower()[:100]
@@ -387,8 +386,8 @@ def install_operations(api):
         return response
 
 
-def install(api):
-    install_operations(api)
+def install(api, archive_report):
+    install_operations(api, archive_report)
     @api.app.route('/api/users/<int:uid>/policy', methods=['GET','PUT'])
     @api.manager_required
     def account_policy(uid):
