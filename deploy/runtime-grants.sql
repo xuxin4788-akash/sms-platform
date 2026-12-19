@@ -147,6 +147,10 @@ GRANT SELECT, INSERT, UPDATE ON users, email_config, email_fixed_template, email
     voice_config, voice_records TO sms_runtime;
 DO $$
 BEGIN
+    IF to_regclass('public.staff_documents') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE ON staff_documents TO sms_runtime;
+        GRANT INSERT ON staff_document_log TO sms_runtime;
+    END IF;
     IF to_regclass('public.staff_profiles') IS NOT NULL THEN
         GRANT SELECT, INSERT, UPDATE ON staff_profiles,staff_bindings,staff_requests TO sms_runtime;
     END IF;

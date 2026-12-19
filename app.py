@@ -62,7 +62,7 @@ app.config['COMPRESS_MIMETYPES'] = ['text/html', 'text/css', 'text/xml', 'applic
 app.config['COMPRESS_LEVEL'] = 6
 app.config['COMPRESS_MIN_SIZE'] = 500
 
-CORS(app, resources={r'^/(?!api/(?:my-extension|users/refill-extensions|extensions)$).*': {}}, supports_credentials=True, origins=[
+CORS(app, resources={r'^/(?!api/(?:my-extension|users/refill-extensions|extensions|staff(?:/.*)?)$).*': {}}, supports_credentials=True, origins=[
     r"^https?://localhost(:\d+)?$",
     r"^https?://127\.0\.0\.1(:\d+)?$",
     r"^capacitor://localhost$",
@@ -17878,6 +17878,8 @@ def audit_member_routes():
         db.rollback()
 
 
+import staff_documents
+staff_documents.install(app, get_db, admin_required, lock_user_row)
 staff.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
 work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
 business_policy.install(sys.modules[__name__])

@@ -143,6 +143,28 @@ class GroupLeadBrowser(unittest.TestCase):
             manager.select_option('dialog [name=owner]',str(ids['lead']))
             manager.press('dialog [name=full_name]','Enter')
             manager.locator('dialog tbody',has_text='0007').wait_for()
+            self.assertEqual(manager.locator('[data-action=docs]').count(),0)
+            import io
+            import os
+            from unittest.mock import patch
+            from PIL import Image
+            with patch.dict(os.environ,STAFF_DOCUMENT_KEY='ab'*32):
+                editor.click('[data-page="users"]')
+                editor.click('[data-staff]')
+                editor.click('[data-action=docs]')
+                docs=editor.locator('dialog dialog')
+                docs.locator('[name=identity]').fill('TEST0009')
+                photo=io.BytesIO()
+                Image.new('RGB',(64,64),'green').save(photo,format='PNG')
+                docs.locator('[name=front]').set_input_files(dict(name='demo.png',mimeType='image/png',buffer=photo.getvalue()))
+                docs.locator('button[type=submit]').click()
+                docs.get_by_text('••••09').wait_for()
+                docs.get_by_role('button',name='Ver',exact=True).first.click()
+                docs.get_by_text('TEST0009').wait_for()
+                docs.get_by_role('button',name='Ver',exact=True).last.click()
+                docs.locator('img').wait_for()
+                docs.get_by_role('button',name='Cerrar').click()
+                editor.click('dialog [data-close]')
             page.on('dialog',lambda d:d.accept())
             manager.on('dialog',lambda d:d.accept())
             page.click('[data-staff]')

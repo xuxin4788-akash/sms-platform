@@ -31,6 +31,18 @@ CREATE TABLE IF NOT EXISTS staff_requests (
     decided_by INTEGER REFERENCES users(id), decided_at TIMESTAMP
 );
 CREATE UNIQUE INDEX IF NOT EXISTS staff_pending ON staff_requests(binding_id) WHERE decision IS NULL;
+CREATE TABLE IF NOT EXISTS staff_documents (
+    profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
+    field TEXT NOT NULL CHECK(field IN ('identity','portrait','front','back')),
+    ciphertext TEXT NOT NULL, version TEXT NOT NULL,
+    PRIMARY KEY(profile_id,field)
+);
+CREATE TABLE IF NOT EXISTS staff_document_log (
+    profile_id TEXT NOT NULL REFERENCES staff_profiles(id), actor INTEGER NOT NULL REFERENCES users(id),
+    operation TEXT NOT NULL, field TEXT NOT NULL, occurred_at TIMESTAMP NOT NULL
+);
 -- END SHARED SCHEMA
+GRANT SELECT, INSERT, UPDATE ON staff_documents TO sms_runtime;
+GRANT INSERT ON staff_document_log TO sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON staff_profiles,staff_bindings,staff_requests TO sms_runtime;
 COMMIT;

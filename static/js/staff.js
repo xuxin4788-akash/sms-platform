@@ -109,6 +109,10 @@ function openStaff() {
                 ${p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${lead ?
                 (p.bindings.length>=2?'2 / 2':choices?`<select class="form-control"><option value="">${t('Elegir cuenta','选择账户')}</option>${choices}</select>${btn('bind',t('Vincular','绑定'))}`:t('Sin cuentas libres','无空闲账户')) :
                 esc(owner?.username || '—')+' '+btn('edit',t('Editar','编辑'))}</td><td></td>`;
+            if (viewer.role === 'admin') {
+                row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('docs',t('Documentos','证件资料')));
+                row.querySelector('[data-action=docs]').onclick = () => openStaffDocuments(box,p,viewer);
+            }
             if (!p.bindings.length) row.cells[3].textContent='—';
             for (const b of p.bindings) {
                 const area = document.createElement('div');
@@ -137,4 +141,95 @@ function openStaff() {
     query.oninput = filter;
     $('[data-refresh]').onclick = refresh;
     refresh();
+}
+
+async function openStaffDocuments(parent, profile, viewer) {
+    const t = smsText;
+    const labels = {identity:t('Número de identificación','身份证号'),portrait:t('Foto del empleado','员工照片'),
+        front:t('Identificación · frente','身份证正面'),back:t('Identificación · reverso','身份证反面')};
+    const panel = document.createElement('dialog');
+    panel.style.cssText='width:min(580px,94vw);max-height:88vh;overflow:auto;border:1px solid #dce3ee;border-radius:14px;margin:auto;padding:20px;color:inherit';
+    parent.append(panel);
+    panel.onclose=()=>panel.remove();
+    panel.innerHTML=`<div class="flex-between"><h3></h3><button class="btn btn-secondary btn-sm">${t('Cerrar','关闭')}</button></div>
+        <p class="text-secondary"></p><p>${t('JPG, PNG o WebP · 4 MB y 16 MP por foto. Los campos vacíos conservan los datos guardados.',
+        '支持 JPG、PNG、WebP，每张限 4 MB 和 1600 万像素。留空保留原资料。')}</p>
+        <p role="status"></p><form autocomplete="off"></form><div data-preview></div>`;
+    const get = selector => panel.querySelector(selector);
+    get('h3').textContent=profile.number+' · '+profile.full_name;
+    get('p').textContent=t('Cuentas vinculadas','已绑定账户')+' · '+(profile.bindings.map(b=>b.username).join(', ')||'—');
+    get('button').onclick=()=>panel.close();
+    panel.showModal();
+    const form=get('form'), status=get('[role=status]'), preview=get('[data-preview]');
+    const valid=()=>panel.open && panel.isConnected && state.user===viewer;
+    const call = (action,body=new FormData())=>{
+        body.set('action',action);
+        return api('/api/staff/'+profile.id+'/documents',{method:'POST',body,headers:{'X-Work-User':String(viewer.id)}});
+    };
+    async function run(fn) {
+        if (!valid() || form.inert) return;
+        form.inert=true;
+        preview.replaceChildren();
+        status.textContent=t('Procesando…','处理中…');
+        try {
+            await fn();
+        } catch(e) {status.textContent=e.message;}
+        finally {form.inert=false;}
+    }
+    async function load(message) {
+        const info=await call('summary');
+        if (!valid()) return;
+        status.textContent=message;
+        form.replaceChildren();
+        for (const [key,title] of Object.entries(labels)) {
+            const line=document.createElement('div');
+            line.style.marginBottom='12px';
+            const saved=info.fields.includes(key);
+            line.innerHTML=`<label style="display:block">${title} · <small></small>
+                <input class="form-control" name="${key}" ${key==='identity'?'type="text" maxlength="48" autocomplete="off" spellcheck="false"':'type="file" accept="image/jpeg,image/png,image/webp"'}></label>`;
+            line.querySelector('small').textContent=saved?(key==='identity'?info.masked:t('Guardado','已保存')):t('Pendiente','待补充');
+            if (saved) {
+                const view=document.createElement('button');
+                view.type='button';
+                view.className='btn btn-secondary btn-sm';
+                view.textContent=t('Ver','查看');
+                view.onclick=()=>run(async()=>{
+                    const body=new FormData();
+                    body.set('field',key);
+                    const result=await call('view',body);
+                    if (!valid()) return;
+                    status.textContent='';
+                    const hide=document.createElement('button');
+                    hide.type='button';
+                    hide.className='btn btn-secondary btn-sm';
+                    hide.textContent=t('Ocultar','隐藏');
+                    hide.onclick=()=>preview.replaceChildren();
+                    preview.append(hide);
+                    const item=document.createElement(key==='identity'?'p':'img');
+                    if (key==='identity') item.textContent=result.value;
+                    else {item.src='data:image/jpeg;base64,'+result.value; item.alt=title; item.style.cssText='display:block;max-width:100%';}
+                    preview.append(item);
+                    preview.scrollIntoView({block:'nearest'});
+                });
+                line.append(view);
+            }
+            form.append(line);
+        }
+        form.insertAdjacentHTML('beforeend',`<button type="submit" class="btn btn-primary btn-sm">${t('Guardar documentos','保存证件资料')}</button>`);
+        form.onsubmit=e=>{
+            e.preventDefault();
+            const body=new FormData();
+            for (const input of form.querySelectorAll('input')) {
+                if (input.type==='file' && input.files.length) body.set(input.name,input.files[0]);
+                if (input.type==='text' && input.value.trim()) body.set(input.name,input.value.trim());
+            }
+            if (!Array.from(body.keys()).length) {status.textContent=t('Sin cambios','未填写新资料');return;}
+            body.set('version',info.version);
+            run(async()=>{
+                await call('save',body);
+                if (valid()) await load(t('Guardado','已保存'));
+            });
+        };
+    }
+    await run(()=>load(''));
 }

@@ -1,0 +1,69 @@
+import base64
+import io
+import os
+from unittest.mock import patch
+
+from PIL import Image
+import test_access_policy as base
+
+
+class StaffDocuments(base.PolicyTest):
+    def check_policy(self,a):
+        with a.app.app_context():
+            db=a.get_db()
+            ids={}
+            for name,role in [('rootstaff','admin'),('boss','team_admin'),('lead','data_agent'),
+                              ('observer','data_agent'),('worker','team_member')]:
+                db.execute('INSERT INTO users(username,password_hash,role,team_creator_id) VALUES (?,?,?,?)',
+                           (name,a.hash_password('sample123'),role,ids.get('boss')))
+                ids[name]=db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
+            team=ids['boss']
+            a.access_policy.replace(db,team,ids['lead'],team,[a.access_policy.LEAD])
+            db.commit()
+        clients={}
+        for name in ids:
+            c=clients[name]=a.app.test_client()
+            self.assertEqual(c.post('/api/auth/login',json=dict(username=name,password='sample123')).status_code,200)
+        root=clients['rootstaff']
+        self.assertEqual(root.post('/api/staff',json=dict(action='create',team=team,number='0009',
+            full_name='Demo',lead_id=ids['lead'])).status_code,200)
+        pid=root.get('/api/staff?team='+str(team)).json['profiles'][0]['id']
+        url='/api/staff/'+pid+'/documents'
+        def send(action,who='rootstaff',**fields):
+            return clients[who].post(url,headers={'X-Work-User':str(ids[who])},data=dict(action=action,**fields))
+        with patch.dict(os.environ,STAFF_DOCUMENT_KEY=''):
+            self.assertEqual(send('summary').status_code,503)
+        with patch.dict(os.environ,STAFF_DOCUMENT_KEY='12'*32):
+            for who in ('boss','lead','observer','worker'):
+                for action in ('summary','view','save'):
+                    self.assertEqual(send(action,who,field='identity').status_code,403)
+            self.assertEqual(root.post(url,data={'action':'summary'}).status_code,403)
+            number='000TEST123456'
+            self.assertEqual(send('save',identity=number,version='',front=(io.BytesIO(b'bad'),'x.png')).status_code,400)
+            self.assertEqual(send('summary').json['fields'],[])
+            out=io.BytesIO()
+            Image.new('RGB',(32,32),'blue').save(out,format='JPEG',comment=b'example-metadata')
+            photos={k:(io.BytesIO(out.getvalue()),'private.jpg') for k in ['portrait','front','back']}
+            self.assertEqual(send('save',identity=number,version='',**photos).status_code,200)
+            summary=send('summary')
+            self.assertEqual(summary.json['masked'],'••••56')
+            self.assertNotIn(number,summary.get_data(as_text=True))
+            self.assertEqual(send('save',identity='XYZ123',version='').status_code,409)
+            self.assertEqual(send('save',identity='XYZ123',version=summary.json['version']).status_code,200)
+            view=send('view',field='identity')
+            self.assertEqual(view.json['value'],'XYZ123')
+            self.assertIn('no-store',view.headers['Cache-Control'])
+            for key in photos:
+                raw=base64.b64decode(send('view',field=key).json['value'])
+                self.assertNotIn(b'example-metadata',raw)
+                self.assertEqual(Image.open(io.BytesIO(raw)).format,'JPEG')
+            with patch.dict(os.environ,STAFF_DOCUMENT_KEY='34'*32):
+                self.assertEqual(send('view',field='identity').status_code,503)
+            for who in ('boss','lead','rootstaff'):
+                self.assertNotIn('XYZ123',clients[who].get('/api/staff').get_data(as_text=True))
+            with a.app.app_context():
+                db=a.get_db()
+                rows=db.execute('SELECT ciphertext FROM staff_documents').fetchall()
+                self.assertEqual(len(rows),4)
+                self.assertTrue(all('XYZ123' not in r['ciphertext'] for r in rows))
+                self.assertEqual(db.execute('SELECT COUNT(*) AS n FROM staff_document_log').fetchone()['n'],9)
