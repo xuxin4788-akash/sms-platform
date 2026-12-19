@@ -52,3 +52,35 @@ restore_fields | python -B -m staff.crypto 4
 if restore_fields | STAFF_DOCUMENT_KEY="" python -B -m staff.crypto 4 2>"$tmp/error"; then exit 1; fi
 grep -q '证件恢复核查失败' "$tmp/error"
 echo "Staff migration, runtime permissions and encrypted restore OK"
+# Exercise the production guard with synthetic data only in this disposable cluster.
+query <<'SQL'
+CREATE TABLE email_config(provider text,is_active boolean);
+INSERT INTO email_config VALUES ('ses',false);
+CREATE TABLE email_records(status text,billed_micros bigint);
+CREATE TABLE system_settings(key text,value text);
+INSERT INTO system_settings VALUES ('sms_billing_rule_version','v6-approved-latin-160-spanish-cjk-70');
+CREATE TABLE work_presence(beat bigint,exit_ms bigint);
+CREATE TABLE sms_records(status text,scheduled_at timestamp);
+CREATE TABLE access_grants(id int);
+CREATE TABLE business_access(id int);
+CREATE TABLE role_permissions(id int);
+CREATE TABLE team_config(id int);
+CREATE TABLE sms_billing_prices(id int);
+CREATE TABLE mail_billing_baseline(id int);
+ALTER TABLE users ADD role text, ADD is_active boolean, ADD deleted_at timestamp,
+ ADD session_token text, ADD last_login_at text, ADD team_creator_id int, ADD permissions text, ADD daily_limit int;
+SQL
+query -v quiet=true <deploy/staff-snapshot.sql >/dev/null
+blocked() {
+    # Fixture and guard share a transaction which is rolled back on disconnect.
+    if { echo "BEGIN; $1;"; sed '/^BEGIN ISOLATION/d' deploy/staff-snapshot.sql; } |
+       query -v quiet=true >"$tmp/error" 2>&1; then exit 1; fi
+    grep -qF "$2" "$tmp/error"
+}
+blocked "UPDATE users SET role='team_member',is_active=true,session_token='test',last_login_at=(now()+interval '1 day')::text" 'Staff session'
+blocked "INSERT INTO work_presence VALUES (extract(epoch FROM now())*1000,NULL)" 'heartbeat active'
+blocked "UPDATE email_config SET is_active=true" 'Mail must remain paused'
+blocked "UPDATE system_settings SET value='wrong'" 'Unexpected billing fence'
+blocked "INSERT INTO sms_records VALUES ('pending',NULL)" 'SMS pending'
+blocked "INSERT INTO sms_records VALUES ('scheduled',now())" 'scheduled soon'
+echo "Busy, mail and billing guards OK"

@@ -45,6 +45,9 @@ class DatabasePolicy(unittest.TestCase):
         calls = []
         with patch.dict(migrate.__globals__, sql=calls.append):
             migrate()
+            self.assertEqual(calls, [(ROOT/'deploy/install-staff.sql').read_bytes()])
+            calls.clear()
+            migrate(bootstrap=True)
         self.assertEqual(calls, [(ROOT/'deploy'/name).read_bytes()
                                  for name in ('runtime-grants.sql','install-staff.sql')])
 

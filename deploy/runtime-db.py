@@ -42,9 +42,10 @@ def sql(data):
                             '-U','sms_user','-d','sms_platform'], input=data, check=True)
 
 
-def migrate():
-    # Both cutover paths use this exact order, before replacing any business worker.
-    for name in ('runtime-grants.sql', 'install-staff.sql'):
+def migrate(*, bootstrap=False):
+    # Existing sites must not run unrelated legacy DDL on users or mail.
+    scripts = ('runtime-grants.sql',) if bootstrap else ()
+    for name in (*scripts, 'install-staff.sql'):
         sql((ROOT/'deploy'/name).read_bytes())
 
 
@@ -138,7 +139,7 @@ def apply():
     subprocess.run(DC + ['build','app'],check=True)
     subprocess.run(DC + ['run','--rm','-T','--no-deps','app','python','-c',
                         "import pathlib,sys;sys.exit('SMS_DB_MODE' not in pathlib.Path('app.py').read_text())"],check=True)
-    migrate()
+    migrate(bootstrap=True)
     password = secrets.token_hex(32).encode()
     require(ENV.read_bytes()==original and not OVERRIDE.exists(), '配置发生变化，停止')
     try:

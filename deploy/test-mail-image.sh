@@ -12,9 +12,12 @@ docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres
 cases=(test_ses_policy test_email_policy test_mail_billing_policy test_group_lead_policy
   test_role_menu_policy test_access_policy test_business_policy test_work_watch test_team_clock test_sms_charge_policy)
 if [[ ${2:-} != --baseline ]]; then
+  if [[ ${2:-} == --staff ]]; then
+    cases+=(test_database_policy test_staff_documents_policy test_staff_policy test_staff_release_policy)
+  fi
   cases+=(test_email_frequency_policy test_report_speed_policy test_report_refresh_policy test_watch_performance)
   # Copy only tracked candidate files from the image, never the server directory.
   docker run --rm --network none "$image" tar -cf - tests static templates |
-    docker run -i --rm --network none --memory 384m --cpus 1 -w /tmp/qa node:22-alpine       sh -ec 'tar -xf - && node --check static/js/app.js && node --test tests/test_email_frequency.js'
+    docker run -i --rm --network none --memory 384m --cpus 1 -w /tmp/qa node:22-alpine       sh -ec 'tar -xf - && node --check static/js/app.js && node --test tests/test_*.js'
 fi
 docker run --rm --network "container:$pg" --memory 768m --cpus 1   -e TEST_POSTGRES_URL=postgresql://postgres@127.0.0.1:5432/postgres   -e AWS_EC2_METADATA_DISABLED=true -e PYTHONPATH=/app:/app/tests   "$image" python -B -m unittest -v "${cases[@]}"
