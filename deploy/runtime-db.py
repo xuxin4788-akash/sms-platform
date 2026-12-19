@@ -42,9 +42,27 @@ def sql(data):
                             '-U','sms_user','-d','sms_platform'], input=data, check=True)
 
 
+def migrate():
+    # Both cutover paths use this exact order, before replacing any business worker.
+    for name in ('runtime-grants.sql', 'install-staff.sql'):
+        sql((ROOT/'deploy'/name).read_bytes())
+
+
+def verify_document_key(app, live):
+    key = app.get('STAFF_DOCUMENT_KEY') or ''
+    if key:
+        require(re.fullmatch('[0-9a-fA-F]{64}', key) and
+                key.lower() != (app.get('EXTENSION_KEY') or '').lower(), '请配置独立的证件密钥')
+    if live:
+        require(live.lower() == key.lower(), '现有证件密钥与 Compose 不一致，停止切换')
+
+
 def verify(role):
     config = json.loads(subprocess.check_output(DC + ['config','--format','json']))
     app = config['services']['app']['environment']
+    container = subprocess.check_output(DC + ['ps','-q','app'], text=True).strip()
+    env = json.loads(subprocess.check_output(['docker','inspect','--format','{{json .Config.Env}}',container]))
+    verify_document_key(app, dict(item.split('=',1) for item in env if '=' in item).get('STAFF_DOCUMENT_KEY'))
     require(app['DATABASE_URL'].startswith('postgresql://' + role + ':'), 'Compose 未加载预期账户')
     require(not config['services']['db'].get('ports'), '数据库仍有外部映射')
     if role == 'sms_runtime':
@@ -100,6 +118,7 @@ def apply():
     if OVERRIDE.exists():
         require(OVERRIDE.read_bytes() == CONFIG, '已有其他 Compose 覆盖文件，停止')
         verify('sms_runtime')
+        migrate()
         return
     verify('sms_user')
     original = ENV.read_bytes()
@@ -119,7 +138,7 @@ def apply():
     subprocess.run(DC + ['build','app'],check=True)
     subprocess.run(DC + ['run','--rm','-T','--no-deps','app','python','-c',
                         "import pathlib,sys;sys.exit('SMS_DB_MODE' not in pathlib.Path('app.py').read_text())"],check=True)
-    sql((ROOT/'deploy/runtime-grants.sql').read_bytes())
+    migrate()
     password = secrets.token_hex(32).encode()
     require(ENV.read_bytes()==original and not OVERRIDE.exists(), '配置发生变化，停止')
     try:
@@ -159,12 +178,14 @@ def main():
     BACKUP.mkdir(mode=0o700,exist_ok=True)
     with (BACKUP/'rotation.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        if sys.argv[1:]==['apply']:
+        if sys.argv[1:]==['migrate']:
+            migrate()
+        elif sys.argv[1:]==['apply']:
             apply()
         elif sys.argv[1:]==['rollback']:
             rollback()
         else:
-            sys.exit('apply | check | rollback')
+            sys.exit('apply | migrate | check | rollback')
 
 
 if __name__=='__main__':

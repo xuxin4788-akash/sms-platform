@@ -12,7 +12,7 @@ db=$(docker compose ps -q db)
 [[ $(docker inspect -f '{{.State.Health.Status}}' "$db") == healthy ]] || fail "数据库未就绪"
 [[ -z $(docker port "$db") ]] || fail "数据库存在对外端口"
 # Enumerate package files from the release, so missing local files also fail verification.
-modules=$(git ls-tree -r --name-only "$head" -- 'staff/' 'static/js/staff/')
+modules=$(git ls-tree -r --name-only "$head" -- 'staff/' 'database/' 'static/js/staff/' 'deploy/install-staff.sql')
 mapfile -t module_files <<< "$modules"
 for file in app.py account_grants.py static/js/staff.js "${module_files[@]}" work_watch.py watch_logging.py gunicorn.conf.py static/js/work-watch.js static/css/work-watch.css report_refresh.py extension_keys.py sms_numbers.py sms_audit.py sms_billing.py infinity_archive.py business_policy.py access_policy.py templates/index.html static/js/{app,contact-entry,access,mobile,labels,language}.js static/css/style.css static/css/language.css; do
     ref=$(git show "$head:$file" | sha256sum | cut -d' ' -f1)
@@ -36,6 +36,9 @@ with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as conn:
     with conn.cursor() as cur:
         cur.execute('SELECT current_user, rolsuper FROM pg_roles WHERE rolname=current_user')
         role, privileged = cur.fetchone()
+        from staff.schema import contract
+        cur.execute(contract())
+        print("员工档案版本、字段、权限及唯一约束通过")
         import extension_keys
         extension_keys.cipher()
         cur.execute("SELECT extension_id,ciphertext FROM extension_secrets")

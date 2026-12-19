@@ -2,9 +2,9 @@ name: Platform module and integration tests
 on:
   push:
     branches: [main]
-    paths: ['*.py', 'staff/**', 'static/js/**', 'templates/**', 'deploy/**', 'scripts/**', 'tests/**', 'requirements.txt', 'docker-compose*.yml', 'Dockerfile', '.github/workflows/voice-tests.yml']
+    paths: ['*.py', 'staff/**', 'database/**', 'static/js/**', 'templates/**', 'deploy/**', 'scripts/**', 'tests/**', 'requirements.txt', 'docker-compose*.yml', 'Dockerfile', '.github/workflows/voice-tests.yml']
   pull_request:
-    paths: ['*.py', 'staff/**', 'static/js/**', 'templates/**', 'deploy/**', 'scripts/**', 'tests/**', 'requirements.txt', 'docker-compose*.yml', 'Dockerfile', '.github/workflows/voice-tests.yml']
+    paths: ['*.py', 'staff/**', 'database/**', 'static/js/**', 'templates/**', 'deploy/**', 'scripts/**', 'tests/**', 'requirements.txt', 'docker-compose*.yml', 'Dockerfile', '.github/workflows/voice-tests.yml']
 
 permissions:
   contents: read
@@ -45,6 +45,8 @@ jobs:
         run: |
           python tests/test_module_boundaries.py
           PYTHONPATH=.:tests python -m unittest discover -s tests -p 'test_*policy.py'
+      - name: Exercise isolated staff migration and recovery
+        run: PATH="$(pg_config --bindir):$PATH" bash tests/test_staff_storage.sh
       - name: Run timezone audits (source-level guards)
         run: |
           python tests/test_timezone_audit.py

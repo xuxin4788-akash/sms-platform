@@ -1,12 +1,11 @@
 """On-demand identity documents. No plaintext values or filenames in the directory or audit."""
 import base64
-import os
 import re
 from datetime import datetime
 from uuid import uuid4
 
 from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from . import crypto
 from flask import g, jsonify, request
 
 PHOTOS = {'portrait', 'front', 'back'}
@@ -20,10 +19,10 @@ def install(app, get_db, admin_required, lock):
         if (request.headers.get('X-Work-User') != str(uid)
                 or request.headers.get('Sec-Fetch-Site','same-origin') != 'same-origin'):
             return jsonify(error='Acceso denegado / 无权操作'),403
-        raw = os.environ.get('STAFF_DOCUMENT_KEY','')
-        if not re.fullmatch('[a-fA-F0-9]{64}',raw) or raw.lower()==os.getenv('EXTENSION_KEY','').lower():
+        try:
+            cipher = crypto.cipher()
+        except ValueError:
             return jsonify(error='Configure la clave de documentos / 请配置独立证件密钥'),503
-        cipher = AESGCM(bytes.fromhex(raw))
         db = get_db()
         action = request.form.get('action')
         field = request.form.get('field')
@@ -66,14 +65,10 @@ def install(app, get_db, admin_required, lock):
         if action=='save' and version != request.form.get('version'):
             return jsonify(error='Vuelva a abrir la ficha / 资料已更新，请重新打开'),409
 
-        def aad(key):
-            return f'staff:{profile}:{key}'.encode()
-
         def decrypt(key):
             row = db.execute('SELECT ciphertext FROM staff_documents WHERE profile_id=? AND field=?',
                              (profile,key)).fetchone()
-            data = base64.b64decode(row['ciphertext'])
-            return cipher.decrypt(data[:12],data[12:],aad(key))
+            return crypto.decrypt(cipher,profile,key,row['ciphertext'])
 
         def log(key):
             db.execute("""INSERT INTO staff_document_log(profile_id,actor,operation,field,occurred_at)
@@ -97,8 +92,7 @@ def install(app, get_db, admin_required, lock):
                     # Fail closed if an operator has accidentally replaced the key.
                     decrypt(fields[0])
                 for key, value in changes.items():
-                    nonce = os.urandom(12)
-                    data = base64.b64encode(nonce+cipher.encrypt(nonce,value,aad(key))).decode()
+                    data = crypto.encrypt(cipher,profile,key,value)
                     db.execute("""INSERT INTO staff_documents(profile_id,field,ciphertext,version)
                         VALUES (?,?,?,?) ON CONFLICT(profile_id,field) DO UPDATE
                         SET ciphertext=excluded.ciphertext,version=excluded.version""",

@@ -85,10 +85,12 @@ class TimezoneAuditTest(unittest.TestCase):
         # P0-01: the autocommit dance — SET must run under autocommit=True,
         # THEN autocommit=False, or psycopg2 raises "set_session cannot be used
         # inside a transaction" (any statement opens an implicit BEGIN).
-        self.assertIn("conn.autocommit = True", _SRC)
-        self.assertIn("conn.autocommit = False", _SRC)
+        with open(os.path.join(os.path.dirname(APP_PATH), 'database', 'connections.py')) as source:
+            pool_source = source.read()
+        self.assertIn("conn.autocommit = True", pool_source)
+        self.assertIn("conn.autocommit = False", pool_source)
         # get_db(): SET inside a with-cursor right after autocommit=True.
-        self.assertIn("pcur.execute(\"SET TIME ZONE 'UTC'\")", _SRC)
+        self.assertIn("pcur.execute(\"SET TIME ZONE 'UTC'\")", pool_source)
         # init_db bootstrap connection (already autocommit=True before SET).
         self.assertIn('cur.execute("SET TIME ZONE \'UTC\'")', _SRC)
         # CSV headers and data share one read-only transaction. Pin UTC before either query.

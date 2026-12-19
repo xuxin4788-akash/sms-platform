@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from functools import wraps
 import access_policy
+from database.core import Database, CursorWrapper
+from database import connections
 from staff import api as staff_api
 from staff import schema as staff_schema
 import work_watch
@@ -477,16 +479,8 @@ def stats_cache_namespace(namespace):
     return decorator
 
 
-class DBWrapper:
-    """Unified database wrapper that works with both SQLite and PostgreSQL."""
-    def __init__(self, conn, db_type):
-        self.conn = conn
-        self.db_type = db_type
-        self.binding_change = False
-
-    def execute(self, query, params=None):
-        if params is None:
-            params = ()
+class DBWrapper(Database):
+    def before_execute(self, query):
         # Capture the final state once per application transaction, never an
         # intermediate unbind/rebind. Ignore login/session and quota writes.
         if re.match(r'\s*(?:INSERT\s+INTO|DELETE\s+FROM|UPDATE)\s+(?:extensions|business_access)\b',query,re.I) or (
@@ -494,105 +488,12 @@ class DBWrapper:
                 and re.search(r'\b(extnumber|role|team_creator_id|country|is_active|deleted_at|username)\b',
                               re.split(r'\bWHERE\b',query,1,flags=re.I)[0],re.I)):
             self.binding_change = True
-        if self.db_type == 'postgres':
-            # Convert SQLite placeholders to PostgreSQL.
-            # IMPORTANT: psycopg2 treats '%' as a format character whenever params
-            # are passed. Any literal '%' already present in the SQL (e.g. an
-            # inline LIKE '%simulado%') must be doubled to '%%' FIRST, otherwise a
-            # sequence like '%s' is mistaken for an extra placeholder ->
-            # "IndexError: tuple index out of range" (PG only; SQLite ignores it).
-            pg_query = query.replace('%', '%%')
-            pg_query = pg_query.replace('?', '%s')
-            pg_query = pg_query.replace("datetime('now')", "NOW()")
-            # PostgreSQL BOOLEAN columns: SQLite uses 1/0 integers, PG needs TRUE/FALSE
-            pg_query = re.sub(r'\bis_active\s*=\s*1\b', 'is_active = TRUE', pg_query, flags=re.IGNORECASE)
-            pg_query = re.sub(r'\bis_active\s*=\s*0\b', 'is_active = FALSE', pg_query, flags=re.IGNORECASE)
-            # Convert params: if query touches is_active via placeholder, coerce int to bool
-            if isinstance(params, (list, tuple)):
-                params = list(params)
-                # Detect is_active=? in the ORIGINAL query to map corresponding param
-                for m in re.finditer(r'is_active\s*=\s*\?', query, flags=re.IGNORECASE):
-                    # The '?' is at m.end()-1. Count '?' before it = zero-based param index.
-                    qmark_pos = m.end() - 1
-                    p_idx = query[:qmark_pos].count('?')
-                    if p_idx < len(params):
-                        v = params[p_idx]
-                        if isinstance(v, int) and not isinstance(v, bool):
-                            params[p_idx] = bool(v)
-                params = tuple(params)
-            # Always use RealDictCursor so rows behave like sqlite3.Row
-            import psycopg2.extras
-            cur = self.conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-            cur.execute(pg_query, params)
-            return CursorWrapper(cur, self.db_type)
-        else:
-            cur = self.conn.execute(query, params)
-            return CursorWrapper(cur, self.db_type)
 
-    def executescript(self, script):
-        if self.db_type == 'postgres':
-            # PostgreSQL doesn't have executescript, execute as single statement
-            self.conn.cursor().execute(script)
-        else:
-            self.conn.executescript(script)
+    def before_binding_commit(self):
+        infinity_archive.capture(sys.modules[__name__], self)
 
-    def commit(self):
-        if self.binding_change:
-            infinity_archive.capture(sys.modules[__name__],self)
-        self.conn.commit()
-        self.binding_change = False
 
-    def rollback(self):
-        self.binding_change = False
-        try:
-            self.conn.rollback()
-        except Exception:
-            pass
-
-    def close(self):
-        self.conn.close()
-
-class CursorWrapper:
-    """Unified cursor wrapper that returns dict-like rows for both backends."""
-    def __init__(self, cursor, db_type):
-        self.cursor = cursor
-        self.db_type = db_type
-
-    @property
-    def lastrowid(self):
-        if self.db_type == 'postgres':
-            # RETURNING id was not added; query for the last inserted OID fallback
-            try:
-                self.cursor.execute("SELECT LASTVAL()")
-                row = self.cursor.fetchone()
-                return row['lastval'] if isinstance(row, dict) else row[0]
-            except Exception:
-                return None
-        return self.cursor.lastrowid
-
-    def fetchone(self):
-        row = self.cursor.fetchone()
-        if row is None:
-            return None
-        # RealDictRow is already dict-like; sqlite3.Row supports both indexing and keys
-        return row
-
-    def fetchall(self):
-        rows = self.cursor.fetchall()
-        return rows
-
-    @property
-    def rowcount(self):
-        # Both psycopg2 and sqlite3 cursors report affected rows for
-        # UPDATE/DELETE/INSERT. Expose it so callers can count bulk changes.
-        try:
-            return self.cursor.rowcount
-        except Exception:
-            return -1
-
-# Per-process PostgreSQL connection pool. Each gunicorn worker is its own
-# process, so a module-level pool is safe and avoids opening a fresh TCP
-# connection (DNS + handshake + backend startup) on every request.
+# Preserve the existing per-worker handle for tools using isolated schemas.
 _pg_pool = None
 _pg_init_lock = threading.Lock()
 
@@ -601,10 +502,7 @@ def _get_pg_pool():
     global _pg_pool
     with _pg_init_lock:
         if _pg_pool is None:
-            import psycopg2.pool
-            # A sync worker also runs queue, delivery status and maintenance
-            # threads. Keep one idle connection and allow four concurrent loans.
-            _pg_pool = psycopg2.pool.ThreadedConnectionPool(1, 4, app.config['DATABASE_URL'])
+            _pg_pool = connections.new_pool(app.config['DATABASE_URL'])
         return _pg_pool
 
 
@@ -613,81 +511,23 @@ def get_db():
         db_type = get_db_type()
         if db_type == 'postgres':
             pool = _get_pg_pool()
-            conn = pool.getconn()
-            # Discard any aborted transaction left by a previous request so a
-            # pooled connection starts clean.
-            try:
-                if conn.closed:
-                    pool.putconn(conn, close=True)
-                    conn = pool.getconn()
-                conn.rollback()
-            except Exception:
-                try:
-                    pool.putconn(conn, close=True)
-                except Exception:
-                    pass
-                conn = pool.getconn()
-                conn.rollback()
-            # CRITICAL: storage must be naive UTC on every backend. SQLite
-            # datetime('now') is always UTC, but PG NOW() follows the server
-            # session timezone — force UTC per connection so the two backends
-            # behave identically regardless of where the DB host runs.
-            # (Re-applied on every borrow; SET is session-scoped and cheap.)
-            #
-            # ORDER MATTERS (P0-01): with autocommit=False (psycopg2 default)
-            # ANY statement — including the SET itself — opens an implicit
-            # transaction, and toggling autocommit afterwards raises
-            # "set_session cannot be used inside a transaction". The safe dance
-            # is: autocommit=True → SET TIME ZONE (committed immediately as its
-            # own statement) → autocommit=False. Because the SET is autocommitted
-            # it survives later rollbacks, keeping the session pinned to UTC for
-            # the whole borrow.
-            try:
-                conn.autocommit = True
-                with conn.cursor() as pcur:
-                    pcur.execute("SET TIME ZONE 'UTC'")
-                conn.autocommit = False
-            except Exception:
-                # Never leak a half-initialized connection back to the pool:
-                # close it and surface the error so the request fails loudly.
-                try:
-                    pool.putconn(conn, close=True)
-                except Exception:
-                    pass
-                raise
-            g.db = DBWrapper(conn, db_type)
-            g._db_from_pool = True
+            g.db = DBWrapper(connections.borrow(pool), db_type)
+            g._db_from_pool = pool
         else:
-            conn = sqlite3.connect(app.config['DATABASE'])
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            # P1-03: single-writer serialization for quota checks. The default
-            # busy timeout is 0 (immediate SQLITE_BUSY); BEGIN IMMEDIATE in
-            # lock_user_row must be able to WAIT for the other connection's
-            # transaction to finish instead of failing instantly.
-            conn.execute("PRAGMA busy_timeout=5000")
-            g.db = DBWrapper(conn, db_type)
-            g._db_from_pool = False
+            g.db = DBWrapper(connections.sqlite(app.config['DATABASE']), db_type)
     return g.db
+
 
 @app.teardown_appcontext
 def close_db(exception):
     db = g.pop('db', None)
+    pool = g.pop('_db_from_pool', None)
     if db is not None:
-        if g.pop('_db_from_pool', False) and get_db_type() == 'postgres':
-            # Return the connection to the pool instead of closing it. Roll back
-            # any uncommitted work so the next borrower gets a clean session.
-            try:
-                db.conn.rollback()
-                _get_pg_pool().putconn(db.conn)
-            except Exception:
-                try:
-                    _get_pg_pool().putconn(db.conn, close=True)
-                except Exception:
-                    pass
+        if pool is not None:
+            connections.release(pool, db.conn)
         else:
             db.close()
+
 
 def _sms_dispatch_schema(execute, columns):
     execute(sms_audit.GUARD)
@@ -17921,6 +17761,7 @@ with app.app_context():
         """).fetchone()
         if not role:
             raise RuntimeError('Invalid runtime database privileges')
+        db.execute(staff_schema.contract())
         db.execute('SELECT quota_country,quota_used FROM sms_attempts LIMIT 0')
         db.execute('SELECT billing_country,billing_micros,quota_used FROM sms_billed_attempts LIMIT 0')
         db.execute('SELECT chargeable FROM sms_records LIMIT 0')

@@ -12,6 +12,7 @@ from flask import Flask, g
 
 import access_policy
 import business_policy
+from database.core import Database
 
 EXPECTED = {133, 134, 136, 137, 138}
 PAGE = 'agent-report'
@@ -19,7 +20,7 @@ PAGE = 'agent-report'
 
 def helpers(db_conn):
     # Load only the deployed pure definitions. Importing app would start workers.
-    wanted = set("""DBWrapper CursorWrapper _voice_server_tz_hours parse_infinity_time _parse_cdr_datetime _resolve_user_permissions _agent_pages _is_group_lead
+    wanted = set("""_voice_server_tz_hours parse_infinity_time _parse_cdr_datetime _resolve_user_permissions _agent_pages _is_group_lead
         _setting_get _role_menu _sidebar_key _real_infin8linx_rows ve_day_utc_bounds
         AVAILABLE_PAGES ADMIN_ONLY_PAGES DEFAULT_ROLE_PERMISSIONS AUTO_GRANT_PAGES
         RETIRED_PAGE_IDS ROLE_MENU_KEY""".split())
@@ -40,7 +41,7 @@ def helpers(db_conn):
     env = dict(json=json, re=re, datetime=datetime, timedelta=timedelta, timezone=timezone, os=os,
                business_policy=business_policy)
     exec(compile(ast.Module(keep, []), 'app.py', 'exec'), env)
-    db = env['DBWrapper'](db_conn, 'postgres')
+    db = Database(db_conn, 'postgres')
     env['get_db'] = lambda: db
     return env
 

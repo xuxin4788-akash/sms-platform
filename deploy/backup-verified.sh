@@ -36,5 +36,22 @@ SELECT id FROM voice_records LIMIT 0;
 SELECT id FROM email_records LIMIT 0;
 ROLLBACK;
 SQL
+# Check restored ciphertext against the running key without writing plaintext.
+restored() {
+    docker exec "$check" psql -XqAt -U sms_user -d sms_platform -v ON_ERROR_STOP=1 -c "$1"
+}
+tables=$(restored "SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename IN ('staff_profiles','staff_bindings','staff_requests','staff_documents','staff_document_log')")
+if [[ $tables == 0 ]]; then
+    echo "旧库未安装员工档案，跳过证件核查"
+else
+    [[ $tables == 5 ]] || { echo "员工档案表不完整"; exit 1; }
+    docs=$(restored "SELECT count(*) FROM public.staff_documents")
+    [[ $docs =~ ^[0-9]+$ ]]
+    if (( docs > 0 )); then
+        restored "COPY (SELECT profile_id,field,ciphertext FROM public.staff_documents) TO STDOUT" |
+            docker compose exec -T app python -B -m staff.crypto "$docs"
+    fi
+    echo "员工档案恢复核查通过，证件字段数 $docs"
+fi
 sha256sum "$file" > "$file.sha256"
 echo "隔离恢复验证通过 $file"

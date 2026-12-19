@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+(
+set -euo pipefail
+cd /opt/sms-platform
+git rev-parse --short HEAD
+docker compose exec -T app python -B - <<'PY'
+import os, re, psycopg2, sys
+try:
+    db=psycopg2.connect(os.environ['DATABASE_URL'],connect_timeout=5)
+    db.set_session(readonly=True,isolation_level='REPEATABLE READ')
+    c=db.cursor()
+    def query(sql,args=()):
+        c.execute(sql,args)
+        return c.fetchall()
+    c.execute("SET LOCAL statement_timeout='8s'")
+    c.execute("SET LOCAL lock_timeout='1s'")
+    print("只读、PG版本、运行账户匹配、非超级用户",query("""SELECT current_setting('transaction_read_only'),
+        current_setting('server_version_num'),current_user='sms_runtime',NOT rolsuper FROM pg_roles WHERE rolname=current_user""")[0])
+    print("邮箱全部暂停",query("SELECT count(*)>0 AND bool_and(is_active IS FALSE) FROM public.email_config")[0][0])
+    print("当前数据库连接数、服务器连接上限",query("SELECT count(*),current_setting('max_connections') FROM pg_stat_activity WHERE datname=current_database()")[0])
+    print("数据库字节数、临时文件数及字节数、死锁次数（统计重置以来）",query("SELECT pg_database_size(datname),temp_files,temp_bytes,deadlocks FROM pg_stat_database WHERE datname=current_database()")[0])
+    print("按总大小排序前五张表、字节数及估算死行",query("SELECT relname,pg_total_relation_size(relid),n_dead_tup FROM pg_stat_user_tables ORDER BY 2 DESC LIMIT 5"))
+    print("无效索引数",query("SELECT count(*) FROM pg_index i JOIN pg_class t ON t.oid=i.indrelid WHERE t.relnamespace='public'::regnamespace AND NOT i.indisvalid")[0][0])
+    specs={
+      'staff_profiles':'id number full_name team_id lead_id enabled revision created_by created_at',
+      'staff_bindings':'id profile_id account_id slot bound_by started_at ended_at ended_by end_reason',
+      'staff_requests':'id binding_id requested_by requested_at decision decided_by decided_at',
+      'staff_documents':'profile_id field ciphertext version',
+      'staff_document_log':'profile_id actor operation field occurred_at'}
+    ok=True
+    for table,cols in specs.items():
+        present={r[0] for r in query("""SELECT attname FROM pg_attribute WHERE attrelid=to_regclass(%s)
+            AND attnum>0 AND NOT attisdropped""",('public.'+table,))}
+        if not present:
+            print(table,'未安装')
+            ok=False
+            continue
+        grants={r[0] for r in query("""SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE']) AS p
+            WHERE has_table_privilege(current_user, to_regclass(%s), p)""",('public.'+table,))}
+        required={'INSERT'} if table=='staff_document_log' else {'SELECT','INSERT','UPDATE'}
+        missing=set(cols.split())-present
+        print(table,'缺少字段',sorted(missing),'缺少权限',sorted(required-grants),'额外权限',sorted(grants-required))
+        ok=ok and not missing and grants==required
+    for name,table,keys,predicate in [('staff_account','staff_bindings',['account_id'],'ended_at IS NULL'),
+            ('staff_slot','staff_bindings',['profile_id','slot'],'ended_at IS NULL'),
+            ('staff_pending','staff_requests',['binding_id'],'decision IS NULL')]:
+        rows=query("""SELECT i.indisvalid AND i.indisready AND i.indisunique,
+            ARRAY(SELECT pg_get_indexdef(i.indexrelid,n,true) FROM generate_series(1,i.indnkeyatts) AS n),
+            pg_get_expr(i.indpred,i.indrelid) FROM pg_index i WHERE i.indexrelid=to_regclass(%s) AND i.indrelid=to_regclass(%s)""",
+            ('public.'+name,'public.'+table))
+        good=bool(rows and rows[0][0] and rows[0][1]==keys and (rows[0][2] or '').strip('()')==predicate)
+        print(name,'唯一索引检查',good)
+        ok=ok and good
+    key=os.getenv('STAFF_DOCUMENT_KEY','')
+    print('档案字段、表权限和三项索引检查',ok)
+    print('证件密钥格式及分机密钥区分检查',bool(re.fullmatch('[a-fA-F0-9]{64}',key)) and key.lower()!=os.getenv('EXTENSION_KEY','').lower())
+    db.rollback()
+    db.close()
+    print('ROLLBACK')
+except Exception as e:
+    print('只读核查未完成',type(e).__name__,getattr(e,'pgcode',None))
+    sys.exit(1)
+PY
+)

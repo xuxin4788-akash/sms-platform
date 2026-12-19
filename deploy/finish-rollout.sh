@@ -20,8 +20,7 @@ if [[ ${SMS_BUILD_REPORT_INDEXES:-0} == 1 ]]; then
 fi
 if [[ -f docker-compose.override.yml ]]; then
     python3 deploy/runtime-db.py check
-    docker compose exec -T db psql -Xq -U sms_user -d sms_platform -v ON_ERROR_STOP=1 < deploy/runtime-grants.sql
-    docker compose exec -T db psql -Xq -U sms_user -d sms_platform -v ON_ERROR_STOP=1 < deploy/install-staff.sql
+    python3 deploy/runtime-db.py migrate
     docker compose up -d --no-deps --no-build --force-recreate app
     python3 deploy/runtime-db.py check
     docker compose exec -T nginx nginx -s reload
