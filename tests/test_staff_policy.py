@@ -16,7 +16,7 @@ class Staff(base.PolicyTest):
             add('other','team_admin')
             lead = add('leader','data_agent',team)
             peer = add('peer','data_agent',team)
-            add('analyst','data_agent',team)
+            analyst = add('analyst','data_agent',team)
             accounts = [add('work'+str(n),'team_member',team) for n in range(4)]
             for who, ids in [(lead,accounts[:3]),(peer,accounts[3:])]:
                 a.access_policy.replace(db,team,who,team,[a.access_policy.LEAD]+[
@@ -76,6 +76,42 @@ class Staff(base.PolicyTest):
         remaining = dict(profile=p['id'],account=last['account_id'],binding=last['id'])
         self.assertEqual(write('release','manager',**remaining),200)
         self.assertEqual(write('release','manager',**remaining),409)
+        # Removing an account in the manager's roster is itself an approved change.
+        def roster(who, members, is_lead):
+            url = '/api/access/'+str(who)
+            manager = clients['manager']
+            previous = manager.get(url).json['rights']
+            rights = [[key,str(mid)] for mid in members for key in a.access_policy.MEMBER_BUNDLE]
+            res = manager.put(url,json=dict(team=team,previous=previous,rights=rights,group_lead=is_lead))
+            self.assertEqual(res.status_code,200,res.data)
+
+        x,y = accounts[1:3]
+        self.assertEqual(bind(x),200)
+        self.assertEqual(bind(y),200)
+        roster(analyst,[x,y],False)
+        roster(analyst,[y],False)
+        links = {b['account_id']:b for b in read()['profiles'][0]['bindings']}
+        self.assertEqual(set(links),{x,y})
+        req = dict(profile=p['id'],account=x,binding=links[x]['id'])
+        self.assertEqual(write('request',**req),200)
+        pending = next(b['pending'] for b in read()['profiles'][0]['bindings'] if b['account_id']==x)
+        roster(lead,[y],True)
+        self.assertEqual(read()['profiles'][0]['bindings'],[links[y]])
+        self.assertEqual(bind(x),403)
+        self.assertEqual(write('approve','manager',pending=pending,**req),409)
+        with a.app.app_context():
+            row = a.get_db().execute("""SELECT q.decision,b.end_reason,b.ended_by FROM staff_requests q
+                JOIN staff_bindings b ON b.id=q.binding_id WHERE q.id=?""",(pending,)).fetchone()
+            self.assertEqual((row['decision'],row['end_reason'],row['ended_by']),('closed','lead_removed',team))
+        roster(peer,[x,accounts[3]],True)
+        self.assertEqual(write('create','manager',number='003',full_name='Eva',lead_id=peer),200)
+        other_profile = read('peer')['profiles'][0]['id']
+        self.assertEqual(write('bind','peer',profile=other_profile,account=x),200)
+        roster(lead,[],False)
+        self.assertEqual(clients['leader'].get('/api/staff').status_code,403)
+        self.assertEqual(read('peer')['profiles'][0]['bindings'][0]['account_id'],x)
+        self.assertEqual(clients['manager'].put('/api/users/'+str(peer),json={'is_active':False}).status_code,200)
+        self.assertTrue(all(not r['bindings'] and r['lead_id'] is None for r in read('manager')['profiles']))
         with a.app.app_context():
             db = a.get_db()
             db.execute('''INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,'{"manage":false}')''',(team,team))

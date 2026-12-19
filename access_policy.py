@@ -39,6 +39,16 @@ def replace(db, actor, uid, team, rights):
     previous = grants(db, uid)
     if previous == rights:
         return
+    if LEAD in previous:
+        if LEAD not in rights:
+            staff.release_roster(db, uid, actor)
+            staff.forget_lead(db, uid)
+        else:
+            # Valid lead assignments always include the full bundle. Export is optional.
+            before = {mid for key, mid in previous if key in MEMBER_BUNDLE}
+            after = {mid for key, mid in rights if key in MEMBER_BUNDLE}
+            if before - after:
+                staff.release_roster(db, uid, actor, before - after)
     db.execute('DELETE FROM access_grants WHERE subject_id=?', (uid,))
     for action, target in rights:
         db.execute('INSERT INTO access_grants(subject_id,team_id,capability,resource) VALUES (?,?,?,?)',
@@ -53,7 +63,6 @@ def audit(db, actor, uid, team, previous, rights):
 
 def revoke(db, uid, actor):
     staff.release(db, uid, actor, "account_change")
-    staff.forget_lead(db, uid)
     # Called inside the lifecycle transaction, before team/role changes.
     rows = db.execute("""SELECT DISTINCT subject_id,team_id FROM access_grants
         WHERE subject_id=? OR team_id=? OR (capability LIKE 'read_%' AND resource=?)""",
@@ -64,6 +73,9 @@ def revoke(db, uid, actor):
         # from a snapshot taken before a concurrent revocation.
         old = grants(db, subject)
         if uid in (subject, team):
+            if LEAD in old:
+                staff.release_roster(db, subject, actor)
+                staff.forget_lead(db, subject)
             db.execute('DELETE FROM access_grants WHERE subject_id=? AND team_id=?', (subject, team))
         else:
             db.execute('DELETE FROM access_grants WHERE subject_id=? AND team_id=? AND resource=?',
@@ -423,7 +435,6 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 if was_lead and not admin and not policy.allowed(team_policy,'manage'):
                     return jsonify(error='Se requiere gestionar cuentas'), 403
                 if was_lead and not promote:
-                    staff.forget_lead(db, uid)
                     # Demotion releases the whole roster, even for clients posting old selections.
                     # Ordinary read grants require a separate save against the empty snapshot.
                     values = []

@@ -141,11 +141,11 @@ async function showPermModal(uid, onSaved) {
                 'Líder de grupo · Puede restablecer contraseñas de los miembros seleccionados',
                 '组长 · 可重置下方已分配员工的登录密码'),data.group_lead,leadLock);
             const releaseNotice = data.group_lead ? '<p role="alert" data-release hidden>'+smsText(
-                'Al guardar, la cuenta pasará a Data Agent sin miembros. Perderá el acceso a sus informes, exportaciones y restablecimiento de contraseñas.',
-                '保存后将转为普通 Data Agent，释放全部员工，并撤销相关查看、导出和重置密码权限。如需只读访问，请另行分配。')+'</p>' : '';
+                'Al guardar, la cuenta pasará a Data Agent sin miembros y se desvincularán sus cuentas de los empleados. Perderá el acceso a sus informes, exportaciones y restablecimiento de contraseñas.',
+                '保存后将转为普通 Data Agent，解除全部工作账户与员工工号的绑定，并撤销相关查看、导出和重置密码权限。如需只读访问，请另行分配。')+'</p>' : '';
             tab('Datos',leadOption+releaseNotice+'<div data-roster><p data-exclusive hidden>'+smsText(
-                'Cada miembro solo puede tener un líder. Quite la asignación anterior y guarde antes de reasignar.',
-                '每名员工只能归属一个组长。请先在原组长下取消勾选并保存，再分配给新组长。')+
+                'Cada cuenta solo puede tener un líder. Al retirarla y guardar, también se desvincula del empleado y se cierra la solicitud pendiente.',
+                '每个工作账户只能归属一个组长。取消勾选并保存会自动解绑对应员工工号，并关闭该账户的待审批申请。')+
                 '</p><p role="alert" data-conflict hidden>'+smsText('Hay miembros seleccionados con otro líder.',
                 '已选员工中有人归属其他组长，请取消冲突项或先解绑。')+'</p><p>Seleccione agentes para consultar SMS y correos con destinatario y contenido, llamadas locales y grabaciones. ' +
                 (bundle.includes('read_export') ? 'Incluye exportación de informes sin destinatarios ni mensajes.' : 'Exportación bloqueada por el equipo.') +

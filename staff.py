@@ -22,12 +22,27 @@ def release(db, account, actor, reason, binding=None):
                      (account,)).fetchone()
     if not row or (binding and row['id'] != binding):
         return False
-    params = (datetime.utcnow(), actor, row['id'])
-    db.execute("""UPDATE staff_requests SET decided_at=?,decided_by=?,decision='closed'
-                  WHERE binding_id=? AND decision IS NULL""", params)
-    db.execute("""UPDATE staff_bindings SET ended_at=?,ended_by=?,end_reason=?
-                  WHERE id=? AND ended_at IS NULL""", (*params[:2], reason, row['id']))
+    close_bindings(db, [row['id']], actor, reason)
     return True
+
+
+def close_bindings(db, ids, actor, reason):
+    now = datetime.utcnow()
+    for start in range(0, len(ids), 400):
+        batch = ids[start:start+400]
+        marks = ','.join('?' for _ in batch)
+        db.execute(f"""UPDATE staff_requests SET decided_at=?,decided_by=?,decision='closed'
+                       WHERE binding_id IN ({marks}) AND decision IS NULL""", (now,actor,*batch))
+        db.execute(f"""UPDATE staff_bindings SET ended_at=?,ended_by=?,end_reason=?
+                       WHERE id IN ({marks}) AND ended_at IS NULL""", (now,actor,reason,*batch))
+
+
+def release_roster(db, uid, actor, removed=None):
+    """Only the originating lead's active links, never a read-only analyst's scope."""
+    rows = db.execute("""SELECT id,account_id FROM staff_bindings
+                         WHERE bound_by=? AND ended_at IS NULL""", (uid,)).fetchall()
+    close_bindings(db, [r['id'] for r in rows if removed is None or str(r['account_id']) in removed],
+                   actor, 'lead_removed')
 
 
 def forget_lead(db, uid):
