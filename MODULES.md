@@ -110,12 +110,12 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 |---|---|
 | `/links` | GET 查看归属链接。POST 接收 label、source、max_uses、ttl_minutes，管理员代建时指定 recruiter_id。返回一次性可见的 token，作废时 POST 传 revoke 对应链接 ID。 |
 | `/apply/<token>` | GET 仅验证是否可用。POST 按下方招聘表单提交 JSON，留空 website。拒绝响应隐藏命中原因。 |
-| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，使用同一表单，另可提供 source、notes。管理员须指定 recruiter_id。 |
+| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。管理员、人事及培训员在各自可见的详情中可查看同手机号或证件指纹的其他申请摘要，包含在途申请和淘汰原因，不返回关联档案的个人资料。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，使用同一表单，另可提供 source、notes。管理员须指定 recruiter_id。 |
 | `/candidates/<id>/review` | POST 包含 action、revision。退回或淘汰填写 reason，培训达标提交 team_id 与 lead_id，终审退回可选 to_stage。冲突后重查待办，禁止自动重放。 |
 | `/targets` | GET 返回活跃团队，带 team_id 时返回该队活跃组长。 |
 | `/lead-codes` | 管理员 GET 查询，POST 提交 lead_id 与 code。 |
 | `/blacklist` | 管理员 GET 查询，POST 提交 reason 与 profile_id 或 phone、identity。解封提交 lift 对应记录 ID 及 lift_reason。 |
-| `/recruiter-summary` | GET 依照 DATA_SPEC.md 的招聘归属与转化定义汇总。 |
+| `/recruiter-summary` | GET 可选 date_from、date_to（YYYY-MM-DD），依照 DATA_SPEC.md 按申请日汇总参训、转正与淘汰情况。 |
 
 ### Postulación Gestión de Cobranza Remoto
 

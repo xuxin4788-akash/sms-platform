@@ -63,9 +63,18 @@ class RestoredQuota(base.PolicyTest):
             for team,name,cc,cap in teams:
                 cur.execute("INSERT INTO users(id,username,country,role,password_hash) VALUES(%s,%s,%s,'team_admin','x')",
                             (team,name,cc))
+                # Quotas follow the employee's bound channel, not the team's country.
+                cur.execute("""INSERT INTO sms_api_configs(country,name,domain,spid,api_pwd,is_active)
+                               VALUES (%s,%s,'test.invalid','test','test',true) RETURNING id""",(cc.upper(),name))
+                channel = cur.fetchone()[0]
+                cur.execute("""INSERT INTO business_access(uid,team_id,settings)
+                               VALUES (%s,%s,json_build_object('sms_countries',json_build_array(%s))::text)""",
+                            (team,team,cc))
                 for uid,n in [(team+1000,cap-1),(team+2000,308),(team+3000,cap)]:
                     cur.execute("INSERT INTO users(id,username,role,team_creator_id,password_hash) VALUES(%s,%s,'team_member',%s,'x')",
                                 (uid,str(uid),team))
+                    cur.execute("""INSERT INTO business_access(uid,team_id,settings)
+                                   VALUES (%s,%s,json_build_object('channel_id',%s)::text)""",(uid,team,channel))
                     cur.execute("""INSERT INTO sms_records(created_by,phone,content,status,quota_country)
                         SELECT %s,'123','test','sent',%s FROM generate_series(1,%s)""",(uid,cc,n))
             cur.execute(sql)

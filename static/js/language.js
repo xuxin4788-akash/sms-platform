@@ -125,6 +125,8 @@
         return value ? text.replace(s,()=>value) : text;
     }
     window.panelText = translate;
+    // The role editor needs the original menu labels even after a Chinese reload.
+    window.panelSourceText = el => originals.get(el?.firstChild)?.get('')?.source ?? el?.textContent;
     const statusLabels = {
         sent:['Enviado','已发送'], delivered:['Entregado','已送达'], failed:['Fallido','失败'],
         pending:['Pendiente','待处理'], suppressed:['Suprimido','已抑制'], completed:['Completada','已完成'],

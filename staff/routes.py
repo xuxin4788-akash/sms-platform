@@ -104,6 +104,8 @@ def install(app, get_db, login_required, lock, permissions):
             else:
                 if type(data['enabled']) != bool:
                     return invalid
+                if data['enabled']:
+                    risk.check(db, *risk.hashes(db, profile))
                 if (owner != profile['lead_id'] or not data['enabled']) and db.execute(
                         'SELECT 1 FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',(pid,)).fetchone():
                     return jsonify(error='Desvincule primero / 请先解除工作账户绑定'),409

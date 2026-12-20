@@ -1380,10 +1380,12 @@ function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=fa
     });
 }
 
-// app.js runs after the sidebar markup and before deferred localization.
+// The sidebar may already be localized when app.js runs.
 // Keep original labels for both the role editor and the new-role dialog.
-const roleMenuCatalog = Array.from(document.querySelectorAll('.sidebar-nav [data-page]'), el =>
-    ({id: el.dataset.page, label: el.querySelector('span')?.textContent || el.dataset.page}));
+const roleMenuCatalog = Array.from(document.querySelectorAll('.sidebar-nav [data-page]'), el => {
+    const span = el.querySelector('span');
+    return {id: el.dataset.page, label: window.panelSourceText?.(span) || span?.textContent || el.dataset.page};
+});
 
 
 // ============================================================

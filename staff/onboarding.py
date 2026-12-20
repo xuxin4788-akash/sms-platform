@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from flask import g, jsonify, request
+from core.time_utils import ve_day_utc_bounds
 from database.locks import lock_users
 from . import application, risk, workflow as flow
 from .directory import leaders
@@ -177,11 +178,11 @@ def install(app,get_db,login_required,admin_required,permissions):
         if not row:
             raise StaffError(403)
         result = present(row)
-        if role in ('admin','hr_recruiter'):
-            result['history'] = [dict(r) for r in db.execute("""SELECT h.stage,h.created_at,h.rejected_at,h.confirmed_at
+        if role in ('admin','hr_recruiter','trainer'):
+            result['history'] = [dict(r) for r in db.execute("""SELECT h.stage,h.created_at,h.rejected_at,h.confirmed_at,h.reject_reason
                 FROM staff_profiles h JOIN staff_profiles p ON p.id=? AND h.id<>p.id
                   AND (h.phone_hash=p.phone_hash OR h.identity_hash=p.identity_hash)
-                WHERE h.created_at<p.created_at ORDER BY h.created_at DESC""",(pid,)).fetchall()]
+                ORDER BY h.created_at DESC,h.id DESC""",(pid,)).fetchall()]
         if role=='admin':
             result['reviews'] = [dict(r) for r in db.execute(
                 'SELECT * FROM staff_review_log WHERE profile_id=? ORDER BY occurred_at',(pid,)).fetchall()]
@@ -282,12 +283,41 @@ def install(app,get_db,login_required,admin_required,permissions):
             raise StaffError(403)
         db = get_db()
         where,args = flow.scope(db,g.user,permissions)
+        start, end = request.args.get('date_from'), request.args.get('date_to')
+        for day in (start,end):
+            if day is not None and not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}',day):
+                raise StaffError()
+        if start and end and end < start:
+            raise StaffError()
+        try:
+            lo, hi = ve_day_utc_bounds(start,end)
+        except (ValueError,OverflowError):
+            raise StaffError() from None
+        if lo:
+            where += ' AND created_at>=?'
+            args += (lo,)
+        if hi:
+            where += ' AND created_at<?'
+            args += (hi,)
+
+        def empty(uid):
+            return dict(recruiter_id=uid,counts=dict.fromkeys(flow.STAGES,0),total=0,trained=0)
+
         result = {}
         if g.user['role']=='hr_recruiter':
-            result[g.user['id']] = dict.fromkeys(flow.STAGES,0)
-        for r in db.execute(f"""SELECT recruiter_id,stage,count(*) AS n FROM staff_profiles
-                    WHERE recruiter_id IS NOT NULL AND {where} GROUP BY recruiter_id,stage""",args).fetchall():
-            counts = result.setdefault(r['recruiter_id'],dict.fromkeys(flow.STAGES,0))
-            counts[r['stage']] = r['n']
-        return jsonify(recruiters=[dict(recruiter_id=k,counts=c,total=sum(c.values()),
-            conversion_rate=c['confirmed']/max(sum(c.values()),1)) for k,c in result.items()])
+            result[g.user['id']] = empty(g.user['id'])
+        for r in db.execute(f"""SELECT recruiter_id,stage,count(*) AS n,count(training_number) AS trained
+                    FROM staff_profiles WHERE recruiter_id IS NOT NULL AND {where}
+                    GROUP BY recruiter_id,stage""",args).fetchall():
+            uid = r['recruiter_id']
+            item = result.setdefault(uid,empty(uid))
+            item['counts'][r['stage']] = r['n']
+            item['total'] += r['n']
+            item['trained'] += r['trained']
+        for item in result.values():
+            counts = item['counts']
+            denominator = max(item['total'],1)
+            item.update(confirmed=counts['confirmed'],rejected=counts['rejected'],
+                        training_rate=item['trained']/denominator,
+                        conversion_rate=counts['confirmed']/denominator)
+        return jsonify(recruiters=list(result.values()))

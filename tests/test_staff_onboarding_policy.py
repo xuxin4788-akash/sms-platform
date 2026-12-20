@@ -226,12 +226,18 @@ class Onboarding(base.PolicyTest):
         call('root',K,dict(lead_id=ids['one'],code='AA'))
         self.assertEqual(step('root',pid,19,'final_confirm')['issued_number'],'AA-001')
         block = call('root',B,dict(profile_id=pid,reason='review'),201)['id']
+        edit = dict(action='edit',team=team,profile=pid,full_name='Ana Pérez',lead_id=ids['one'])
         call('one',S,bind,409)
+        call('boss',S,dict(edit,revision=20,enabled=True),409)
+        call('boss',S,dict(edit,revision=20,enabled=False))
+        call('boss',S,dict(edit,revision=21,enabled=True),409)
+        call('one',S,bind,403)
         key,url = link()
         self.assertEqual(call(None,url,applicant(),400),invalid)
         call('root',C,applicant(recruiter_id=ids['hr']),409)
         call('root',B,dict(lift=block),400)
         call('root',B,dict(lift=block,lift_reason='cleared'))
+        call('boss',S,dict(edit,revision=21,enabled=True))
         call('one',S,bind)
         self.assertEqual(call(None,url,applicant(),201),dict(ok=True))
         second = call('hr',C)['candidates'][0]['id']
@@ -275,6 +281,52 @@ class Onboarding(base.PolicyTest):
             step(who,extra,rev,action,**kwargs)
         self.assertEqual(call('root',C+'/'+extra)['stage'],'rejected')
         self.assertEqual(call('root',H)['recruiters'][0]['counts']['confirmed'],3)
+        # The cohort includes a rejected trainee and a previously retrained hire.
+        summary = call('hr',H)['recruiters'][0]
+        self.assertEqual((summary['total'],summary['trained'],summary['confirmed'],summary['rejected']),
+                         (6,4,3,2))
+        self.assertEqual((summary['training_rate'],summary['conversion_rate']),(4/6,3/6))
+        for query in ('date_from=','date_from=2026-02-29','date_to=2026-1-01','date_to=invalid',
+                      'date_from=2026-01-02&date_to=2026-01-01','date_to=9999-12-31'):
+            call('hr',H+'?'+query,status=400)
+        with a.app.app_context():
+            db = a.get_db()
+            for item,stamp in [(pid,'2024-02-29 03:59:59.999999'),(extra,'2024-02-29 04:00:00'),
+                               (second,'2024-03-01 03:59:59.999999'),(third,'2024-03-01 04:00:00'),
+                               (other,'2024-03-02 04:00:00'),(self_created,'2024-03-03 04:00:00')]:
+                db.execute('UPDATE staff_profiles SET created_at=? WHERE id=?',(stamp,item))
+            db.commit()
+        day = H+'?date_from=2024-02-29&date_to=2024-02-29'
+        cohort = call('hr',day)['recruiters'][0]
+        self.assertEqual((cohort['total'],cohort['trained'],cohort['rejected'],cohort['confirmed']),
+                         (2,1,2,0))
+        self.assertEqual((cohort['training_rate'],cohort['conversion_rate']),(0.5,0))
+        self.assertEqual(call('root',day)['recruiters'],[cohort])
+        self.assertEqual(call('hr',H+'?date_from=2024-02-29')['recruiters'][0]['total'],5)
+        self.assertEqual(call('hr',H+'?date_to=2024-02-29')['recruiters'][0]['total'],3)
+        empty = call('hr2',day)['recruiters'][0]
+        self.assertEqual((empty['total'],empty['training_rate'],empty['conversion_rate']),(0,0,0))
+
+        # Distinct invitations, same identity, different phones and no direct cross-owner access.
+        _,first_url = link()
+        other_url = S+'/apply/'+call('hr2',L,{},201)['token']
+        urls = [first_url,other_url]
+        self.assertEqual(race(lambda i:call(None,urls[i],applicant('555888111'+str(i),
+            identity='V-98765432'),None)),[201,201])
+        first,second = [call(who,C)['candidates'][0]['id'] for who in ('hr','hr2')]
+        fields = {'stage','created_at','rejected_at','confirmed_at','reject_reason'}
+        for who,item,peer in [('hr',first,second),('hr2',second,first)]:
+            call(who,C+'/'+peer,status=403)
+            history = call(who,C+'/'+item)['history']
+            self.assertEqual([h['stage'] for h in history],['hr_review'])
+            self.assertEqual(set(history[0]),fields)
+        step('hr2',second,1,'reject',reason='duplicate application')
+        step('hr',first,1,'hr_approve')
+        history = call('hr',C+'/'+first)['history']
+        self.assertEqual(history[0]['reject_reason'],'duplicate application')
+        self.assertEqual(set(history[0]),fields)
+        self.assertEqual(call('teach',C+'/'+first)['history'],history)
+        call('teach',C+'/'+second,status=403)
         _,url = link()
         with patch('staff.onboarding.minute',return_value=321):
             for _ in range(20):
