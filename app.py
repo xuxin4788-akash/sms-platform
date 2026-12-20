@@ -34,8 +34,8 @@ import infinity_archive
 import report_refresh
 import sys
 from flask import Flask, request, jsonify, render_template, session, g, send_from_directory, send_file, redirect, Response
-from flask_cors import CORS
 from auth.passwords import hash_password, verify_and_upgrade
+from auth.security import configure as configure_security
 from flask_compress import Compress
 from werkzeug.utils import secure_filename
 try:
@@ -49,7 +49,6 @@ except ImportError:
     OPENPYXL_AVAILABLE = False
 
 app = Flask(__name__)
-app.secret_key = os.environ.get('FLASK_SECRET_KEY', secrets.token_hex(32))
 app.config['DATABASE'] = os.path.join(app.instance_path, 'sms_platform.db')
 app.config['DATABASE_URL'] = os.environ.get('DATABASE_URL', '')
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max upload
@@ -66,33 +65,21 @@ app.config['COMPRESS_MIMETYPES'] = ['text/html', 'text/css', 'text/xml', 'applic
 app.config['COMPRESS_LEVEL'] = 6
 app.config['COMPRESS_MIN_SIZE'] = 500
 
-CORS(app, resources={r'^/(?!api/(?:my-extension|users/refill-extensions|extensions|staff(?:/.*)?)$).*': {}}, supports_credentials=True, origins=[
-    r"^https?://localhost(:\d+)?$",
-    r"^https?://127\.0\.0\.1(:\d+)?$",
-    r"^capacitor://localhost$",
-    r"^http://localhost$",
-    r"^https?://.*$",
-])
+configure_security(app)
 
 # Ensure instance folder exists
 os.makedirs(app.instance_path, exist_ok=True)
 
-# Return real error details as JSON for API routes so the SPA toast can show the
-# actual cause (missing column, type error, ...) instead of a generic 500 page.
 @app.errorhandler(500)
 def internal_error(exc):
-    import traceback as _tb
-    tb = _tb.format_exc()
-    # Log the full traceback server-side.
-    app.logger.error("Unhandled 500:\n%s", tb)
-    # Last line of the traceback ("ErrorType: message") is compact but informative.
-    last = [ln for ln in tb.strip().splitlines() if ln.strip()]
-    summary = last[-1] if last else repr(exc)
-    path = request.path if request else ''
-    return jsonify({
-        'error': 'Error interno: ' + summary,
-        'path': path,
-    }), 500
+    cause = getattr(exc, 'original_exception', None) or exc
+    return jsonify(error='Error interno del servidor', error_id=_log_error(cause)), 500
+
+
+def _log_error(cause):
+    error_id = secrets.token_hex(8)
+    app.logger.error('Internal error id=%s', error_id, exc_info=(type(cause), cause, cause.__traceback__))
+    return error_id
 
 # ============================================================
 # Database abstraction (SQLite + PostgreSQL)
@@ -143,7 +130,7 @@ def db_error(exc, db=None):
         (db or get_db()).rollback()
     except Exception:
         pass
-    return jsonify({'error': 'Error de base de datos: ' + str(exc)}), 500
+    return internal_error(exc)
 
 
 def log_send(action, details, status='success'):
@@ -4064,7 +4051,7 @@ def login():
         return jsonify({'error': 'Usuario y contrasena son requeridos'}), 400
     db = get_db()
     user = db.execute("SELECT * FROM users WHERE username=? AND deleted_at IS NULL", (username,)).fetchone()
-    valid, _ = verify_and_upgrade(user['password_hash'], password) if user else (False, None)
+    valid, upgraded = verify_and_upgrade(user['password_hash'], password) if user else (False, None)
     if not valid:
         return jsonify({'error': 'Credenciales invalidas'}), 401
     if not user['is_active']:
@@ -4078,8 +4065,9 @@ def login():
     login_ip = request.headers.get('X-Forwarded-For', request.remote_addr or '').split(',')[0].strip()
     changed = db.execute(
         "UPDATE users SET last_login_ip=?, last_login_at=datetime('now'), session_token=?"
-        " WHERE id=? AND deleted_at IS NULL AND is_active=1 AND password_hash=?",
-        (login_ip, session_token, user['id'], user['password_hash'])
+        + (", password_hash=?" if upgraded else "")
+        + " WHERE id=? AND deleted_at IS NULL AND is_active=1 AND password_hash=?",
+        (login_ip, session_token) + ((upgraded,) if upgraded else ()) + (user['id'], user['password_hash'])
     )
     if not changed.rowcount:
         session.clear()
@@ -5391,10 +5379,8 @@ def _batch_result(kind, rows, errors, export=True):
         response = jsonify(payload)
         response.headers['Cache-Control'] = 'private, no-store'
         db.commit()
-    except Exception:
-        db.rollback()
-        app.logger.error('Account batch failed actor=%s operation=%s', g.user['id'], kind)
-        return jsonify(error='Error al preparar el lote. Verifique las cuentas antes de repetir.'), 500
+    except Exception as exc:
+        return db_error(exc, db)
     app.logger.warning('Account batch actor=%s operation=%s excel=%s ids=%s',
                        g.user['id'], kind, 'xlsx' in payload, [r['id'] for r in rows])
     return response
@@ -6868,9 +6854,7 @@ def create_contact():
         return jsonify({'message': 'Contacto creado', 'phone': phone}), 201
     except Exception as e:
         db.rollback()
-        import logging
-        logging.getLogger('app').exception('create_contact failed')
-        return jsonify({'error': 'Error al crear contacto: %s' % str(e)}), 500
+        return internal_error(e)
 
 
 def _quick_money(value):
@@ -8343,9 +8327,9 @@ def send_sms():
             db.rollback()
         except Exception:
             pass
-        app.logger.exception('send_sms phase-2 failure (user=%s)', g.user['username'])
         return jsonify({
-            'error': 'Error de envio: %s. Las partes ya enviadas fueron guardadas; el resto quedo en estado pendiente (verifica en Registros SMS).' % str(e),
+            'error': 'Error de envio. Las partes ya enviadas fueron guardadas; el resto quedo en estado pendiente (verifica en Registros SMS).',
+            'error_id': _log_error(e),
             'records': records,
             'errors': errors,
             'pending': True,
@@ -8941,10 +8925,9 @@ def sms_statistics():
     try:
         recon = _sms_reconciliation_block(db, g.user, date_from, date_to, account_filter, account_params, rtz_offset, report_tz)
     except Exception as e:
-        app.logger.exception("reconciliation block failed (degraded dashboard): %s", e)
         recon = {'total': 0, 'submitted': 0, 'delivered': 0, 'in_flight': 0, 'rejected': 0,
                  'failed': 0, 'simulated': 0, 'billing_parts': 0, 'delivery_rate': 0.0,
-                 'by_day': [], 'report_tz': report_tz, 'error': str(e)}
+                 'by_day': [], 'report_tz': report_tz, 'error': 'Error interno del servidor', 'error_id': _log_error(e)}
 
     # ------------------------------------------------------------------
     # The top KPI cards use the SAME provider-reconciliation numbers as the
@@ -10657,7 +10640,7 @@ def export_teams_stats():
 
     price_for = _make_sms_price_resolver(db)
     if not OPENPYXL_AVAILABLE:
-        return jsonify({'error': 'openpyxl no esta instalado en el servidor'}), 500
+        return internal_error(RuntimeError('openpyxl unavailable'))
 
     # Desglose por equipo (team_admin groups + admin as its own unit).
     team_rows = db.execute(f"""
@@ -11603,7 +11586,7 @@ def api_auto_clear_run_now():
         count, details = result
         return jsonify({'success': True, 'deleted': count, 'details': details})
     except Exception as exc:
-        return jsonify({'error': str(exc)}), 500
+        return internal_error(exc)
 
 
 # ============================================================
@@ -11806,7 +11789,7 @@ def api_sms_dr_sync():
         invalidate_stats_cache()
         return jsonify(result)
     except Exception as exc:
-        return jsonify({'error': str(exc)}), 500
+        return internal_error(exc)
 
 
 def recompute_billed_segments_batch(max_records=50000, last_id=0):
@@ -11985,7 +11968,7 @@ def api_sms_recompute_billing():
         return jsonify(result)
     except Exception as exc:
         get_db().rollback()
-        return jsonify({'error': str(exc)}), 500
+        return internal_error(exc)
 
 
 def sms_dr_loop():
@@ -14401,9 +14384,8 @@ def voice_cdr_callback():
         result = _voice_save_bill(row, cdr, cb_country, callback=True)
         return jsonify(ok=True, matched=True, **result), 200
     except Exception as exc:
-        app.logger.exception('[voice-cdr] processing failed')
         # Always 200 so Infinity does not retry-storm; log the error instead.
-        return jsonify({'ok': False, 'error': str(exc)[:200]}), 200
+        return jsonify(ok=False, error='Error interno del servidor', error_id=_log_error(exc)), 200
 
 
 @app.route('/api/voice/cdr/status', methods=['POST'])
@@ -14498,8 +14480,7 @@ def voice_cdr_status_callback():
         return jsonify({'ok': True, 'matched': True, 'id': rid, 'status': new_status,
                         'country': cb_country or ''}), 200
     except Exception as exc:
-        app.logger.exception('[voice-cdr-status] processing failed')
-        return jsonify({'ok': False, 'error': str(exc)[:200]}), 200
+        return jsonify(ok=False, error='Error interno del servidor', error_id=_log_error(exc)), 200
 
 
 @app.route('/api/voice/monitor', methods=['GET'])

@@ -34,13 +34,20 @@ cd sms-platform
 ## 4. Configurar variables de entorno
 
 ```bash
-cp .env.example .env
-# Generar claves seguras
-SECRET=$(openssl rand -hex 32)
-DBPASS=$(openssl rand -base64 24 | tr -d '/+=')
-sed -i "s|your_secure_password_here|$DBPASS|" .env
-sed -i "s|generate_a_random_hex_string_here|$SECRET|" .env
-cat .env
+# Solo instalaciones nuevas. Conservar la clave en sistemas existentes.
+(
+  set -euC
+  umask 077
+  python3 - <<'PYTHON' > .env
+import secrets
+from pathlib import Path
+for line in Path('.env.example').read_text().splitlines():
+    if line in ('DB_PASSWORD=', 'FLASK_SECRET_KEY='):
+        line += secrets.token_hex(32)
+    print(line)
+PYTHON
+) || exit 1
+
 ```
 
 Edite `.env` si necesita algo distinto. NO comparta este archivo.

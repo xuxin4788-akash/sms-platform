@@ -67,9 +67,19 @@ cd sms-platform-test
 git checkout develop
 
 # Configurar variables de entorno (MARCADO COMO TEST)
-cp .env.example .env
-sed -i "s|your_secure_password_here|$(openssl rand -base64 24 | tr -d '/+=')|" .env
-sed -i "s|generate_a_random_hex_string_here|$(openssl rand -hex 32)|" .env
+# Solo instalaciones nuevas. Conservar la clave en sistemas existentes.
+(
+  set -euC
+  umask 077
+  python3 - <<'PYTHON' > .env
+import secrets
+from pathlib import Path
+for line in Path('.env.example').read_text().splitlines():
+    if line in ('DB_PASSWORD=', 'FLASK_SECRET_KEY='):
+        line += secrets.token_hex(32)
+    print(line)
+PYTHON
+) || exit 1
 sed -i "s|^APP_ENVIRONMENT=.*|APP_ENVIRONMENT=test|" .env
 
 # Levantar

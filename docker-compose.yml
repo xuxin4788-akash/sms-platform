@@ -39,9 +39,11 @@ services:
       - FLASK_ENV=production
       - STAFF_DOCUMENT_KEY=${STAFF_DOCUMENT_KEY:-}
       - EXTENSION_KEY=${EXTENSION_KEY:-}
-      - FLASK_SECRET_KEY=${FLASK_SECRET_KEY:-change_me_in_production_use_random_hex}
+      - FLASK_SECRET_KEY=${FLASK_SECRET_KEY:?Set FLASK_SECRET_KEY in .env}
       - DATABASE_URL=postgresql://sms_user:${DB_PASSWORD:?Set DB_PASSWORD in .env}@db:5432/sms_platform
       - APP_ENVIRONMENT=${APP_ENVIRONMENT:-production}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}
+      - SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-1}
       - APP_LABEL=${APP_LABEL:-}
       # Gunicorn worker count. Production defaults to 2*CPU+1 inside the image.
       # Override on small test servers (e.g. GUNICORN_WORKERS=2) to save memory.
