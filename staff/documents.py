@@ -1,5 +1,4 @@
 """On-demand identity documents. No plaintext values or filenames in the directory or audit."""
-import base64
 import re
 from datetime import datetime
 from uuid import uuid4
@@ -61,6 +60,11 @@ def install(app, get_db, admin_required, lock):
         person = db.execute('SELECT * FROM staff_profiles WHERE id=?'+suffix,(profile,)).fetchone()
         if not person:
             return jsonify(error='Registro no disponible'),404
+        # Never create a second copy outside OSS retention via legacy photo edits.
+        managed = bool(db.execute('SELECT 1 FROM staff_attachments WHERE profile_id=? LIMIT 1',
+                                  (profile,)).fetchone()) if action!='view' else False
+        if managed and PHOTOS.intersection(changes):
+            return jsonify(error='Adjuntos de postulación / 入职附件由招聘流程管理'),409
         # Read the selected ciphertext and version in one statement snapshot.
         selected = field if action == 'view' else 'identity'
         rows = db.execute('''SELECT field,version,CASE WHEN field=? THEN ciphertext END AS payload
@@ -88,13 +92,17 @@ def install(app, get_db, admin_required, lock):
                 masked = None
                 if 'identity' in fields:
                     masked = '••••'+decrypt('identity').decode()[-2:]
-                result = dict(fields=fields,version=version,masked=masked)
+                result = dict(fields=fields,version=version,masked=masked,managed_photos=managed)
             elif action=='view':
                 if field not in fields:
                     return jsonify(error='Sin datos / 未上传'),404
                 value = decrypt(field)
                 log(field)
-                result = dict(value=value.decode() if field=='identity' else base64.b64encode(value).decode())
+                if field!='identity':
+                    from .attachments import binary
+                    db.commit()
+                    return binary(field,value,'image/jpeg')
+                result = dict(value=value.decode())
             else:
                 if fields:
                     # Fail closed if an operator has accidentally replaced the key.

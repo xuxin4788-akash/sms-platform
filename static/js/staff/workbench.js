@@ -1,0 +1,226 @@
+import {api} from '../core/api.js';
+import {state} from '../core/state.js';
+import {formatDate,escapeHtml} from '../core/format.js';
+import {applicationForm,names} from './application.js';
+import {preview} from './preview.js';
+
+const stages={hr_review:'Revisión de RR. HH.',training_review:'Ingreso a capacitación',in_training:'En capacitación',
+    lead_review:'Revisión del líder',final_review:'Aprobación final',confirmed:'Contratado',rejected:'Descartado'};
+const actions={apply:'Postulación',create:'Registro manual',edit:'Edición',hr_approve:'Enviar a capacitación',
+    training_confirm:'Asignar código de capacitación',training_pass:'Asignar equipo y líder',retrain:'Repetir capacitación',
+    lead_approve:'Enviar a aprobación final',return_to_training:'Devolver a capacitación',return_to_hr:'Devolver a RR. HH.',
+    final_return:'Devolver al líder',final_confirm:'Emitir número de empleado',reject:'Descartar',
+    reassign_lead:'Cambiar líder',attachment_cleanup:'Adjunto eliminado'};
+const moves={hr_review:['hr_approve'],training_review:['training_confirm','return_to_hr'],
+    in_training:['training_pass','retrain'],lead_review:['lead_approve','return_to_training'],
+    final_review:['final_confirm','final_return']};
+const tabs={queue:'Solicitudes',links:'Enlaces de postulación',entry:'Registro manual',summary:'Embudo de contratación',
+    history:'Mis revisiones',codes:'Códigos de líderes',blocks:'Lista de bloqueo',directory:'Personal y cuentas'};
+const esc=v=>escapeHtml(String(v??'—'));
+const plain=v=>`<span translate="no">${esc(v)}</span>`;
+const stamp=v=>v?formatDate(v):'—';
+const request=(path,body)=>api('/api/staff/'+path,body?{method:'POST',body}:{});
+const options=rows=>'<option value="">—</option>'+rows.map(r=>`<option value="${r.id}" translate="no">${esc(r.username)}</option>`).join('');
+const flags=p=>p.qualification_flags.map(k=>`<span class="flag">${names[k]}</span>`).join('');
+const eventList=events=>events.map(r=>`<p>${stamp(r.occurred_at)} · <span>${actions[r.action]||esc(r.action)}</span> ${plain(r.note||r.issued_number||'')}</p>`).join('');
+const failure='No se pudo completar la operación. Actualiza y revisa los datos.';
+
+async function review(root,p,refresh){
+    const dialog=document.createElement('dialog');
+    dialog.className='hire';
+    root.append(dialog);
+    const choices=p.can_review?moves[p.stage]:[];
+    const answers=Object.entries(names).filter(([key])=>key in p).map(([k,label])=>{
+        const v=p[k];
+        const answer=typeof v==='number'&&k!=='age'?(v?'Sí':'No'):
+            Array.isArray(v)?v.map(x=>`<span>${esc(x)}</span>`).join(' · '):plain(v);
+        return `<dt>${label}</dt><dd>${answer}</dd>`;
+    }).join('');
+    dialog.innerHTML=`<div class="hire-row"><h2>${plain(p.full_name)}</h2>
+        <select data-review-lang aria-label="Idioma / 语言" translate="no"><option value="es">Español</option><option value="zh">中文</option></select>
+        <button data-close>Cerrar</button></div>
+        <div class="steps">${Object.keys(moves).map(k=>`<span aria-current="${p.stage===k}">${stages[k]}</span>`).join('')}</div>
+        <div class="split"><section><strong>${stages[p.stage]}</strong> · ${stamp(p.created_at)}
+        <p>${plain(p.number||p.training_number)}</p>${flags(p)}
+        ${p.history?.length?`<h3>Otras postulaciones</h3>${p.history.map(h=>`<p>${stamp(h.created_at)} · <b>${stages[h.stage]}</b> ${plain(h.reject_reason||'')}</p>`).join('')}`:''}
+        <dl>${answers}</dl><p>${plain(p.notes||'')}</p>
+        ${choices.length?`<form><div data-placement></div>
+        <textarea name="reason" maxlength="500" placeholder="Motivo para devolver o descartar"></textarea>
+        <div class="hire-actions">${[...choices,'reject'].map((k,i)=>`<button class="${i===0?'primary':k==='reject'?'danger':''}" value="${k}">${actions[k]}</button>`).join('')}</div></form>`:''}
+        <p role="alert"></p><h3>Historial de revisión</h3>${eventList(p.reviews||p.events)}
+        </section><section data-docs></section></div>`;
+    const language=dialog.querySelector('[data-review-lang]');
+    const picker=document.querySelector('.topbar .language-picker');
+    language.value=picker.value;
+    language.onchange=()=>{
+        picker.value=language.value;
+        picker.dispatchEvent(new Event('change'));
+    };
+    dialog.querySelector('[data-close]').onclick=()=>dialog.close();
+    dialog.onclose=()=>dialog.remove();
+    dialog.showModal();
+    preview(dialog,p);
+    const form=dialog.querySelector('form'), error=dialog.querySelector('[role=alert]');
+    if(!form) return;
+    form.onsubmit=async e=>{
+        e.preventDefault();
+        if(form.inert||!e.submitter) return;
+        const action=e.submitter.value, reason=form.elements.reason.value.trim();
+        const body={action,revision:p.revision,reason};
+        if(['return_to_hr','return_to_training','reject','final_return'].includes(action)&&!reason){
+            error.textContent='Escribe el motivo.';return;
+        }
+        if(action==='training_pass'){
+            body.team_id=Number(form.elements.team?.value);
+            body.lead_id=Number(form.elements.lead?.value);
+            if(!body.team_id||!body.lead_id){error.textContent='Selecciona equipo y líder.';return;}
+        }
+        form.inert=true;
+        try {
+            const result=await request('candidates/'+p.id+'/review',body);
+            dialog.close();
+            refresh(result.issued_number);
+        } catch {error.textContent=failure;}
+        finally {form.inert=false;}
+    };
+    if(p.stage==='in_training'){
+        try {
+            const {teams}=await request('targets');
+            form.querySelector('[data-placement]').innerHTML=`<label>Equipo<select name="team">${options(teams)}</select></label>
+                <label>Líder<select name="lead"></select></label>`;
+            form.elements.team.onchange=async e=>{
+                const team=e.target.value;
+                form.elements.lead.replaceChildren();
+                if(!team) return;
+                try {
+                    const {leads}=await request('targets?team_id='+team);
+                    if(form.elements.team.value===team) form.elements.lead.innerHTML=options(leads);
+                } catch {error.textContent=failure;}
+            };
+        } catch {error.textContent=failure;}
+    }
+}
+
+export function mount(root){
+    const viewer=state.user, admin=viewer.role==='admin', hr=viewer.role==='hr_recruiter', trainer=viewer.role==='trainer';
+    const menu=admin?['queue','links','entry','summary','codes','blocks','directory']:
+        hr?['queue','links','entry','summary']:trainer?['queue','history']:['queue','directory'];
+    root.innerHTML=`<div class="hire"><h1>Ingreso de personal</h1><div class="hire-actions">
+        ${menu.map(k=>`<button data-tab="${k}">${tabs[k]}</button>`).join('')}</div>
+        <p role="alert"></p><section data-area></section></div>`;
+    const error=root.querySelector('[role=alert]');
+    let selected=hr?'hr_review':trainer?'training_review':admin?'':'lead_review';
+    const valid=()=>root.isConnected&&viewer===state.user;
+    async function open(tab,notice){
+        if(!valid()) return;
+        if(tab==='directory') return window.StaffUI.open();
+        error.textContent='';
+        root.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.tab===tab));
+        const area=document.createElement('section');
+        area.dataset.area='';
+        root.querySelector('[data-area]').replaceWith(area);
+        const get=q=>area.querySelector(q);
+        const refresh=number=>open(tab,number||'OK');
+        function handle(selector,fn){
+            area.querySelectorAll(selector).forEach(el=>{
+                const submit=el.tagName==='FORM';
+                el[submit?'onsubmit':'onclick']=async e=>{
+                    e.preventDefault();
+                    if(el.inert||!valid()) return;
+                    el.inert=true;
+                    error.textContent='';
+                    try {await fn(submit?Object.fromEntries(new FormData(el)):el.dataset,el);}
+                    catch {if(area.isConnected) error.textContent=failure;}
+                    finally {el.inert=false;}
+                };
+            });
+        }
+        try {
+            if(tab==='queue'){
+                const {candidates}=await request('candidates');
+                const available=Object.keys(stages).filter(k=>admin||hr||(trainer?['training_review','in_training'].includes(k):k==='lead_review'));
+                area.innerHTML=`<div class="hire-row"><select data-stage><option value="">Todas las etapas</option>
+                    ${available.map(k=>`<option value="${k}">${stages[k]}</option>`).join('')}</select>
+                    <button data-refresh>Actualizar</button></div><div class="hire-list"></div>`;
+                const stage=get('[data-stage]');
+                stage.value=selected;
+                get('[data-refresh]').onclick=()=>open(tab);
+                stage.onchange=()=>{
+                    selected=stage.value;
+                    const rows=candidates.filter(p=>!selected||p.stage===selected);
+                    get('.hire-list').innerHTML=rows.map(p=>`<button class="person" data-person="${p.id}">
+                        <strong>${plain(p.full_name)}</strong><span>${stages[p.stage]}</span>
+                        ${plain(p.training_number||'')}<small>${stamp(p.created_at)}</small>${flags(p)}</button>`).join('')||'Sin solicitudes';
+                    handle('[data-person]',async d=>{
+                        const p=await request('candidates/'+d.person);
+                        if(valid()&&area.isConnected) await review(root,p,refresh);
+                    });
+                };
+                stage.onchange();
+            }
+            if(tab==='entry'){
+                area.innerHTML='<form autocomplete="off"></form>';
+                applicationForm(get('form'),async data=>{await request('candidates',data);refresh();},admin);
+            }
+            if(tab==='history') area.innerHTML=eventList((await request('candidates?history=1')).history)||'Sin revisiones';
+            if(tab==='summary'){
+                area.innerHTML='<form class="hire-actions"><label>Desde<input type="date" name="date_from"></label><label>Hasta<input type="date" name="date_to"></label><button>Consultar</button></form><div data-results></div>';
+                handle('form',async d=>{
+                    const query=new URLSearchParams(Object.entries(d).filter(([,v])=>v));
+                    const {recruiters}=await request('recruiter-summary?'+query);
+                    get('[data-results]').innerHTML=recruiters.map(r=>`<section><strong>ID ${r.recruiter_id}</strong>
+                        <p><span>Postulaciones</span> ${r.total} · <span>Capacitados</span> ${r.trained} (${(100*r.training_rate).toFixed(1)}%)
+                        · <span>Contratados</span> ${r.confirmed} (${(100*r.conversion_rate).toFixed(1)}%) · <span>Descartados</span> ${r.rejected}</p>
+                        ${Object.entries(r.counts).map(([k,v])=>`<span>${stages[k]}</span> ${v}`).join(' · ')}</section>`).join('')||'Sin solicitudes';
+                });
+                get('form').requestSubmit();
+            }
+            if(tab==='links'){
+                const {links}=await request('links');
+                area.innerHTML=`<form class="hire-actions">${admin?'<label>ID de reclutador<input type="number" min="1" name="recruiter_id" required></label>':''}
+                    <label>Etiqueta<input name="label" maxlength="100"></label><label>Origen<input name="source" maxlength="100"></label>
+                    <label>Usos máximos<input name="max_uses" type="number" min="0" value="1" required></label>
+                    <label>Minutos de validez<input name="ttl_minutes" type="number" min="1" max="525600" value="10080" required></label>
+                    <button class="primary">Crear enlace</button></form><p data-link></p>
+                    ${links.map(l=>`<p>${plain(l.label||l.source)} · ID ${l.recruiter_id} · ${l.used_count}/${l.max_uses||'∞'} · ${stamp(l.expires_at)}
+                    ${l.revoked_at?'<span>Revocado</span>':`<button data-revoke="${l.id}">Revocar</button>`}</p>`).join('')}`;
+                handle('form',async d=>{
+                    for(const k of ['max_uses','ttl_minutes','recruiter_id']) if(k in d) d[k]=Number(d[k]);
+                    const link=await request('links',d);
+                    get('[data-link]').innerHTML='<label>Copia el enlace ahora. Solo se muestra una vez.<input readonly></label><button data-revoke>Revocar</button>';
+                    const input=get('[readonly]');
+                    input.value=location.origin+'/apply/'+link.token;
+                    input.select();
+                    get('[data-link] button').dataset.revoke=link.id;
+                    bindRevoke();
+                });
+                function bindRevoke(){handle('[data-revoke]',async d=>{await request('links',{revoke:d.revoke});refresh();});}
+                bindRevoke();
+            }
+            if(tab==='codes'){
+                const {codes}=await request('lead-codes');
+                area.innerHTML=`<form class="hire-actions"><label>ID del líder<input type="number" min="1" name="lead_id" required></label>
+                    <label>Código<input name="code" pattern="[A-Z0-9]{2,8}" required></label><button>Guardar</button></form>
+                    ${codes.map(c=>`<p>ID ${c.lead_id} · ${plain(c.code)}</p>`).join('')}`;
+                handle('form',async d=>{await request('lead-codes',{...d,lead_id:Number(d.lead_id)});refresh();});
+            }
+            if(tab==='blocks'){
+                const {entries}=await request('blacklist');
+                area.innerHTML=`<form class="hire-actions"><label>Telefono<input name="phone"></label>
+                    <label>Cedula de Identidad<input name="identity"></label><label>Motivo<input name="reason" required></label>
+                    <button>Bloquear</button></form>
+                    ${entries.map(r=>`<section>${plain(r.full_name)} · ${plain(r.reason)} · ${stamp(r.created_at)}
+                    ${r.lifted_at?'<span>Desbloqueado</span>':`<form class="hire-actions" data-lift="${r.id}"><label>Motivo<input name="lift_reason" required></label><button>Desbloquear</button></form>`}</section>`).join('')}`;
+                handle('form',async (d,form)=>{
+                    if(!d.phone) delete d.phone;
+                    if(!d.identity) delete d.identity;
+                    if(d.lift_reason) d.lift=form.dataset.lift;
+                    await request('blacklist',d);refresh();
+                });
+            }
+            if(notice) area.insertAdjacentHTML('afterbegin',`<p role="status"><span>Guardado</span> ${plain(notice)}</p>`);
+        } catch {if(area.isConnected) error.textContent=failure;}
+    }
+    root.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>open(b.dataset.tab));
+    open('queue');
+}

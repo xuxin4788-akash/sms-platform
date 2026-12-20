@@ -80,11 +80,11 @@ def install(app, deps):
                     return jsonify(error='Sesión vencida a las 02:00 / 已于凌晨 2 点下线'),401
             session['role'] = user['role']
             if user['role'] in STAFF_ROLES:
-                allowed = {'get_me','staff_candidates','staff_review'}
+                allowed = {'get_me','staff_candidates','staff_review','staff_attachment'}
                 allowed.update({'staff_links','staff_summary'} if user['role']=='hr_recruiter' else {'staff_targets'})
                 if request.endpoint not in allowed:
                     return jsonify(error='Acceso restringido'),403
-            if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory','staff_candidates','staff_review'):
+            if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory','staff_candidates','staff_review','staff_attachment'):
                 return jsonify(error='Acceso de solo lectura restringido'), 403
             if request.headers.get('X-Work-User',str(user['id']))!=str(user['id']):
                 return jsonify(error='Cuenta cambiada'),409

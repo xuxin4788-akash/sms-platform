@@ -1,0 +1,94 @@
+import { state } from '../core/state.js';
+
+const titles={resume:'CV',portrait:'Foto del empleado',front:'Frente de cédula',compare:'Comparar identidad'};
+
+export function preview(dialog,person){
+    const viewer=state.user, panel=dialog.querySelector('[data-docs]');
+    const fields=person.preview_fields;
+    const keys=['resume','portrait','front'].filter(k=>fields.includes(k));
+    if(fields.includes('identity')) keys.push('compare');
+    panel.innerHTML='<div class="hire-actions">'+keys.map(k=>`<button data-preview="${k}">${titles[k]}</button>`).join('')+
+        '</div><div data-media><p>Selecciona un documento para verlo.</p></div>';
+    const target=panel.querySelector('[data-media]');
+    const urls=new Set();
+    let controller;
+    function clear(){
+        controller?.abort();
+        for(const url of urls) URL.revokeObjectURL(url);
+        urls.clear();
+        target.replaceChildren();
+    }
+    const observer=new MutationObserver(()=>{
+        if(!dialog.isConnected) dispose();
+    });
+    function dispose(){
+        observer.disconnect();
+        window.removeEventListener('pagehide',dispose);
+        clear();
+    }
+    observer.observe(document.body,{subtree:true,childList:true});
+    dialog.addEventListener('close',dispose,{once:true});
+    window.addEventListener('pagehide',dispose,{once:true});
+    async function load(key,signal){
+        const response=await fetch('/api/staff/'+person.id+'/attachments/'+key,{
+            headers:{'X-Work-User':String(viewer.id)},signal,cache:'no-store'});
+        if(!response.ok) throw new Error();
+        if(key==='identity') return (await response.json()).value;
+        const blob=await response.blob();
+        if(signal.aborted||viewer!==state.user||!dialog.open||!['image/jpeg','application/pdf'].includes(blob.type)) throw new Error();
+        const url=URL.createObjectURL(blob);
+        urls.add(url);
+        return {url,pdf:blob.type==='application/pdf'};
+    }
+    function showImage(url){
+        target.innerHTML=`<div class="hire-actions"><button data-scale="100">Ajustar</button>
+            <button data-scale="150">150%</button><button data-scale="200">200%</button>
+            <button data-turn="-90">↶ 90°</button><button data-turn="90">↷ 90°</button></div>
+            <div class="viewer"><div><img alt=""></div></div>`;
+        const img=target.querySelector('img'), frame=img.parentElement;
+        let angle=0,scale=100;
+        function resize(){
+            if(!img.naturalWidth) return;
+            const side=angle%180!==0;
+            const w=frame.parentElement.clientWidth*scale/100;
+            const h=w*(side?img.naturalWidth/img.naturalHeight:img.naturalHeight/img.naturalWidth);
+            frame.style.cssText=`position:relative;width:${w}px;height:${h}px`;
+            img.style.cssText=`position:absolute;top:50%;left:50%;width:${side?h:w}px;transform:translate(-50%,-50%) rotate(${angle}deg)`;
+        }
+        img.onload=resize;
+        img.src=url;
+        target.querySelector('.hire-actions').onclick=e=>{
+            if(e.target.dataset.turn) angle+=Number(e.target.dataset.turn);
+            if(e.target.dataset.scale) scale=Number(e.target.dataset.scale);
+            resize();
+        };
+    }
+    panel.querySelectorAll('[data-preview]').forEach(b=>b.onclick=async()=>{
+        clear();
+        controller=new AbortController();
+        const signal=controller.signal,key=b.dataset.preview;
+        panel.querySelectorAll('[data-preview]').forEach(tab=>tab.setAttribute('aria-pressed',tab===b));
+        target.textContent='Cargando documento…';
+        try {
+            if(key==='compare'){
+                const [front,portrait,id]=await Promise.all(['front','portrait','identity'].map(k=>load(k,signal)));
+                if(signal.aborted||!dialog.open||viewer!==state.user) return;
+                target.innerHTML='<p>Cedula de Identidad</p><strong translate="no"></strong><div class="compare"><img alt="Frente de cédula"><img alt="Foto del empleado"></div>';
+                target.querySelector('strong').textContent=id;
+                target.querySelectorAll('img').forEach((img,i)=>img.src=[front,portrait][i].url);
+                return;
+            }
+            const {url,pdf}=await load(key,signal);
+            if(signal.aborted) return;
+            if(!pdf) return showImage(url);
+            target.innerHTML=`<p class="hire-actions"><a class="download" target="_blank" rel="noopener noreferrer">Abrir en otra pestaña</a>
+                <a class="download" download="resume.pdf">Descargar</a></p><iframe title="CV"></iframe>`;
+            target.querySelectorAll('a').forEach(a=>a.href=url);
+            target.querySelector('iframe').src=url;
+        } catch {
+            if(signal.aborted) return;
+            clear();
+            target.textContent='Documento no disponible.';
+        }
+    });
+}

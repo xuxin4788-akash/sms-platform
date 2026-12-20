@@ -1,6 +1,7 @@
 """Real HTTP routes and transactions on disposable SQLite and PostgreSQL schemas."""
 from concurrent.futures import ThreadPoolExecutor
 import os
+from staff_test_storage import Memory, multipart
 import json
 from staff import application, crypto, risk
 import unittest
@@ -18,6 +19,7 @@ K = S+'/lead-codes'
 class Onboarding(base.PolicyTest):
     def check_policy(self,a):
         self.enterContext(patch.dict(os.environ,STAFF_DOCUMENT_KEY=os.urandom(32).hex()))
+        self.enterContext(patch("staff.storage.backend",return_value=Memory()))
         ids = {}
         with a.app.app_context():
             db = a.get_db()
@@ -43,7 +45,10 @@ class Onboarding(base.PolicyTest):
             if who:
                 with client.session_transaction() as sess:
                     sess.update(user_id=ids[who],session_token='fixture')
-            res = client.open(url,method=method or ('POST' if payload is not None else 'GET'),json=payload)
+            if payload is not None and (url==C or '/apply/' in url):
+                res = client.post(url,data=multipart(payload))
+            else:
+                res = client.open(url,method=method or ('POST' if payload is not None else 'GET'),json=payload)
             if status is None:
                 return res.status_code
             self.assertEqual(res.status_code,status,(who,url.split('/apply/')[0],res.status_code))

@@ -104,12 +104,12 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 ## 入职 v2 后端接口
 
-本批提供接口契约，公开表单与入职工作台留给下一批。所有路径相对于 `/api/staff`。除免登录申请外，沿用同源会话和现有写入保护。时间字段以 UTC 存储，展示时按 America/Caracas 转换。
+公开页为 /apply/<token>，后台入口为 #/staff-onboarding。所有路径相对于 `/api/staff`。除免登录申请外，沿用同源会话和现有写入保护。时间字段以 UTC 存储，展示时按 America/Caracas 转换。
 
 | 路径 | 操作及边界 |
 |---|---|
 | `/links` | GET 查看归属链接。POST 接收 label、source、max_uses、ttl_minutes，管理员代建时指定 recruiter_id。返回一次性可见的 token，作废时 POST 传 revoke 对应链接 ID。 |
-| `/apply/<token>` | GET 仅验证是否可用。POST 按下方招聘表单提交 JSON，留空 website。拒绝响应隐藏命中原因。 |
+| `/apply/<token>` | GET 仅验证是否可用。POST 使用 multipart/form-data，留空 website。业务字段可平铺（power_backup 同名多值）或放在 application JSON 字符串中，另附三项文件。拒绝响应隐藏命中原因。 |
 | `/candidates`、`/candidates/<id>` | GET 限定列表和详情。管理员、人事及培训员在各自可见的详情中可查看同手机号或证件指纹的其他申请摘要，包含在途申请和淘汰原因，不返回关联档案的个人资料。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，使用同一表单，另可提供 source、notes。管理员须指定 recruiter_id。 |
 | `/candidates/<id>/review` | POST 包含 action、revision。退回或淘汰填写 reason，培训达标提交 team_id 与 lead_id，终审退回可选 to_stage。冲突后重查待办，禁止自动重放。 |
 | `/targets` | GET 返回活跃团队，带 team_id 时返回该队活跃组长。 |
@@ -125,10 +125,12 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 - 手机与证件号分别计算 HMAC，任一命中有效黑名单即拒绝。提交失败不消耗邀请次数，仍计入防滥用限流。证件号使用独立证件密钥 AES-GCM 加密，绑定档案 ID 和 identity 字段。申请接口不回传原文、密文或指纹。
 - 安装脚本兼容 v1 和早期 v2。运行账户只检查契约，缺字段须由维护账户执行迁移。
 
-### 1B-2 待验收后开发
+### 1B-2 私有附件与审核工作台
+
+staff/attachments.py 负责提交补偿、授权与审计，staff/storage.py 负责 AES-GCM 与 OSS，staff/retention.py 仅由独立 worker 调度。GET /api/staff/<pid>/attachments/<field> 按需获取文件，identity 单独返回小型 JSON。原管理员 documents 的图片 view 同样返回二进制。static/js/staff/ 内 application、workbench、preview 分别管理表单、审批与临时 Blob URL。参见 [上线清单](deploy/STAFF-OSS.md)。
 
 公开西语页面展示完整岗位和设备须知，无需 Google 登录。申请与代录一次提交 front、portrait（各 ≤4 MB，最长边 1600px、JPEG q82、去 EXIF）和 resume（≤2 MB，PDF 或压缩图片）。back 仅兼容旧档案。使用证件密钥加密后存墨西哥 OSS 私有桶，淘汰满 60 天清理对象。
 
-分栏预览须由后端鉴权、记入 staff_document_log 并以 no-store, private 流式返回。管理员可核验全部。本人名下人事、培训队列内培训员、待二审或名下的组长可看 portrait 和 resume。front 与 identity 除管理员外只对本人名下 hr_review 人事、training_review 培训员开放，其他请求返回 403。
+分栏预览须由后端鉴权、记入 staff_document_log 并以 no-store, private 流式返回。管理员可核验全部。本人名下人事、培训队列内培训员、待二审或名下的组长及相应团队管理员可看 portrait 和 resume。front 与 identity 除管理员外只对本人名下 hr_review 人事、training_review 培训员开放，其他请求返回 403。
 
 迁移前检查是否有同名自定义角色，确认可信反向代理和日志保护已经就绪。v1 代码会拒绝 v2 数据库契约，且旧版手工建档依赖全列唯一约束。正式发布前要安排停写窗口与可恢复的 v1 备份，切勿在迁移后直接启动旧镜像或删除版本标记。密钥轮换须同时考虑已有证件和不可逆匹配指纹。

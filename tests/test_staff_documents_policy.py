@@ -1,4 +1,3 @@
-import base64
 import io
 import os
 from unittest.mock import patch
@@ -68,7 +67,10 @@ class StaffDocuments(base.PolicyTest):
             self.assertEqual(view.json['value'],'XYZ123')
             self.assertIn('no-store',view.headers['Cache-Control'])
             for key in photos:
-                raw=base64.b64decode(send('view',field=key).json['value'])
+                image=send('view',field=key)
+                self.assertEqual(image.mimetype,'image/jpeg')
+                self.assertEqual(image.headers['Cache-Control'],'no-store, private')
+                raw=image.data
                 self.assertNotIn(b'example-metadata',raw)
                 self.assertEqual(Image.open(io.BytesIO(raw)).format,'JPEG')
             with patch.dict(os.environ,STAFF_DOCUMENT_KEY='34'*32):

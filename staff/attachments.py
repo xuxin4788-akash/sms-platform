@@ -1,0 +1,180 @@
+"""Multipart intake and binary previews. Authenticate the whole object before streaming."""
+from datetime import datetime
+from io import BytesIO
+import json
+from uuid import uuid4
+
+from flask import current_app, g, jsonify, request, send_file
+
+from . import application, crypto, risk, storage, workflow
+from .directory import teams
+from .risk import StaffError
+
+FIELDS = ('front','portrait','resume')
+
+
+def form_data():
+    if request.mimetype!='multipart/form-data':
+        raise StaffError()
+    if request.content_length is None or request.content_length>12*1024*1024:
+        raise StaffError(413)
+    form = request.form
+    if any(len(form.getlist(k))!=1 for k in form if k!='power_backup'):
+        raise StaffError()
+    if set(form)=={'application'}:
+        try:
+            data = json.loads(form['application'])
+        except (ValueError,RecursionError):
+            raise StaffError() from None
+        if not isinstance(data,dict):
+            raise StaffError()
+        return data
+    data = form.to_dict()
+    data['power_backup'] = form.getlist('power_backup')
+    for k in (*application.QUESTIONS,'age','recruiter_id'):
+        if k in data:
+            if not data[k].isascii() or not data[k].isdigit() or len(data[k])>10:
+                raise StaffError()
+            data[k] = int(data[k])
+    return data
+
+
+def normalize(field,upload):
+    from .photos import normalize as image
+    limit = storage.LIMIT//2 if field=='resume' else storage.LIMIT
+    data = upload.read(limit+1)
+    if not data or len(data)>limit:
+        raise StaffError()
+    if field=='resume' and data.startswith(b'%PDF-'):
+        if b'%%EOF' not in data[-1024:]:
+            raise StaffError()
+        return 'application/pdf',data
+    try:
+        data = image(BytesIO(data),edge=1600,quality=82)
+    except ValueError:
+        raise StaffError() from None
+    if len(data)>limit:
+        raise StaffError()
+    return 'image/jpeg',data
+
+
+def submit(db,data,owner,actor,revalidate,link=None):
+    parsed = application.validate(data)
+    risk.check(db,parsed['phone_hash'],parsed['identity_hash'])
+    workflow.text(data,'notes')
+    workflow.text(data,'source',size=100)
+    db.rollback()  # No user, risk or invitation locks during image decoding or remote I/O.
+    if set(request.files)!=set(FIELDS) or any(len(request.files.getlist(k))!=1 for k in FIELDS):
+        raise StaffError()
+    store = storage.backend()
+    pid = uuid4().hex
+    files = {k:normalize(k,request.files[k]) for k in FIELDS}
+    uploaded = {}
+    try:
+        for field,(mime,raw) in files.items():
+            try:
+                meta,payload = storage.seal(pid,field,mime,raw)
+                uploaded[field] = meta  # PUT may succeed even if its response times out.
+                store.put(meta[0],payload)
+            except Exception:
+                raise StaffError(503,storage.UNAVAILABLE) from None
+        revalidate()
+        workflow.create(db,data,owner,actor,link,pid=pid)
+        for field,meta in uploaded.items():
+            db.execute("""INSERT INTO staff_attachments
+                (id,profile_id,field,storage,object_key,mime,size_bytes,sha256,version,uploaded_by,uploaded_at)
+                VALUES (?,?,?,'oss',?,?,?,?,?,?,?)""",(uuid4().hex,pid,field,*meta,actor,datetime.utcnow()))
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        finally:
+            for meta in uploaded.values():
+                try:
+                    store.delete(meta[0])
+                except Exception:
+                    current_app.logger.error('Staff upload compensation failed, version %s',meta[-1])
+        raise
+    return pid
+
+
+def allowed(db,user,p,permissions):
+    role,uid,stage = user['role'],user['id'],p['stage']
+    basic = {'portrait','resume'}
+    sensitive = {'front','identity'}
+    if role=='admin':
+        return basic | sensitive | {'back'}
+    if role=='hr_recruiter' and p['recruiter_id']==uid:
+        return basic | sensitive if stage=='hr_review' else basic
+    if role=='trainer' and stage in ('training_review','in_training'):
+        return basic | sensitive if stage=='training_review' else basic
+    if (role in ('team_admin','data_agent') and stage in ('lead_review','confirmed')
+            and (role=='team_admin' or (p['lead_id']==uid and (stage!='confirmed' or p['enabled'])))
+            and p['team_id'] in {t['id'] for t in teams(db,user,permissions)}):
+        return basic
+    return set()
+
+
+def binary(field,data,mime):
+    suffix = 'pdf' if mime=='application/pdf' else 'jpg'
+    response = send_file(BytesIO(data),mimetype=mime,download_name=f'{field}.{suffix}',
+                         conditional=False,etag=False)
+    response.headers['Content-Disposition'] = f'inline; filename="{field}.{suffix}"'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['Cache-Control'] = 'no-store, private'
+    return response
+
+
+def install(app,get_db,login_required,permissions):
+    @app.get('/api/staff/<pid>/attachments/<field>')
+    @login_required
+    def staff_attachment(pid,field):
+        if field not in (*FIELDS,'identity','back'):
+            raise StaffError(403)
+        db,user = get_db(),g.user
+        p = workflow.profile(db,pid)
+
+        def audit(operation):
+            db.execute("""INSERT INTO staff_document_log(profile_id,actor,operation,field,occurred_at)
+                VALUES (?,?,?,?,?)""",(pid,user['id'],operation,field,datetime.utcnow()))
+            db.commit()
+
+        def authorize(person):
+            if field not in allowed(db,user,person,permissions):
+                audit('denied')
+                raise StaffError(403)
+
+        authorize(p)
+        row = db.execute("""SELECT * FROM staff_attachments WHERE profile_id=? AND field=?
+                            AND deleted_at IS NULL""",(pid,field)).fetchone()
+        if row:
+            db.rollback()
+            try:
+                raw,mime = storage.read(row)
+            except StaffError:
+                audit('unavailable')
+                raise
+            # Access may have changed while fetching a private object.
+            fresh = db.execute("SELECT * FROM users WHERE id=? AND is_active=1 AND deleted_at IS NULL",
+                               (user['id'],)).fetchone()
+            if not fresh or fresh['session_token']!=user['session_token'] or fresh['role']!=user['role']:
+                audit('denied')
+                raise StaffError(403)
+            user = dict(fresh)
+            authorize(workflow.profile(db,pid))
+        else:
+            legacy = db.execute('SELECT ciphertext FROM staff_documents WHERE profile_id=? AND field=?',
+                                (pid,field)).fetchone()
+            if not legacy:
+                audit('missing')
+                raise StaffError(404)
+            try:
+                raw = crypto.decrypt(crypto.cipher(),pid,field,legacy['ciphertext'])
+                mime = 'image/jpeg'
+            except Exception:
+                audit('unavailable')
+                raise StaffError(503,storage.UNAVAILABLE) from None
+        audit('view')
+        if field=='identity':
+            return jsonify(value=raw.decode())
+        return binary(field,raw,mime)

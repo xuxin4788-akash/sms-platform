@@ -1,0 +1,34 @@
+# 1B-2 招聘附件上线清单
+
+本清单用于低峰发布前复核。开发验收使用隔离数据库、内存存储和模拟客户端，未连接生产桶。
+
+## 配置与最小权限
+
+在同地域主机使用以下配置模板。凭据由运维通过安全渠道注入，禁止提交到仓库或粘贴到日志。
+
+```dotenv
+STAFF_OSS_ENDPOINT=oss-na-south-1-internal.aliyuncs.com
+STAFF_OSS_REGION=na-south-1
+STAFF_OSS_BUCKET=
+STAFF_OSS_ACCESS_KEY_ID=
+STAFF_OSS_ACCESS_KEY_SECRET=
+```
+
+- 使用墨西哥独立私有桶，开启阻止公共访问，限定 HTTPS。专用 RAM 身份仅授权该桶 staff/v1/* 下的 oss:PutObject、oss:GetObject、oss:DeleteObject。检查版本控制、保留策略、备份和复制是否会阻止到期删除或留下历史副本。禁止对所有对象统一设置 60 天生命周期，录用人员的附件不在清理范围内。
+- 使用既有 STAFF_DOCUMENT_KEY，独立加密备份并验证恢复。不要重新生成、输出或上传密钥。保持 .env 为权限 600 的普通文件，保留本地 SES 补丁、反馈主题和邮件暂停配置。
+- 未配置桶或凭据时，新上传及需要访问 OSS 的预览返回 503，独立 worker 跳过清理。旧数据库证件仍可读取。
+- 在获准的隔离环境用虚构资料实测同地域内网 DNS、TLS、虚拟主机签名、加密上传、授权预览、删除与重复删除、匿名读取被拒。确认应用、代理、日志采集和错误追踪不记录邀请链接、请求体及身份信息。禁止使用真实候选人资料做探针。
+
+## 切换前
+
+1. 核实 staff 模块版本、角色冲突和 v2 契约。若仍为 v1，单独审批迁移与停写窗口，先验证备份恢复。在隔离副本使用维护账户演练 deploy/install-staff.sql，核对历史档案、唯一索引和 sms_runtime 最小权限。运行时不得执行 DDL。
+2. 核对 Git 目标、配置摘要、运行镜像、原权限与计费摘要、邮件暂停及待发数、备份、员工会话、心跳和短信队列。保留回退镜像和配置。旧 deploy/release-staff.sh 有早期版本与文件范围限制，不适用于本次合并发布。
+3. 在隔离环境运行 bash deploy/test-mail-image.sh <候选镜像> --staff、PG16 迁移与恢复测试、浏览器及 JavaScript 回归。验证公开链接不需登录，三项必传，非授权角色访问证件返回 403，审计与到期清理正常。
+
+## 切换与验收
+
+- 经批准后按低峰维护流程切换，保证 app、sms-platform-worker、sms-work-watch 镜像一致，SMS_DB_MODE=runtime，ENABLE_IN_PROCESS_WORKERS=0，sms-worker.service 独占 background.lock。确认 Web 和独立 worker 获取一致的 OSS 配置，禁止输出值。
+- 确认静态目录可读，重新渲染 Nginx 模板并检查生效配置。单独 reload 不会执行镜像入口的模板渲染。验证 /api/staff/apply/ 上限 12m、代理覆盖 X-Real-IP、邀请入口关闭访问日志、填报页 no-referrer，禁止绕过代理直连应用。
+- 运行 bash deploy/verify-release.sh <完整提交号> 和 bash deploy/check-db-modules.sh。核对 HTTPS 静态文件、独占锁、服务稳定性、邮件暂停、授权与计费摘要。生产只读验收不提交申请、不打开证件。两者都会产生业务记录。
+- 清理任务按委内瑞拉日运行，重启可重扫，按每批 25 条删除已淘汰满 60 天的对象。核对 staff_review_log 的 attachment_cleanup、失败告警和滞留对象。对上传补偿失败按版本号核对元数据后人工复核，禁止批量清桶。
+- 异常时停止新申请和清理，保留审计与对象，恢复匹配 v2 契约且支持附件的已验证镜像及配置。若首次升级仅有 v1 回退点，须在开放写入前完成验证，失败按停写备份方案恢复匹配的数据库和镜像。开放写入后禁止覆盖新增档案或直接启动 v1。

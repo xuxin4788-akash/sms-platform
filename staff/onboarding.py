@@ -9,7 +9,7 @@ from uuid import uuid4
 from flask import g, jsonify, request
 from core.time_utils import ve_day_utc_bounds
 from database.locks import lock_users
-from . import application, risk, workflow as flow
+from . import attachments, application, risk, workflow as flow
 from .directory import leaders
 from .risk import StaffError
 from .workflow import integer, text
@@ -67,16 +67,17 @@ def public(db,token):
     if request.method!='POST':
         recruiter(db,uid)
         return jsonify(ok=True)
-    data = body()
+    recruiter(db,uid)
+    data = attachments.form_data()
     if data.get('website') or data.keys()-(application.INPUTS | {'website'}):
         raise StaffError()
-    lock_users(db,uid)
-    recruiter(db,uid)
-    if not db.execute('UPDATE staff_invite_links SET used_count=used_count+1 WHERE '+valid,
-                      (digest,datetime.utcnow())).rowcount:
-        raise StaffError()
-    flow.create(db,data,uid,None,link)
-    db.commit()
+    def reserve():
+        lock_users(db,uid)
+        recruiter(db,uid)
+        if not db.execute('UPDATE staff_invite_links SET used_count=used_count+1 WHERE '+valid,
+                          (digest,datetime.utcnow())).rowcount:
+            raise StaffError()
+    attachments.submit(db,data,uid,None,reserve,link)
     return jsonify(ok=True),201
 
 
@@ -94,9 +95,22 @@ def scoped_owner(db,user,data):
 def install(app,get_db,login_required,admin_required,permissions):
     @app.after_request
     def protect_staff_link(response):
-        if request.endpoint=='staff_apply':
+        if request.endpoint in ('staff_apply','staff_form'):
+            response.headers['Cache-Control']='no-store, private'
             response.headers['Referrer-Policy']='no-referrer'
         return response
+
+    @app.get('/apply/<token>')
+    def staff_form(token):
+        from flask import render_template
+        from core.assets import panel_assets
+        db = get_db()
+        try:
+            public(db,token)
+        except StaffError as exc:
+            db.rollback()
+            return 'No es posible procesar esta solicitud',429 if exc.status==429 else 400
+        return render_template('staff-apply.html',**panel_assets(app.static_folder))
 
     @app.route('/api/staff/apply/<token>',methods=['GET','POST'])
     def staff_apply(token):
@@ -105,6 +119,8 @@ def install(app,get_db,login_required,admin_required,permissions):
             return public(db,token)
         except StaffError as exc:
             db.rollback()
+            if exc.status==503:
+                return jsonify(error='Servicio no disponible'),503
             return jsonify(error='No es posible procesar esta solicitud / 当前无法受理此申请'),(429 if exc.status==429 else 400)
 
     @app.route('/api/staff/links',methods=['GET','POST'])
@@ -143,12 +159,11 @@ def install(app,get_db,login_required,admin_required,permissions):
     def staff_candidates(pid=None):
         db,user = get_db(),g.user
         if request.method=='POST':
-            data = body()
+            data = attachments.form_data()
             owner = scoped_owner(db,user,data)
             if data.keys()-(application.INPUTS | {'recruiter_id','source','notes'}):
                 raise StaffError()
-            key = flow.create(db,data,owner,user['id'])
-            db.commit()
+            key = attachments.submit(db,data,owner,user['id'],lambda:scoped_owner(db,user,data))
             return jsonify(id=key,revision=1),201
         where,args = flow.scope(db,user,permissions)
         role = user['role']
@@ -178,6 +193,17 @@ def install(app,get_db,login_required,admin_required,permissions):
         if not row:
             raise StaffError(403)
         result = present(row)
+        person = flow.profile(db,pid)
+        result['preview_fields'] = sorted(attachments.allowed(db,user,person,permissions)-{'back'})
+        result['can_review'] = person['stage'] in flow.MOVES and (
+            role!='hr_recruiter' or (person['stage']=='hr_review' and bool(person['invite_link_id'])))
+        if role in ('team_admin','data_agent','trainer'):
+            # Include qualifications in the detail view without contact data or ID.
+            answers = application.present({k:person[k] for k in application.COLUMNS
+                                           if k not in ('email','contact_phone')})
+            result.update(answers)
+        result['events'] = [dict(r) for r in db.execute("""SELECT action,occurred_at FROM staff_review_log
+            WHERE profile_id=? ORDER BY occurred_at""",(pid,)).fetchall()]
         if role in ('admin','hr_recruiter','trainer'):
             result['history'] = [dict(r) for r in db.execute("""SELECT h.stage,h.created_at,h.rejected_at,h.confirmed_at,h.reject_reason
                 FROM staff_profiles h JOIN staff_profiles p ON p.id=? AND h.id<>p.id

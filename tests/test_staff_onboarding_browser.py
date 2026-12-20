@@ -1,0 +1,139 @@
+"""Real login, anonymous multipart submission and review in isolated Chromium contexts."""
+import os
+import re
+import shutil
+import threading
+import unittest
+from unittest.mock import patch
+from werkzeug.serving import make_server, WSGIRequestHandler
+from staff_test_storage import Memory, candidate, image
+try:
+    from playwright.sync_api import sync_playwright, expect
+except ImportError:
+    sync_playwright=None
+
+
+class Quiet(WSGIRequestHandler):
+    def log_request(self,*args,**kwargs):
+        pass  # Invitation URLs are bearer secrets.
+
+
+@unittest.skipUnless(sync_playwright and shutil.which('chromium'),'requires local Chromium')
+class ReviewBrowser(unittest.TestCase):
+    def test_intake(self):
+        import voice_test_util as V
+        self.enterContext(patch.dict(os.environ,STAFF_DOCUMENT_KEY=os.urandom(32).hex()))
+        store=Memory()
+        self.enterContext(patch('staff.storage.backend',return_value=store))
+        a=V.setup_db()
+        self.addCleanup(V.teardown_db)
+        with a.app.app_context():
+            db=a.get_db()
+            for role in ('hr_recruiter','trainer'):
+                db.execute('INSERT INTO users(username,password_hash,role) VALUES (?,?,?)',
+                           (role,a.hash_password('sample123'),role))
+            db.commit()
+        server=make_server('127.0.0.1',0,a.app,threaded=True,request_handler=Quiet)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        host=f'http://127.0.0.1:{server.server_port}'
+        errors=[]
+        with sync_playwright() as pw:
+            browser=pw.chromium.launch(executable_path=shutil.which('chromium'))
+            def page():
+                p=browser.new_page()
+                p.route('https://**/*',lambda route:route.abort())
+                p.on('pageerror',lambda error:errors.append(str(error)))
+                p.add_init_script("""window.activeURLs=new Set();
+                    const make=URL.createObjectURL.bind(URL),release=URL.revokeObjectURL.bind(URL);
+                    URL.createObjectURL=b=>{const url=make(b);activeURLs.add(url);return url};
+                    URL.revokeObjectURL=u=>{activeURLs.delete(u);release(u)};""")
+                return p
+            def login(role):
+                p=page()
+                p.goto(host+'/login#/users')
+                p.fill('#login-username',role)
+                p.fill('#login-password','sample123')
+                p.press('#login-password','Enter')
+                expect(p.locator('.hire h1')).to_have_text('Ingreso de personal')
+                expect(p.locator('.sidebar-nav a:visible')).to_have_count(1)
+                expect(p.locator('#quick-sms-fab')).not_to_be_visible()
+                p.evaluate("location.hash='#/send'")
+                p.wait_for_url('**#/staff-onboarding',timeout=4000)
+                expect(p.locator('.hire h1')).to_be_visible()
+                return p
+            hr=login('hr_recruiter')
+            hr.click('[data-tab=links]')
+            hr.click('[data-area] .primary')
+            url=hr.locator('[data-link] input').input_value()
+            public=page()
+            public.set_viewport_size(dict(width=390,height=800))
+            response=public.goto(url)
+            self.assertEqual(response.headers['referrer-policy'],'no-referrer')
+            expect(public.locator('h1')).to_have_text('Postulación Gestión de Cobranza Remoto')
+            expect(public.locator('[name=residence_state] option')).to_have_count(25)
+            self.assertTrue(public.evaluate('document.documentElement.scrollWidth<=innerWidth'))
+            public.select_option('.language-picker','zh')
+            expect(public.locator('h1')).to_have_text('远程催收岗位申请')
+            public.select_option('.language-picker','es')
+            for k,v in candidate().items():
+                if k=='residence_state':
+                    public.select_option('[name='+k+']',v)
+                elif k=='power_backup':
+                    public.check('[value=Ninguno]')
+                    public.check('[value="Mini UPS"]')
+                    expect(public.locator('[value=Ninguno]')).not_to_be_checked()
+                elif v in (0,1):
+                    public.check(f'[name={k}][value="{v}"]')
+                else:
+                    public.fill('[name='+k+']',str(v))
+            for field in ('front','portrait'):
+                public.set_input_files('[name='+field+']',dict(name='test.jpg',mimeType='image/jpeg',buffer=image()))
+            public.set_input_files('[name=resume]',dict(name='cv.pdf',mimeType='application/pdf',buffer=b'x'*2097153))
+            public.click('[type=submit]')
+            expect(public.locator('[role=alert]')).to_contain_text('tamaño')
+            public.set_input_files('[name=resume]',dict(name='cv.pdf',mimeType='application/pdf',buffer=b'%PDF-1.4\n%%EOF'))
+            public.click('[type=submit]')
+            expect(public.locator('[role=status]')).to_contain_text('recibida')
+            self.assertEqual(len(store.objects),3)
+            hr.click('[data-tab=queue]')
+            expect(hr.locator('.flag')).to_have_count(1)
+            hr.click('[data-person]')
+            expect(hr.locator('dialog .split')).to_be_visible()
+            self.assertEqual(hr.evaluate('activeURLs.size'),0)
+            hr.click('[data-preview=resume]')
+            expect(hr.locator('dialog iframe')).to_have_attribute('src',re.compile('blob:.*'))
+            expect(hr.locator('a[download]')).to_be_visible()
+            hr.click('[data-preview=portrait]')
+            hr.wait_for_function("document.querySelector('.viewer img')?.naturalWidth>0")
+            hr.click('[data-scale="150"]')
+            hr.click('[data-turn="90"]')
+            self.assertIn('rotate(90deg)',hr.locator('.viewer img').get_attribute('style'))
+            self.assertEqual(hr.evaluate('activeURLs.size'),1)
+            hr.click('[data-preview=compare]')
+            expect(hr.locator('.compare img')).to_have_count(2)
+            expect(hr.locator('[data-media]')).to_contain_text(candidate()['identity'])
+            self.assertEqual(hr.evaluate('activeURLs.size'),2)
+            for lang,heading in [('zh','审批流水'),('es','Historial de revisión')]:
+                hr.select_option('[data-review-lang]',lang)
+                expect(hr.locator('dialog h3').filter(has_text=heading)).to_be_visible()
+                self.assertEqual(hr.evaluate('activeURLs.size'),2)
+            hr.click('[data-close]')
+            hr.wait_for_function('activeURLs.size===0')
+            for lang,title in [('zh','员工入职'),('es','Ingreso de personal')]:
+                hr.select_option('.topbar .language-picker',lang)
+                expect(hr.locator('.hire h1')).to_have_text(title)
+            hr.click('[data-person]')
+            hr.click('[value=hr_approve]')
+            expect(hr.locator('dialog.hire')).to_have_count(0)
+            trainer=login('trainer')
+            trainer.click('[data-person]')
+            trainer.click('[data-preview=front]')
+            expect(trainer.locator('.viewer img')).to_be_visible()
+            trainer.click('[value=training_confirm]')
+            expect(trainer.locator('[role=status]')).to_contain_text('TR-')
+            trainer.click('[data-tab=history]')
+            expect(trainer.locator('[data-area]')).to_contain_text('Asignar código')
+            self.assertFalse(errors,errors)
+            browser.close()

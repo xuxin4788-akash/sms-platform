@@ -9,7 +9,13 @@ export async function openStaffDocuments(parent, profile, viewer) {
     const panel = document.createElement('dialog');
     panel.style.cssText='width:min(580px,94vw);max-height:88vh;overflow:auto;border:1px solid #dce3ee;border-radius:14px;margin:auto;padding:20px;color:inherit';
     parent.append(panel);
-    panel.onclose=()=>panel.remove();
+    let blobURL;
+    function clearImage() {
+        if (blobURL) URL.revokeObjectURL(blobURL);
+        blobURL = null;
+        preview.replaceChildren();
+    }
+    panel.onclose=()=>{clearImage();panel.remove();};
     panel.innerHTML=`<div class="flex-between"><h3></h3><button class="btn btn-secondary btn-sm">${t('Cerrar','关闭')}</button></div>
         <p class="text-secondary"></p><p>${t('JPG, PNG o WebP · 4 MB y 16 MP por foto. Los campos vacíos conservan los datos guardados.',
         '支持 JPG、PNG、WebP，每张限 4 MB 和 1600 万像素。留空保留原资料。')}</p>
@@ -28,7 +34,7 @@ export async function openStaffDocuments(parent, profile, viewer) {
     async function run(fn) {
         if (!valid() || form.inert) return;
         form.inert=true;
-        preview.replaceChildren();
+        clearImage();
         status.textContent=t('Procesando…','处理中…');
         try {
             await fn();
@@ -41,6 +47,7 @@ export async function openStaffDocuments(parent, profile, viewer) {
         status.textContent=message;
         form.replaceChildren();
         for (const [key,title] of Object.entries(labels)) {
+            if (info.managed_photos && key!=='identity') continue;
             const line=document.createElement('div');
             line.style.marginBottom='12px';
             const saved=info.fields.includes(key);
@@ -55,18 +62,21 @@ export async function openStaffDocuments(parent, profile, viewer) {
                 view.onclick=()=>run(async()=>{
                     const body=new FormData();
                     body.set('field',key);
-                    const result=await call('view',body);
+                    const result=key==='identity' ? await call('view',body) :
+                        await fetch('/api/staff/'+profile.id+'/attachments/'+key,{headers:{'X-Work-User':String(viewer.id)}});
+                    if (key!=='identity' && !result.ok) throw new Error(t('No disponible','暂不可用'));
+                    const blob=key==='identity'?null:await result.blob();
                     if (!valid()) return;
                     status.textContent='';
                     const hide=document.createElement('button');
                     hide.type='button';
                     hide.className='btn btn-secondary btn-sm';
                     hide.textContent=t('Ocultar','隐藏');
-                    hide.onclick=()=>preview.replaceChildren();
+                    hide.onclick=clearImage;
                     preview.append(hide);
                     const item=document.createElement(key==='identity'?'p':'img');
                     if (key==='identity') item.textContent=result.value;
-                    else {item.src='data:image/jpeg;base64,'+result.value; item.alt=title; item.style.cssText='display:block;max-width:100%';}
+                    else {blobURL=URL.createObjectURL(blob); item.src=blobURL; item.alt=title; item.style.cssText='display:block;max-width:100%';}
                     preview.append(item);
                     preview.scrollIntoView({block:'nearest'});
                 });

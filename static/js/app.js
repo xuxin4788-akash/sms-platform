@@ -420,6 +420,8 @@ function goLogin() {
 }
 
 function showLogin() {
+    document.querySelectorAll('dialog.hire').forEach(d=>d.close());
+    if(state.currentPage==='staff-onboarding') document.getElementById('page-content')?.replaceChildren();
     scheduleEmployeeExpiry(null);
     WorkWatch.clear();
     clearExtensionPanel();
@@ -439,6 +441,7 @@ function showMainApp() {
     if (location.pathname === '/login') {
         history.replaceState(history.state, '', '/panel' + location.search + location.hash);
     }
+    document.body.classList.toggle('staff-only',staffOnly(state.user.role));
     WorkWatch.mount(state.user);
     clearExtensionPanel();
     document.getElementById('login-screen').style.display = 'none';
@@ -485,7 +488,9 @@ function showMainApp() {
                      'records', 'email', 'email-records', 'email-replies', 'my-account'];
         }
     }
+    document.getElementById('staff-home').style.display=canReview(state.user)?'flex':'none';
     applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement, state.user.agent_voice, state.user.blocked_pages);
+    if(staffOnly(role)||location.hash==='#/staff-onboarding') return navigateTo('staff-onboarding');
     if (role === 'data_agent') {
         closeSidebar();
         return navigateTo(window.location.hash.slice(2) || 'agent-report');
@@ -509,6 +514,7 @@ async function refreshManagerMenu() {
         // Keep the open editor and in-flight directory requests on the same viewer.
         const before = {...prior};
         Object.assign(prior,user);
+        document.getElementById('staff-home').style.display=canReview(user)?'flex':'none';
         applyRoleSidebar(user.role,user.sidebar,user.permissions,user.team_settlement,false,user.blocked_pages);
         if ((state.currentPage === 'settlement' &&
              (before.team_settlement !== user.team_settlement || before.team_export !== user.team_export)) ||
@@ -593,13 +599,34 @@ function renderAccessDenied(content) {
         '</div>';
 }
 
+function staffOnly(role){return role==='hr_recruiter'||role==='trainer';}
+function canReview(user){
+    return user && (staffOnly(user.role)||user.role==='admin'||
+        (user.role==='team_admin' && user.permissions?.includes('users'))||
+        (user.group_lead && user.permissions?.includes('agent-report')));
+}
 function navigateTo(page) {
     if (document.getElementById('shift-required')) return;
     usersPage?.cancelSearch();
     // A late response from a previous route may only update its detached view.
     const previous = document.getElementById('page-content');
     const content = previous.cloneNode(false);
+    previous.querySelectorAll('dialog.hire').forEach(d=>d.close());
     previous.replaceWith(content);
+    if(staffOnly(state.user?.role)){
+        page='staff-onboarding';
+        if(location.hash!=='#/staff-onboarding') history.replaceState(null,'','#/staff-onboarding');
+    }
+    document.getElementById('staff-home')?.classList.toggle('active',page==='staff-onboarding');
+    if(page==='staff-onboarding'&&canReview(state.user)){
+        state.currentPage=page;
+        closeSidebar();
+        document.querySelectorAll('.sidebar-nav [data-page]').forEach(el=>el.classList.remove('active'));
+        import('./staff/workbench.js').then(m=>{
+            if(content.isConnected&&canReview(state.user)) m.mount(content);
+        }).catch(()=>renderAccessDenied(content));
+        return;
+    }
     if (state.user && state.user.role === 'data_agent') {
         closeSidebar();
         if (!state.user.permissions.includes('agent-report')) {

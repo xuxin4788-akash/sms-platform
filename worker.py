@@ -19,6 +19,8 @@ def cleanup_cache(application):
 
 def serve(application, stop):
     threads = application.start_background_jobs(stop)
+    from staff.retention import daily
+    last_sweep = None
     minute = 0
     try:
         while not stop.wait(60):
@@ -31,6 +33,10 @@ def serve(application, stop):
                 cleanup_cache(application)
             except Exception:
                 application.app.logger.exception('Stats cache cleanup failed')
+            try:
+                last_sweep = daily(application,stop,last_sweep)
+            except Exception:
+                application.app.logger.warning('Staff retention unavailable')
     finally:
         stop.set()
         for thread in threads:

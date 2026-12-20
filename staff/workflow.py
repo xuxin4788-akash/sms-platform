@@ -83,10 +83,10 @@ def log(db,p,previous,action,actor,note=None,issued=None):
          issued,datetime.utcnow()))
 
 
-def create(db,data,recruiter,actor,link=None):
+def create(db,data,recruiter,actor,link=None,*,pid):
     fields = application.validate(data)
     risk.check(db,fields['phone_hash'],fields['identity_hash'])
-    pid,now = uuid4().hex,datetime.utcnow()
+    now = datetime.utcnow()
     fields.update(id=pid,stage='hr_review',enabled=0,recruiter_id=recruiter,
                   invite_link_id=link['id'] if link else None,
                   source=link['source'] if link else text(data,'source',size=100),
@@ -143,6 +143,9 @@ def review(db,user,permissions,pid,data):
     if not db.execute(f'SELECT 1 FROM staff_profiles WHERE id=? AND {where}',(pid,*args)).fetchone():
         raise StaffError(403)
     stage = p['stage']
+    # Recruiters retain read access to their funnel, not later approval powers.
+    if role=='hr_recruiter' and stage!='hr_review':
+        raise StaffError(403)
     if stage not in MOVES or action not in (*MOVES[stage],'reject'):
         raise StaffError(409)
     if role!='admin' and p['created_by']==uid and not p['invite_link_id'] and action!='edit':

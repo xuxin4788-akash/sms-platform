@@ -13,6 +13,7 @@
     <script defer src="/static/js/labels.js?v={{ asset_version }}"></script>
     <script defer src="/static/js/language.js?v={{ asset_version }}"></script>
     <link rel="stylesheet" href="/static/css/work-watch.css?v={{ asset_version }}">
+    <link rel="stylesheet" href="/static/css/staff.css?v={{ asset_version }}">
 </head>
 <body>
     {% if app_environment == 'test' %}
@@ -68,6 +69,10 @@
                     <span class="sidebar-title">Pagoserve SMS</span>
                 </div>
                 <nav class="sidebar-nav">
+                    <a href="#/staff-onboarding" class="nav-item" id="staff-home" style="display:none">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="4"/><path d="M2 21v-2a6 6 0 0 1 6-5h2a6 6 0 0 1 6 5v2m3-13v6m-3-3h6"/></svg>
+                        <span>Ingreso de personal</span>
+                    </a>
                     <a href="#/agent-report" class="nav-item" id="agent-home" data-page="agent-report" style="display:none">
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 17v-4m5 4V7m5 10v-7"/></svg>
                         <span>Resumen de agentes</span>

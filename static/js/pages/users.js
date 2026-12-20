@@ -154,6 +154,7 @@ export function createPage({
             var roleOptions = '<option value="">Todos los roles</option>';
             if (myRole === 'admin') {
                 roleOptions += '<option value="admin">Administrador del Sistema</option><option value="team_admin">Administrador de Equipo</option><option value="team_member">Miembro de Equipo</option>';
+                roleOptions += '<option value="hr_recruiter">RR. HH.</option><option value="trainer">Capacitación</option>';
                 roleOptions += customRolesOptionHTML(customRoles);
             } else {
                 roleOptions += '<option value="team_member">Miembro de Equipo</option><option value="data_agent">Data Agent</option>';
@@ -216,6 +217,7 @@ export function createPage({
         if (myRole === 'admin') {
             var customRoles = await loadCustomRoles();
             roleOptions = '<option value="team_admin">Administrador de Equipo</option><option value="team_member">Miembro de Equipo</option>';
+            roleOptions += '<option value="hr_recruiter">RR. HH.</option><option value="trainer">Capacitación</option>';
             roleOptions += customRolesOptionHTML(customRoles);
         } else if (myRole === 'team_admin') {
             const actions = state.user.userActions || {};
@@ -340,7 +342,7 @@ export function createPage({
         if (role.value === 'team_member' && team) {
             showExtensionCapacity(ext,team,[select.value]);
         } else {
-            ext.disabled = role.selectedOptions[0]?.dataset.lead === '1' || role.value === 'data_agent' || role.value === 'team_member';
+            ext.disabled = ['hr_recruiter','trainer'].includes(role.value) || role.selectedOptions[0]?.dataset.lead === '1' || role.value === 'data_agent' || role.value === 'team_member';
             ext.checked = false;
             ext.setCustomValidity('');
             if (ext.capacityNote) {
@@ -363,7 +365,7 @@ export function createPage({
         const group = document.getElementById('equipo-field-group');
         const teamSelect = document.getElementById('user-equipo-select');
         if (teamSelect) teamSelect.required = role === 'data_agent' || document.getElementById('add-user-role').selectedOptions[0]?.dataset.lead === '1';
-        if (group) group.style.display = admin ? 'none' : '';
+        if (group) group.style.display = admin || ['hr_recruiter','trainer'].includes(role) ? 'none' : '';
         const select = document.getElementById('add-user-country');
         document.getElementById('add-country-group').style.display = admin || member ? '' : 'none';
         document.getElementById('add-country-label').textContent = admin ?

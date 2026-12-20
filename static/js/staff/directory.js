@@ -108,6 +108,21 @@ export function openStaff() {
                 ${p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${lead ?
                 (p.bindings.length>=2?'2 / 2':choices?`<select class="form-control"><option value="">${t('Elegir cuenta','选择账户')}</option>${choices}</select>${btn('bind',t('Vincular','绑定'))}`:t('Sin cuentas libres','无空闲账户')) :
                 esc(owner?.username || '—')+' '+btn('edit',t('Editar','编辑'))}</td><td></td>`;
+            row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('files','Ver adjuntos'));
+            row.querySelector('[data-action=files]').onclick=async()=>{
+                const {preview}=await import('./preview.js');
+                if(!valid()) return;
+                const dialog=document.createElement('dialog');
+                dialog.className='hire';
+                dialog.innerHTML='<button>Cerrar</button><section data-docs></section>';
+                box.append(dialog);
+                dialog.querySelector('button').onclick=()=>dialog.close();
+                dialog.onclose=()=>dialog.remove();
+                dialog.showModal();
+                const fields=['resume','portrait'];
+                if(viewer.role==='admin') fields.push('front','identity');
+                preview(dialog,{id:p.id,preview_fields:fields});
+            };
             if (viewer.role === 'admin') {
                 row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('docs',t('Documentos','证件资料')));
                 row.querySelector('[data-action=docs]').onclick = async () => {

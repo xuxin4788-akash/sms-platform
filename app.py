@@ -239,7 +239,11 @@ def add_cache_headers(response):
     """Add cache headers: HTML must not be cached (so asset version bumps take effect);
     static files under /static/ use 1 hour cache with ETag validation."""
     if request.path in ('/', '/home', '/login', '/panel') or request.path.startswith('/api/'):
-        response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+        if request.endpoint in ('staff_attachment','staff_documents'):
+            response.headers['Cache-Control'] = 'no-store, private'
+            response.headers['X-Content-Type-Options'] = 'nosniff'
+        else:
+            response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
         response.headers['Pragma'] = 'no-cache'
         response.headers['Expires'] = '0'
     elif request.path.startswith('/static/'):
