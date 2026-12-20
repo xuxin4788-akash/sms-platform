@@ -186,7 +186,7 @@ main() {
     mkdir "$d/src"
     git archive "$target" | tar -xC "$d/src"
     cp "$d/ses_feedback.py" "$d/src/"
-    (cd "$d/src"; sha256sum app.py staff/*.py database/*.py deploy/install-staff.sql access_policy.py account_grants.py business_policy.py mail_guard.py ses_feedback.py sms_billing.py work_watch.py templates/index.html static/js/{app,access,staff,labels}.js static/js/staff/*.js) | sed 's|  |  /app/|' > "$d/files"
+    (cd "$d/src"; sha256sum app.py watch/*.py staff/*.py database/*.py deploy/install-staff.sql access_policy.py account_grants.py business_policy.py mail_guard.py ses_feedback.py sms_billing.py work_watch.py templates/index.html static/js/{app,access,staff,labels}.js static/js/staff/*.js) | sed 's|  |  /app/|' > "$d/files"
     label=sms-local:staff-${d##*/}
     docker build --label "org.opencontainers.image.revision=$target" --label "local.ses.sha256=$ses" -t "$label" "$d/src"
     id=$(docker image inspect -f '{{.Id}}' "$label")

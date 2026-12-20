@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
 import infinity_archive
-import work_watch as watch
+from watch import core as watch
 
 INTERVAL_MS = 180000
 
@@ -141,7 +141,7 @@ def main():
             count(*)>0 AND bool_and(is_active IS FALSE) AS paused FROM email_config""").fetchone()
         if check['ro']!='on' or not check['paused']:
             raise SystemExit('Read-only mode or mail pause not confirmed')
-        now=watch.now_ms()
+        now=watch.clock()
         day=args.day or (datetime.fromtimestamp(now/1000,timezone.utc)-timedelta(hours=4)).date().isoformat()
         rows=list(intervals(db,day,now,api['_real_infin8linx_rows'],api['_parse_cdr_datetime']))
     finally:

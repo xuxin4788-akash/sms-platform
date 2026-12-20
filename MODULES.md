@@ -25,11 +25,12 @@
 | 短信 | sms_numbers.py、sms_audit.py、sms_billing.py 及 app.py 发送流程 | 批量与重试、额度、价格快照、结算 |
 | 邮件 | mail_guard.py、ses_feedback.py 及 app.py 邮件路由 | 离线模拟频率、授权、回执与暂停保护 |
 | 电话与报表同步 | infinity_archive.py、report_refresh.py | 话单时间、分机归属、重复统计 |
-| 心跳和提醒 | work_watch.py、scripts/idle_intervals.py | 在线状态、警告统计、管辖范围 |
+| 签到与心跳 | work_watch.py、watch/core.py、watch/api.py、watch/routes.py | 业务事务保存点、门禁和心跳 |
+| 扫描和提醒 | watch/scanner.py、watch/events.py、scripts/idle_intervals.py | 在线状态、警告统计、管辖范围 |
 
 ## 依赖和维护入口
 
-app.py 负责组装服务并保留公共助手的旧名称。向子模块显式传入所需回调，禁止传递整个应用模块。core、reports、database、auth、users 和 contacts 可单独导入，导入时不得加载 app、连接数据库或启动线程。
+app.py 负责组装服务并保留公共助手的旧名称。向子模块显式传入所需回调，禁止传递整个应用模块。core、reports、database、auth、watch、users 和 contacts 可单独导入，导入时不得加载 app、连接数据库或启动线程。
 
 用户和联系人模块通过各自的 `api.install(app, deps)` 直接注册 Flask 路由，保留原函数名作为 endpoint。变更时核对登录检查、Data Agent 白名单和报表超时条件。共用的团队范围和分机库存服务由 app.py 注入，补分配接口继续由 app.py 注册。批量改密先计算哈希，持锁后再次校验会话、权限和确认签名。清理循环由现有任务入口启动，跨进程防重依赖数据库中的成功日期。
 

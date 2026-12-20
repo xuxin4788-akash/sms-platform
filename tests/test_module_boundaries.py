@@ -32,7 +32,7 @@ class ModuleBoundaries(unittest.TestCase):
                    for p in paths}
         self.assertTrue({'core','core.time_utils','core.http_utils','core.errors','cli',
                          'users','users.api','users.routes','users.batch','users.permissions',
-                         'contacts','contacts.api','contacts.routes','contacts.cleanup'} <= modules.keys())
+                         'contacts','contacts.api','contacts.routes','contacts.cleanup','watch','watch.core','watch.api','watch.events','watch.scanner','watch.routes'} <= modules.keys())
         graph = {name:set(dependencies(path)) & modules.keys() for name,path in modules.items()}
         for name, deps in graph.items():
             self.assertNotIn('app',deps, name+' must receive its Flask dependencies at registration')
@@ -42,7 +42,7 @@ class ModuleBoundaries(unittest.TestCase):
         subprocess.run([sys.executable,'-B','-c',"""
 import sys
 import account_grants, business_policy, access_policy, work_watch, infinity_archive
-assert not {'app','staff.documents','staff.photos','staff.routes'} & sys.modules.keys()
+assert not {'app','staff.documents','staff.photos','staff.routes','watch.scanner'} & sys.modules.keys()
 """],cwd=ROOT,check=True)
 
     def test_no_self_module_injection(self):
@@ -85,7 +85,7 @@ with ExitStack() as stack:
         pass
     else:
         stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
-    for name in ('core','reports','database','auth','users','contacts'):
+    for name in ('core','reports','database','auth','users','contacts','watch'):
         package = importlib.import_module(name)
         for item in pkgutil.walk_packages(package.__path__, name+'.'):
             importlib.import_module(item.name)
@@ -159,7 +159,11 @@ with ExitStack() as stack:
         deps.get_db.assert_not_called()
 
     def test_staff_table_ownership(self):
-        for source in ROOT.glob('*.py'):
+        for source in ROOT.rglob('*.py'):
+            relative = source.relative_to(ROOT)
+            if relative.parts[0] in ('staff','tests','instance','node_modules') or any(
+                    not part.isidentifier() for part in relative.parts[:-1]):
+                continue
             self.assertNotRegex(source.read_text(),
                 r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|documents|document_log)\b',
                 f'{source.name} must use staff interfaces')
