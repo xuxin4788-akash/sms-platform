@@ -13,6 +13,19 @@ class FixedTime(datetime):
 
 
 class CallMethods(unittest.TestCase):
+    def test_hangup_uses_shared_transport(self):
+        a = V.A
+        cfg = dict(api_domain='voice.invalid', voice_scheme='https')
+        with patch.object(a, 'infin8linx_get_token', return_value=('sample', '')), \
+                patch.object(a.http_requests, 'post') as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {'ret': 200, 'data': {'status': 0}}
+            self.assertEqual(a.infin8linx_hangup(cfg, '1001'), (True, ''))
+            post.assert_called_once_with('https://voice.invalid', timeout=15, data={
+                'service': 'App.Sip_Call.HangupCall', 'token': 'sample', 'extnumber': '1001'})
+            post.return_value.json.return_value = {'ret': 200, 'data': {'status': 1, 'desc': 'busy'}}
+            self.assertEqual(a.infin8linx_hangup(cfg, '1001'), (False, 'busy'))
+
     def test_team_usage_dates(self):
         a = V.setup_db()
         self.addCleanup(V.teardown_db)

@@ -31,6 +31,7 @@ class ModuleBoundaries(unittest.TestCase):
         modules = {'.'.join(p.relative_to(ROOT).with_suffix('').parts).removesuffix('.__init__'):p
                    for p in paths}
         self.assertTrue({'core','core.time_utils','core.http_utils','core.errors','cli',
+                         'voice','voice.api','voice.routes','voice.extensions','voice.infinity','voice.callbacks',
                          'mailer','mailer.api','mailer.config','mailer.queue','mailer.feedback','mailer.routes',
                          'reports.api','reports.routes','users','users.api','users.routes','users.batch','users.permissions',
                          'contacts','contacts.api','contacts.routes','contacts.cleanup','watch','watch.core','watch.api','watch.events','watch.scanner','watch.routes'} <= modules.keys())
@@ -86,7 +87,7 @@ with ExitStack() as stack:
         pass
     else:
         stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
-    for name in ('core','reports','database','auth','users','contacts','watch','mailer'):
+    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice'):
         package = importlib.import_module(name)
         for item in pkgutil.walk_packages(package.__path__, name+'.'):
             importlib.import_module(item.name)
@@ -263,6 +264,75 @@ with ExitStack() as stack:
                     self.assertIsNone(verdict)
                 else:
                     self.assertEqual(server.make_response(verdict).status_code, 403)
+        deps.get_db.assert_not_called()
+
+    def test_voice_endpoints_match_18c4af2(self):
+        from flask import Flask, request
+        from unittest.mock import Mock
+        from auth import security
+        from voice import api
+
+        server = Flask('voice-test', static_folder=None)
+        server.config['APP_ENVIRONMENT'] = 'test'
+        security.configure(server)
+        deps = Mock()
+        deps.login_required = deps.manager_required = deps.admin_required = lambda fn: fn
+        api.install(server, deps)
+        expected = [
+            ('/api/admin/voice/cdr', 'GET', 'admin_voice_report'),
+            ('/api/admin/voice/extension-stats', 'GET', 'admin_voice_report'),
+            ('/api/admin/voice/extension-summary', 'GET', 'admin_voice_extension_summary'),
+            ('/api/agent/voice/<report>', 'GET', 'agent_voice'),
+            ('/api/config/voice', 'GET', 'voice_get_config'),
+            ('/api/config/voice', 'POST', 'voice_create_config'),
+            ('/api/config/voice/<int:config_id>', 'DELETE', 'voice_delete_config'),
+            ('/api/config/voice/<int:config_id>', 'PUT', 'voice_update_config'),
+            ('/api/config/voice/test', 'POST', 'voice_test_config'),
+            ('/api/extensions', 'GET', 'list_extensions'),
+            ('/api/extensions', 'POST', 'add_extensions'),
+            ('/api/extensions/<int:ext_id>', 'DELETE', 'delete_extension'),
+            ('/api/extensions/template', 'GET', 'download_extensions_template'),
+            ('/api/my-extension', 'GET', 'my_extension'),
+            ('/api/users/refill-extensions', 'POST', 'refill_extensions'),
+            ('/api/voice/call', 'POST', 'voice_place_call_route'),
+            ('/api/voice/cdr', 'GET', 'voice_cdr_export'),
+            ('/api/voice/cdr', 'POST', 'voice_cdr_callback'),
+            ('/api/voice/cdr-recording', 'GET', 'voice_cdr_recording_url'),
+            ('/api/voice/cdr/status', 'POST', 'voice_cdr_status_callback'),
+            ('/api/voice/extension-stats', 'GET', 'voice_extension_stats'),
+            ('/api/voice/extension-summary', 'GET', 'voice_extension_summary'),
+            ('/api/voice/hangup', 'POST', 'voice_hangup_route'),
+            ('/api/voice/monitor', 'GET', 'voice_monitor'),
+            ('/api/voice/query-status', 'POST', 'voice_query_status_route'),
+            ('/api/voice/recording', 'GET', 'voice_recording_url'),
+            ('/api/voice/records', 'GET', 'voice_list_records'),
+        ]
+        self.assertCountEqual([(r.rule, ','.join(sorted(r.methods - {'OPTIONS', 'HEAD'})), r.endpoint)
+                               for r in server.url_map.iter_rules()], expected)
+        callbacks = {'voice_cdr_callback', 'voice_cdr_status_callback'}
+        self.assertEqual(security.CALLBACKS.intersection(e for _, _, e in expected), callbacks)
+        for path, methods, endpoint in expected:
+            if 'POST' not in methods:
+                continue
+            with server.test_request_context(path, method='POST', headers={'Sec-Fetch-Site':'cross-site'}):
+                self.assertEqual(request.endpoint, endpoint)
+                verdict = server.preprocess_request()
+                if endpoint in callbacks:
+                    self.assertIsNone(verdict)
+                else:
+                    self.assertEqual(server.make_response(verdict).status_code, 403)
+        # Private writes get 403 even for a trusted cross-origin client. Private
+        # reads keep the existing API response but never grant CORS access.
+        trusted = {'Origin':'http://localhost', 'Sec-Fetch-Site':'cross-site'}
+        with server.test_request_context('/api/voice/call', method='POST', headers=trusted):
+            self.assertIsNone(server.preprocess_request())
+        for path in ('/api/extensions', '/api/my-extension', '/api/users/refill-extensions'):
+            for method in ('GET', 'POST'):
+                with server.test_request_context(path, method=method, headers=trusted):
+                    if method == 'POST':
+                        self.assertEqual(server.make_response(server.preprocess_request()).status_code, 403)
+                    response = server.process_response(server.response_class())
+                    self.assertNotIn('Access-Control-Allow-Origin', response.headers)
         deps.get_db.assert_not_called()
 
     def test_staff_table_ownership(self):

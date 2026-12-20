@@ -7,15 +7,15 @@ import io
 import json
 import os
 from collections import Counter, defaultdict
-from datetime import timedelta, timezone
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from database import provider_secrets
 from zoneinfo import ZoneInfo
 
 import psycopg2
 from flask import Flask, jsonify, g, request
 
 import infinity_archive
-from scripts.audit_overview_scope import helpers
+from scripts.audit_overview_scope import definitions, helpers
 
 
 def require(ok, label):
@@ -34,7 +34,7 @@ def load(conn):
         _utc_to_ve parse_infinity_time _voice_ts_to_ve _voice_espera_seg
         voice_cdr_export voice_extension_stats voice_extension_summary""".split())
     nodes = []
-    for node in ast.parse(Path('app.py').read_bytes()).body:
+    for node in definitions('voice/infinity.py', 'voice/routes.py'):
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []
             name = node.name
@@ -46,9 +46,12 @@ def load(conn):
             nodes.append(node)
             names.remove(name)
     require(not names, 'report version')
-    env.update(app=Flask('audit'), jsonify=jsonify, g=g, request=request, os=os,
+    env.update(provider_secrets=provider_secrets, app=Flask('audit'), jsonify=jsonify, g=g, request=request, os=os,
                timezone=timezone, VE_TZ=ZoneInfo('America/Caracas'), infinity_archive=infinity_archive)
     exec(compile(ast.Module(nodes, []), 'app.py', 'exec'), env)
+    from types import SimpleNamespace
+    env['deps'] = SimpleNamespace(clock=lambda: datetime, _real_infin8linx_rows=env["_real_infin8linx_rows"],
+                                  _voice_cdr_require_infinity=env['_voice_cdr_require_infinity'])
     return env
 
 

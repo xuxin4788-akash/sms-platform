@@ -13,7 +13,7 @@ cases=(test_ses_policy test_email_policy test_mail_billing_policy test_group_lea
   test_role_menu_policy test_access_policy test_business_policy test_work_watch test_team_clock test_sms_charge_policy)
 if [[ ${2:-} != --baseline ]]; then
   if [[ ${2:-} == --staff ]]; then
-    cases+=(test_module_boundaries test_timezone_audit test_watch_touch_policy test_cli_policy test_job_runner_policy test_team_scale_policy test_provider_policy test_security_policy test_database_policy test_staff_documents_policy test_staff_policy test_staff_release_policy)
+    cases+=(test_voice_methods test_voice_reports_audit test_agent_extensions_policy test_extension_keys_policy test_extension_policy test_infinity_policy test_module_boundaries test_timezone_audit test_watch_touch_policy test_cli_policy test_job_runner_policy test_team_scale_policy test_provider_policy test_security_policy test_database_policy test_staff_documents_policy test_staff_policy test_staff_release_policy)
   fi
   cases+=(test_email_frequency_policy test_report_speed_policy test_report_refresh_policy test_watch_performance)
   # Copy only tracked candidate files from the image, never the server directory.

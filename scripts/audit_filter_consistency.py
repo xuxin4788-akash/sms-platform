@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import psycopg2
 from flask import Flask, g, jsonify, request
 
-from scripts.audit_overview_scope import helpers
+from scripts.audit_overview_scope import definitions, helpers
 
 
 def load(conn):
@@ -25,7 +25,7 @@ def load(conn):
         _sms_report_source _pg_sms_page _record_query _record_list _export_records _export_filename _utc_to_ve
         activity_feed _activity_csv _activity_cap """.split())
     nodes = []
-    for node in ast.parse(Path('app.py').read_bytes()).body:
+    for node in definitions('voice/infinity.py'):
         if isinstance(node, ast.FunctionDef) and node.name in wanted:
             node.decorator_list = []
             nodes.append(node)

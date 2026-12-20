@@ -12,7 +12,7 @@ db=$(docker compose ps -q db)
 [[ $(docker inspect -f '{{.State.Health.Status}}' "$db") == healthy ]] || fail "数据库未就绪"
 [[ -z $(docker port "$db") ]] || fail "数据库存在对外端口"
 # Enumerate package files from the release, so missing local files also fail verification.
-modules=$(git ls-tree -r --name-only "$head" -- 'core/' 'watch/' 'users/' 'contacts/' 'auth/' 'reports/' 'mailer/' 'staff/' 'database/' 'static/js/staff/' 'deploy/install-staff.sql')
+modules=$(git ls-tree -r --name-only "$head" -- 'core/' 'watch/' 'users/' 'contacts/' 'auth/' 'reports/' 'mailer/' 'voice/' 'staff/' 'database/' 'static/js/staff/' 'deploy/install-staff.sql')
 mapfile -t module_files <<< "$modules"
 frontend=$(git ls-tree -r --name-only "$head" -- 'static/js/core/' 'static/js/pages/')
 mapfile -t frontend_files <<< "$frontend"

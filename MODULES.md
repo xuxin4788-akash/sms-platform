@@ -31,6 +31,10 @@
 | 邮件路由与配置 | mailer/api.py、routes.py、config.py | 31 条路由及回调豁免、价格、凭据双读与 APP 发件人范围。邮件统计仍由 reports 注册 |
 | 邮件队列与反馈 | mailer/queue.py、feedback.py、mail_guard.py、ses_feedback.py | 队列锁、暂停、频率、授权、退订、回执与回信归属。保留本地 SES 补丁接口 |
 | 邮件页面 | static/js/pages/email.js | 按路由加载发送、记录、回信、发件人、价格及统一配置页邮件区块。暂停时禁止发送 |
+| 语音配置、外呼及报表 | voice/api.py、routes.py、infinity.py | Infinity 令牌加密、分页、缓存上限、录音与挂断。运营商 +8 转 UTC 存储，VE 展示 |
+| 话单回调 | voice/callbacks.py | 两个回调 endpoint、通话匹配、终态幂等及缓存失效 |
+| 分机 | voice/extensions.py | 密钥、库存、补分配、分机归属快照与跨源保护 |
+| 语音及分机页面 | static/js/pages/voice.js、extensions.js、voice-filters.js | 按路由加载，复用报表筛选，已转换的 VE 时间直接展示 |
 | 电话与报表同步 | infinity_archive.py、report_refresh.py | 话单时间、分机归属、重复统计 |
 | 签到与心跳 | work_watch.py、watch/core.py、watch/api.py、watch/routes.py | 业务事务保存点、门禁和心跳 |
 | 扫描和提醒 | watch/scanner.py、watch/events.py、scripts/idle_intervals.py | 在线状态、警告统计、管辖范围 |
@@ -39,7 +43,7 @@
 
 app.py 负责组装服务并保留公共助手的旧名称。向子模块显式传入所需回调，禁止传递整个应用模块。core、reports、database、auth、watch、users 和 contacts 可单独导入，导入时不得加载 app、连接数据库或启动线程。
 
-邮件、用户和联系人模块通过各自的 `api.install(app, deps)` 直接注册 Flask 路由，保留原函数名作为 endpoint。变更时核对登录检查、Data Agent 白名单和报表超时条件。共用的团队范围和分机库存服务由 app.py 注入，补分配接口继续由 app.py 注册。批量改密先计算哈希，持锁后再次校验会话、权限和确认签名。清理循环由现有任务入口启动，跨进程防重依赖数据库中的成功日期。
+语音、邮件、用户和联系人模块通过各自的 `api.install(app, deps)` 直接注册 Flask 路由，保留原函数名作为 endpoint。变更时核对登录检查、Data Agent 白名单和报表超时条件。app.py 注入团队范围及分机服务。语音模块直接注册 26 个 endpoint、27 条规则，包括补分配。通话统计汇总 voice_statistics 仍由 reports 注册。批量改密先计算哈希，持锁后再次校验会话、权限和确认签名。清理循环由现有任务入口启动，跨进程防重依赖数据库中的成功日期。
 
 只读审计通过 `scripts/audit_overview_scope.py` 的 `definitions` 读取模块定义。改动权限或联系人助手时联测 `audit_contact_scope.py`，避免只读脚本意外执行应用初始化。
 
@@ -54,7 +58,7 @@ app.py 负责组装服务并保留公共助手的旧名称。向子模块显式�
 - 每项独立业务建立自己的目录、接口、数据访问、页面及测试。应用入口负责注册和传入依赖。业务模块避免反向导入 app 或启动后台进程。
 - 权限校验保留在后端。账户授权与员工解绑共用同一事务，失败一并回滚。其他业务模块通过员工模块公开函数访问绑定，证件只走独立管理员接口。
 - 面板脚本与样式按路径和内容生成统一版本，首次计算后在进程内缓存。发布时应用和 Nginx 使用同一构建并重启应用进程。模板通过 import map 统一嵌套依赖版本，要求浏览器支持 ES 模块和 import map。不要手写版本参数。
-- 新页面从 core/ 显式导入 API、状态、格式和语言助手。bridge.js 为旧脚本提供全局兼容。邮件、用户管理、联系人和分组按需动态导入，createPage(ui) 接收界面回调，复用已加载页面并避免迟到的响应覆盖新页面。
+- 新页面从 core/ 显式导入 API、状态、格式和语言助手。bridge.js 为旧脚本提供全局兼容。语音、分机、邮件、用户管理、联系人和分组按需动态导入，createPage(ui) 接收界面回调，复用已加载页面并避免迟到的响应覆盖新页面。
 - 报表以 DATA_SPEC.md 和现有回归基准为依据。后续甲方分案回款导入和绩效计算各自独立，按业务时间查询绑定历史，无需读取证件。
 - 数据库新增结构提供可重复执行的安装脚本和最小权限。部署前核对运行环境差异及自定义补丁。验收检查代码、镜像及静态资源。模块拆分本身不要求增加容器。
 
@@ -78,4 +82,4 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 ## 后续拆分顺序
 
 1. 员工综合报表提取一套查询、排序和导出逻辑，核对相同范围的账号集合和金额。
-2. 邮件拆分复审后，依次独立拆分电话和短信的发送与回执流程。分批验证幂等性、历史快照及计费，不在一次发布中同时改写三条线路。
+2. 语音拆分复审后，单独拆分短信发送与回执流程。分批验证幂等性、历史快照及计费，不在一次发布中同时改写三条线路。

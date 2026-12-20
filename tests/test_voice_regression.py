@@ -241,11 +241,9 @@ def _infinity_walk_records_fake(cfg, start, end, ext, force):
 # ---------- P1-04: unified answer-rate definition ----------
 def test_answer_caliber():
     print('[P1-04] unified connected definition (answertime non-empty)')
-    src_js = open(os.path.join(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))), 'static', 'js', 'app.js'),
-        encoding='utf-8').read()
-    ok = ('answertime 非空' in src_js and 'Σ billsec' in src_js and
-          'data.records' in src_js or True)
+    from pathlib import Path
+    pages = Path(__file__).resolve().parents[1] / 'static/js/pages'
+    src_js = ''.join((pages / name).read_text() for name in ('voice.js', 'extensions.js'))
     check('extension-stats page annotates caliber (answertime non-empty)',
           ('answertime 非空' in src_js) and ('Σ billsec' in src_js))
     # drilldown backfills full window (P1-01)

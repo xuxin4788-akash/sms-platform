@@ -22,7 +22,8 @@ _SRC = open(APP_PATH, encoding='utf-8').read()
 for module in ('core/time_utils.py', 'core/http_utils.py', 'core/errors.py', 'cli.py',
                'users/routes.py', 'users/permissions.py', 'users/batch.py',
                'contacts/routes.py', 'contacts/cleanup.py', *sorted(Path(APP_PATH).parent.glob('reports/*.py')),
-               *sorted(Path(APP_PATH).parent.glob('mailer/*.py'))):
+               *sorted(Path(APP_PATH).parent.glob('mailer/*.py')),
+               *sorted(Path(APP_PATH).parent.glob('voice/*.py'))):
     with open(os.path.join(os.path.dirname(APP_PATH), module), encoding='utf-8') as source:
         _SRC += '\n' + source.read()
 _SPEC = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'DATA_SPEC.md'),

@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 test('extension summary scopes cards and employees, resets filters and hides private fields', async () => {
-    const source = fs.readFileSync(path.join(__dirname, '../static/js/app.js'), 'utf8');
+    const source = ['voice-filters','voice','extensions'].map(name => fs.readFileSync(path.join(__dirname, '../static/js/pages/'+name+'.js'), 'utf8')).join('\n');
     const page = {querySelectorAll: () => []};
     const body = {};
     const state = {user: {role: 'admin'}};
@@ -23,7 +23,7 @@ test('extension summary scopes cards and employees, resets filters and hides pri
         }
     });
     vm.runInContext(source.slice(source.indexOf('function voiceAdminView('),
-        source.indexOf('function voiceCdrExtUrl(')), ctx);
+        source.indexOf('export {')), ctx);
     vm.runInContext(source.slice(source.indexOf('function renderExtensionStats('),
         source.indexOf('function loadExtensions(')), ctx);
     const cards = () => [...body.innerHTML.matchAll(/class="stat-num"[^>]*>(\d+)/g)].map(m => Number(m[1]));
@@ -48,7 +48,7 @@ test('extension summary scopes cards and employees, resets filters and hides pri
 });
 
 test('daily drill-down narrows to the selected snapshot owner', () => {
-    const source = fs.readFileSync(path.join(__dirname, '../static/js/app.js'), 'utf8');
+    const source = ['voice-filters','voice','extensions'].map(name => fs.readFileSync(path.join(__dirname, '../static/js/pages/'+name+'.js'), 'utf8')).join('\n');
     const ctx = vm.createContext({state:{voiceCdrStats:{country:'mx'}}, location:{hash:''}});
     vm.runInContext(source.slice(source.indexOf('function voiceCdrStatsDrillDown('),
         source.indexOf('async function voiceCdrStatsExport(')),ctx);

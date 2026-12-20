@@ -25,7 +25,8 @@ def definitions(*domains):
     for domain in domains:
         for node in ast.parse(Path(domain).read_bytes()).body:
             if isinstance(node, ast.FunctionDef) and node.name == 'install':
-                yield from (item for item in node.body if isinstance(item, ast.FunctionDef))
+                yield from (item for item in node.body if isinstance(item, ast.FunctionDef) or
+                            (isinstance(item, ast.Assign) and isinstance(item.value, (ast.Dict, ast.Constant))))
             else:
                 yield node
     yield from ast.parse(Path('app.py').read_bytes()).body
@@ -38,7 +39,7 @@ def helpers(db_conn):
         AVAILABLE_PAGES ADMIN_ONLY_PAGES DEFAULT_ROLE_PERMISSIONS AUTO_GRANT_PAGES
         RETIRED_PAGE_IDS ROLE_MENU_KEY""".split())
     keep = []
-    for node in definitions('users/permissions.py'):
+    for node in definitions('users/permissions.py', 'voice/infinity.py', 'voice/callbacks.py'):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef)):
             name = node.name
         elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):

@@ -32,7 +32,8 @@ import voice_test_util as V  # noqa: E402
 # --------------------------------------------------------------------------
 def test_callback_no_longer_emits_type_mismatch_pattern():
     import app as A
-    src = open(A.__file__, encoding='utf-8').read()
+    from voice import callbacks
+    src = open(callbacks.__file__, encoding='utf-8').read()
     # The exact P0-01 pattern must be gone from the callback UPDATE statements.
     bad_ts_pattern = "COALESCE(NULLIF(?, ''), answer_at)"
     bad_ts_pattern2 = "COALESCE(NULLIF(?, ''), finished_at)"
