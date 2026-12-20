@@ -357,29 +357,34 @@ function watchReport(host, key, result, reload, dirty = () => false) {
 async function renderAgentReport(container) {
     const viewer = state.user;
     const analyst = viewer.role === 'data_agent';
-    const scopeLabel = viewer.group_lead ? smsText('Líder de grupo · Cuentas asignadas · Hora de Venezuela','组长 · 仅限已分配账户 · 委内瑞拉时间') : analyst ? 'Solo lectura · Hora de Venezuela · Solo cuentas asignadas' :
+    const scopeLabel = viewer.group_lead ? 'Líder de grupo · Cuentas asignadas · Hora de Venezuela' : analyst ? 'Solo lectura · Hora de Venezuela · Solo cuentas asignadas' :
         viewer.role === 'admin' ? 'Hora de Venezuela · Todos los equipos activos' : 'Hora de Venezuela · Mi equipo';
     const active = () => form.isConnected && state.user === viewer;
     const esc = v => escapeHtml(String(v ?? '—'));
     const cols = {
-        name:'Cuenta',team:'Equipo',presence:smsText('Estado actual','当前状态'),
-        warnings:smsText('Alertas de inactividad','无行为警告'),
-        idle_notices:smsText('Avisos de 3 min','3分钟提醒次数'),
-        idle_warnings:smsText('Alertas de 10 min','10分钟警告次数'),
-        idle_intervals:smsText('Intervalos de 3 min','3分钟无行为区间数'),
-        idle_seconds:smsText('Inactividad acumulada','累计无行为时长'),
-        logouts:smsText('Salidas voluntarias','主动退出'),
-        drops:smsText('Desconexiones','异常掉线'),offline:smsText('Tiempo sin conexión','累计离线'),lead_name:'Líder asignado',country:'País',extensions:'Extensiones',calls:'Llamadas',
+        name:'Cuenta',team:'Equipo',presence:'Estado actual',
+        warnings:'Alertas de inactividad',
+        idle_notices:'Avisos de 3 min',
+        idle_warnings:'Alertas de 10 min',
+        idle_intervals:'Intervalos de 3 min',
+        idle_seconds:'Inactividad acumulada',
+        logouts:'Salidas voluntarias',
+        drops:'Desconexiones',offline:'Tiempo sin conexión',lead_name:'Líder asignado',country:'País',extensions:'Extensiones',calls:'Llamadas',
         answered:'Conectadas',missed:'Sin conexión',rate:'Conexión',seconds:'Duración',
         sms:'SMS',sms_ok:'SMS enviados',sms_failed:'SMS fallidos',segments:'Segmentos',
         mail:'Correos',mail_ok:'Correos enviados',mail_failed:'Correos fallidos',unique_calls:'Destinos únicos',
         average:'Promedio',long_calls:'Más de 30 s',recordings:'Grabaciones',unique_sms:'Números SMS únicos',
         first:'Primera llamada',last:'Última llamada'
     };
+    const shortTitles = {
+        presence:'Estado', warnings:'Alertas inact.', idle_notices:'Avisos 3m',
+        idle_warnings:'Alertas 10m', idle_intervals:'Tramos 3m', idle_seconds:'Tiempo inact.',
+        logouts:'Salidas', offline:'Tiempo offline', unique_sms:'SMS únicos', unique_calls:'Dest. únicos'
+    };
     const format = (k,v) => v == null || v === '' ? '—' : k==='rate' ? v.toFixed(2)+'%' :
-        k==='presence'?({online:smsText('En línea','在线'),off:smsText('Fuera de turno','未上班'),
-        break:smsText('Almuerzo','午休中'),stale:smsText('Sin señal','连接异常'),lost:smsText('Desconectado','掉线'),
-        logout:smsText('Sesión cerrada','已退出')})[v] :
+        k==='presence'?({online:'En línea',off:'Fuera de turno',
+        break:'Almuerzo',stale:'Sin señal',lost:'Desconectado',
+        logout:'Sesión cerrada'})[v] :
         ['seconds','average','offline','idle_seconds'].includes(k) ? voiceCdrClock(v) : esc(v);
     container.innerHTML = `<div class="agent-overview">
         <h1>Resumen de agentes</h1><p>${scopeLabel}</p>
@@ -392,7 +397,7 @@ async function renderAgentReport(container) {
         <label>Buscar cuenta<input name="query" type="search" placeholder="Nombre de usuario"></label>
         <details class="agent-picker"><summary>Miembros</summary><div></div></details>
         <details class="agent-picker" data-columns><summary>Columnas</summary><div>
-            <button type="button" data-show-all>${document.documentElement.lang.startsWith('en') ? 'Show all' : smsText('Mostrar todas','全部显示')}</button>
+            <button type="button" data-show-all>Mostrar todas</button>
         </div></details>
         <button class="btn btn-primary">Consultar</button>
         <button type="button" class="btn btn-secondary" data-reset>Restablecer</button>
@@ -508,19 +513,18 @@ async function renderAgentReport(container) {
             '<div class="card">'+label+'<strong>'+format(k,total[k])+'</strong></div>').join('')+'</div>'+
             '<p>'+esc(data.start)+' → '+esc(data.end)+' · Cobertura de llamadas (VE) · '+
             (data.coverage.map(esc).join(' / ') || 'Sin cobertura confirmada')+'</p>'+
-            (visible.some(r=>r.idle_intervals!=null) ? '<p>'+smsText(
-                'Solo intervalos completos verificados. Las alertas de inactividad incluyen las históricas y las de 10 min.',
-                '仅统计已核实的完整区间。无行为警告包含旧版警告和10分钟警告，请勿重复相加。')+'</p>' : '')+
+            (visible.some(r=>r.idle_intervals!=null) ? '<p>Solo intervalos completos verificados. Las alertas de inactividad incluyen las históricas y las de 10 min.</p>' : '')+
             (visible.length ? '<div class="card agent-grid"><table><thead><tr>'+keys.map(k=>
                 '<th aria-sort="'+(sort===k?(sign>0?'ascending':'descending'):'none')+'">'+
-                '<button type="button" data-sort="'+k+'">'+cols[k]+'</button></th>').join('')+
+                '<button type="button" data-sort="'+k+'" title="'+cols[k]+'"><span>'+(shortTitles[k] || cols[k])+'</span></button></th>').join('')+
             '</tr></thead><tbody>'+visible.map((r,i)=>'<tr>'+keys.map(k=>{
                 const value = format(k,r[k]);
                 if (k==='warnings' && analyst && viewer.work_inbox===true && r.warnings>0)
                     return '<td><button type="button" data-warning="'+r.id+'">'+value+'</button></td>';
+                if (k==='presence') return '<td data-ui>'+value+'</td>';
                 if (k==='lead_name') return '<td translate="no">'+value+'</td>';
                 if (k==='name' && analyst && r.can_reset) return '<td>'+value+
-                    ' <button type="button" data-lead-reset="'+i+'">'+smsText('Restablecer contraseña','重置密码')+'</button></td>';
+                    ' <button type="button" data-lead-reset="'+i+'">Restablecer contraseña</button></td>';
                 const clickable = analyst && r[k]>0 && ['calls','answered','missed','sms','sms_ok','sms_failed','mail','mail_ok','mail_failed'].includes(k);
                 return '<td>'+(clickable ? '<button data-row="'+i+'" data-field="'+k+'">'+value+'</button>' : value)+'</td>';
             }).join('')+'</tr>').join('')+'</tbody></table></div>' :
@@ -542,14 +546,14 @@ async function renderAgentReport(container) {
         const dialog = document.createElement('dialog');
         dialog.innerHTML = `<form method="dialog">
             <strong translate="no">${esc(row.name)}</strong>
-            <p>${smsText('Se cerrará la sesión de esta cuenta.','保存后该员工需重新登录。')}</p>
-            <label>${smsText('Nueva contraseña (6–128 caracteres)','新密码（6–128 个字符）')}
+            <p>Se cerrará la sesión de esta cuenta.</p>
+            <label>Nueva contraseña (6–128 caracteres)
                 <input class="form-control" type="password" name="first" autocomplete="new-password" required minlength="6" maxlength="128"></label>
-            <label>${smsText('Confirmar contraseña','确认密码')}
+            <label>Confirmar contraseña
                 <input class="form-control" type="password" name="again" autocomplete="new-password" required minlength="6" maxlength="128"></label>
             <p role="alert"></p>
-            <button type="button" class="btn btn-secondary">${smsText('Cancelar','取消')}</button>
-            <button type="submit" class="btn btn-primary">${smsText('Restablecer contraseña','重置密码')}</button>
+            <button type="button" class="btn btn-secondary">Cancelar</button>
+            <button type="submit" class="btn btn-primary">Restablecer contraseña</button>
         </form>`;
         container.querySelector('.agent-overview').append(dialog);
         const editor = dialog.querySelector('form'), error = editor.querySelector('[role=alert]');
@@ -561,14 +565,14 @@ async function renderAgentReport(container) {
             if (!active() || submit.disabled) return;
             const password = editor.elements.first.value;
             if (password !== editor.elements.again.value || password.trim() !== password) {
-                error.textContent = smsText('Compruebe ambas contraseñas y quite los espacios al inicio y al final.','请确认两次密码一致且首尾没有空格。');
+                error.textContent = 'Compruebe ambas contraseñas y quite los espacios al inicio y al final.';
                 return;
             }
             submit.disabled = true;
             try {
                 await api('/api/agent/members/'+row.id+'/password',{method:'POST',body:{password}});
                 dialog.close();
-                showToast(smsText('Contraseña actualizada','已重置密码'),'success');
+                showToast('Contraseña actualizada','success');
             } catch (err) { error.textContent=err.message; submit.disabled=false; }
         };
         dialog.showModal();

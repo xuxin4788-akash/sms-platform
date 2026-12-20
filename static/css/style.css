@@ -2018,8 +2018,14 @@ button.var-chip:active {
 .agent-grid tr>th:first-child { z-index:3; }
 .agent-grid button,.agent-picker button { cursor:pointer; border:0; background:transparent; color:#2754ce; font:inherit; padding:3px; }
 .agent-grid th[aria-sort] { padding:0; }
-.agent-grid th button[data-sort] { width:100%; padding:15px 12px; color:#354665; text-align:inherit; white-space:nowrap; }
-.agent-grid [data-sort]::after { content:"↕"; margin-left:5px; color:#6a7892; }
+.agent-grid th button[data-sort] {
+    display:flex; align-items:center; justify-content:flex-end; gap:4px;
+    width:100%; padding:10px 7px; color:#354665; text-align:inherit;
+    white-space:normal; line-height:1.25;
+}
+.agent-grid th:first-child button[data-sort] { justify-content:flex-start; }
+.agent-grid th button[data-sort] span { width:max-content; min-width:min-content; max-width:7em; flex:none; text-wrap:balance; }
+.agent-grid [data-sort]::after { content:"↕"; flex:none; color:#6a7892; }
 .agent-grid th[aria-sort="ascending"] button::after { content:"↑"; color:inherit; }
 .agent-grid th[aria-sort="descending"] button::after { content:"↓"; color:inherit; }
 .agent-grid th[aria-sort]:not([aria-sort="none"]) button,

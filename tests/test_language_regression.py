@@ -80,6 +80,15 @@ class LanguageRegression(unittest.TestCase):
                     route.fulfill(json=dict(enabled=False, last_run_at=None))
                 elif route.request.url.endswith('/api/config/email'):
                     route.fulfill(json=dict(is_active=False, configured=True, provider='ses'))
+                elif '/api/agent/report?kind=overview' in route.request.url:
+                    response = route.fetch()
+                    report = response.json()
+                    row = report['rows'][0]
+                    states = ('online', 'off', 'break', 'stale', 'lost', 'logout')
+                    report['rows'] = [dict(row, id=100+i, name='worker' if not i else f'user{i}',
+                                           presence=status, warnings=1, idle_intervals=2, lead_name='En línea')
+                                      for i, status in enumerate(states)]
+                    route.fulfill(response=response, json=report)
                 elif '/api/email/statistics' in route.request.url:
                     route.fulfill(json={**route.fetch().json(), 'paused': True, 'configured': True})
                 else:
@@ -163,6 +172,40 @@ class LanguageRegression(unittest.TestCase):
                             expect(page.locator('.agent-grid tbody')).to_contain_text('worker')
                             expect(page.locator('.agent-grid tbody button')).to_have_count(0)
                             expect(page.locator('select[name=team] option')).to_have_count(2)
+                            self.assertEqual(reads.count('/api/agent/report'), 1)
+                            chinese = lang == 'zh'
+                            full = '3分钟无行为区间数' if chinese else 'Intervalos de 3 min'
+                            header = page.locator('[data-sort=idle_intervals]')
+                            expect(header).to_have_text('3分钟区间' if chinese else 'Tramos 3m')
+                            expect(header).to_have_attribute('title', full)
+                            expect(page.locator('[data-columns]')).to_contain_text(full)
+                            expect(page.locator('[data-show-all]')).to_have_text(
+                                '全部显示' if chinese else 'Mostrar todas')
+                            expect(page.locator('.agent-totals')).to_contain_text(
+                                '无行为警告' if chinese else 'Alertas de inactividad')
+                            expect(page.locator('.agent-overview section')).to_contain_text(
+                                '仅统计已核实的完整区间' if chinese else 'Solo intervalos completos verificados')
+                            expect(page.locator('.agent-grid td[data-ui]')).to_have_text(
+                                ['未上班','午休中','连接异常','掉线','已退出','在线'] if chinese else
+                                ['Fuera de turno','Almuerzo','Sin señal','Desconectado','Sesión cerrada','En línea'])
+                            expect(page.locator('.agent-grid td[translate=no]').first).to_have_text('En línea')
+                            sizes = page.locator('th [data-sort] span').evaluate_all('''items => items.map(el => ({
+                                key: el.parentElement.dataset.sort,
+                                lines: Math.round(el.offsetHeight / parseFloat(getComputedStyle(el).lineHeight)),
+                                width: el.closest('th').offsetWidth,
+                                overflow: el.scrollWidth > el.clientWidth + 1 ||
+                                    el.parentElement.scrollWidth > el.parentElement.clientWidth + 1
+                            }))''')
+                            for item in sizes:
+                                self.assertLessEqual(item['lines'], 2, item)
+                                self.assertFalse(item['overflow'], item)
+                                if item['key'].startswith('idle_'):
+                                    self.assertLessEqual(item['width'], 125, item)
+                            expect(page.locator('.agent-grid th').first).to_have_css('position', 'sticky')
+                            expect(page.locator('.agent-grid td').first).to_have_css('position', 'sticky')
+                            expect(page.locator('.agent-grid td[data-ui]').first).to_have_css('white-space', 'nowrap')
+                            if not chinese:
+                                self.assertTrue(any(item['lines'] == 2 for item in sizes))
                         if route == 'api-config':
                             expect(page.locator('#em-active')).not_to_be_checked()
                             for endpoint in ('email', 'email/providers', 'email/senders', 'voice', 'sms'):
