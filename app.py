@@ -35,6 +35,7 @@ import report_refresh
 import sys
 from flask import Flask, request, jsonify, render_template, session, g, send_from_directory, send_file, redirect, Response
 from flask_cors import CORS
+from auth.passwords import hash_password, verify_and_upgrade
 from flask_compress import Compress
 from werkzeug.utils import secure_filename
 try:
@@ -1279,7 +1280,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
         # Create default admin
         cur.execute("SELECT id FROM users WHERE username='admin'")
         if cur.fetchone() is None:
-            pw_hash = hashlib.sha256('admin123'.encode()).hexdigest()
+            pw_hash = hash_password('admin123')
             cur.execute(
                 "INSERT INTO users (username, password_hash, full_name, role) VALUES (%s, %s, %s, %s)",
                 ('admin', pw_hash, 'Administrador', 'admin')
@@ -1737,7 +1738,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
         # Create default admin if not exists
         cursor = db.execute("SELECT id FROM users WHERE username='admin'")
         if cursor.fetchone() is None:
-            pw_hash = hashlib.sha256('admin123'.encode()).hexdigest()
+            pw_hash = hash_password('admin123')
             db.execute(
                 "INSERT INTO users (username, password_hash, full_name, role) VALUES (?, ?, ?, ?)",
                 ('admin', pw_hash, 'Administrador', 'admin')
@@ -2632,9 +2633,6 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
 # ============================================================
 # Auth helpers
 # ============================================================
-
-def hash_password(password):
-    return hashlib.sha256(password.encode()).hexdigest()
 
 def generate_password(length=10):
     alphabet = string.ascii_letters + string.digits
@@ -4054,14 +4052,20 @@ COUNTRY_LABELS = {
 
 @app.route('/api/auth/login', methods=['POST'])
 def login():
-    data = request.get_json()
-    username = data.get('username', '').strip()
-    password = data.get('password', '')
-    if not username or not password:
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        data = {}
+    username = data.get('username')
+    password = data.get('password')
+    username = username.strip() if isinstance(username, str) else ''
+    if not isinstance(password, str):
+        password = ''
+    if not username or not password or re.search(r'[\x00\ud800-\udfff]', username + password):
         return jsonify({'error': 'Usuario y contrasena son requeridos'}), 400
     db = get_db()
     user = db.execute("SELECT * FROM users WHERE username=? AND deleted_at IS NULL", (username,)).fetchone()
-    if not user or user['password_hash'] != hash_password(password):
+    valid, _ = verify_and_upgrade(user['password_hash'], password) if user else (False, None)
+    if not valid:
         return jsonify({'error': 'Credenciales invalidas'}), 401
     if not user['is_active']:
         return jsonify({'error': 'Cuenta desactivada. Contacte al administrador.'}), 403
@@ -4069,22 +4073,21 @@ def login():
     # Single-session policy: generate a new token for this login.
     # Any older session with a different token is invalidated.
     session_token = secrets.token_urlsafe(32)
-    session['user_id'] = user['id']
-    session['role'] = user['role']
-    session['session_token'] = session_token
-    session['login_ms'] = work_watch.now_ms()
 
     # Record login IP and rotate session token
     login_ip = request.headers.get('X-Forwarded-For', request.remote_addr or '').split(',')[0].strip()
     changed = db.execute(
-        "UPDATE users SET last_login_ip=?, last_login_at=datetime('now'), session_token=? WHERE id=? AND deleted_at IS NULL",
-        (login_ip, session_token, user['id'])
+        "UPDATE users SET last_login_ip=?, last_login_at=datetime('now'), session_token=?"
+        " WHERE id=? AND deleted_at IS NULL AND is_active=1 AND password_hash=?",
+        (login_ip, session_token, user['id'], user['password_hash'])
     )
     if not changed.rowcount:
         session.clear()
         return jsonify({'error': 'Credenciales invalidas'}), 401
     work_watch.pulse(db, user, work_watch.now_ms(), login=True)
     db.commit()
+    session.update(user_id=user['id'], role=user['role'], session_token=session_token,
+                   login_ms=work_watch.now_ms())
     return jsonify({
         'user': {
             'id': user['id'],

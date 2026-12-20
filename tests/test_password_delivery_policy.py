@@ -1,5 +1,6 @@
 """Use disposable accounts only, on both supported engines."""
 import base64
+from werkzeug.security import check_password_hash
 from io import BytesIO
 from unittest.mock import patch
 
@@ -11,9 +12,10 @@ class Delivery(base.PolicyTest):
     def check_policy(self, a):
         with a.app.app_context():
             db = a.get_db()
+            initial = a.hash_password('before')
             def add(name, role, team=None):
                 db.execute("""INSERT INTO users(username,password_hash,role,country,team_creator_id,session_token)
-                              VALUES (?,?,?,'mx',?,'session')""", (name,a.hash_password('before'),role,team))
+                              VALUES (?,?,?,'mx',?,'session')""", (name,initial,role,team))
                 return db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
             team = add('leader','team_admin')
             other = add('elsewhere','team_admin')
@@ -33,7 +35,7 @@ class Delivery(base.PolicyTest):
                 if pwd is None:
                     self.assertIsNone(r)
                 else:
-                    self.assertEqual(r['password_hash'],a.hash_password(pwd))
+                    self.assertTrue(check_password_hash(r['password_hash'],pwd))
                     self.assertEqual(r['session_token'],session)
 
         def read(response):
@@ -117,7 +119,7 @@ class Delivery(base.PolicyTest):
         self.assertEqual(result.json['updated_count'],500)
         self.assertTrue(result.cache_control.no_store)
         book = load_workbook(BytesIO(base64.b64decode(result.json['xlsx'])),read_only=True)
-        delivered = {row[1]:a.hash_password(row[3]) for row in list(book.active.values)[1:]}
+        delivered = {row[1]:row[3] for row in list(book.active.values)[1:]}
         self.assertEqual(len(delivered),500)
         with a.app.app_context():
             db = a.get_db()
@@ -125,7 +127,9 @@ class Delivery(base.PolicyTest):
                 self.assertEqual(sum('FOR UPDATE' in sql for sql in statements),1)
                 self.assertEqual(sum(sql.startswith('UPDATE USERS') for sql in statements),1)
             rows = db.execute("SELECT username,password_hash,session_token FROM users WHERE username LIKE 'batch%'").fetchall()
-            self.assertEqual({r['username']:r['password_hash'] for r in rows},delivered)
+            self.assertEqual({r['username'] for r in rows},set(delivered))
+            for r in rows:
+                self.assertTrue(check_password_hash(r['password_hash'],delivered[r['username']]))
             self.assertTrue(all(r['session_token'] is None for r in rows))
         self.assertEqual(c.post(reset,json=body).status_code,409)
         check('other','before')
