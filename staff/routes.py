@@ -1,4 +1,5 @@
 """Staff HTTP endpoints. Serialize roster changes with the existing account locks."""
+from database.locks import lock_users
 import re
 from datetime import datetime
 from uuid import uuid4
@@ -58,16 +59,13 @@ def install(app, get_db, login_required, lock, permissions):
         if team not in {t['id'] for t in teams(db,user,permissions)}:
             return denied
         # Match grant editor lock order. Re-check scope after waiting.
-        lock(db,uid)
-        if team != uid:
-            lock(db,team)
+        lock_users(db, uid, team, data.get('account'), data.get('lead_id'))
         current = db.execute('SELECT * FROM users WHERE id=? AND is_active=1 AND deleted_at IS NULL',(uid,)).fetchone()
         if (not current or current['session_token'] != user['session_token'] or current['role'] != user['role']
                 or team not in {t['id'] for t in teams(db,dict(current),permissions)}):
             return denied
         account = data.get('account')
         if account:
-            lock(db,account)
             if not db.execute("""SELECT 1 FROM users WHERE id=? AND team_creator_id=? AND role='team_member'
                                  AND is_active=1 AND deleted_at IS NULL""",(account,team)).fetchone():
                 return denied

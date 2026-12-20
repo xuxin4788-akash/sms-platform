@@ -89,6 +89,13 @@ def _login(username, password):
 # ---------------------------------------------------------------------------
 # P0-1: never-billed submissions
 # ---------------------------------------------------------------------------
+def _expire_test_guard(db, channel):
+    # Transport faults open a 30-second circuit. Keep independent cases isolated.
+    assert A.sms_audit.blocked(db, channel)
+    db.execute("UPDATE sms_channel_guard SET blocked_until='2000-01-01' WHERE channel_id=?", (channel,))
+    db.commit()
+
+
 def test_p0_unsubmitted_never_billed():
     print('  [P0-1] not_submitted (-3/-4) billed 0, timeout (-2) billed')
     from unittest.mock import patch
@@ -121,6 +128,7 @@ def test_p0_unsubmitted_never_billed():
               int(view['billed_segments']) == 0, 'billed=%r' % view)
 
         # 2) unexpected exception: NOT submitted -> no timestamp, never billed
+        _expire_test_guard(db, 1)
         resp, _ = send('r6-exc', {'code': -4, 'msg': 'Error: boom', 'data': None, 'not_submitted': True})
         row = db.execute("SELECT * FROM sms_records WHERE request_id='r6-exc'").fetchone()
         view = db.execute("SELECT billed_segments FROM sms_attempts WHERE id=?", (row['id'],)).fetchone()
@@ -132,6 +140,7 @@ def test_p0_unsubmitted_never_billed():
               int(view['billed_segments']) == 0, 'billed=%r' % view)
 
         # 3) timeout: request DID leave our network -> still billed 1 segment
+        _expire_test_guard(db, 1)
         resp, _ = send('r6-timeout', {'code': -2, 'msg': 'timeout', 'data': None})
         row = db.execute("SELECT * FROM sms_records WHERE request_id='r6-timeout'").fetchone()
         view = db.execute("SELECT billed_segments FROM sms_attempts WHERE id=?", (row['id'],)).fetchone()
@@ -346,6 +355,8 @@ def test_retry_cap_and_transport():
         for method, phones in [('get', payload['phones']), ('post', payload['phones'] + ['+521234567102'])]:
             for exc, code, parts in [(A.http_requests.exceptions.ConnectTimeout, -3, 0),
                                      (A.http_requests.exceptions.ReadTimeout, -2, 1)]:
+                if code == -2:
+                    _expire_test_guard(db, channel)
                 ref = method + exc.__name__
                 with patch.object(A.http_requests, method, side_effect=exc()) as carrier:
                     body = dict(payload, phones=phones, client_ref=ref)

@@ -86,7 +86,8 @@ def main():
     V.setup_db()
     try:
         test_walker_truncation_boundaries()
-        test_csv_filename_marker()
+        with V.A.app.app_context():
+            test_csv_filename_marker()
     finally:
         V.teardown_db()
     print('\n=> %d passed, %d failed' % (len(V.PASSED), len(V.FAILED)))

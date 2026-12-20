@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from functools import wraps
 import access_policy
-from database.core import Database, CursorWrapper
+from database.core import Database, CursorWrapper, translate
 from database import connections, provider_secrets
 from staff import api as staff_api
 from staff import schema as staff_schema
@@ -34,6 +34,8 @@ import infinity_archive
 import report_refresh
 import sys
 from flask import Flask, request, jsonify, render_template, session, g, send_from_directory, send_file, redirect, Response
+from flask import has_request_context
+from database.locks import advisory_lock, job_lock, lock_users
 from auth.passwords import MAX_PASSWORD_LENGTH, hash_batch, hash_password, verify_and_upgrade
 from auth.security import configure as configure_security
 from flask_compress import Compress
@@ -472,14 +474,17 @@ def stats_cache_namespace(namespace):
     return decorator
 
 
+_BIND_TABLE = re.compile(r'\s*(?:INSERT\s+INTO|DELETE\s+FROM|UPDATE)\s+(extensions|business_access|users)\b', re.I)
+_BIND_FIELD = re.compile(r'\b(extnumber|role|team_creator_id|country|is_active|deleted_at|username)\b', re.I)
+_WHERE = re.compile(r'\bWHERE\b', re.I)
+
+
 class DBWrapper(Database):
     def before_execute(self, query):
-        # Capture the final state once per application transaction, never an
-        # intermediate unbind/rebind. Ignore login/session and quota writes.
-        if re.match(r'\s*(?:INSERT\s+INTO|DELETE\s+FROM|UPDATE)\s+(?:extensions|business_access)\b',query,re.I) or (
-                re.match(r'\s*(?:INSERT\s+INTO|DELETE\s+FROM|UPDATE)\s+users\b',query,re.I)
-                and re.search(r'\b(extnumber|role|team_creator_id|country|is_active|deleted_at|username)\b',
-                              re.split(r'\bWHERE\b',query,1,flags=re.I)[0],re.I)):
+        if self.binding_change or query.lstrip()[:6].upper() == 'SELECT':
+            return
+        match = _BIND_TABLE.match(query)
+        if match and (match[1].lower() != 'users' or _BIND_FIELD.search(_WHERE.split(query, 1)[0])):
             self.binding_change = True
 
     def before_binding_commit(self):
@@ -505,7 +510,11 @@ def get_db():
         if db_type == 'postgres':
             pool = _get_pg_pool()
             g.db = DBWrapper(connections.borrow(pool), db_type)
-            g._db_from_pool = pool
+            g.db.pool = g._db_from_pool = pool
+            if (has_request_context() and request.method == 'GET' and request.endpoint
+                    and ('report' in request.endpoint or 'export' in request.endpoint
+                         or request.endpoint.endswith(('_stats', '_settlement', '_overview')))):
+                g.db.execute("SET LOCAL statement_timeout='60s'")
         else:
             g.db = DBWrapper(connections.sqlite(app.config['DATABASE']), db_type)
     return g.db
@@ -515,7 +524,7 @@ def get_db():
 def close_db(exception):
     db = g.pop('db', None)
     pool = g.pop('_db_from_pool', None)
-    if db is not None:
+    if db is not None and not db.discarded:
         if pool is not None:
             connections.release(pool, db.conn)
         else:
@@ -4662,9 +4671,10 @@ def _save_agent_selection(db, uid, team, selected, number):
     business_policy.save(db,uid,team,selected,{})
 
 
-def _team_available_for_assignment(db, leader_id):
+def _team_available_for_assignment(db, leader_id, *, locked=False):
     # Serialize new memberships with the last-member check during archival.
-    lock_user_row(db, leader_id)
+    if not locked:
+        lock_user_row(db, leader_id)
     return db.execute("SELECT id FROM users WHERE id=? AND role='team_admin' AND deleted_at IS NULL",
                       (leader_id,)).fetchone() is not None
 
@@ -4834,7 +4844,9 @@ def update_user(user_id):
         if denial:
             return denial
     else:
-        lock_user_row(db, user_id)
+        raw_team = str(data.get('team_creator_id', data.get('equipo_id', ''))).strip()
+        parent = int(raw_team) if current['role']=='admin' and raw_team.isdecimal() else None
+        lock_users(db, current['id'], user_id, parent)
     user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
     if not user:
         return jsonify({'error': 'Usuario no encontrado'}), 404
@@ -4882,7 +4894,7 @@ def update_user(user_id):
             new_team = None
         elif str(raw_team).strip().isdigit():
             new_team = int(raw_team)
-            if not _team_available_for_assignment(db, new_team):
+            if not _team_available_for_assignment(db, new_team, locked=True):
                 return jsonify({'error': 'El equipo seleccionado no existe'}), 400
         else:
             new_team = None
@@ -5012,7 +5024,7 @@ def delete_user(user_id):
     db = get_db()
     if user_id == current['id']:
         return jsonify({'error': 'No puede eliminar su propia cuenta'}), 400
-    lock_user_row(db, user_id)
+    lock_users(db, current['id'], user_id)
     user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
     if not user:
         return jsonify({'error': 'Usuario no encontrado'}), 404
@@ -5156,7 +5168,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, credenti
             taken_extensions.add(_normalize_extnumber(chosen).lower())
 
         # Validate before opening the per-row savepoint.
-        if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
+        if team_creator_id and not _team_available_for_assignment(db, team_creator_id, locked=True):
             errors.append({'index': idx, 'username': username, 'error': 'El equipo ya no existe'})
             continue
         db.execute("SAVEPOINT create_account")
@@ -5393,14 +5405,7 @@ def _batch_result(kind, rows, errors, export=True):
 
 def _lock_batch(db, targets=()):
     # Policy writes also lock the manager. Recheck session and role after waiting.
-    if targets and db.db_type == 'postgres':
-        # Acquire the same locks in ascending ID order in one round trip.
-        ids = sorted(set(targets) | {g.user['id']})
-        marks = ','.join('?' for _ in ids)
-        db.execute(f"SELECT id FROM users WHERE id IN ({marks}) ORDER BY id FOR UPDATE", ids).fetchall()
-    else:
-        # SQLite BEGIN IMMEDIATE covers the transaction, including every target.
-        lock_user_row(db, g.user['id'])
+    lock_users(db, g.user['id'], *targets)
     actor = db.execute('''SELECT * FROM users WHERE id=? AND is_active=1
                           AND deleted_at IS NULL AND role=? AND session_token=?''',
                        (g.user['id'], g.user['role'], session['session_token'])).fetchone()
@@ -5744,6 +5749,13 @@ def bulk_delete_users():
     current = g.user
     db = get_db()
 
+    targets = []
+    for value in ids:
+        try:
+            targets.append(int(value))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    lock_users(db, current['id'], *targets)
     deleted = []
     errors = []
     for uid in ids:
@@ -5755,7 +5767,6 @@ def bulk_delete_users():
         if uid == current['id']:
             errors.append({'id': uid, 'error': 'No puede eliminar su propia cuenta'})
             continue
-        lock_user_row(db, uid)
         user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (uid,)).fetchone()
         if not user:
             errors.append({'id': uid, 'error': 'Usuario no encontrado'})
@@ -7585,15 +7596,7 @@ def lock_user_row(db, user_id):
     escritura ANTES de leer el contador (no lo adquiere un SELECT normal),
     serializando las comprobaciones de cupo entre conexiones.
     """
-    if db.db_type == 'postgres':
-        db.execute("SELECT id FROM users WHERE id=? FOR UPDATE", (user_id,)).fetchone()
-    elif db.db_type == 'sqlite' and not db.conn.in_transaction:
-        # BEGIN IMMEDIATE takes the write lock upfront (a deferred/implicit
-        # transaction would only lock at the first INSERT — too late). If a
-        # transaction is already open on this connection the write lock is
-        # already held (or the caller is mid-flow); skip to avoid
-        # "cannot start a transaction within a transaction".
-        db.execute("BEGIN IMMEDIATE")
+    lock_users(db, user_id)
 
 
 # ---- Limites diarios de CORREO (espejo de los de SMS) ----
@@ -8595,10 +8598,11 @@ def _export_records(channel):
                 conn.set_session(isolation_level='REPEATABLE READ', readonly=True)
                 with conn.cursor() as pcur:
                     pcur.execute("SET LOCAL TIME ZONE 'UTC'")
-                    pcur.execute(count_sql.replace('?', '%s'), params)
+                    pcur.execute("SET LOCAL statement_timeout='60s'")
+                    pcur.execute(*translate(count_sql, params))
                     count = pcur.fetchone()[0]
                 cursor = conn.cursor(name='record_export', cursor_factory=RealDictCursor)
-                cursor.execute(sql.replace('?', '%s'), params + [export_limit])
+                cursor.execute(*translate(sql, params + [export_limit]))
             else:
                 conn.row_factory = _sqlite.Row
                 conn.execute('BEGIN')
@@ -11304,23 +11308,12 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
     - Contacts without a creator (created_by NULL) are retained.
     Groups are NEVER deleted. SMS/voice records are always retained."""
     db = get_db()
-    lock_acquired = False
-    try:
-        if get_db_type() == 'postgres':
-            cur = db.execute("SELECT pg_try_advisory_lock(?) AS got", (AUTO_CLEAR_LOCK_ID,))
-            row = cur.fetchone()
-            got = row['got'] if isinstance(row, dict) else row[0]
-            lock_acquired = bool(got)
-        else:
-            db.execute("CREATE TABLE IF NOT EXISTS maintenance_locks (lock_name TEXT PRIMARY KEY, locked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
-            db.execute("DELETE FROM maintenance_locks WHERE lock_name='auto_clear_contacts' AND locked_at < datetime('now', '-1 day')")
-            try:
-                db.execute("INSERT INTO maintenance_locks(lock_name) VALUES('auto_clear_contacts')")
-                db.commit()
-                lock_acquired = True
-            except Exception:
-                lock_acquired = False
+    with job_lock(db, AUTO_CLEAR_LOCK_ID, 'auto_clear_contacts', transaction=True) as lock_acquired:
+        return _clear_contacts_locked(db, triggered_by, lock_acquired)
 
+
+def _clear_contacts_locked(db, triggered_by, lock_acquired):
+    try:
         if not lock_acquired:
             return {'status': 'locked', 'deleted': 0,
                     'details': 'Ya se esta ejecutando una limpieza'}
@@ -11440,16 +11433,6 @@ def run_auto_clear_contacts(triggered_by='scheduler'):
             pass
         app.logger.exception('auto_clear_contacts failed')
         raise
-    finally:
-        try:
-            if get_db_type() == 'postgres' and lock_acquired:
-                db.execute("SELECT pg_advisory_unlock(?)", (AUTO_CLEAR_LOCK_ID,))
-                db.commit()
-            elif lock_acquired:
-                db.execute("DELETE FROM maintenance_locks WHERE lock_name='auto_clear_contacts'")
-                db.commit()
-        except Exception:
-            pass
 
 
 # P1-04: in-process cache of the last successfully cleaned Venezuela calendar
@@ -11516,43 +11499,22 @@ def run_sms_retention(triggered_by='scheduler'):
     days = int(os.environ.get('SMS_RETENTION_DAYS', '0') or 0)
     if days <= 0:
         return {'deleted': 0, 'retention_days': 0, 'enabled': False}
-    lock_acquired = False
     try:
-        if get_db_type() == 'postgres':
-            cur = db.execute("SELECT pg_try_advisory_lock(?) AS got", (SMS_RETENTION_LOCK_ID,))
-            row = cur.fetchone()
-            got = row['got'] if isinstance(row, dict) else row[0]
-            lock_acquired = bool(got)
-        else:
-            db.execute("CREATE TABLE IF NOT EXISTS maintenance_locks (lock_name TEXT PRIMARY KEY, locked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
-            db.execute("DELETE FROM maintenance_locks WHERE lock_name='sms_retention' AND locked_at < datetime('now', '-1 day')")
-            try:
-                db.execute("INSERT INTO maintenance_locks(lock_name) VALUES('sms_retention')")
-                db.commit()
-                lock_acquired = True
-            except Exception:
-                lock_acquired = False
-        if not lock_acquired:
-            app.logger.info('[sms-retention] skipped: another worker holds the lock')
-            return {'deleted': 0, 'retention_days': days, 'enabled': True, 'skipped': True}
-        cutoff = datetime.utcnow() - timedelta(days=days)
-        deleted = db.execute(
-            "DELETE FROM sms_records WHERE COALESCE(quota_reserved_at,created_at) < ?",
-            (cutoff,)
-        ).rowcount
-        db.commit()
-        app.logger.info('[sms-retention] deleted %s rows older than %s days (%s)', deleted, days, triggered_by)
-        return {'deleted': deleted, 'retention_days': days, 'enabled': True}
+        with job_lock(db, SMS_RETENTION_LOCK_ID, 'sms_retention', transaction=True) as lock_acquired:
+            if not lock_acquired:
+                app.logger.info('[sms-retention] skipped: another worker holds the lock')
+                return {'deleted': 0, 'retention_days': days, 'enabled': True, 'skipped': True}
+            cutoff = datetime.utcnow() - timedelta(days=days)
+            deleted = db.execute(
+                "DELETE FROM sms_records WHERE COALESCE(quota_reserved_at,created_at) < ?",
+                (cutoff,)
+            ).rowcount
+            db.commit()
+            app.logger.info('[sms-retention] deleted %s rows older than %s days (%s)', deleted, days, triggered_by)
+            return {'deleted': deleted, 'retention_days': days, 'enabled': True}
     except Exception as exc:
         db.rollback()
         return {'deleted': 0, 'retention_days': days, 'enabled': True, 'error': 'Error de limpieza', 'error_id': _log_error(exc)}
-    finally:
-        if lock_acquired and get_db_type() == 'postgres':
-            try:
-                db.execute("SELECT pg_advisory_unlock(?)", (SMS_RETENTION_LOCK_ID,))
-                db.commit()
-            except Exception:
-                pass
 
 
 def sms_retention_loop():
@@ -11751,43 +11713,11 @@ def run_sms_dr_sync(triggered_by='scheduler', backfill=False, max_records=None):
     row is used instead. Skipping returns {'skipped': 'lock'}.
     """
     db = get_db()
-    lock_acquired = False
-    try:
-        if get_db_type() == 'postgres':
-            cur = db.execute("SELECT pg_try_advisory_lock(?) AS got", (DR_LOCK_ID,))
-            row = cur.fetchone()
-            got = row['got'] if isinstance(row, dict) else row[0]
-            lock_acquired = bool(got)
-        else:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS maintenance_locks "
-                "(lock_name TEXT PRIMARY KEY, locked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
-            )
-            db.execute(
-                "DELETE FROM maintenance_locks WHERE lock_name='sms_dr_sync' "
-                "AND locked_at < datetime('now','-10 minutes')"
-            )
-            try:
-                db.execute("INSERT INTO maintenance_locks(lock_name) VALUES('sms_dr_sync')")
-                db.commit()
-                lock_acquired = True
-            except Exception:
-                lock_acquired = False
-
+    with job_lock(db, DR_LOCK_ID, 'sms_dr_sync') as lock_acquired:
         if not lock_acquired:
             return {'skipped': 'lock'}
 
         return _sms_dr_sync_impl(triggered_by, backfill=backfill, max_records=max_records)
-    finally:
-        if lock_acquired:
-            try:
-                if get_db_type() == 'postgres':
-                    db.execute("SELECT pg_advisory_unlock(?)", (DR_LOCK_ID,))
-                else:
-                    db.execute("DELETE FROM maintenance_locks WHERE lock_name='sms_dr_sync'")
-                db.commit()
-            except Exception:
-                pass
 
 
 @app.route('/api/sms/dr-sync', methods=['POST'])
@@ -11931,21 +11861,9 @@ def _auto_billing_recompute_once():
                 return
             # Session lock survives the per-batch commits. Always release it
             # before returning this connection to the pool, even after a SQL error.
-            lock = db.execute(
-                "SELECT pg_try_advisory_lock(hashtext('sms_platform_auto_billing')) AS acquired"
-            ).fetchone()
-            if not lock['acquired']:
-                return
-            try:
-                if _setting_get(BILLING_RULE_VERSION_KEY) != BILLING_RULE_VERSION:
+            with advisory_lock(db, 'sms_platform_auto_billing') as acquired:
+                if acquired and _setting_get(BILLING_RULE_VERSION_KEY) != BILLING_RULE_VERSION:
                     _drain_billing_recompute()
-            finally:
-                db.rollback()
-                try:
-                    db.execute("SELECT pg_advisory_unlock(hashtext('sms_platform_auto_billing'))")
-                except Exception:
-                    db.close()  # Never return a possibly locked session to the pool.
-                    raise
     except Exception:
         app.logger.exception('auto billing recompute failed')
 
@@ -16765,48 +16683,16 @@ def _process_email_queue_once():
     Uses a small thread pool, each thread holds its own persistent SMTP
     connection. Returns number of records processed."""
     db = get_db()
-    if get_db_type() == 'postgres':
-        raw = db.conn.cursor()
-        raw.execute("SELECT pg_try_advisory_lock(%s)", (EMAIL_QUEUE_LOCK_ID,))
-        got = raw.fetchone()[0]
-    else:
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS maintenance_locks "
-            "(lock_name TEXT PRIMARY KEY, locked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
-        )
-        # Reclaim a stale lock (worker crash) after 10 minutes.
-        db.execute(
-            "DELETE FROM maintenance_locks WHERE lock_name='email_queue' "
-            "AND locked_at < datetime('now','-10 minutes')"
-        )
-        try:
-            db.execute("INSERT INTO maintenance_locks(lock_name) VALUES('email_queue')")
-            db.commit()
-            got = True
-        except Exception:
-            got = False
-    if not got:
-        return 0
-    lock_released = False
+    with job_lock(db, EMAIL_QUEUE_LOCK_ID, 'email_queue') as acquired:
+        if not acquired:
+            return 0
+        return _process_locked_emails(db)
 
-    def _release_lock():
-        nonlocal lock_released
-        if lock_released:
-            return
-        lock_released = True
-        if get_db_type() == 'postgres':
-            raw.execute("SELECT pg_advisory_unlock(%s)", (EMAIL_QUEUE_LOCK_ID,))
-            db.conn.commit()
-        else:
-            db.execute("DELETE FROM maintenance_locks WHERE lock_name='email_queue'")
-            db.commit()
 
+def _process_locked_emails(db):
     try:
         cfg = get_email_config()
         if not is_email_configured(cfg):
-            # Release the lock before returning; otherwise this PG session holds
-            # the advisory lock forever and no other worker can ever drain.
-            _release_lock()
             return 0
         # _still_active checks the same config revision before SMTP submission.
         billed_micros = round(float(cfg['unit_price'] or 0) * 1000000)
@@ -16941,11 +16827,6 @@ def _process_email_queue_once():
     except Exception:
         db.rollback()
         raise
-    finally:
-        try:
-            _release_lock()
-        except Exception:
-            pass
 
 
 def email_queue_loop():

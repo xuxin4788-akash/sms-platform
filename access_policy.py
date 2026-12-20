@@ -1,4 +1,5 @@
 """Delegation settings and isolated, read-only Data Agent reports."""
+from database.locks import lock_users
 import csv
 import io
 from datetime import datetime, timedelta, timezone
@@ -299,8 +300,6 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
     def access_settings(uid):
         db = get_db()
         write = request.method == 'PUT'
-        if write:
-            lock(db, uid)
         target = db.execute("""SELECT role,team_creator_id,username FROM users
             WHERE id=? AND is_active=1 AND deleted_at IS NULL""", (uid,)).fetchone()
         admin = g.user['role'] == 'admin'
@@ -329,6 +328,12 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 not isinstance(p, list) or len(p) != 2 or not all(isinstance(x, str) for x in p)
                 or p[0] not in actions or p[1] not in options for p in values):
                 return jsonify(error='Permisos o destino no válidos'), 400
+            members = [] if leader else [int(mid) for _, mid in values]
+            lock_users(db, g.user['id'], uid, team, *members)
+            fresh = db.execute('''SELECT role,team_creator_id FROM users
+                WHERE id=? AND is_active=1 AND deleted_at IS NULL''', (uid,)).fetchone()
+            if not fresh or any(fresh[k] != target[k] for k in ('role', 'team_creator_id')):
+                return jsonify(error='Equipo modificado'), 409
             # Reject stale forms and serialize changes with member transfers.
             if body.get('previous') != grants(db, uid) or body.get('team') != team:
                 return jsonify(error='Los permisos cambiaron. Actualice la página.'), 409
@@ -338,7 +343,6 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                                  for ch in ('voice','sms')}}
                 policy.save(db,uid,team,new,old)
             else:
-                lock(db, team)
                 team_policy = policy.load(db,team)
                 if not admin and not policy.allowed(team_policy,'data'):
                     return jsonify(error='Asignación no autorizada'), 403
@@ -374,7 +378,6 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 if not policy.allowed(team_policy,'export') and any(k=='read_export' for k,_ in values):
                     return jsonify(error='Exportación no autorizada'), 403
                 for mid in sorted({int(p[1]) for p in values}):
-                    lock(db, mid)
                     if not db.execute("""SELECT id FROM users WHERE id=? AND team_creator_id=?
                             AND is_active=1 AND deleted_at IS NULL AND role='team_member'""",
                             (mid, team)).fetchone():
@@ -420,11 +423,9 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             return jsonify(error='Contraseña no válida / 密码格式错误'), 400
         db = get_db()
         # Same lock order as assignment changes. Recheck the session after waiting.
-        lock(db, uid)
-        lock(db, team)
+        lock_users(db, uid, team, mid)
         if mid not in lead_members(db, uid, team):
             return jsonify(error='Acceso denegado'), 403
-        lock(db, mid)
         actor = db.execute('SELECT session_token FROM users WHERE id=?', (uid,)).fetchone()
         if not actor or actor['session_token'] != user['session_token'] or mid not in lead_members(db,uid,team):
             return jsonify(error='Acceso denegado'), 403

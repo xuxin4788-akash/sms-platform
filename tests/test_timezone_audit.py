@@ -82,15 +82,14 @@ class TimezoneAuditTest(unittest.TestCase):
         """PG NOW()/DEFAULT NOW() follows the server session timezone; the app
         must pin every PG connection to UTC so storage stays naive UTC on any
         host (SQLite datetime('now') is already always UTC)."""
-        # P0-01: the autocommit dance — SET must run under autocommit=True,
-        # THEN autocommit=False, or psycopg2 raises "set_session cannot be used
-        # inside a transaction" (any statement opens an implicit BEGIN).
-        with open(os.path.join(os.path.dirname(APP_PATH), 'database', 'connections.py')) as source:
-            pool_source = source.read()
-        self.assertIn("conn.autocommit = True", pool_source)
-        self.assertIn("conn.autocommit = False", pool_source)
-        # get_db(): SET inside a with-cursor right after autocommit=True.
-        self.assertIn("pcur.execute(\"SET TIME ZONE 'UTC'\")", pool_source)
+        # Set UTC before the first transaction, including after a rollback.
+        from database import connections
+        from unittest.mock import patch
+        with patch.object(connections, 'ThreadedConnectionPool') as pool:
+            connections.new_pool('postgresql:///offline?options=-csearch_path%3Disolated')
+            options = pool.call_args.kwargs['options']
+            self.assertIn('-c timezone=UTC', options)
+            self.assertIn('-csearch_path=isolated', options)
         # init_db bootstrap connection (already autocommit=True before SET).
         self.assertIn('cur.execute("SET TIME ZONE \'UTC\'")', _SRC)
         # CSV headers and data share one read-only transaction. Pin UTC before either query.
@@ -98,8 +97,8 @@ class TimezoneAuditTest(unittest.TestCase):
         snapshot = export.index("conn.set_session(isolation_level='REPEATABLE READ', readonly=True)")
         utc = export.index("SET LOCAL TIME ZONE 'UTC'")
         self.assertLess(snapshot, utc)
-        self.assertLess(utc, export.index('pcur.execute(count_sql'))
-        self.assertLess(utc, export.index('cursor.execute(sql'))
+        self.assertLess(utc, export.index('pcur.execute(*translate(count_sql'))
+        self.assertLess(utc, export.index('cursor.execute(*translate(sql'))
 
     # ---- P0-01: daily quotas MUST use UTC half-open day windows ----
     def test_daily_quota_uses_utc_halfopen_window(self):

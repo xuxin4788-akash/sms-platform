@@ -1,4 +1,5 @@
 """Explicit channel assignments. Missing policy means legacy routing and limits."""
+from database.locks import lock_users
 import sms_numbers
 import hashlib
 import json
@@ -282,16 +283,19 @@ def bulk_staff_policy(api, db, body):
         if not isinstance(item, dict) or type(item.get('id')) is not int or not 0 < item['id'] <= 2147483647 or item['id'] in versions:
             return jsonify(error='Miembro no válido o repetido'), 400
         versions[item['id']] = item.get('version')
-    for uid in sorted(versions):
-        api.lock_user_row(db, uid)
-    rows = db.execute("SELECT id, team_creator_id, extnumber FROM users WHERE id IN (" +
+    def selection():
+        return db.execute("SELECT id, team_creator_id, extnumber FROM users WHERE id IN (" +
                       ','.join('?' for _ in versions) + ") AND role='team_member' AND is_active=1 AND deleted_at IS NULL",
                       tuple(versions)).fetchall()
+    rows = selection()
     teams = {r['team_creator_id'] for r in rows}
     if len(rows) != len(versions) or len(teams) != 1 or None in teams:
         return jsonify(error='Seleccione miembros activos del mismo equipo'), 409
     team = teams.pop()
-    api.lock_user_row(db, team)
+    lock_users(db, g.user['id'], team, *versions)
+    rows = selection()
+    if len(rows) != len(versions) or any(r['team_creator_id'] != team for r in rows):
+        return jsonify(error='Equipo modificado'), 409
     if not db.execute("SELECT id FROM users WHERE id=? AND role='team_admin' AND is_active=1 AND deleted_at IS NULL", (team,)).fetchone():
         return jsonify(error='Equipo inactivo'), 409
     current = {r['id']:r for r in staff_routes(api, db) if r['id'] in versions}
@@ -394,7 +398,9 @@ def install(api, archive_report):
         db = api.get_db()
         write = request.method == 'PUT'
         if write:
-            api.lock_user_row(db, uid)
+            before = db.execute('SELECT team_creator_id FROM users WHERE id=?', (uid,)).fetchone()
+            parent_id = before['team_creator_id'] if before else None
+            lock_users(db, g.user['id'], parent_id, uid)
         row = db.execute("""SELECT id,username,role,team_creator_id,country,extnumber,permissions,
                             is_active FROM users WHERE id=? AND deleted_at IS NULL""", (uid,)).fetchone()
         if not row or row['role'] == 'admin':
@@ -405,8 +411,8 @@ def install(api, archive_report):
         root = g.user['role'] == 'admin'
         if not root and (team != g.user['id'] or (leader and write)):
             return jsonify(error='Acceso denegado'), 403
-        if write and team and not leader:
-            api.lock_user_row(db, team)
+        if write and user['team_creator_id'] != parent_id:
+            return jsonify(error='Equipo modificado'), 409
         config = load(db, uid)
         parent = load(db, team)
         previous = dict(config=config, team=team, role=user['role'],

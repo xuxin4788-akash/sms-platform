@@ -1,11 +1,44 @@
 """SQL translation, cursor normalization and transaction handling."""
 import re
+import psycopg2.extras
+
+
+# Match protected regions before substitutions. A single pass also keeps
+# boolean parameter indexes aligned when literals contain question marks.
+_TOKEN = re.compile(
+    r'''--[^\n]*|/\*.*?\*/|\bE'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"'''
+    r"""|(?P<tag>\$(?:[a-z_]\w*)?\$).*?(?P=tag)|datetime\('now'\)"""
+    r"""|\bis_active\s*=\s*(?:[01]\b|\?)|\?""", re.I | re.S)
+
+
+def translate(query, params):
+    values = list(params)
+    index = 0
+
+    def token(match):
+        nonlocal index
+        part = match[0]
+        if part.lower() == "datetime('now')":
+            return 'NOW()'
+        active = part.lower().startswith('is_active')
+        if active and part[-1] != '?':
+            return 'is_active = ' + ('TRUE' if part[-1] == '1' else 'FALSE')
+        if active or part == '?':
+            if active and index < len(values) and type(values[index]) is int:
+                values[index] = bool(values[index])
+            index += 1
+            return part[:-1] + '%s'
+        return part
+
+    return _TOKEN.sub(token, query.replace('%', '%%')), tuple(values)
 
 
 class Database:
     """Unified database wrapper that works with both SQLite and PostgreSQL."""
     def __init__(self, conn, db_type):
         self.conn = conn
+        self.discarded = False
+        self.pool = None
         self.db_type = db_type
         self.binding_change = False
 
@@ -17,36 +50,14 @@ class Database:
             params = ()
         self.before_execute(query)
         if self.db_type == 'postgres':
-            # Convert SQLite placeholders to PostgreSQL.
-            # IMPORTANT: psycopg2 treats '%' as a format character whenever params
-            # are passed. Any literal '%' already present in the SQL (e.g. an
-            # inline LIKE '%simulado%') must be doubled to '%%' FIRST, otherwise a
-            # sequence like '%s' is mistaken for an extra placeholder ->
-            # "IndexError: tuple index out of range" (PG only; SQLite ignores it).
-            pg_query = query.replace('%', '%%')
-            pg_query = pg_query.replace('?', '%s')
-            pg_query = pg_query.replace("datetime('now')", "NOW()")
-            # PostgreSQL BOOLEAN columns: SQLite uses 1/0 integers, PG needs TRUE/FALSE
-            pg_query = re.sub(r'\bis_active\s*=\s*1\b', 'is_active = TRUE', pg_query, flags=re.IGNORECASE)
-            pg_query = re.sub(r'\bis_active\s*=\s*0\b', 'is_active = FALSE', pg_query, flags=re.IGNORECASE)
-            # Convert params: if query touches is_active via placeholder, coerce int to bool
-            if isinstance(params, (list, tuple)):
-                params = list(params)
-                # Detect is_active=? in the ORIGINAL query to map corresponding param
-                for m in re.finditer(r'is_active\s*=\s*\?', query, flags=re.IGNORECASE):
-                    # The '?' is at m.end()-1. Count '?' before it = zero-based param index.
-                    qmark_pos = m.end() - 1
-                    p_idx = query[:qmark_pos].count('?')
-                    if p_idx < len(params):
-                        v = params[p_idx]
-                        if isinstance(v, int) and not isinstance(v, bool):
-                            params[p_idx] = bool(v)
-                params = tuple(params)
-            # Always use RealDictCursor so rows behave like sqlite3.Row
-            import psycopg2.extras
+            sql, values = translate(query, params)
             cur = self.conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-            cur.execute(pg_query, params)
-            return CursorWrapper(cur, self.db_type)
+            try:
+                cur.execute(sql, values)
+                return CursorWrapper(cur, self.db_type)
+            except BaseException:
+                cur.close()
+                raise
         else:
             cur = self.conn.execute(query, params)
             return CursorWrapper(cur, self.db_type)
@@ -54,7 +65,8 @@ class Database:
     def executescript(self, script):
         if self.db_type == 'postgres':
             # PostgreSQL doesn't have executescript, execute as single statement
-            self.conn.cursor().execute(script)
+            with self.conn.cursor() as cur:
+                cur.execute(script)
         else:
             self.conn.executescript(script)
 
@@ -69,10 +81,7 @@ class Database:
 
     def rollback(self):
         self.binding_change = False
-        try:
-            self.conn.rollback()
-        except Exception:
-            pass
+        self.conn.rollback()
 
     def close(self):
         self.conn.close()
@@ -82,35 +91,43 @@ class CursorWrapper:
     def __init__(self, cursor, db_type):
         self.cursor = cursor
         self.db_type = db_type
+        self.rowcount = cursor.rowcount
+        if db_type == 'postgres':
+            self.connection = cursor.connection
+            if cursor.description is None:
+                cursor.close()
 
     @property
     def lastrowid(self):
         if self.db_type == 'postgres':
-            # RETURNING id was not added; query for the last inserted OID fallback
-            try:
-                self.cursor.execute("SELECT LASTVAL()")
-                row = self.cursor.fetchone()
-                return row['lastval'] if isinstance(row, dict) else row[0]
-            except Exception:
-                return None
+            with self.connection.cursor() as cur:
+                cur.execute("SELECT LASTVAL()")
+                return cur.fetchone()[0]
         return self.cursor.lastrowid
 
+    def close(self):
+        self.cursor.close()
+
     def fetchone(self):
-        row = self.cursor.fetchone()
-        if row is None:
+        if self.db_type != 'postgres':
+            return self.cursor.fetchone()
+        if self.cursor.closed:
             return None
-        # RealDictRow is already dict-like; sqlite3.Row supports both indexing and keys
+        try:
+            row = self.cursor.fetchone()
+        except BaseException:
+            self.close()
+            raise
+        # Unnamed PG cursors know the result size. Preserve incremental readers.
+        if row is None or self.cursor.rownumber == self.rowcount:
+            self.close()
         return row
 
     def fetchall(self):
-        rows = self.cursor.fetchall()
-        return rows
-
-    @property
-    def rowcount(self):
-        # Both psycopg2 and sqlite3 cursors report affected rows for
-        # UPDATE/DELETE/INSERT. Expose it so callers can count bulk changes.
+        if self.db_type == 'postgres' and self.cursor.closed:
+            return []
         try:
-            return self.cursor.rowcount
-        except Exception:
-            return -1
+            return self.cursor.fetchall()
+        finally:
+            if self.db_type == 'postgres':
+                self.close()

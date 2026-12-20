@@ -1,10 +1,24 @@
-"""One PostgreSQL pool per worker. Reset borrowed connections before first use."""
+"""Bounded PostgreSQL leases per worker. Session defaults are set at connect."""
+import os
 import sqlite3
+import threading
+
+from psycopg2.extensions import parse_dsn
+from psycopg2.pool import ThreadedConnectionPool
+
+OPTIONS = ('-c timezone=UTC -c statement_timeout=15000 -c lock_timeout=5000 '
+           '-c idle_in_transaction_session_timeout=30000')
 
 
 def new_pool(url):
-    from psycopg2.pool import ThreadedConnectionPool
-    return ThreadedConnectionPool(1, 4, url)
+    minimum = int(os.getenv('PG_POOL_MIN', '1'))
+    maximum = int(os.getenv('PG_POOL_MAX', '4'))
+    if not 1 <= minimum <= maximum:
+        raise ValueError('Require 1 <= PG_POOL_MIN <= PG_POOL_MAX')
+    options = parse_dsn(url).get('options', '')
+    pool = ThreadedConnectionPool(minimum, maximum, url, options=(options+' '+OPTIONS).strip())
+    pool.slots = threading.BoundedSemaphore(maximum)
+    return pool
 
 
 def discard(pool, conn):
@@ -12,20 +26,25 @@ def discard(pool, conn):
         pool.putconn(conn, close=True)
     except Exception:
         conn.close()
+    finally:
+        pool.slots.release()
 
 
-def borrow(pool):
+def borrow(pool, timeout=5):
     for attempt in range(2):
-        conn = pool.getconn()
+        if not pool.slots.acquire(timeout=timeout):
+            raise TimeoutError('PostgreSQL pool busy')
+        try:
+            conn = pool.getconn()
+        except BaseException:
+            pool.slots.release()
+            raise
         try:
             if conn.closed:
                 raise ConnectionError('Closed PostgreSQL connection')
             conn.rollback()
-            # Commit SET separately so a request rollback cannot revert the timezone.
-            conn.autocommit = True
-            with conn.cursor() as pcur:
-                pcur.execute("SET TIME ZONE 'UTC'")
-            conn.autocommit = False
+            if conn.autocommit:
+                conn.autocommit = False
             return conn
         except Exception:
             discard(pool, conn)
@@ -39,6 +58,8 @@ def release(pool, conn):
         pool.putconn(conn)
     except Exception:
         discard(pool, conn)
+    else:
+        pool.slots.release()
 
 
 def sqlite(path):

@@ -122,7 +122,11 @@ class CallMethods(unittest.TestCase):
                 else:
                     self.assertEqual((row['total'],row['duracion_total_seg']), (2,20))
                 self.assertEqual(client.get(url+f'&team_id=none&account_id={uid}').json['total'], 0)
-                self.assertEqual(client.get(url+'&account_id=unassigned').json[key][0]['extension'],'004')
+                # 003 has a legacy user label but no catalog binding. Neither
+                # 003 nor 004 can be attributed to a working account.
+                unassigned = client.get(url+'&account_id=unassigned').json[key]
+                self.assertCountEqual([r['extension'] for r in unassigned], ['003','004'])
+                self.assertTrue(all(not r['account'] for r in unassigned))
                 if report == 'extension-summary':
                     self.assertEqual(data['teams'][str(team)], 'AK-MX')
                     self.assertEqual(row['today_total'], 2)

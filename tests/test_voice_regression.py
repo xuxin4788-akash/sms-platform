@@ -257,7 +257,8 @@ def main():
     print('Voice CDR regression (fixed benchmark)')
     test_callback_parameter_order_and_backfill()
     test_query_status_matching()
-    test_truncation_boundary()
+    with A.app.app_context():
+        test_truncation_boundary()
     test_cache_bounds()
     test_refresh_bypass()
     test_answer_caliber()

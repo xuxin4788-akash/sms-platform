@@ -52,20 +52,27 @@ def install(app, get_db, admin_required, lock):
             if not changes:
                 return invalid
 
-        lock(db, uid)
+        if action == 'save':
+            lock(db, uid)
         if not db.execute("""SELECT 1 FROM users WHERE id=? AND role='admin' AND is_active=1
                 AND deleted_at IS NULL AND session_token=?""",(uid,g.user['session_token'])).fetchone():
             return jsonify(error='Acceso denegado'),403
-        suffix = ' FOR UPDATE' if db.db_type=='postgres' else ''
+        suffix = ' FOR UPDATE' if action == 'save' and db.db_type=='postgres' else ''
         if not db.execute('SELECT id FROM staff_profiles WHERE id=?'+suffix,(profile,)).fetchone():
             return jsonify(error='Registro no disponible'),404
-        rows = db.execute('SELECT field,version FROM staff_documents WHERE profile_id=? ORDER BY field',
-                          (profile,)).fetchall()
+        # Read the selected ciphertext and version in one statement snapshot.
+        selected = field if action == 'view' else 'identity'
+        rows = db.execute('''SELECT field,version,CASE WHEN field=? THEN ciphertext END AS payload
+                             FROM staff_documents WHERE profile_id=? ORDER BY field''',
+                          (selected,profile)).fetchall()
         version = '.'.join(r['version'] for r in rows)
         if action=='save' and version != request.form.get('version'):
             return jsonify(error='Vuelva a abrir la ficha / 资料已更新，请重新打开'),409
 
         def decrypt(key):
+            if key == selected:
+                value = next(r['payload'] for r in rows if r['field'] == key)
+                return crypto.decrypt(cipher,profile,key,value)
             row = db.execute('SELECT ciphertext FROM staff_documents WHERE profile_id=? AND field=?',
                              (profile,key)).fetchone()
             return crypto.decrypt(cipher,profile,key,row['ciphertext'])

@@ -30,7 +30,21 @@ class StaffDocuments(base.PolicyTest):
         pid=root.get('/api/staff?team='+str(team)).json['profiles'][0]['id']
         url='/api/staff/'+pid+'/documents'
         def send(action,who='rootstaff',**fields):
-            return clients[who].post(url,headers={'X-Work-User':str(ids[who])},data=dict(action=action,**fields))
+            statements = []
+            execute = a.DBWrapper.execute
+            def trace(db, sql, params=None):
+                statements.append(sql.upper())
+                return execute(db, sql, params)
+            with patch.object(a.DBWrapper,'execute',trace):
+                response = clients[who].post(url,headers={'X-Work-User':str(ids[who])},data=dict(action=action,**fields))
+            if response.status_code == 200 and a.get_db_type() == 'postgres':
+                locks = [sql for sql in statements if 'FOR UPDATE' in sql]
+                if action == 'save':
+                    for table in ('USERS','STAFF_PROFILES'):
+                        self.assertTrue(any('FROM '+table in sql for sql in locks))
+                else:
+                    self.assertEqual(locks, [])
+            return response
         with patch.dict(os.environ,STAFF_DOCUMENT_KEY=''):
             self.assertEqual(send('summary').status_code,503)
         with patch.dict(os.environ,STAFF_DOCUMENT_KEY='12'*32):
