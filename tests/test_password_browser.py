@@ -32,13 +32,24 @@ class BatchBrowser(unittest.TestCase):
             page = browser.new_page()
             page.set_default_timeout(5000)
             errors = []
+            modules = []
+            page.on('request', lambda r: modules.append(r.url) if '/pages/users.js' in r.url else None)
             page.on('pageerror',lambda e: errors.append(str(e)))
             page.route('https://**/*', lambda route: route.abort())
             page.goto(f'http://127.0.0.1:{server.server_port}/', wait_until='domcontentloaded')
             page.fill('#login-username', 'admin')
             page.fill('#login-password', 'sample123')
             page.press('#login-password', 'Enter')
+            page.wait_for_selector('[data-page="users"]')
+            self.assertEqual(modules, [])
             page.click('[data-page="users"]')
+            page.wait_for_selector('#user-role-filter')
+            page.click('[data-page="dashboard"]')
+            page.wait_for_selector('#user-role-filter', state='detached')
+            page.click('[data-page="users"]')
+            page.wait_for_selector('#user-role-filter')
+            version = page.locator('html').get_attribute('data-asset-version')
+            self.assertEqual(modules, [f'http://127.0.0.1:{server.server_port}/static/js/pages/users.js?v={version}'])
 
             with a.app.app_context():
                 db = a.get_db()
@@ -128,6 +139,14 @@ class BatchBrowser(unittest.TestCase):
                 self.assertEqual(a.get_db().execute("SELECT country FROM users WHERE username='peru-agent'").fetchone()['country'],'pe')
                 for username in ('sample-team','team-import','peru-agent'):
                     self.assertEqual(a.get_db().execute('SELECT category_id FROM users WHERE username=?',(username,)).fetchone()['category_id'],cat)
+            page.select_option('#user-role-filter','team_member')
+            page.fill('#user-search','peru-agent')
+            page.wait_for_function("""() => document.querySelector('#page-content').dataset.usersQuery ===
+                                    'search=peru-agent&role=team_member'""")
+            with page.expect_download() as exported:
+                page.click('[onclick="exportUsers()"]')
+            sheet = load_workbook(BytesIO(exported.value.path().read_bytes())).active
+            self.assertEqual([row[1] for row in list(sheet.values)[1:]], ['peru-agent'])
             page.evaluate('logout()')
             self.assertEqual(page.locator('form[data-batch]').count(),0)
             self.assertFalse(errors,errors)
