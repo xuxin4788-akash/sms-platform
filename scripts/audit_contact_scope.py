@@ -15,7 +15,7 @@ def load(conn):
         _email_scope_where _row_with_dates _last_call_map _phone_digits_tail
         _call_result_label _call_ts list_contacts list_groups email_replies_api""".split())
     nodes = []
-    for node in definitions('contacts/routes.py'):
+    for node in definitions('contacts/routes.py', 'mailer/config.py', 'mailer/routes.py'):
         if isinstance(node, ast.FunctionDef) and node.name in names:
             node.decorator_list = []
             nodes.append(node)

@@ -31,6 +31,7 @@ class ModuleBoundaries(unittest.TestCase):
         modules = {'.'.join(p.relative_to(ROOT).with_suffix('').parts).removesuffix('.__init__'):p
                    for p in paths}
         self.assertTrue({'core','core.time_utils','core.http_utils','core.errors','cli',
+                         'mailer','mailer.api','mailer.config','mailer.queue','mailer.feedback','mailer.routes',
                          'reports.api','reports.routes','users','users.api','users.routes','users.batch','users.permissions',
                          'contacts','contacts.api','contacts.routes','contacts.cleanup','watch','watch.core','watch.api','watch.events','watch.scanner','watch.routes'} <= modules.keys())
         graph = {name:set(dependencies(path)) & modules.keys() for name,path in modules.items()}
@@ -85,7 +86,7 @@ with ExitStack() as stack:
         pass
     else:
         stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
-    for name in ('core','reports','database','auth','users','contacts','watch'):
+    for name in ('core','reports','database','auth','users','contacts','watch','mailer'):
         package = importlib.import_module(name)
         for item in pkgutil.walk_packages(package.__path__, name+'.'):
             importlib.import_module(item.name)
@@ -199,6 +200,69 @@ with ExitStack() as stack:
                 self.assertEqual(request.endpoint, endpoint)
             self.assertCountEqual(server.url_map.bind('localhost').allowed_methods(path),
                                   ['GET', 'HEAD', 'OPTIONS'])
+        deps.get_db.assert_not_called()
+
+    def test_mailer_endpoints_match_39eed3b(self):
+        from flask import Flask, request
+        from unittest.mock import Mock
+        from auth import security
+        from mailer import api
+
+        server = Flask('mailer-test', static_folder=None)
+        server.config['APP_ENVIRONMENT'] = 'test'
+        security.configure(server)
+        deps = Mock()
+        deps.login_required = deps.manager_required = deps.admin_required = lambda fn: fn
+        api.install(server, deps)
+        # The statistics endpoint belongs to reports and is checked separately.
+        expected = [
+            ('/api/config/email', 'GET', 'get_email_config_api'),
+            ('/api/config/email', 'POST,PUT', 'save_email_config_api'),
+            ('/api/config/email/frequency', 'GET,PUT', 'email_frequency_config'),
+            ('/api/config/email/pricing', 'GET', 'get_email_pricing'),
+            ('/api/config/email/pricing', 'POST', 'set_email_pricing'),
+            ('/api/config/email/providers', 'GET', 'email_providers'),
+            ('/api/config/email/senders', 'GET', 'email_app_senders_list'),
+            ('/api/config/email/senders', 'POST', 'email_app_senders_create'),
+            ('/api/config/email/senders/<int:sid>', 'DELETE', 'email_app_senders_delete'),
+            ('/api/config/email/senders/<int:sid>', 'PUT', 'email_app_senders_update'),
+            ('/api/config/email/senders/bulk', 'POST', 'email_app_senders_bulk'),
+            ('/api/config/email/senders/template', 'GET', 'download_email_senders_template'),
+            ('/api/config/email/test', 'POST', 'test_email_config_api'),
+            ('/api/email/fixed-template', 'GET', 'get_fixed_email_template'),
+            ('/api/email/fixed-template', 'POST', 'save_fixed_email_template'),
+            ('/api/email/inbound/sns', 'POST', 'email_inbound_sns'),
+            ('/api/email/jobs/<job_id>', 'GET', 'email_job_status'),
+            ('/api/email/records', 'GET', 'email_records_api'),
+            ('/api/email/records/export', 'GET', 'export_email_records'),
+            ('/api/email/replies', 'GET', 'email_replies_api'),
+            ('/api/email/replies/<int:reply_id>/contact', 'DELETE,POST', 'email_reply_link_contact'),
+            ('/api/email/replies/<int:reply_id>/contacts', 'GET', 'email_reply_contact_candidates'),
+            ('/api/email/replies/<int:reply_id>/panel-contact', 'GET', 'email_reply_contact_panel'),
+            ('/api/email/replies/<int:reply_id>/read', 'POST', 'email_reply_mark_read'),
+            ('/api/email/send', 'POST', 'send_email'),
+            ('/api/email/sender-preview', 'POST', 'email_sender_preview'),
+            ('/api/email/sns/callback', 'POST', 'email_sns_callback'),
+            ('/api/email/suppressions', 'GET', 'email_suppressions_list'),
+            ('/api/email/suppressions', 'POST', 'email_suppressions_add'),
+            ('/api/email/suppressions/<int:sid>', 'DELETE', 'email_suppressions_delete'),
+            ('/api/email/unsubscribe', 'GET,POST', 'email_unsubscribe'),
+        ]
+        self.assertCountEqual([(r.rule, ','.join(sorted(r.methods - {'OPTIONS', 'HEAD'})), r.endpoint)
+                               for r in server.url_map.iter_rules()], expected)
+        callbacks = {'email_sns_callback', 'email_unsubscribe', 'email_inbound_sns'}
+        self.assertEqual(security.CALLBACKS.intersection(e for _, _, e in expected), callbacks)
+        for path, methods, endpoint in expected:
+            if 'POST' not in methods:
+                continue
+            path = path.replace('<int:reply_id>', '1')
+            with server.test_request_context(path, method='POST', headers={'Sec-Fetch-Site':'cross-site'}):
+                self.assertEqual(request.endpoint, endpoint)
+                verdict = server.preprocess_request()
+                if endpoint in callbacks:
+                    self.assertIsNone(verdict)
+                else:
+                    self.assertEqual(server.make_response(verdict).status_code, 403)
         deps.get_db.assert_not_called()
 
     def test_staff_table_ownership(self):

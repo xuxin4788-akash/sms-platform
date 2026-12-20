@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 test('email rate settings save independently from SMTP and expose save failures', async () => {
-    const source = fs.readFileSync(path.join(__dirname, '../static/js/app.js'), 'utf8');
+    const source = fs.readFileSync(path.join(__dirname, '../static/js/pages/email.js'), 'utf8');
     const calls = [];
     const ctx = vm.createContext({api: async (url, options) => calls.push([url, options])});
     vm.runInContext(source.slice(source.indexOf('function emailFrequencyForm('),

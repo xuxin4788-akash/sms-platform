@@ -20,13 +20,14 @@ EXPECTED = {133, 134, 136, 137, 138}
 PAGE = 'agent-report'
 
 
-def definitions(domain):
+def definitions(*domains):
     """Select source nodes without importing Flask startup or registering routes."""
-    for node in ast.parse(Path(domain).read_bytes()).body:
-        if isinstance(node, ast.FunctionDef) and node.name == 'install':
-            yield from (item for item in node.body if isinstance(item, ast.FunctionDef))
-        else:
-            yield node
+    for domain in domains:
+        for node in ast.parse(Path(domain).read_bytes()).body:
+            if isinstance(node, ast.FunctionDef) and node.name == 'install':
+                yield from (item for item in node.body if isinstance(item, ast.FunctionDef))
+            else:
+                yield node
     yield from ast.parse(Path('app.py').read_bytes()).body
 
 
