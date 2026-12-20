@@ -1,3 +1,8 @@
+import { api } from '../core/api.js';
+import { state } from '../core/state.js';
+import { smsText } from '../core/i18n.js';
+import { escapeHtml, formatDate } from '../core/format.js';
+
 export function openStaff() {
     const viewer = state.user, lead = viewer.group_lead;
     const t = smsText, esc = escapeHtml;
@@ -107,7 +112,7 @@ export function openStaff() {
                 row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('docs',t('Documentos','证件资料')));
                 row.querySelector('[data-action=docs]').onclick = async () => {
                     try {
-                        const docs = await import('./documents.js?v=1');
+                        const docs = await import('./documents.js');
                         if (valid()) await docs.openStaffDocuments(box,p,viewer);
                     } catch {
                         error.textContent = t('Documentos no disponibles','证件资料暂时不可用');

@@ -111,7 +111,7 @@ verify() {
         web "https://pagoserve.com/$path" -o /dev/null
     done
     for path in login panel; do
-        web "https://pagoserve.com/$path" | grep -F 'js/app.js?v=staff-brand1' >/dev/null
+        web "https://pagoserve.com/$path" | grep -E 'js/app[.]js[?]v=[[:xdigit:]]{16}' >/dev/null
     done
     bash deploy/verify-work-watch.sh "$target"
     docker exec "$app" python -B -c '
@@ -188,6 +188,7 @@ main() {
     cp "$d/ses_feedback.py" "$d/src/"
     (cd "$d/src"; sha256sum app.py watch/*.py staff/*.py database/*.py deploy/install-staff.sql access_policy.py account_grants.py business_policy.py mail_guard.py ses_feedback.py sms_billing.py work_watch.py templates/index.html static/js/{app,access,staff,labels}.js static/js/staff/*.js) | sed 's|  |  /app/|' > "$d/files"
     label=sms-local:staff-${d##*/}
+    (cd "$d/src"; sha256sum core/assets.py static/js/core/*.js static/js/pages/*.js) | sed 's|  |  /app/|' >> "$d/files"
     docker build --label "org.opencontainers.image.revision=$target" --label "local.ses.sha256=$ses" -t "$label" "$d/src"
     id=$(docker image inspect -f '{{.Id}}' "$label")
     docker run --network none --rm -i "$id" sha256sum --quiet -c - < "$d/files"
@@ -226,8 +227,8 @@ main() {
     cmp "$d/before" "$d/drained"
     guard apply
     git merge --ff-only "$target"
-    chmod 755 static/js/staff
-    git ls-files -z static/js/staff/ static/js/{access,app,labels,staff}.js | xargs -0 chmod 644
+    chmod 755 static/js/staff static/js/core static/js/pages
+    git ls-files -z static/js/staff/ static/js/core/ static/js/pages/ static/js/{access,app,labels,staff}.js | xargs -0 chmod 644
     check_local
     start_pair "$id"
     resume_timer

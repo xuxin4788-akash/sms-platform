@@ -1,3 +1,7 @@
+import { api } from '../core/api.js';
+import { state } from '../core/state.js';
+import { smsText } from '../core/i18n.js';
+
 export async function openStaffDocuments(parent, profile, viewer) {
     const t = smsText;
     const labels = {identity:t('Número de identificación','身份证号'),portrait:t('Foto del empleado','员工照片'),

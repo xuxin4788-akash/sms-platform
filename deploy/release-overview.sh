@@ -205,7 +205,7 @@ web() {
 test "$(web -o /dev/null -w '%{http_code} %{redirect_url}' https://pagoserve.com/)" = '302 https://pagoserve.com/home'
 web https://pagoserve.com/home | grep -F 'lang="es" data-public-home'
 for path in login panel; do
-    web "https://pagoserve.com/$path" | grep -F 'js/app.js?v=login33'
+    web "https://pagoserve.com/$path" | grep -E 'js/app[.]js[?]v=[[:xdigit:]]{16}'
 done
 echo '===== 5. 报表、Excel、监控、权限和邮件复核 ====='
 bash deploy/verify-work-watch.sh "$target"

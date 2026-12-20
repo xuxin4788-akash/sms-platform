@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+from core.assets import panel_assets
 from core import time_utils
 from core.time_utils import REPORT_TZ, REPORT_TZ_CHOICES, VE_TZ, ve_day_utc_bounds, _today_range_sql
 from core.http_utils import date_range_params, json_body, pagination_params, parse_unit_price
@@ -3908,6 +3909,7 @@ def index():
         return redirect('/home' + query, code=302)
     return render_template(
         'index.html',
+        **panel_assets(app.static_folder),
         app_environment=app.config['APP_ENVIRONMENT'],
         app_label=app.config['APP_LABEL'],
     )
@@ -3918,6 +3920,7 @@ def index():
 def panel():
     return render_template(
         'index.html',
+        **panel_assets(app.static_folder),
         app_environment=app.config['APP_ENVIRONMENT'],
         app_label=app.config['APP_LABEL'],
     )

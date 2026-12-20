@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { test } = require('node:test');
 const src = fs.readFileSync('static/js/app.js', 'utf8');
-const helpers = src.slice(src.indexOf('function newClientRef('), src.indexOf('function escapeHtml('));
+const helpers = src.slice(src.indexOf('function newClientRef('), src.indexOf('// Reusable loading placeholder'));
 
 test('same task survives network errors, refresh, partial success and pending responses', async () => {
     const saved = new Map();
@@ -60,7 +60,8 @@ test('date filters use Caracas midnight and preserve manual ranges', () => {
         static now() { return Date.parse(instant); }
     }
     const ctx = vm.createContext({ Date: Clock });
-    vm.runInContext(src.slice(0, src.indexOf('const state =')), ctx);
+    const format = fs.readFileSync('static/js/core/format.js','utf8');
+    vm.runInContext(format.replace(/^export /gm, ''), ctx);
     const auto = ctx.withToday();
     const manual = ctx.withToday();
     const cdr = ctx.withToday({}, true);

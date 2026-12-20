@@ -1,17 +1,18 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="es" data-asset-version="{{ asset_version }}">
 <head>
     <meta charset="UTF-8">
+    <script type="importmap">{"imports": {{ asset_imports | tojson }}}</script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Pagoserve SMS - Panel de Gestión</title>
     <link rel="preconnect" href="https://fonts.googleapis.cn">
     <link rel="preconnect" href="https://fonts.gstatic.cn" crossorigin>
     <link href="https://fonts.googleapis.cn/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/css/style.css?v=entry1">
-    <link rel="stylesheet" href="/static/css/language.css?v=1">
-    <script defer src="/static/js/labels.js?v=pagoserve-brand1"></script>
-    <script defer src="/static/js/language.js?v=boundroutes2"></script>
-    <link rel="stylesheet" href="/static/css/work-watch.css?v=3">
+    <link rel="stylesheet" href="/static/css/style.css?v={{ asset_version }}">
+    <link rel="stylesheet" href="/static/css/language.css?v={{ asset_version }}">
+    <script defer src="/static/js/labels.js?v={{ asset_version }}"></script>
+    <script defer src="/static/js/language.js?v={{ asset_version }}"></script>
+    <link rel="stylesheet" href="/static/css/work-watch.css?v={{ asset_version }}">
 </head>
 <body>
     {% if app_environment == 'test' %}
@@ -288,11 +289,12 @@
         </div>
     </div>
 
-    <script src="/static/js/mobile.js?v=contact1"></script>
-    <script src="/static/js/staff.js?v=modules1"></script>
-    <script src="/static/js/access.js?v=modules1"></script>
-    <script src="/static/js/contact-entry.js?v=1"></script>
-    <script src="/static/js/work-watch.js?v=tierwatch1"></script>
-    <script src="/static/js/app.js?v=staff-brand1"></script>
+    <script src="/static/js/mobile.js?v={{ asset_version }}"></script>
+    <script src="/static/js/staff.js?v={{ asset_version }}"></script>
+    <script src="/static/js/access.js?v={{ asset_version }}"></script>
+    <script src="/static/js/contact-entry.js?v={{ asset_version }}"></script>
+    <script src="/static/js/work-watch.js?v={{ asset_version }}"></script>
+    <script type="module" src="/static/js/core/bridge.js?v={{ asset_version }}"></script>
+    <script defer src="/static/js/app.js?v={{ asset_version }}"></script>
 </body>
 </html>

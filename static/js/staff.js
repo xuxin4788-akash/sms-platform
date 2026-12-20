@@ -7,7 +7,7 @@ window.StaffUI = Object.freeze({
     async open() {
         const viewer = state.user;
         try {
-            const directory = await import('./staff/directory.js?v=1');
+            const directory = await import('./staff/directory.js');
             if (viewer === state.user) directory.openStaff();
         } catch {
             showToast(smsText('Personal no disponible','员工档案暂时不可用'),'error');
