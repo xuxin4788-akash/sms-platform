@@ -1,6 +1,8 @@
 """Real HTTP routes and transactions on disposable SQLite and PostgreSQL schemas."""
 from concurrent.futures import ThreadPoolExecutor
 import os
+import json
+from staff import application, crypto, risk
 import unittest
 from unittest.mock import patch
 import test_access_policy as base
@@ -58,8 +60,13 @@ class Onboarding(base.PolicyTest):
         def step(who,pid,rev,action,status=200,**kw):
             return call(who,C+'/'+pid+'/review',dict(action=action,revision=rev,**kw),status)
 
-        def applicant(phone='5551112222',**opts):
-            return dict(phone=phone,full_name='Example',**opts)
+        def applicant(number='5551112222',**opts):
+            example = dict(contact_phone=number,first_names='Ana María',last_names='Pérez López',
+                           identity='V-12345678',email='test+hr@example.org',age=24,
+                           residence_state='Distrito Capital',avail_9_to_6=1,has_stable_internet=0,
+                           has_android=1,has_computer=0,power_backup=['Mini UPS','Powerbank'],
+                           power_backup_other='Solar')
+            return {**example,**opts}
 
         def add(phone='5551112222',**opts):
             return call('root',C,applicant(phone,recruiter_id=ids['hr'],**opts),201)['id']
@@ -116,7 +123,38 @@ class Onboarding(base.PolicyTest):
         self.assertNotIn('token',call('hr',L)['links'][0])
         self.assertEqual(call('hr2',L)['links'],[])
         call('hr2',L,dict(revoke=key),409)
-        call(None,url,applicant(website='spam'),400)
+        # Use distinct fixed windows so bad form checks cannot pass due to a 429.
+        bad = []
+        for field in set(applicant())-{'power_backup_other'}:
+            missing = applicant()
+            del missing[field]
+            bad.append((field,missing))
+        bad += [(k,applicant(**{k:v})) for k,v in [
+            ('email','a..b@example.org'),('email','a@b'),('email','a@.test'),
+            ('age',17),('age',81),('age',True),('age','30'),('first_names','  '),
+            ('last_names','123'),('contact_phone','bad'),('identity','---'),('identity',''),
+            ('residence_state','Unknown'),('power_backup','Mini UPS'),
+            ('power_backup',['Otro']),('power_backup',['Mini UPS','Mini UPS']),
+            ('power_backup',['Ninguno']),('power_backup',['Ninguno','Powerbank']),
+            ('power_backup_other',35),('website','spam'),('created_at','2000-01-01'),
+            ('full_name','spoof'),('phone','5552223333'),('identity_hash','injected'),
+            *[(key,value) for key in application.QUESTIONS for value in (False,2,'0',None)]]]
+        bad.append(('empty power',applicant(power_backup=[],power_backup_other='')))
+        for i,(field,data) in enumerate(bad):
+            with self.subTest(field=field,i=i), patch('staff.onboarding.minute',return_value=500+i//10):
+                call(None,url,data,400)
+        self.assertEqual(call('hr',L)['links'][0]['used_count'],0)
+        self.assertEqual(call('hr',C)['candidates'],[])
+        call('hr',C,dict(full_name='Old',phone='5551112222'),400)
+        block_id = call('root',B,dict(identity='v12345678',reason='id check'),201)['id']
+        denied = call(None,url,applicant('5556667777',email='other@example.org'),400)
+        self.assertEqual(denied,call(None,S+'/apply/invalid',applicant(),400))
+        self.assertEqual(call('hr',L)['links'][0]['used_count'],0)
+        self.assertFalse(call('hr',C)['candidates'])
+        call('root',B,dict(lift=block_id,lift_reason='ok'))
+        phone_id = call('root',B,dict(phone='5551112222',reason='phone check'),201)['id']
+        self.assertEqual(denied,call(None,url,applicant(identity='V-23456789'),400))
+        call('root',B,dict(lift=phone_id,lift_reason='ok'))
         self.assertCountEqual(race(lambda i:call(None,url,applicant(),None)),[201,400])
         invalid = call(None,url,applicant(),400)
         key,url = link()
@@ -129,12 +167,34 @@ class Onboarding(base.PolicyTest):
             db.commit()
         call(None,url,status=400)
         pid = call('hr',C)['candidates'][0]['id']
+        record = call('hr',C)['candidates'][0]
+        self.assertEqual(record['full_name'],'Ana María Pérez López')
+        self.assertEqual(record['qualification_flags'],['has_stable_internet','has_computer'])
+        self.assertEqual(record['power_backup'],applicant()['power_backup'])
+        self.assertNotIn('identity',record)
+        self.assertNotIn('identity_hash',record)
+        self.assertNotIn('phone_hash',record)
+        with a.app.app_context():
+            db = a.get_db()
+            saved = dict(db.execute('SELECT * FROM staff_profiles WHERE id=?',(pid,)).fetchone())
+            self.assertTrue(saved['created_at'])
+            self.assertFalse(any(applicant()['identity'] in str(v) for v in saved.values()))
+            self.assertEqual(saved['identity_hash'],risk.fingerprint('identity',applicant()['identity']))
+            self.assertEqual(saved['phone_hash'],risk.fingerprint('phone',applicant()['contact_phone']))
+            self.assertEqual(json.loads(saved['power_backup']),applicant()['power_backup'])
+            doc = db.execute("SELECT ciphertext FROM staff_documents WHERE profile_id=? AND field='identity'",(pid,)).fetchone()
+            self.assertTrue(crypto.decrypt(crypto.cipher(),pid,'identity',doc['ciphertext']).decode()==applicant()['identity'])
         call('hr2',C+'/'+pid,status=403)
         call('teach',C+'/'+pid,status=403)
         self.assertEqual(call('hr2',H)['recruiters'][0]['total'],0)
         step('hr2',pid,1,'hr_approve',403)
         step('root',pid,1,'final_confirm',409)
-        step('hr',pid,1,'edit',notes='ok')
+        step('hr',pid,1,'edit',400,power_backup=['Ninguno'])
+        step('hr',pid,1,'edit',notes='ok',has_computer=1,power_backup=['Ninguno'],power_backup_other='',
+             first_names='Ana')
+        edited = call('hr',C+'/'+pid)
+        self.assertEqual(edited['qualification_flags'],['has_stable_internet'])
+        self.assertEqual(edited['full_name'],'Ana Pérez López')
         self.assertCountEqual(race(lambda i:step('hr',pid,2,'hr_approve',None)),[200,409])
         step('teach',pid,3,'return_to_hr',400)
         step('teach',pid,3,'return_to_hr',reason='missing')
@@ -232,6 +292,17 @@ class Onboarding(base.PolicyTest):
 
 
 class Schema(unittest.TestCase):
+    def test_form_options(self):
+        self.assertEqual(len(set(application.STATES)),24)
+        self.assertEqual(application.power(['Ninguno'],''),('["Ninguno"]',''))
+        self.assertEqual(application.power([],'Solar'),('[]','Solar'))
+        self.assertEqual(application.present(dict.fromkeys(application.QUESTIONS))['qualification_flags'],[])
+        self.assertEqual(application.present(dict.fromkeys(application.QUESTIONS,0))['qualification_flags'],
+                         list(application.QUESTIONS))
+        for age in (18,80):
+            for state in application.STATES:
+                self.assertEqual(application.validate(dict(age=age,residence_state=state),{})['age'],age)
+
     def test_invitation_log_protection(self):
         from watch_logging import AccessLogger, Logger
         from pathlib import Path
@@ -265,5 +336,13 @@ class Schema(unittest.TestCase):
         self.assertEqual(conn.execute('PRAGMA foreign_keys').fetchone()[0],1)
         self.assertEqual(conn.execute('SELECT stage,number,revision,ciphertext FROM staff_profiles JOIN staff_documents ON profile_id=id').fetchone(),
                          ('confirmed','OLD',7,'fixture'))
+        # Simulate an earlier v2 installation with its own recruitment data.
+        conn.executescript('''
+            ALTER TABLE staff_profiles DROP COLUMN email;
+            UPDATE staff_profiles SET source='Referral';
+        ''')
+        schema.init(Database(conn,'sqlite'))
+        self.assertEqual(conn.execute('SELECT source,email,age,ciphertext FROM staff_profiles JOIN staff_documents ON profile_id=id').fetchone(),
+                         ('Referral','',None,'fixture'))
         with self.assertRaises(sqlite3.IntegrityError):
             conn.execute('UPDATE staff_profiles SET recruiter_id=1')

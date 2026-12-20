@@ -3,7 +3,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from database.locks import lock_users
-from . import risk
+from . import application, risk
 from .directory import leaders, teams
 from .risk import StaffError
 
@@ -84,19 +84,17 @@ def log(db,p,previous,action,actor,note=None,issued=None):
 
 
 def create(db,data,recruiter,actor,link=None):
-    name = text(data,'full_name',True,100)
-    phone = text(data,'phone',True,64)
-    ph = risk.fingerprint('phone',phone)
-    ident = risk.fingerprint('identity',data['identity']) if 'identity' in data else None
-    risk.check(db,ph,ident)
+    fields = application.validate(data)
+    risk.check(db,fields['phone_hash'],fields['identity_hash'])
     pid,now = uuid4().hex,datetime.utcnow()
-    db.execute("""INSERT INTO staff_profiles
-        (id,full_name,stage,enabled,recruiter_id,invite_link_id,contact_phone,phone_hash,
-         identity_hash,source,notes,created_by,created_at,updated_at)
-        VALUES (?,?,'hr_review',0,?,?,?,?,?,?,?,?,?,?)""",
-        (pid,name,recruiter,link['id'] if link else None,phone,ph,ident,
-         link['source'] if link else text(data,'source',size=100),text(data,'notes'),
-         actor or recruiter,now,now))
+    fields.update(id=pid,stage='hr_review',enabled=0,recruiter_id=recruiter,
+                  invite_link_id=link['id'] if link else None,
+                  source=link['source'] if link else text(data,'source',size=100),
+                  notes=text(data,'notes'),created_by=actor or recruiter,created_at=now,updated_at=now)
+    columns = ','.join(fields)
+    marks = ','.join('?' for _ in fields)
+    db.execute(f'INSERT INTO staff_profiles ({columns}) VALUES ({marks})',tuple(fields.values()))
+    application.save_identity(db,pid,data['identity'],actor)
     log(db,dict(id=pid,stage='hr_review'),None,'apply' if link else 'create',actor)
     return pid
 
@@ -159,7 +157,7 @@ def review(db,user,permissions,pid,data):
             raise StaffError()
     fields = {'revision','action','reason'}
     if action=='edit':
-        fields.update(('phone','identity','full_name','notes'))
+        fields.update(application.INPUTS | {'notes'})
     elif action in ('training_pass','reassign_lead'):
         fields.update(('team_id','lead_id'))
     elif action=='final_return':
@@ -171,14 +169,7 @@ def review(db,user,permissions,pid,data):
     now,issued = datetime.utcnow(),None
     changes = dict(stage=target,updated_at=now)
     if action=='edit':
-        if 'phone' in data:
-            changes.update(phone_hash=risk.fingerprint('phone',data['phone']),contact_phone=data['phone'].strip())
-        if 'identity' in data:
-            if db.execute("SELECT 1 FROM staff_documents WHERE profile_id=? AND field='identity'",(pid,)).fetchone():
-                raise StaffError(409)
-            changes['identity_hash'] = risk.fingerprint('identity',data['identity'])
-        if 'full_name' in data:
-            changes['full_name'] = text(data,'full_name',True,100)
+        changes.update(application.validate(data,p))
         if 'notes' in data:
             changes['notes'] = text(data,'notes')
         risk.check(db,changes.get('phone_hash',p['phone_hash']),changes.get('identity_hash',p['identity_hash']))
@@ -205,6 +196,8 @@ def review(db,user,permissions,pid,data):
     if not db.execute(f'UPDATE staff_profiles SET {sets},revision=revision+1 WHERE id=? AND revision=?',
                       (*changes.values(),pid,revision)).rowcount:
         raise StaffError(409)
+    if action=='edit' and 'identity' in data:
+        application.save_identity(db,pid,data['identity'],uid)
     p.update(changes)
     log(db,p,stage,action,uid,note,issued)
     return dict(stage=target,revision=revision+1,issued_number=issued)

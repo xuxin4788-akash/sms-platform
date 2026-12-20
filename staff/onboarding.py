@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from flask import g, jsonify, request
 from database.locks import lock_users
-from . import risk, workflow as flow
+from . import application, risk, workflow as flow
 from .directory import leaders
 from .risk import StaffError
 from .workflow import integer, text
@@ -67,7 +67,7 @@ def public(db,token):
         recruiter(db,uid)
         return jsonify(ok=True)
     data = body()
-    if data.get('website') or data.keys()-{'full_name','phone','notes','website'}:
+    if data.get('website') or data.keys()-(application.INPUTS | {'website'}):
         raise StaffError()
     lock_users(db,uid)
     recruiter(db,uid)
@@ -144,6 +144,8 @@ def install(app,get_db,login_required,admin_required,permissions):
         if request.method=='POST':
             data = body()
             owner = scoped_owner(db,user,data)
+            if data.keys()-(application.INPUTS | {'recruiter_id','source','notes'}):
+                raise StaffError()
             key = flow.create(db,data,owner,user['id'])
             db.commit()
             return jsonify(id=key,revision=1),201
@@ -155,14 +157,26 @@ def install(app,get_db,login_required,admin_required,permissions):
             return jsonify(history=[dict(r) for r in rows])
         cols = 'id,full_name,training_number,stage,revision,team_id,lead_id,created_at'
         if role in ('hr_recruiter','admin'):
-            cols+=',number,recruiter_id,source,contact_phone,notes,reject_reason'
+            cols+=',number,recruiter_id,source,notes,reject_reason,'+','.join(application.COLUMNS)
+        elif role=='trainer':
+            cols+=',residence_state,power_backup,power_backup_other,'+','.join(application.QUESTIONS)
+        else:
+            cols+=','+','.join(application.QUESTIONS)
+
+        def present(row):
+            result = application.present(row)
+            if role not in ('admin','hr_recruiter','trainer'):
+                for field in application.QUESTIONS:
+                    result.pop(field)
+            return result
+
         sql = f'SELECT {cols} FROM staff_profiles WHERE ({where})'
         if not pid:
-            return jsonify(candidates=[dict(r) for r in db.execute(sql+' ORDER BY created_at DESC',args).fetchall()])
+            return jsonify(candidates=[present(r) for r in db.execute(sql+' ORDER BY created_at DESC',args).fetchall()])
         row = db.execute(sql+' AND id=?',(*args,pid)).fetchone()
         if not row:
             raise StaffError(403)
-        result = dict(row)
+        result = present(row)
         if role in ('admin','hr_recruiter'):
             result['history'] = [dict(r) for r in db.execute("""SELECT h.stage,h.created_at,h.rejected_at,h.confirmed_at
                 FROM staff_profiles h JOIN staff_profiles p ON p.id=? AND h.id<>p.id

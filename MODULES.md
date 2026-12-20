@@ -27,7 +27,7 @@
 | 报表范围与导出授权 | access_policy.py | 报表、Excel、跨团队隔离 |
 | 业务配置、国家线路 | business_policy.py | 路由、分机、额度与结算 |
 | 员工档案 | staff/api.py、routes.py、directory.py、bindings.py、schema.py | 同一账户唯一、每人两户、并发、审批和撤权 |
-| 入职与招聘风控 | staff/onboarding.py、workflow.py、risk.py | 招聘归属、角色隔离、审批版本、原子发号、复聘与黑名单 |
+| 入职与招聘风控 | staff/onboarding.py、application.py、workflow.py、risk.py | 招聘归属、角色隔离、审批版本、原子发号、复聘与黑名单 |
 | 证件 | staff/documents.py、photos.py | 仅系统管理员、密钥缺失、无效文件、脱敏和审计 |
 | 面板基础层 | core/assets.py、templates/index.html、static/js/core/ | 资源版本、登录失效、签到、双语和委内瑞拉时间 |
 | 导航与首屏 | static/js/app.js | 登录、签到、导航、仪表盘、页面加载与统一弹窗。初始化不加载业务页 |
@@ -109,12 +109,26 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 | 路径 | 操作及边界 |
 |---|---|
 | `/links` | GET 查看归属链接。POST 接收 label、source、max_uses、ttl_minutes，管理员代建时指定 recruiter_id。返回一次性可见的 token，作废时 POST 传 revoke 对应链接 ID。 |
-| `/apply/<token>` | GET 仅验证是否可用。POST 接收 full_name、phone、可选 notes，留空 website。拒绝响应隐藏命中原因。 |
-| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，identity 仅用于匹配，不在申请接口中存原文。 |
+| `/apply/<token>` | GET 仅验证是否可用。POST 按下方招聘表单提交 JSON，留空 website。拒绝响应隐藏命中原因。 |
+| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，使用同一表单，另可提供 source、notes。管理员须指定 recruiter_id。 |
 | `/candidates/<id>/review` | POST 包含 action、revision。退回或淘汰填写 reason，培训达标提交 team_id 与 lead_id，终审退回可选 to_stage。冲突后重查待办，禁止自动重放。 |
 | `/targets` | GET 返回活跃团队，带 team_id 时返回该队活跃组长。 |
 | `/lead-codes` | 管理员 GET 查询，POST 提交 lead_id 与 code。 |
 | `/blacklist` | 管理员 GET 查询，POST 提交 reason 与 profile_id 或 phone、identity。解封提交 lift 对应记录 ID 及 lift_reason。 |
 | `/recruiter-summary` | GET 依照 DATA_SPEC.md 的招聘归属与转化定义汇总。 |
+
+### Postulación Gestión de Cobranza Remoto
+
+- 公开申请和人事代录均要求 `first_names`、`last_names`、`email`、`age`（整数 18–80）、`contact_phone`、`identity`、`residence_state`。手机号兼容旧键 `phone`，不得同时提交两种键名。州名使用 staff/application.py 的 STATES，含 La Guaira 与 Distrito Capital。服务端生成 full_name 和 UTC created_at。
+- `avail_9_to_6`、`has_stable_internet`、`has_android`、`has_computer` 必须分别提交整数 0 或 1。审核列表和详情的 `qualification_flags` 返回回答 0 的键名。旧档案空值不触发告警。
+- `power_backup` 提交不重复的 JSON 数组，允许 Mini UPS、Powerbank、Estación de Energía、Planta Eléctrica、Ninguno。Otro 填入 `power_backup_other`，仅选 Otro 时数组传 []。Ninguno 必须单选且其他说明为空。
+- 手机与证件号分别计算 HMAC，任一命中有效黑名单即拒绝。提交失败不消耗邀请次数，仍计入防滥用限流。证件号使用独立证件密钥 AES-GCM 加密，绑定档案 ID 和 identity 字段。申请接口不回传原文、密文或指纹。
+- 安装脚本兼容 v1 和早期 v2。运行账户只检查契约，缺字段须由维护账户执行迁移。
+
+### 1B-2 待验收后开发
+
+公开西语页面展示完整岗位和设备须知，无需 Google 登录。申请与代录一次提交 front、portrait（各 ≤4 MB，最长边 1600px、JPEG q82、去 EXIF）和 resume（≤2 MB，PDF 或压缩图片）。back 仅兼容旧档案。使用证件密钥加密后存墨西哥 OSS 私有桶，淘汰满 60 天清理对象。
+
+分栏预览须由后端鉴权、记入 staff_document_log 并以 no-store, private 流式返回。管理员可核验全部。本人名下人事、培训队列内培训员、待二审或名下的组长可看 portrait 和 resume。front 与 identity 除管理员外只对本人名下 hr_review 人事、training_review 培训员开放，其他请求返回 403。
 
 迁移前检查是否有同名自定义角色，确认可信反向代理和日志保护已经就绪。v1 代码会拒绝 v2 数据库契约，且旧版手工建档依赖全列唯一约束。正式发布前要安排停写窗口与可恢复的 v1 备份，切勿在迁移后直接启动旧镜像或删除版本标记。密钥轮换须同时考虑已有证件和不可逆匹配指纹。

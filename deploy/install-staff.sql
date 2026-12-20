@@ -47,7 +47,7 @@ BEGIN
             ADD COLUMN training_number TEXT,
             ADD COLUMN phone_hash TEXT,
             ADD COLUMN identity_hash TEXT,
-            ADD COLUMN contact_phone TEXT,
+            ADD COLUMN contact_phone TEXT DEFAULT '',
             ADD COLUMN source TEXT,
             ADD COLUMN notes TEXT,
             ADD COLUMN updated_at TIMESTAMP,
@@ -60,6 +60,23 @@ BEGIN
             ADD CONSTRAINT staff_disabled CHECK(stage='confirmed' OR enabled=0),
             ADD CONSTRAINT staff_trained CHECK(stage NOT IN ('in_training','lead_review','final_review') OR training_number IS NOT NULL);
     END IF;
+    -- Also upgrade installations that already have the first v2 contract.
+    IF to_regclass('staff_profiles') IS NOT NULL AND NOT EXISTS (
+        SELECT FROM pg_attribute WHERE attrelid=to_regclass('staff_profiles') AND attname='email' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE staff_profiles ALTER COLUMN contact_phone SET DEFAULT '',
+            ADD COLUMN IF NOT EXISTS email TEXT DEFAULT '',
+            ADD COLUMN IF NOT EXISTS first_names TEXT DEFAULT '',
+            ADD COLUMN IF NOT EXISTS last_names TEXT DEFAULT '',
+            ADD COLUMN IF NOT EXISTS residence_state TEXT DEFAULT '',
+            ADD COLUMN IF NOT EXISTS power_backup TEXT DEFAULT '',
+            ADD COLUMN IF NOT EXISTS power_backup_other TEXT DEFAULT '',
+            ADD COLUMN IF NOT EXISTS age INTEGER CONSTRAINT staff_age CHECK(age BETWEEN 18 AND 80),
+            ADD COLUMN IF NOT EXISTS avail_9_to_6 INTEGER CONSTRAINT staff_avail_9_to_6 CHECK(avail_9_to_6 IN (0,1)),
+            ADD COLUMN IF NOT EXISTS has_stable_internet INTEGER CONSTRAINT staff_has_stable_internet CHECK(has_stable_internet IN (0,1)),
+            ADD COLUMN IF NOT EXISTS has_android INTEGER CONSTRAINT staff_has_android CHECK(has_android IN (0,1)),
+            ADD COLUMN IF NOT EXISTS has_computer INTEGER CONSTRAINT staff_has_computer CHECK(has_computer IN (0,1));
+    END IF;
 END $upgrade$;
 -- END PG UPGRADE
 CREATE TABLE IF NOT EXISTS staff_profiles (
@@ -69,9 +86,20 @@ CREATE TABLE IF NOT EXISTS staff_profiles (
     created_by INTEGER NOT NULL REFERENCES users(id), created_at TIMESTAMP NOT NULL,
     stage TEXT NOT NULL DEFAULT 'confirmed',
     recruiter_id INTEGER REFERENCES users(id), invite_link_id TEXT REFERENCES staff_invite_links(id),
-    training_number TEXT, phone_hash TEXT, identity_hash TEXT, contact_phone TEXT,
+    training_number TEXT, phone_hash TEXT, identity_hash TEXT, contact_phone TEXT DEFAULT '',
     source TEXT, notes TEXT, updated_at TIMESTAMP, training_issued_at TIMESTAMP,
     confirmed_at TIMESTAMP, rejected_at TIMESTAMP, reject_reason TEXT,
+    email TEXT DEFAULT '',
+    first_names TEXT DEFAULT '',
+    last_names TEXT DEFAULT '',
+    residence_state TEXT DEFAULT '',
+    power_backup TEXT DEFAULT '',
+    power_backup_other TEXT DEFAULT '',
+    age INTEGER CONSTRAINT staff_age CHECK(age BETWEEN 18 AND 80),
+    avail_9_to_6 INTEGER CONSTRAINT staff_avail_9_to_6 CHECK(avail_9_to_6 IN (0,1)),
+    has_stable_internet INTEGER CONSTRAINT staff_has_stable_internet CHECK(has_stable_internet IN (0,1)),
+    has_android INTEGER CONSTRAINT staff_has_android CHECK(has_android IN (0,1)),
+    has_computer INTEGER CONSTRAINT staff_has_computer CHECK(has_computer IN (0,1)),
     CONSTRAINT staff_stage CHECK(stage IN ('hr_review','training_review','in_training','lead_review','final_review','confirmed','rejected')),
     CONSTRAINT staff_confirmed CHECK(stage<>'confirmed' OR (number IS NOT NULL AND team_id IS NOT NULL)),
     CONSTRAINT staff_disabled CHECK(stage='confirmed' OR enabled=0),
@@ -176,7 +204,7 @@ BEGIN
         ('staff_sequences','seq_key next_val','SELECT INSERT UPDATE'),
         ('staff_blacklist','id phone_hash identity_hash full_name source_profile_id reason created_by created_at lifted_at lifted_by lift_reason','SELECT INSERT UPDATE'),
         ('staff_attachments','id profile_id field storage object_key mime size_bytes sha256 version uploaded_by uploaded_at deleted_at deleted_by','SELECT INSERT UPDATE'),
-        ('staff_profiles','id number full_name team_id lead_id enabled revision created_by created_at stage recruiter_id invite_link_id training_number phone_hash identity_hash contact_phone source notes updated_at training_issued_at confirmed_at rejected_at reject_reason','SELECT INSERT UPDATE'),
+        ('staff_profiles','id number full_name team_id lead_id enabled revision created_by created_at stage recruiter_id invite_link_id training_number phone_hash identity_hash contact_phone source notes updated_at training_issued_at confirmed_at rejected_at reject_reason email first_names last_names residence_state power_backup power_backup_other age avail_9_to_6 has_stable_internet has_android has_computer','SELECT INSERT UPDATE'),
         ('staff_bindings','id profile_id account_id slot bound_by started_at ended_at ended_by end_reason','SELECT INSERT UPDATE'),
         ('staff_requests','id binding_id requested_by requested_at decision decided_by decided_at','SELECT INSERT UPDATE'),
         ('staff_documents','profile_id field ciphertext version','SELECT INSERT UPDATE'),
@@ -196,7 +224,8 @@ BEGIN
     IF FOUND THEN RAISE EXCEPTION 'Staff table or runtime privilege mismatch: %',problem; END IF;
 
     IF (SELECT count(*) FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass
-        AND convalidated AND contype='c' AND conname IN ('staff_stage','staff_confirmed','staff_disabled','staff_trained')) <> 4
+        AND convalidated AND contype='c' AND conname IN ('staff_stage','staff_confirmed','staff_disabled','staff_trained',
+            'staff_age','staff_avail_9_to_6','staff_has_stable_internet','staff_has_android','staff_has_computer')) <> 9
        OR EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.staff_profiles'::regclass
                   AND attname IN ('team_id','number') AND attnotnull)
        OR EXISTS (SELECT FROM unnest(ARRAY['staff_phone','staff_identity','staff_recruiter','staff_reviews']) idx

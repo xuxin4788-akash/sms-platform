@@ -14,9 +14,9 @@ def init(db):
     # change foreign_keys inside a transaction; never commit a caller's work.
     if db.db_type == 'sqlite' and db.conn.execute('PRAGMA foreign_keys').fetchone()[0]:
         columns = [r[1] for r in db.conn.execute('PRAGMA table_info(staff_profiles)')]
-        if columns and 'stage' not in columns:
+        if columns and 'email' not in columns:
             if db.conn.in_transaction:
-                raise RuntimeError('Run SQLite v1 upgrade before starting a transaction')
+                raise RuntimeError('Run SQLite staff upgrade before starting a transaction')
             db.conn.execute('PRAGMA foreign_keys=OFF')
             try:
                 with db.conn:
@@ -47,13 +47,16 @@ def _install(db):
     if db.db_type == 'postgres':
         db.execute(pg)
     else:
-        # SQLite cannot drop NOT NULL in place. Rebuild only v1 during
+        # SQLite cannot drop NOT NULL in place. Rebuild v1 or early v2 during
         # isolated bootstrap, with child tables retained under their old names.
         columns = [row[1] for row in db.conn.execute('PRAGMA table_info(staff_profiles)')]
-        if columns and 'stage' not in columns:
+        if columns and 'email' not in columns:
             ddl = after.split(';',1)[0].replace('staff_profiles ', 'staff_profiles_v2 ')
             db.execute(ddl)
-            keys = 'id,number,full_name,team_id,lead_id,enabled,revision,created_by,created_at'
+            target = {row[1] for row in db.conn.execute('PRAGMA table_info(staff_profiles_v2)')}
+            if set(columns) - target:
+                raise RuntimeError('Unexpected profile columns, refusing lossy migration')
+            keys = ','.join(columns)
             db.execute(f'INSERT INTO staff_profiles_v2({keys}) SELECT {keys} FROM staff_profiles')
             db.execute('DROP TABLE staff_profiles')
             db.execute('ALTER TABLE staff_profiles_v2 RENAME TO staff_profiles')

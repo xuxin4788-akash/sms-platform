@@ -23,6 +23,19 @@ contract() {
         PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
 }
 contract
+# Emulate a v2 database that already contains a pending application.
+query <<'SQL'
+ALTER TABLE staff_profiles DROP COLUMN email, DROP COLUMN first_names, DROP COLUMN last_names,
+ DROP COLUMN residence_state, DROP COLUMN power_backup, DROP COLUMN power_backup_other,
+ DROP COLUMN age, DROP COLUMN avail_9_to_6, DROP COLUMN has_stable_internet,
+ DROP COLUMN has_android, DROP COLUMN has_computer, ALTER COLUMN contact_phone DROP DEFAULT;
+INSERT INTO staff_profiles(id,full_name,enabled,created_by,created_at,stage,revision,recruiter_id)
+ VALUES ('early','Test',0,1,CURRENT_TIMESTAMP,'hr_review',4,1);
+SQL
+if contract 2>"$tmp/error"; then exit 1; fi
+for pass in 1 2; do query <deploy/install-staff.sql; done
+contract
+[[ $(query -c "SELECT stage,revision,recruiter_id,email,age FROM staff_profiles WHERE id='early'") == 'hr_review|4|1||' ]]
 # Exercise a v1 upgrade with real child references and existing numbers.
 createdb fresh
 query -d fresh -c 'CREATE TABLE users(id INTEGER PRIMARY KEY)'
