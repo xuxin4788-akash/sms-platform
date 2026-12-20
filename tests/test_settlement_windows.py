@@ -48,7 +48,7 @@ class SettlementWindows(base.PolicyTest):
                            (uid,str(before if i==0 else boundary),cc))
             db.commit()
             user = dict(id=uid,team_creator_id=team)
-            with patch.object(a,'datetime',wraps=a.datetime) as clock:
+            with patch.object(a.time_utils,'datetime',wraps=a.datetime) as clock:
                 clock.utcnow.return_value=boundary
                 for cc,cap in [('mx',2),('pe',3),('ar',4),('co',1)]:
                     db.execute('UPDATE business_access SET settings=? WHERE uid=?',(json.dumps({'sms_country':cc,'channel_id':channels[cc]}),uid))

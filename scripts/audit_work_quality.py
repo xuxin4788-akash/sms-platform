@@ -1,12 +1,12 @@
 """Read-only quality and overview comparisons, run via python -B - from /app."""
 import argparse
 import ast
+from scripts.report_sources import report_nodes
 import os
 from collections import Counter
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import infinity_archive
-from pathlib import Path
 
 import psycopg2
 from flask import Flask, jsonify, request
@@ -33,7 +33,7 @@ def reports(conn, day):
     names = {'admin_work_quality','_phone_digits_tail',
              '_quality_voice_gaps','_quality_touches','_utc_to_ve'}
     nodes = []
-    for node in ast.parse(Path('app.py').read_bytes()).body:
+    for node in report_nodes():
         if isinstance(node,ast.FunctionDef) and node.name in names:
             node.decorator_list = []
             nodes.append(node)

@@ -1,10 +1,10 @@
 """Run via python -B - from /app. No app startup, delivery workers or provider calls."""
 import ast
+from scripts.report_sources import report_nodes
 import os
 from collections import Counter
 from datetime import timedelta, timezone
 from decimal import Decimal as D
-from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -31,7 +31,7 @@ def load_api(conn):
         get_effective_sms_country table_columns _mail_baseline _mail_amounts _mail_micros
         email_paused get_email_config get_email_config_row get_email_unit_price _utc_to_ve""".split())
     nodes = []
-    for node in ast.parse(Path('app.py').read_bytes()).body:
+    for node in report_nodes():
         if isinstance(node, ast.FunctionDef):
             key = node.name
         elif isinstance(node, ast.Assign) and isinstance(node.targets[0],ast.Name):

@@ -31,7 +31,7 @@ class ModuleBoundaries(unittest.TestCase):
         modules = {'.'.join(p.relative_to(ROOT).with_suffix('').parts).removesuffix('.__init__'):p
                    for p in paths}
         self.assertTrue({'core','core.time_utils','core.http_utils','core.errors','cli',
-                         'users','users.api','users.routes','users.batch','users.permissions',
+                         'reports.api','reports.routes','users','users.api','users.routes','users.batch','users.permissions',
                          'contacts','contacts.api','contacts.routes','contacts.cleanup','watch','watch.core','watch.api','watch.events','watch.scanner','watch.routes'} <= modules.keys())
         graph = {name:set(dependencies(path)) & modules.keys() for name,path in modules.items()}
         for name, deps in graph.items():
@@ -156,6 +156,49 @@ with ExitStack() as stack:
             url = re.sub(r'<int:\w+>', '123', path).replace('<role>', 'team_member')
             with server.test_request_context(url, method=method):
                 self.assertEqual(request.endpoint, endpoint, (method, url))
+        deps.get_db.assert_not_called()
+
+    def test_report_endpoints_match_227009b(self):
+        from flask import Flask, request
+        from unittest.mock import Mock
+        from reports import api
+
+        server = Flask('reports', static_folder=None)
+        deps = Mock()
+        deps.login_required = deps.manager_required = deps.admin_required = lambda fn: fn
+        caches = {}
+        def namespace(name):
+            def capture(fn):
+                caches[fn.__name__] = name
+                return fn
+            return capture
+        deps.stats_cache_namespace = namespace
+        api.install(server, deps)
+        self.assertEqual(caches, {
+            'sms_statistics': 'sms_stats', 'get_user_usage': 'user_usage',
+            'get_unified_stats': 'unified_stats', 'voice_statistics': 'voice_stats',
+            'email_statistics_api': 'email_stats',
+        })
+        expected = [
+            ('/api/sms/statistics', 'sms_statistics'),
+            ('/api/admin/user-usage', 'get_user_usage'),
+            ('/api/admin/unified-stats', 'get_unified_stats'),
+            ('/api/admin/settlement', 'admin_settlement'),
+            ('/api/team/settlement/export-check', 'team_export_check'),
+            ('/api/team/settlement', 'team_settlement'),
+            ('/api/admin/work-quality', 'admin_work_quality'),
+            ('/api/admin/export-teams', 'export_teams_stats'),
+            ('/api/admin/team-daily-stats', 'get_team_daily_stats'),
+            ('/api/admin/team-stats', 'get_team_stats'),
+            ('/api/voice/statistics', 'voice_statistics'),
+            ('/api/email/statistics', 'email_statistics_api'),
+        ]
+        self.assertCountEqual([(r.rule, r.endpoint) for r in server.url_map.iter_rules()], expected)
+        for path, endpoint in expected:
+            with server.test_request_context(path):
+                self.assertEqual(request.endpoint, endpoint)
+            self.assertCountEqual(server.url_map.bind('localhost').allowed_methods(path),
+                                  ['GET', 'HEAD', 'OPTIONS'])
         deps.get_db.assert_not_called()
 
     def test_staff_table_ownership(self):

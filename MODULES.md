@@ -10,6 +10,8 @@
 | 时间、HTTP 参数、错误处理 | core/time_utils.py、http_utils.py、errors.py | UTC 存储、委内瑞拉日期边界、分页、单价和错误响应 |
 | 维护命令和后台任务 | cli.py、worker.py | 旧命令入口、信号退出、单实例、缓存清理 |
 | 数据库和认证 | database/、auth/ | 连接回收、锁顺序、最小权限和密码校验 |
+| 通道统计、管理员报表与团队结算 | reports/api.py、reports/routes.py | 原 endpoint、缓存命名空间、长查询超时、团队权限与金额 |
+| 离线只读审计 | scripts/report_sources.py | 从报表注册函数和 app.py 提取白名单函数，禁止启动应用和后台任务 |
 | 团队统计 | reports/team_summary.py | 查询次数、团队归属、金额和导出 |
 | 用户、团队、员工类别 | users/api.py、routes.py | 团队范围、分机库存、归档后同名重建 |
 | 批量建号、改密、删除和 Excel | users/batch.py | 预哈希、加锁后复验、签名、凭据交付失败时回滚、禁止缓存 |

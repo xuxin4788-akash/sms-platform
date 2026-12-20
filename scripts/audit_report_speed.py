@@ -1,6 +1,7 @@
 """Run with python -u -B - inside app. No app initialization or delivery workers."""
 
 import ast
+from scripts.report_sources import report_nodes
 import os
 import time
 import re
@@ -8,7 +9,6 @@ import psycopg2
 import access_policy
 from reports import team_summary
 from datetime import date
-from pathlib import Path
 from datetime import timedelta
 from flask import g
 from scripts.audit_settlement_windows import load_api
@@ -31,7 +31,7 @@ def run():
     get_unified_stats _date_range_sql _admin_team_rows _team_scope_owner_id _is_custom_role
     _BUILTIN_ROLES sms_segment_breakdown_grouped normalize_country _SUPPORTED_COUNTRIES get_sms_unit_price_for""".split()
     )
-    for n in ast.parse(Path("app.py").read_bytes()).body:
+    for n in report_nodes():
         k = (
             n.name
             if isinstance(n, ast.FunctionDef)
