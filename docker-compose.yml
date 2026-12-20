@@ -35,6 +35,7 @@ services:
         condition: service_healthy
     environment:
       - DEPLOY_RUN_PORT=5000
+      - ENABLE_IN_PROCESS_WORKERS=${ENABLE_IN_PROCESS_WORKERS:-1}
       - WATCH_STATE_DIR=/app/logs/.work-pulses
       - FLASK_ENV=production
       - PG_POOL_MIN=${PG_POOL_MIN:-1}

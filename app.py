@@ -26,6 +26,7 @@ from functools import wraps
 import access_policy
 from database.core import Database, CursorWrapper, translate
 from database import connections, provider_secrets
+from reports import team_summary
 from staff import api as staff_api
 from staff import schema as staff_schema
 import work_watch
@@ -2861,8 +2862,7 @@ def _make_sms_price_resolver(db):
 
     Same semantics as get_sms_unit_price_for() (own users.country, else the
     team_config default country, else the global price), but bulk-loads
-    users.country once and memoizes per-country + global prices, turning
-    ~4 SQL queries per account into ~2 + 2 x (#distinct countries) total."""
+    users.country and both price sources once per request."""
     users_country = {}
     for r in db.execute("SELECT id, country FROM users").fetchall():
         c = (r['country'] or '').strip()
@@ -2875,19 +2875,25 @@ def _make_sms_price_resolver(db):
             team_default = t['country'].strip().upper()
     except Exception:
         pass
+    # First row by id in each source, billing prices before provider defaults.
     country_price = {}
-    global_price = [None]
+    for source in ('sms_billing_prices WHERE is_active=1', 'sms_api_configs'):
+        seen = set()
+        for row in db.execute(f"SELECT country, unit_price FROM {source} ORDER BY id").fetchall():
+            code = (row['country'] or '').upper()
+            if code in seen or code in country_price:
+                continue
+            seen.add(code)
+            try:
+                country_price[code] = round(float(row['unit_price']), 6)
+            except (ValueError, TypeError):
+                continue
+    global_price = get_sms_unit_price(db)
 
     def price_for(uid):
         c = users_country.get(uid, '') or team_default
-        if c:
-            if c not in country_price:
-                country_price[c] = get_country_sms_unit_price(c, db=db)
-            if country_price[c] > 0:
-                return country_price[c]
-        if global_price[0] is None:
-            global_price[0] = get_sms_unit_price(db=db)
-        return global_price[0]
+        price = country_price.get(c, 0) if c else 0
+        return price if price > 0 else global_price
     return price_for
 
 
@@ -7980,9 +7986,15 @@ def _sms_pending_recovery_once():
     return processed
 
 
-def _sms_pending_recovery_loop():
-    while True:
-        time.sleep(RECOVERY_INTERVAL_SECONDS)
+def _job_wait(stop, seconds):
+    if stop is None:
+        time.sleep(seconds)
+        return False
+    return stop.wait(seconds)
+
+
+def _sms_pending_recovery_loop(stop=None):
+    while not _job_wait(stop, RECOVERY_INTERVAL_SECONDS):
         try:
             with app.app_context():
                 _sms_pending_recovery_once()
@@ -9657,17 +9669,7 @@ def get_unified_stats():
         # the full map (the all-teams panel ignores the account selector).
         sms_scope = 'created_by IS NOT NULL' if role == 'admin' else f'created_by IN ({agg_ph})'
         sms_args = [] if role == 'admin' else agg_ids
-        real = "LOWER(COALESCE(api_msg,'')) NOT LIKE '%simulado%'"
-        sms_by_uid = {r['uid']: dict(r) for r in db.execute(f"""
-            SELECT created_by AS uid, COUNT(id) AS total, MAX(created_at) AS last_activity,
-                   SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END) AS sent,
-                   SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
-                   SUM(CASE WHEN status IN ('pending','scheduled') THEN 1 ELSE 0 END) AS pending,
-                   SUM(CASE WHEN {real} THEN billed_segments ELSE 0 END) AS seg_total,
-                   SUM(CASE WHEN status IN ('sent','delivered') AND {real} THEN billed_segments ELSE 0 END) AS seg_sent,
-                   SUM(CASE WHEN status='failed' AND {real} THEN billed_segments ELSE 0 END) AS seg_failed, {sms_billing.aggregates()}
-            FROM sms_billed_attempts WHERE {sms_scope} {date_filter} GROUP BY created_by
-        """, sms_args + date_params).fetchall()}
+        sms_by_uid = team_summary.period_sms(db, sms_scope, sms_args, date_filter, date_params)
         member_rows = []
         for u in db.execute(f"""
             SELECT id, username, full_name, role, extnumber, country
@@ -9810,181 +9812,7 @@ def get_unified_stats():
     if role == 'admin':
         unit_price = get_sms_unit_price(db)
 
-        # (2) Today's sends per account (single grouped, sargable scan).
-        _today_cond = _today_range_sql('created_at', db)
-        today_by_uid = {}
-        for r in db.execute(f"""
-                SELECT created_by AS uid, COUNT(*) AS c FROM sms_attempts
-                WHERE created_by IS NOT NULL AND {_today_cond} GROUP BY created_by
-            """).fetchall():
-            today_by_uid[r['uid']] = int(r['c'] or 0)
-        # (3) Really-sent emails per account in the window (facturacion global).
-        _email_filter, _email_params = _date_range_sql('created_at', date_from, date_to)
-        baseline = _mail_baseline(db)
-        email_by_uid = {}
-        for r in db.execute(f"""
-                SELECT created_by AS uid, COUNT(*) AS c, {_mail_amounts('er')} FROM email_records er
-                WHERE status='sent' AND created_by IS NOT NULL {_email_filter}
-                GROUP BY created_by
-            """, list(_email_params)).fetchall():
-            email_by_uid[r['uid']] = (int(r['c']), _mail_micros(r, baseline))
-
-        def _build_unit_row(name, label, user_ids, unit_role='team_admin'):
-            """Build one summary/detail row for a set of user ids, aggregating
-            purely from the grouped maps above (zero extra SQL per unit)."""
-            _zero = {'total': 0, 'sent': 0, 'failed': 0, 'seg_total': 0, 'seg_sent': 0, 'seg_failed': 0}
-            t_total = t_sent = t_failed = 0
-            _seg_total = _seg_sent = _seg_failed = 0
-            t_today = t_email_sent = t_email_micros = 0
-            t_cost = s_cost = f_cost = raw_cost = 0.0
-            for uid in (user_ids or []):
-                a = sms_by_uid.get(uid, _zero)
-                p = _price_for(uid)
-                t_total += a['total']
-                t_sent += a['sent']
-                t_failed += a['failed']
-                _seg_total += a['seg_total']
-                _seg_sent += a['seg_sent']
-                _seg_failed += a['seg_failed']
-                t_today += today_by_uid.get(uid, 0)
-                n, micros = email_by_uid.get(uid, (0, 0))
-                t_email_sent += n
-                t_email_micros += micros
-                amounts = sms_billing.amounts(a, p)
-                raw_cost += amounts['total']
-                t_cost += round(amounts['total'], 2)
-                s_cost += amounts['sent']
-                f_cost += amounts['failed']
-            t_cost, s_cost, f_cost = round(t_cost, 2), round(s_cost, 2), round(f_cost, 2)
-            t_rate = round((t_sent / t_total * 100), 1) if t_total > 0 else 0
-            # Precio unitario medio ponderado del equipo (costo / segmentos). Solo
-            # tiene sentido cuando hay segmentos facturados; la columna COSTO es
-            # igual a 'precio x SMS Fact.' cuando todas las cuentas comparten pais.
-            t_unit_price = sms_billing.unit(raw_cost, _seg_total, 0)
-            t_email_cost = t_email_micros / 1000000
-
-            return {
-                'unit_role': unit_role,
-                'team_name': name,
-                'admin_name': name,
-                'admin_username': label,
-                'team_admin_username': label,
-                'team_admin': label,
-                'member_count': len(set(user_ids or []) - archived),
-                'total': t_total,
-                'sent': t_sent,
-                'failed': t_failed,
-                'billed_segments': _seg_total,
-                'sent_segments': _seg_sent,
-                'failed_segments': _seg_failed,
-                'today': t_today,
-                'rate': t_rate,
-                'unit_price': t_unit_price,
-                'total_cost': t_cost,
-                'sent_cost': s_cost,
-                'failed_cost': f_cost,
-                'cost_total': t_cost,
-                'cost_sent': s_cost,
-                'cost_failed': f_cost,
-                'email_sent': t_email_sent,
-                'email_cost': t_email_cost,
-                'email_unit_price': round(t_email_cost / t_email_sent, 6) if t_email_sent else 0,
-            }
-
-        # (a) One row per team_admin (admin + their members).
-        team_admins = db.execute(
-            "SELECT id, username, full_name FROM users WHERE role='team_admin' ORDER BY id"
-        ).fetchall()
-        for ta in team_admins:
-            member_ids = [r['id'] for r in db.execute(
-                "SELECT id FROM users WHERE id = ? OR team_creator_id = ?",
-                (ta['id'], ta['id'])
-            ).fetchall()]
-            all_teams_list.append(_build_unit_row(
-                ta['full_name'] or ta['username'], ta['username'], member_ids
-            ))
-
-        # (b) Every system admin as its own unit (admin's own sends). Previously
-        # only the lowest-id admin was listed, which hid any additional admin
-        # account (e.g. AG-MX) from the panel. Now each admin gets a row.
-        admin_rows = db.execute(
-            "SELECT id, username, full_name FROM users WHERE role='admin' ORDER BY id"
-        ).fetchall()
-        for ad in admin_rows:
-            all_teams_list.append(_build_unit_row(
-                ad['full_name'] or 'Administrador',
-                ad['username'], [ad['id']], unit_role='admin'
-            ))
-
-        # (c) Unassigned SMS (created_by IS NULL), including legacy imports.
-        # Archiving a user preserves created_by. These rows were invisible in
-        # the panel, which is exactly the gap vs the operator report. Show them
-        # as their own "Sin asignar" row (report-only, NO data change) and fold
-        # them into the grand totals so the summary cards match the provider.
-        ua_params = list(date_params)
-        ua_row = db.execute(f"""
-            SELECT
-                COALESCE(SUM(CASE WHEN r.status IN ('sent','delivered') THEN 1 ELSE 0 END), 0) AS sent,
-                COALESCE(SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END), 0) AS failed,
-                COALESCE(COUNT(r.id), 0) AS total,
-                COALESCE(SUM(r.billed_segments), 0) AS segments,
-                COALESCE(SUM(CASE WHEN r.status IN ('sent','delivered') THEN r.billed_segments ELSE 0 END), 0) AS seg_sent,
-                COALESCE(SUM(CASE WHEN r.status='failed' THEN r.billed_segments ELSE 0 END), 0) AS seg_failed, {sms_billing.aggregates()}
-            FROM sms_billed_attempts r
-            WHERE r.created_by IS NULL
-              AND COALESCE(r.api_msg,'') NOT LIKE '%simulado%'
-              {date_filter_r}
-        """, ua_params).fetchone()
-        ua_total = int(ua_row['total'] or 0)
-        ua_sent = int(ua_row['sent'] or 0)
-        ua_failed = int(ua_row['failed'] or 0)
-        ua_seg_total = int(ua_row['segments'] or 0)
-        ua_seg_sent = int(ua_row['seg_sent'] or 0)
-        ua_seg_failed = int(ua_row['seg_failed'] or 0)
-        ua_today_row = db.execute(f"""
-            SELECT COUNT(*) AS c FROM sms_attempts
-            WHERE created_by IS NULL AND {_today_range_sql('created_at', db)}
-              AND LOWER(COALESCE(api_msg,'')) NOT LIKE '%simulado%'
-        """).fetchone()
-        ua_today = int(ua_today_row['c'] or 0) if ua_today_row else 0
-        ua_rate = round((ua_sent / ua_total * 100), 1) if ua_total else 0
-        ua_price = _unassigned_sms_price(db)
-        ua_amount = sms_billing.amounts(ua_row, ua_price)
-        ua_cost = round(ua_amount['total'], 2)
-        ua_price = sms_billing.unit(ua_amount['total'], ua_seg_total, ua_price)
-        unassigned_row = {
-            'unit_role': 'unassigned',
-            'team_name': 'Sin asignar',
-            'admin_name': 'Sin asignar',
-            'admin_username': '',
-            'team_admin_username': '',
-            'team_admin': 'Sin asignar',
-            'member_count': 0,
-            'total': ua_total,
-            'sent': ua_sent,
-            'failed': ua_failed,
-            'billed_segments': ua_seg_total,
-            'sent_segments': ua_seg_sent,
-            'failed_segments': ua_seg_failed,
-            'today': ua_today,
-            'rate': ua_rate,
-            'unit_price': round(ua_price, 4),
-            'total_cost': ua_cost,
-            'sent_cost': round(ua_amount['sent'], 2),
-            'failed_cost': round(ua_amount['failed'], 2),
-            'cost_total': ua_cost,
-            'cost_sent': round(ua_amount['sent'], 2),
-            'cost_failed': round(ua_amount['failed'], 2),
-            'email_sent': 0,
-            'email_cost': 0.0,
-            'email_unit_price': 0.0,
-            'unassigned': True,
-        }
-        all_teams_list.append(unassigned_row)
-
-        # Sort the combined list by total SMS desc so the biggest team is on
-        # top; the unassigned row always stays at the bottom (key -1).
-        all_teams_list.sort(key=lambda x: (-1 if x.get('unit_role') == 'unassigned' else x['total']), reverse=True)
+        all_teams_list = _admin_team_rows(db, sms_by_uid, date_filter_r, date_params, _price_for)
 
         # Summary cards = sum of every row above (teams + admin).
         all_teams_data = {
@@ -10004,7 +9832,7 @@ def get_unified_stats():
         ) if all_teams_data['total'] > 0 else 0
         # The number of "teams" shown in the badge is the number of team_admin
         # groups (the admin row is not counted as a team).
-        all_teams_data['team_count'] = len(team_admins)
+        all_teams_data['team_count'] = sum(t['unit_role']=='team_admin' for t in all_teams_list)
 
     # Get users list for filter dropdown
     users_list = []
@@ -10649,6 +10477,12 @@ def admin_work_quality():
     })
 
 
+def _admin_team_rows(db, sms_by_uid, date_filter_r, date_params, price_for):
+    return team_summary.units(
+        db, sms_by_uid, date_filter_r, date_params, _today_range_sql('created_at', db),
+        price_for, _mail_baseline(db), _mail_amounts, _mail_micros, _unassigned_sms_price(db))
+
+
 @app.route('/api/admin/export-teams', methods=['GET'])
 @login_required
 def export_teams_stats():
@@ -10658,40 +10492,12 @@ def export_teams_stats():
 
     db = get_db()
     date_from, date_to = date_range_params()
-    is_pg = db.db_type == 'postgres'
-
-    date_filter_r = ''
-    date_params = []
-    _er_day = tz_date_expr('r.created_at', -4)
-    if date_from:
-        date_filter_r += f" AND {_er_day} >= date(?)"
-        date_params.append(date_from)
-    if date_to:
-        date_filter_r += f" AND {_er_day} <= date(?)"
-        date_params.append(date_to)
-
-    price_for = _make_sms_price_resolver(db)
     if not OPENPYXL_AVAILABLE:
         return internal_error(RuntimeError('openpyxl unavailable'))
-
-    # Desglose por equipo (team_admin groups + admin as its own unit).
-    team_rows = db.execute(f"""
-        SELECT
-            u.id as unit_id,
-            u.username as unit_username,
-            u.full_name as unit_name,
-            u.role as unit_role,
-            COUNT(DISTINCT CASE WHEN m.deleted_at IS NULL THEN m.id END) as member_count,
-            COALESCE(SUM(CASE WHEN r.status IN ('sent','delivered') THEN 1 ELSE 0 END), 0) as sent,
-            COALESCE(SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END), 0) as failed,
-            COALESCE(COUNT(r.id), 0) as total
-        FROM users u
-        JOIN users m ON (m.id=u.id OR (u.role='team_admin' AND m.team_creator_id=u.id))
-        LEFT JOIN sms_attempts r ON r.created_by=m.id {date_filter_r}
-        WHERE u.role IN ('team_admin','admin')
-        GROUP BY u.id
-        ORDER BY total DESC
-    """, date_params).fetchall()
+    date_filter, params = _date_range_sql('created_at', date_from, date_to)
+    date_filter_r, _ = _date_range_sql('r.created_at', date_from, date_to)
+    sms = team_summary.period_sms(db, 'created_by IS NOT NULL', [], date_filter, params)
+    team_rows = _admin_team_rows(db, sms, date_filter_r, params, _make_sms_price_resolver(db))
 
     wb = Workbook()
     ws = wb.active
@@ -10706,72 +10512,34 @@ def export_teams_stats():
     ws.append(headers)
     header_fill = PatternFill(start_color="2563EB", end_color="2563EB", fill_type="solid")
     header_font = Font(bold=True, color="FFFFFF")
-    for col in range(1, len(headers) + 1):
-        c = ws.cell(row=1, column=col)
-        c.fill = header_fill
-        c.font = header_font
-        c.alignment = Alignment(horizontal="center")
-
-    mail_baseline = _mail_baseline(db)
-    for tr in team_rows:
-        team_total = tr['total'] or 0
-        team_sent = tr['sent'] or 0
-        team_failed = tr['failed'] or 0
-        team_rate = round((team_sent / team_total * 100), 1) if team_total > 0 else 0
-        unit_id = tr['unit_id']
-        unit_ids = [r['id'] for r in db.execute(
-            "SELECT id FROM users WHERE id = ? UNION SELECT id FROM users WHERE team_creator_id = ?",
-            (unit_id, unit_id)
-        ).fetchall()]
-        segments = sms_segment_breakdown_grouped(
-            unit_ids, date_filter_r.replace('r.created_at', 'created_at'), date_params, db=db)
-        _seg_total = sum(r['total'] for r in segments.values())
-        amounts = [sms_billing.amounts(r, price_for(uid)) for uid, r in segments.items()]
-        seg_cost = round(sum(round(r['total'], 2) for r in amounts), 2)
-        seg_sent_cost = round(sum(r['sent'] for r in amounts), 2)
-        seg_failed_cost = round(sum(r['failed'] for r in amounts), 2)
-        unit_price = sms_billing.unit(sum(r['total'] for r in amounts), _seg_total, 0)
-        ph = ','.join('?' * len(unit_ids))
-        # Correos enviados (solo status='sent') y su costo (precio global).
-        email_where_date = date_filter_r.replace('r.created_at', 'er.created_at')
-        email_row = db.execute(
-            f"SELECT COUNT(*) AS n, {_mail_amounts('er')} FROM email_records er "
-            f"WHERE er.created_by IN ({ph}) AND er.status='sent' "
-            f"{email_where_date}",
-            unit_ids + date_params
-        ).fetchone()
-        team_email_sent = int(email_row['n'] or 0) if email_row else 0
-        team_email_cost = _mail_micros(email_row, mail_baseline) / 1000000
-        email_unit_price = round(team_email_cost / team_email_sent, 6) if team_email_sent else 0
-        today_row = db.execute(f"""
-            SELECT COUNT(*) as cnt FROM sms_attempts
-            WHERE created_by IN (
-                SELECT id FROM users WHERE id = ?
-                UNION
-                SELECT id FROM users WHERE team_creator_id = ?
-            )
-            AND {_today_range_sql('created_at', db)}
-        """, (unit_id, unit_id)).fetchone()
-        team_today = today_row['cnt'] if today_row else 0
-        if tr['unit_role'] == 'admin':
-            display_name = "Administrador"
-            label = "Cuenta admin"
-        else:
-            display_name = tr['unit_name'] or tr['unit_username']
-            label = tr['unit_username']
-        ws.append([
-            display_name, label, tr['member_count'], team_total,
-            _seg_total, team_sent, team_failed, seg_cost,
-            team_today, f"{team_rate}%",
-            seg_sent_cost,
-            seg_failed_cost, unit_price,
-            team_email_sent, team_email_cost, email_unit_price
+    # Preserve the legacy assigned-only worksheet for existing spreadsheets.
+    # The full workbook reconciles to the dashboard including the unassigned pool.
+    for row in team_rows:
+        admin = row['unit_role'] == 'admin'
+        sheet = ws
+        if row.get('unassigned'):
+            if not row['total'] and not row['today']:
+                continue
+            sheet = wb.create_sheet('Sin asignar')
+            sheet.append(headers)
+        sheet.append([
+            'Administrador' if admin else row['team_name'],
+            'Cuenta admin' if admin else row['admin_username'],
+            row['member_count'], row['total'], row['billed_segments'], row['sent'],
+            row['failed'], row['total_cost'], row['today'], f"{row['rate']}%",
+            row['sent_cost'], row['failed_cost'], row['unit_price'],
+            row['email_sent'], row['email_cost'], row['email_unit_price']
         ])
 
     widths = [22, 20, 12, 12, 12, 12, 12, 10, 10, 14, 14, 14, 14, 16, 14, 20]
-    for i, w in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = w
-    ws.freeze_panes = "A2"
+    for sheet in wb:
+        for i, w in enumerate(widths, 1):
+            sheet.column_dimensions[get_column_letter(i)].width = w
+            cell = sheet.cell(row=1, column=i)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center")
+        sheet.freeze_panes = "A2"
 
     output = io.BytesIO()
     wb.save(output)
@@ -10872,63 +10640,18 @@ def get_team_stats():
     from datetime import datetime, timedelta
     db = get_db()
 
-    # Get all team admins with their team info
-    team_admins = db.execute("""
-        SELECT u.id, u.username, u.full_name, u.is_active, u.created_at, u.deleted_at,
-               (SELECT COUNT(*) FROM users WHERE team_creator_id = u.id AND deleted_at IS NULL) as member_count
-        FROM users u
-        WHERE u.role = 'team_admin'
-        ORDER BY u.username ASC
-    """).fetchall()
-
+    _base_ve = datetime.utcnow() - timedelta(hours=4)
+    today = _base_ve.date().isoformat()
+    lo, hi = ve_day_utc_bounds((_base_ve.date()-timedelta(days=29)).isoformat(), today)
+    team_admins, totals, daily = team_summary.chart(db, lo, hi, tz_date_expr('created_at', -4))
     teams = []
     for ta in team_admins:
         ta_id = ta['id']
-        # Get member IDs (team admin + their members)
-        member_ids = [u['id'] for u in db.execute(
-            "SELECT id FROM users WHERE team_creator_id = ? UNION SELECT ? as id",
-            (ta_id, ta_id)
-        ).fetchall()]
-        placeholders = ','.join('?' * len(member_ids))
-
-        # Total SMS stats for this team
-        total_row = db.execute(f"""
-            SELECT
-                COUNT(*) as total,
-                SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END) as sent,
-                SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) as failed,
-                SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) as pending
-            FROM sms_attempts
-            WHERE created_by IN ({placeholders})
-        """, member_ids).fetchone()
-
-        # Today's SMS count (Venezuela local day)
-        today_row = db.execute(f"""
-            SELECT COUNT(*) as cnt
-            FROM sms_attempts
-            WHERE created_by IN ({placeholders})
-              AND {tz_date_expr('created_at', -4)} = ?
-        """, member_ids + [(datetime.utcnow() - timedelta(hours=4)).strftime('%Y-%m-%d')]).fetchone()
-
-        # Last 30 days daily breakdown for chart (Venezuela local day)
-        daily_rows = db.execute(f"""
-            SELECT
-                {tz_date_expr('created_at', -4)} as day,
-                COUNT(*) as total,
-                SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END) as sent
-            FROM sms_attempts
-            WHERE created_by IN ({placeholders})
-              AND {tz_date_expr('created_at', -4)} >= ?
-            GROUP BY {tz_date_expr('created_at', -4)}
-            ORDER BY day ASC
-        """, member_ids + [(datetime.utcnow() - timedelta(hours=4) - timedelta(days=29)).strftime('%Y-%m-%d')]).fetchall()
-
+        total_row = totals[ta_id]
         daily_stats = {}
-        for dr in daily_rows:
-            # Normalize key to 'YYYY-MM-DD' str (PG returns date objects).
+        for dr in daily[ta_id]:
             daily_stats[str(dr['day'])] = {'total': dr['total'], 'sent': dr['sent']}
 
-        _base_ve = datetime.utcnow() - timedelta(hours=4)
         chart_data = []
         for i in range(29, -1, -1):
             day = (_base_ve - timedelta(days=i)).strftime('%Y-%m-%d')
@@ -10948,12 +10671,12 @@ def get_team_stats():
             'username': ta['username'],
             'is_active': ta['is_active'],
             'member_count': ta['member_count'],
-            'daily_limit': business_policy.load(db, ta_id).get('sms_cap', 0),
+            'daily_limit': json.loads(ta['settings'] or '{}').get('sms_cap', 0),
             'total_sms': total_sms,
             'sent_sms': sent_sms,
             'failed_sms': total_row['failed'] if total_row and total_row['failed'] else 0,
             'pending_sms': total_row['pending'] if total_row and total_row['pending'] else 0,
-            'today_sms': today_row['cnt'] if today_row else 0,
+            'today_sms': daily_stats.get(today, {}).get('total', 0),
             'success_rate': success_rate,
             'daily_chart': chart_data
         })
@@ -11445,11 +11168,12 @@ def _clear_contacts_locked(db, triggered_by, lock_acquired):
 _AUTO_CLEAR_DONE_VE = None
 
 
-def _auto_clear_loop():
+def _auto_clear_loop(stop=None):
     global _AUTO_CLEAR_DONE_VE
     app.logger.info('[auto-clear] background loop started')
-    time.sleep(15)
-    while True:
+    delay = 15
+    while not _job_wait(stop, delay):
+        delay = 30
         try:
             with app.app_context():
                 cfg = get_auto_clear_config()
@@ -11482,7 +11206,6 @@ def _auto_clear_loop():
                             app.logger.warning('[auto-clear] run failed: %s (DONE not marked)', exc)
         except Exception as exc:
             app.logger.warning('[auto-clear] loop error: %s', exc)
-        time.sleep(30)
 
 
 # ============================================================
@@ -11518,11 +11241,12 @@ def run_sms_retention(triggered_by='scheduler'):
         return {'deleted': 0, 'retention_days': days, 'enabled': True, 'error': 'Error de limpieza', 'error_id': _log_error(exc)}
 
 
-def sms_retention_loop():
+def sms_retention_loop(stop=None):
     """Background worker: delete old sms_records every 6 hours when enabled."""
     app.logger.info('[sms-retention] background loop started')
-    time.sleep(30)
-    while True:
+    delay = 30
+    while not _job_wait(stop, delay):
+        delay = 21600
         try:
             with app.app_context():
                 days = int(os.environ.get('SMS_RETENTION_DAYS', '0') or 0)
@@ -11530,7 +11254,6 @@ def sms_retention_loop():
                     run_sms_retention('scheduler')
         except Exception as exc:
             app.logger.warning('[sms-retention] loop error: %s', exc)
-        time.sleep(21600)  # every 6 hours
 
 
 @app.route('/api/config/auto-clear', methods=['GET'])
@@ -11916,10 +11639,11 @@ def api_sms_recompute_billing():
         return internal_error(exc)
 
 
-def sms_dr_loop():
+def sms_dr_loop(stop=None):
     """Background worker: reconcile delivery reports every 5 minutes."""
-    time.sleep(20)
-    while True:
+    delay = 20
+    while not _job_wait(stop, delay):
+        delay = 300
         try:
             with app.app_context():
                 # Only sync against a real provider; simulation has no DR.
@@ -11932,7 +11656,6 @@ def sms_dr_loop():
                     run_sms_dr_sync('scheduler')
         except Exception as exc:
             app.logger.warning('[sms-dr] loop error: %s', exc)
-        time.sleep(300)
 
 
 # ============================================================
@@ -16826,11 +16549,10 @@ def _process_locked_emails(db):
         raise
 
 
-def email_queue_loop():
+def email_queue_loop(stop=None):
     """Background tick: drain the pending email queue. Only one gunicorn
     worker runs it at a time via the EMAIL_QUEUE_LOCK advisory lock."""
-    while True:
-        time.sleep(EMAIL_QUEUE_POLL_SECONDS)
+    while not _job_wait(stop, EMAIL_QUEUE_POLL_SECONDS):
         try:
             with app.app_context():
                 _process_email_queue_once()
@@ -17714,43 +17436,31 @@ with app.app_context():
     if __name__ == '__main__' and sys.argv[1:] == ['sync-infinity']:
         sys.exit(report_refresh.scheduled(sys.modules[__name__]))
 
-# Start daily auto-clear worker after the database is ready. In production,
-# Gunicorn imports this module once per worker; the advisory/SQLite lock
-# guarantees only one worker performs the actual deletion per day.
-_auto_clear_thread = threading.Thread(target=_auto_clear_loop, name='auto-clear-contacts', daemon=True)
-_auto_clear_thread.start()
-app.logger.info('Daily auto-clear contacts worker thread started')
+def start_background_jobs(stop=None):
+    # One startup-only billing check plus five recurring jobs. In-process mode
+    # keeps the original daemon lifecycle for single-process installations.
+    jobs = (
+        ('auto-clear-contacts', _auto_clear_loop),
+        ('sms-dr-sync', sms_dr_loop),
+        ('email-queue', email_queue_loop),
+        ('sms-retention', sms_retention_loop),
+        ('sms-pending-recovery', _sms_pending_recovery_loop),
+        ('sms-billing-autorecompute', _auto_billing_recompute_once),
+    )
+    threads = []
+    for name, target in jobs:
+        args = () if name == 'sms-billing-autorecompute' else (stop,)
+        thread = threading.Thread(target=target, args=args, name=name, daemon=stop is None)
+        thread.start()
+        threads.append(thread)
+    return threads
 
-# Background delivery-report reconciliation (provider /sms/state polling).
-_dr_thread = threading.Thread(target=sms_dr_loop, name='sms-dr-sync', daemon=True)
-_dr_thread.start()
-app.logger.info('SMS delivery-report worker thread started')
 
-# Background bulk-email queue worker (persistent SMTP connections + small
-# thread pool). The advisory lock guarantees a single gunicorn worker drains
-# the queue at a time.
-_email_queue_thread = threading.Thread(target=email_queue_loop, name='email-queue', daemon=True)
-_email_queue_thread.start()
-app.logger.info('Email queue worker thread started')
-
-# Optional SMS retention worker (active only when SMS_RETENTION_DAYS>0).
-_retention_thread = threading.Thread(target=sms_retention_loop, name='sms-retention', daemon=True)
-_retention_thread.start()
-app.logger.info('SMS retention worker thread started')
-
-# Pending SMS recovery worker (two-phase send crash window). Runs every
-# RECOVERY_INTERVAL_SECONDS; claim markers keep multi-worker gunicorn safe.
-_pending_recovery_thread = threading.Thread(target=_sms_pending_recovery_loop, name='sms-pending-recovery', daemon=True)
-_pending_recovery_thread.start()
-app.logger.info('SMS pending recovery worker thread started')
-
-# Automatic historical billing re-rate on startup (P1-4): applies the current
-# segmentation rule to existing rows once (version-fenced, idempotent, multi-
-# worker safe via advisory lock) so 161-char history moves from 1 to 2 parts
-# without an admin clicking the manual endpoint.
-_billing_recompute_thread = threading.Thread(target=_auto_billing_recompute_once, name='sms-billing-autorecompute', daemon=True)
-_billing_recompute_thread.start()
-app.logger.info('Auto SMS billing recompute worker thread started')
+worker_mode = os.getenv('ENABLE_IN_PROCESS_WORKERS', '1')
+if worker_mode not in ('0','1'):
+    raise RuntimeError('ENABLE_IN_PROCESS_WORKERS must be 0 or 1')
+if worker_mode == '1':
+    start_background_jobs()
 
 
 # ============================================================

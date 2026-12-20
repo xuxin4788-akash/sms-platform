@@ -119,3 +119,41 @@ class ReportSpeed(base.PolicyTest):
         self.assertEqual(full["all_teams"]["total"], 7)
         self.assertEqual(full["all_teams"]["billed_segments"], 10)
         self.assertEqual(full["all_teams"]["total_cost"], 2.5)
+
+        from io import BytesIO
+        from openpyxl import load_workbook
+        DBWrapper = a.DBWrapper
+
+        def measure():
+            counts = []
+            for path in ('/api/admin/team-stats', url, url.replace('unified-stats','export-teams')):
+                with patch.object(DBWrapper, 'execute', autospec=True, side_effect=DBWrapper.execute) as calls:
+                    response = root.get(path)
+                    self.assertEqual(response.status_code, 200)
+                    counts.append(calls.call_count)
+                if 'export' in path:
+                    sheet = list(load_workbook(BytesIO(response.data)).active.values)
+                    self.assertEqual(sheet[0], (
+                        'Equipo','Administrador','Miembros','Total SMS','SMS facturados (segmentos)',
+                        'Enviados','Fallidos','Costo','Hoy','Exito %','Costo enviados','Costo fallidos',
+                        'Precio promedio','Correos enviados','Costo correos','Precio medio correo'))
+                    line = next(r for r in sheet if r[1]=='blue')
+                    self.assertEqual(line, ('blue','blue',2,5,6,3,1,1.5,blue['today_sms'],'60.0%',
+                                            1,0.5,0.25,2,0,0))
+                    self.assertEqual(sum(r[7] for r in sheet[1:]), 2.0)
+                    self.assertEqual(sum(r[3] for r in sheet[1:]), 6)
+                elif 'unified' in path:
+                    self.assertEqual(response.get_json()['all_teams']['total_cost'], 2.5)
+                else:
+                    blue = next(r for r in response.get_json()['teams'] if r['username']=='blue')
+                    self.assertEqual((blue['total_sms'],blue['member_count']), (7,1))
+            print('SQL', db.db_type, counts)
+            return counts
+
+        before = measure()
+        with a.app.app_context():
+            db = a.get_db()
+            for i in range(10):
+                db.execute("INSERT INTO users(username,password_hash,country,role) VALUES (?,'unused',?,'team_admin')", ('extra'+str(i),'x'+str(i)))
+            db.commit()
+        self.assertEqual(measure(), before)

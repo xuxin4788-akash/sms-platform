@@ -1,0 +1,18 @@
+[Unit]
+Description=Pagoserve delivery and maintenance worker
+After=docker.service
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/sms-platform
+ExecStartPre=/usr/bin/env docker compose exec -T app sh -ec 'test "$$ENABLE_IN_PROCESS_WORKERS" = 0 && test "$$SMS_DB_MODE" = runtime'
+ExecStart=/usr/bin/env docker compose run --no-deps --rm -T --name sms-platform-worker app python -B worker.py
+ExecStop=-/usr/bin/env docker stop --time 120 sms-platform-worker
+Restart=always
+RestartSec=10
+TimeoutStopSec=140
+
+[Install]
+WantedBy=multi-user.target

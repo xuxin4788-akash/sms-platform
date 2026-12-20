@@ -12,9 +12,9 @@ db=$(docker compose ps -q db)
 [[ $(docker inspect -f '{{.State.Health.Status}}' "$db") == healthy ]] || fail "数据库未就绪"
 [[ -z $(docker port "$db") ]] || fail "数据库存在对外端口"
 # Enumerate package files from the release, so missing local files also fail verification.
-modules=$(git ls-tree -r --name-only "$head" -- 'auth/' 'staff/' 'database/' 'static/js/staff/' 'deploy/install-staff.sql')
+modules=$(git ls-tree -r --name-only "$head" -- 'auth/' 'reports/' 'staff/' 'database/' 'static/js/staff/' 'deploy/install-staff.sql')
 mapfile -t module_files <<< "$modules"
-for file in app.py account_grants.py static/js/staff.js "${module_files[@]}" work_watch.py watch_logging.py gunicorn.conf.py static/js/work-watch.js static/css/work-watch.css report_refresh.py extension_keys.py sms_numbers.py sms_audit.py sms_billing.py infinity_archive.py business_policy.py access_policy.py templates/index.html static/js/{app,contact-entry,access,mobile,labels,language}.js static/css/style.css static/css/language.css; do
+for file in app.py worker.py account_grants.py static/js/staff.js "${module_files[@]}" work_watch.py watch_logging.py gunicorn.conf.py static/js/work-watch.js static/css/work-watch.css report_refresh.py extension_keys.py sms_numbers.py sms_audit.py sms_billing.py infinity_archive.py business_policy.py access_policy.py templates/index.html static/js/{app,contact-entry,access,mobile,labels,language}.js static/css/style.css static/css/language.css; do
     ref=$(git show "$head:$file" | sha256sum | cut -d' ' -f1)
     [[ $(sha256sum "$file" | cut -d' ' -f1) == "$ref" ]] || fail "工作区 $file"
     service=app
@@ -27,6 +27,28 @@ for file in app.py account_grants.py static/js/staff.js "${module_files[@]}" wor
         [[ $served == "$ref" ]] || fail "Nginx 响应内容 $file"
     fi
 done
+mode=$(docker compose exec -T app printenv ENABLE_IN_PROCESS_WORKERS)
+if [[ $mode == 0 ]]; then
+    systemctl is-active --quiet sms-worker.service || fail "后台任务服务未运行"
+    web=$(docker compose ps -q app)
+    [[ $(docker inspect -f '{{.Image}}' "$web") == "$(docker inspect -f '{{.Image}}' sms-platform-worker)" ]] || fail "后台任务镜像不一致"
+    docker exec -i sms-platform-worker python -B - <<'PY'
+import fcntl, os
+from pathlib import Path
+assert os.environ['SMS_DB_MODE'] == 'runtime' and os.environ['ENABLE_IN_PROCESS_WORKERS'] == '0'
+with (Path(os.environ['WATCH_STATE_DIR'])/'background.lock').open() as f:
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('后台进程独占锁正常')
+    else:
+        raise SystemExit('后台进程未持锁')
+PY
+elif [[ $mode != 1 ]] || systemctl is-active --quiet sms-worker.service; then
+    fail "后台任务启动方式冲突"
+else
+    echo "兼容模式，后台任务仍由 Web 进程启动"
+fi
 docker compose exec -T nginx nginx -t
 docker compose exec -T nginx curl --noproxy '*' -kfSs --max-time 10 https://127.0.0.1/panel | grep 'js/app.js' >/dev/null || fail "Nginx 登录页"
 docker compose exec -T app python -B - <<'PY'

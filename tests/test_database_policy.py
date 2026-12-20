@@ -31,6 +31,14 @@ class DatabasePolicy(unittest.TestCase):
         connections.release(pool, conn)
         pool.putconn.assert_called_once_with(conn, close=True)
 
+    def test_discard_releases_slot_if_both_close_paths_fail(self):
+        pool, conn = MagicMock(), MagicMock()
+        pool.putconn.side_effect = ConnectionError
+        conn.close.side_effect = ConnectionError
+        connections.discard(pool, conn)
+        conn.close.assert_called_once_with()
+        pool.slots.release.assert_called_once_with()
+
     def test_cutover_preserves_running_key(self):
         check = runpy.run_path(str(ROOT/'deploy/runtime-db.py'))['verify_document_key']
         check({}, None)
