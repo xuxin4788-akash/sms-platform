@@ -10,6 +10,7 @@ from pathlib import Path
 from flask import g, jsonify, request
 
 from account_grants import MEMBER_BUNDLE
+from database.locks import lock_users
 import business_policy
 import infinity_archive
 
@@ -122,13 +123,11 @@ def touch(db, kind):
         record_mark(db,[user['id']],at,kind)
 
 
-def shift(db, user, target, lock):
+def shift(db, user, target):
     uid, team = user['id'], user['team_creator_id']
-    lock(db, uid)
+    lock_users(db, uid, team)
     if not current(db, user):
         return jsonify(error='Sesión expirada'),401
-    # Serialize with the administrator's policy update.
-    lock(db, team)
     if business_policy.load(db,team).get('work_watch') is not True:
         return jsonify(error='Control desactivado',watch_disabled=True),403
     row = db.execute('SELECT phase,kind,since_ms FROM work_watch WHERE uid=? AND team=?', (uid,team)).fetchone()
@@ -521,7 +520,7 @@ def install(app, get_db, login, lock, permissions):
             data = request.get_json(silent=True)
             if not isinstance(data,dict) or set(data)!={'phase'}:
                 return jsonify(error='Solicitud inválida'),400
-            return shift(db,user,data['phase'],lock)
+            return shift(db,user,data['phase'])
         return jsonify(phase=g.watch_phase)
 
 

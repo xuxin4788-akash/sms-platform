@@ -9289,12 +9289,13 @@ def update_sms_config(config_id):
     if not existing:
         return jsonify(error='Canal no encontrado'), 404
     is_active = data.get('is_active', existing['is_active'])
-    data = {**provider_secrets.read_row('sms_api_configs', existing), **data}
+    existing = provider_secrets.read_row('sms_api_configs', existing)
+    api_pwd = provider_secrets.for_update('sms_api_configs.api_pwd', existing['api_pwd'], data.get('api_pwd'))
+    data = {**existing, **data}
     name = data.get('name', '').strip()
     country = data.get('country', '').strip()
     domain = data.get('domain', '').strip()
     spid = data.get('spid', '').strip()
-    api_pwd = provider_secrets.seal('sms_api_configs.api_pwd', data.get('api_pwd', '').strip())
     sender_name = data.get('sender_name', '').strip()
     try:
         mode, prefix = sms_numbers.settings(data)
@@ -14760,24 +14761,20 @@ def voice_update_config(config_id):
     dest_prefix_raw = data.get('dest_prefix') if 'dest_prefix' in data else row.get('dest_prefix')
     dest_prefix = ''.join(ch for ch in str(dest_prefix_raw or '') if ch.isdigit())
     new_ak = data.get('voice_accesskey')
-    if new_ak is not None and new_ak.strip() == '':
-        voice_accesskey = row.get('voice_accesskey') or ''  # write-only: keep
-    elif new_ak is not None:
-        voice_accesskey = new_ak.strip()
-    else:
-        voice_accesskey = row.get('voice_accesskey') or ''
-    is_active = 1 if data.get('is_active', True) else 0
+    previous = row.get('voice_accesskey') or ''
+    voice_accesskey = provider_secrets.for_update('voice_configs.voice_accesskey', previous, new_ak)
+    is_active = 1 if data.get('is_active', row['is_active']) else 0
     # Keep the legacy database marker for incomplete credentials. Calls are disabled.
     provider = 'infin8linx' if (api_domain.strip() and voice_appid.strip() and voice_accesskey.strip()) else 'simulation'
 
     token_reset = (
         ('voice_appid' in data and (voice_appid or '') != (row.get('voice_appid') or ''))
-        or (new_ak is not None and new_ak.strip() != '')
+        or bool(new_ak and new_ak.strip() and new_ak.strip() != previous)
     )
     sets = ("name=?, country=?, provider=?, api_domain=?, voice_appid=?, voice_accesskey=?,"
             " from_number=?, dest_prefix=?, is_active=?, updated_at=datetime('now')")
     params = [name, country, provider, api_domain.strip(), voice_appid.strip(),
-              provider_secrets.seal('voice_configs.voice_accesskey', voice_accesskey), from_number.strip(), dest_prefix, is_active]
+              voice_accesskey, from_number.strip(), dest_prefix, is_active]
     if token_reset:
         sets += ", voice_token='', voice_token_expiry=0"
         _INFIN_TOKEN_CACHE.pop('vcfg:%s' % config_id, None)

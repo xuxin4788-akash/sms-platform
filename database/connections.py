@@ -3,14 +3,19 @@ import os
 import sqlite3
 import threading
 
-from psycopg2.extensions import parse_dsn
-from psycopg2.pool import ThreadedConnectionPool
+try:
+    from psycopg2.extensions import parse_dsn
+    from psycopg2.pool import ThreadedConnectionPool
+except ImportError:  # SQLite-only installation
+    ThreadedConnectionPool = None
 
 OPTIONS = ('-c timezone=UTC -c statement_timeout=15000 -c lock_timeout=5000 '
            '-c idle_in_transaction_session_timeout=30000')
 
 
 def new_pool(url):
+    if ThreadedConnectionPool is None:
+        raise ImportError('PostgreSQL requires psycopg2')
     minimum = int(os.getenv('PG_POOL_MIN', '1'))
     maximum = int(os.getenv('PG_POOL_MAX', '4'))
     if not 1 <= minimum <= maximum:
@@ -25,7 +30,10 @@ def discard(pool, conn):
     try:
         pool.putconn(conn, close=True)
     except Exception:
-        conn.close()
+        try:
+            conn.close()
+        except Exception:
+            pass
     finally:
         pool.slots.release()
 

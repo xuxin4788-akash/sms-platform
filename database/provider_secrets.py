@@ -43,6 +43,14 @@ def seal(field, value):
     return PREFIX + base64.b64encode(nonce + encrypted).decode('ascii')
 
 
+def for_update(field, previous, incoming):
+    """Blank inputs keep the credential. Migrate plaintext only with a key."""
+    value = (incoming or '').strip() or previous
+    if not os.getenv('PROVIDER_SECRET_KEY') and value == previous:
+        return previous
+    return seal(field, value)
+
+
 def reveal(field, value):
     if not value or not value.startswith('enc:'):
         return value

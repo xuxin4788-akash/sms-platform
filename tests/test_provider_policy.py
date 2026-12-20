@@ -15,6 +15,7 @@ class ProviderConfig(base.PolicyTest):
             sid = db.execute("SELECT id FROM sms_api_configs LIMIT 1").fetchone()['id']
             vid = db.execute("SELECT id FROM voice_configs LIMIT 1").fetchone()['id']
             db.execute("UPDATE sms_api_configs SET api_pwd='legacy' WHERE id=?", (sid,))
+            db.execute("UPDATE voice_configs SET voice_accesskey='legacy',voice_token='old' WHERE id=?", (vid,))
             # Simulate an installation with additional mail fields.
             for field in ('smtp_password', 'imap_password'):
                 db.execute(f'ALTER TABLE email_config ADD COLUMN {field} VARCHAR(255)')
@@ -35,8 +36,21 @@ class ProviderConfig(base.PolicyTest):
         with patch.dict(os.environ, PROVIDER_SECRET_KEY=''):
             with a.app.app_context():
                 self.assertEqual(a.get_sms_api_config(sid)['api_pwd'], 'legacy')
-            with self.assertLogs(a.app.logger):
-                self.assertEqual(client.put(sms, json={'api_pwd':'fixture'}).status_code, 503)
+            for url, field in ((sms,'api_pwd'), ('/api/config/voice/'+str(vid),'voice_accesskey')):
+                for body in ({'is_active':False}, {field:'legacy'}, {field:''}):
+                    self.assertEqual(client.put(url, json=body).status_code, 200)
+                with self.assertLogs(a.app.logger):
+                    self.assertEqual(client.put(url, json={field:'new'}).status_code, 503)
+            self.assertEqual(client.put(sms,json={'unit_price':0.013}).status_code, 200)
+            with a.app.app_context():
+                db = a.get_db()
+                row = db.execute('SELECT * FROM sms_api_configs WHERE id=?',(sid,)).fetchone()
+                self.assertFalse(row['is_active'])
+                self.assertEqual(float(row['unit_price']),0.013)
+                self.assertEqual(row['api_pwd'],'legacy')
+                row = db.execute('SELECT * FROM voice_configs WHERE id=?',(vid,)).fetchone()
+                self.assertFalse(row['is_active'])
+                self.assertEqual((row['voice_accesskey'],row['voice_token']),('legacy','old'))
         self.assertEqual(client.put(sms, json={'api_pwd':'fixture'}).status_code, 200)
         self.assertEqual(client.put(sms, json={'name':'new'}).status_code, 200)
         self.assertEqual(client.put('/api/config/voice/'+str(vid), json={

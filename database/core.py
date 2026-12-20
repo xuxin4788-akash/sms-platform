@@ -1,6 +1,9 @@
 """SQL translation, cursor normalization and transaction handling."""
 import re
-import psycopg2.extras
+try:
+    import psycopg2.extras
+except ImportError:
+    psycopg2 = None
 
 
 # Match protected regions before substitutions. A single pass also keeps
@@ -51,6 +54,8 @@ class Database:
         self.before_execute(query)
         if self.db_type == 'postgres':
             sql, values = translate(query, params)
+            if psycopg2 is None:
+                raise ImportError('PostgreSQL requires psycopg2')
             cur = self.conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
             try:
                 cur.execute(sql, values)
