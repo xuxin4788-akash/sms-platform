@@ -17,6 +17,7 @@ limit_conn_zone $server_name zone=public_home:1m;
 
 map "$request_method:$uri:$status" $watch_log {
     default 1;
+    ~*^[^:]+:/api/staff/apply/ 0;
     "POST:/api/work/pulse:200" 0;
 }
 
@@ -27,6 +28,7 @@ upstream app_server {
 # HTTP (port 80): serve ACME challenges, redirect everything else to HTTPS
 server {
     listen 80;
+    access_log /var/log/nginx/access.log combined if=$watch_log;
     server_name ${DOMAIN};
 
     # Let's Encrypt http-01 challenge (renewal while nginx is running)

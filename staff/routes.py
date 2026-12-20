@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from flask import g, jsonify, request
 
+from . import risk
 from .bindings import release
 from .directory import directory, leaders, teams
 from access_policy import lead_members
@@ -45,7 +46,8 @@ def install(app, get_db, login_required, lock, permissions):
         if not isinstance(data,dict) or not isinstance(data.get('action'),str):
             return invalid
         action, team = data['action'], data.get('team')
-        if action not in FIELDS or set(data) != FIELDS[action] | {'team','action'}:
+        extra = {'phone','identity'} & data.keys() if action=='create' else set()
+        if action not in FIELDS or set(data)-extra != FIELDS[action] | {'team','action'}:
             return invalid
         if bool(lead) != (action in ('bind','request')):
             return denied
@@ -73,7 +75,8 @@ def install(app, get_db, login_required, lock, permissions):
                 return denied
         pid = data.get('profile')
         if pid:
-            profile = db.execute('SELECT * FROM staff_profiles WHERE id=? AND team_id=?',(pid,team)).fetchone()
+            suffix = ' FOR UPDATE' if db.db_type=='postgres' else ''
+            profile = db.execute("SELECT * FROM staff_profiles WHERE id=? AND team_id=? AND stage='confirmed'"+suffix,(pid,team)).fetchone()
             if not profile or (lead and (profile['lead_id'] != lead or not profile['enabled'])):
                 return denied
         now = datetime.utcnow()
@@ -87,10 +90,15 @@ def install(app, get_db, login_required, lock, permissions):
                 number = data['number']
                 if not isinstance(number,str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,39}',number.strip()):
                     return invalid
+                phone = risk.fingerprint('phone',data['phone']) if 'phone' in extra else None
+                identity = risk.fingerprint('identity',data['identity']) if 'identity' in extra else None
+                risk.check(db, phone, identity)
+                from .workflow import number_lock
+                number_lock(db,number.strip().upper())
                 result = db.execute("""INSERT INTO staff_profiles
-                    (id,number,full_name,team_id,lead_id,enabled,created_by,created_at)
-                    VALUES (?,?,?,?,?,1,?,?) ON CONFLICT(number) DO NOTHING""",
-                    (uuid4().hex,number.strip().upper(),name.strip(),team,owner,uid,now))
+                    (id,number,full_name,team_id,lead_id,enabled,created_by,created_at,phone_hash,identity_hash,contact_phone)
+                    VALUES (?,?,?,?,?,1,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                    (uuid4().hex,number.strip().upper(),name.strip(),team,owner,uid,now,phone,identity,data.get('phone')))
                 if not result.rowcount:
                     return jsonify(error='Número no disponible / 工号已占用'),409
             else:
@@ -103,6 +111,9 @@ def install(app, get_db, login_required, lock, permissions):
                         WHERE id=? AND revision=?""",(name.strip(),owner,int(data['enabled']),pid,data['revision'])).rowcount:
                     return stale
         elif action=='bind':
+            if not profile['enabled']:
+                return denied
+            risk.check(db,*risk.hashes(db,profile))
             slots = {r['slot'] for r in db.execute(
                 'SELECT slot FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',(pid,)).fetchall()}
             if len(slots)>=2:

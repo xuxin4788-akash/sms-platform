@@ -58,7 +58,8 @@ def install(app, get_db, admin_required, lock):
                 AND deleted_at IS NULL AND session_token=?""",(uid,g.user['session_token'])).fetchone():
             return jsonify(error='Acceso denegado'),403
         suffix = ' FOR UPDATE' if action == 'save' and db.db_type=='postgres' else ''
-        if not db.execute('SELECT id FROM staff_profiles WHERE id=?'+suffix,(profile,)).fetchone():
+        person = db.execute('SELECT * FROM staff_profiles WHERE id=?'+suffix,(profile,)).fetchone()
+        if not person:
             return jsonify(error='Registro no disponible'),404
         # Read the selected ciphertext and version in one statement snapshot.
         selected = field if action == 'view' else 'identity'
@@ -98,6 +99,15 @@ def install(app, get_db, admin_required, lock):
                 if fields:
                     # Fail closed if an operator has accidentally replaced the key.
                     decrypt(fields[0])
+                if 'identity' in changes:
+                    from . import risk
+                    risk.check(db,*risk.hashes(db,person))
+                    digest = risk.fingerprint('identity',number)
+                    risk.check(db,person['phone_hash'],digest)
+                    if not db.execute('''UPDATE staff_profiles SET identity_hash=?,revision=revision+1,
+                        updated_at=? WHERE id=? AND revision=?''',
+                        (digest,datetime.utcnow(),profile,person['revision'])).rowcount:
+                        raise risk.StaffError(409)
                 for key, value in changes.items():
                     data = crypto.encrypt(cipher,profile,key,value)
                     db.execute("""INSERT INTO staff_documents(profile_id,field,ciphertext,version)

@@ -21,6 +21,9 @@ try:
     print("数据库字节数、临时文件数及字节数、死锁次数（统计重置以来）",query("SELECT pg_database_size(datname),temp_files,temp_bytes,deadlocks FROM pg_stat_database WHERE datname=current_database()")[0])
     print("按总大小排序前五张表、字节数及估算死行",query("SELECT relname,pg_total_relation_size(relid),n_dead_tup FROM pg_stat_user_tables ORDER BY 2 DESC LIMIT 5"))
     print("无效索引数",query("SELECT count(*) FROM pg_index i JOIN pg_class t ON t.oid=i.indrelid WHERE t.relnamespace='public'::regnamespace AND NOT i.indisvalid")[0][0])
+    from staff.schema import contract
+    c.execute(contract())
+    print("档案 v2 全部字段、权限及索引契约通过")
     specs={
       'staff_profiles':'id number full_name team_id lead_id enabled revision created_by created_at',
       'staff_bindings':'id profile_id account_id slot bound_by started_at ended_at ended_by end_reason',

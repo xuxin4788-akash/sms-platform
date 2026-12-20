@@ -27,6 +27,7 @@
 | 报表范围与导出授权 | access_policy.py | 报表、Excel、跨团队隔离 |
 | 业务配置、国家线路 | business_policy.py | 路由、分机、额度与结算 |
 | 员工档案 | staff/api.py、routes.py、directory.py、bindings.py、schema.py | 同一账户唯一、每人两户、并发、审批和撤权 |
+| 入职与招聘风控 | staff/onboarding.py、workflow.py、risk.py | 招聘归属、角色隔离、审批版本、原子发号、复聘与黑名单 |
 | 证件 | staff/documents.py、photos.py | 仅系统管理员、密钥缺失、无效文件、脱敏和审计 |
 | 面板基础层 | core/assets.py、templates/index.html、static/js/core/ | 资源版本、登录失效、签到、双语和委内瑞拉时间 |
 | 导航与首屏 | static/js/app.js | 登录、签到、导航、仪表盘、页面加载与统一弹窗。初始化不加载业务页 |
@@ -100,3 +101,20 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 ## 后续拆分顺序
 
 1. 员工综合报表提取一套查询、排序和导出逻辑，核对相同范围的账号集合和金额。
+
+## 入职 v2 后端接口
+
+本批提供接口契约，公开表单与入职工作台留给下一批。所有路径相对于 `/api/staff`。除免登录申请外，沿用同源会话和现有写入保护。时间字段以 UTC 存储，展示时按 America/Caracas 转换。
+
+| 路径 | 操作及边界 |
+|---|---|
+| `/links` | GET 查看归属链接。POST 接收 label、source、max_uses、ttl_minutes，管理员代建时指定 recruiter_id。返回一次性可见的 token，作废时 POST 传 revoke 对应链接 ID。 |
+| `/apply/<token>` | GET 仅验证是否可用。POST 接收 full_name、phone、可选 notes，留空 website。拒绝响应隐藏命中原因。 |
+| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，identity 仅用于匹配，不在申请接口中存原文。 |
+| `/candidates/<id>/review` | POST 包含 action、revision。退回或淘汰填写 reason，培训达标提交 team_id 与 lead_id，终审退回可选 to_stage。冲突后重查待办，禁止自动重放。 |
+| `/targets` | GET 返回活跃团队，带 team_id 时返回该队活跃组长。 |
+| `/lead-codes` | 管理员 GET 查询，POST 提交 lead_id 与 code。 |
+| `/blacklist` | 管理员 GET 查询，POST 提交 reason 与 profile_id 或 phone、identity。解封提交 lift 对应记录 ID 及 lift_reason。 |
+| `/recruiter-summary` | GET 依照 DATA_SPEC.md 的招聘归属与转化定义汇总。 |
+
+迁移前检查是否有同名自定义角色，确认可信反向代理和日志保护已经就绪。v1 代码会拒绝 v2 数据库契约，且旧版手工建档依赖全列唯一约束。正式发布前要安排停写窗口与可恢复的 v1 备份，切勿在迁移后直接启动旧镜像或删除版本标记。密钥轮换须同时考虑已有证件和不可逆匹配指纹。

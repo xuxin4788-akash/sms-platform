@@ -8,7 +8,7 @@ from flask import request
 from flask import session
 from functools import wraps
 from types import SimpleNamespace
-from users.permissions import ADMIN_ONLY_PAGES
+from users.permissions import ADMIN_ONLY_PAGES, STAFF_ROLES
 from users.permissions import AUTO_GRANT_PAGES
 from users.permissions import AVAILABLE_PAGES
 from users.permissions import DEFAULT_ROLE_PERMISSIONS
@@ -79,7 +79,12 @@ def install(app, deps):
                     session.clear()
                     return jsonify(error='Sesión vencida a las 02:00 / 已于凌晨 2 点下线'),401
             session['role'] = user['role']
-            if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory'):
+            if user['role'] in STAFF_ROLES:
+                allowed = {'get_me','staff_candidates','staff_review'}
+                allowed.update({'staff_links','staff_summary'} if user['role']=='hr_recruiter' else {'staff_targets'})
+                if request.endpoint not in allowed:
+                    return jsonify(error='Acceso restringido'),403
+            if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory','staff_candidates','staff_review'):
                 return jsonify(error='Acceso de solo lectura restringido'), 403
             if request.headers.get('X-Work-User',str(user['id']))!=str(user['id']):
                 return jsonify(error='Cuenta cambiada'),409
@@ -148,6 +153,8 @@ def install(app, deps):
         role = user.get('role')
         uid = user.get('id')
         permissions = []
+        if role in STAFF_ROLES:
+            return ['staff-onboarding']
         if role == 'data_agent':
             return _agent_pages(_is_group_lead(uid))
         if role == 'admin':
@@ -333,6 +340,10 @@ def install(app, deps):
     @app.route('/api/auth/me', methods=['GET'])
     @login_required
     def get_me():
+        if g.user['role'] in STAFF_ROLES:
+            info = {k:g.user[k] for k in ('id','username','full_name','role')}
+            return jsonify(user=dict(info, permissions=['staff-onboarding'], sidebar=['staff-onboarding'],
+                                     permsConfigured=True, role_label='RR. HH.' if info['role']=='hr_recruiter' else 'Capacitación'))
         if g.user['role'] == 'data_agent':
             is_lead = _is_group_lead(g.user['id'])
             menu = _role_menu('group-lead' if is_lead else 'data_agent')

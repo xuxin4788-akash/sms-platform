@@ -1,0 +1,279 @@
+"""Registration, scoped read models and administrative controls for staff v2."""
+import hashlib
+import re
+import secrets
+import time
+from datetime import datetime, timedelta
+from uuid import uuid4
+
+from flask import g, jsonify, request
+from database.locks import lock_users
+from . import risk, workflow as flow
+from .directory import leaders
+from .risk import StaffError
+from .workflow import integer, text
+
+
+def body():
+    if request.content_length is None or request.content_length>16384:
+        raise StaffError(413)
+    data = request.get_json(silent=True)
+    if not isinstance(data,dict):
+        raise StaffError()
+    return data
+
+
+def minute():
+    return int(time.time())//60
+
+
+def rate(db,token):
+    # Bounded fixed buckets across processes, separate address and token domains.
+    # Production ingress overwrites X-Real-IP. Never trust X-Forwarded-For.
+    ip = request.headers.get('X-Real-IP') or request.remote_addr or ''
+    window = minute()
+    permitted = True
+    for offset,value,limit in [(0,ip,60),(65536,token,20)]:
+        bucket = offset + int.from_bytes(hashlib.sha256(value.encode()).digest()[:2],'big')
+        row = db.execute("""INSERT INTO staff_apply_rate(bucket,window_id,hits) VALUES (?,?,1)
+            ON CONFLICT(bucket) DO UPDATE SET window_id=excluded.window_id,
+            hits=CASE WHEN staff_apply_rate.window_id=excluded.window_id THEN staff_apply_rate.hits+1 ELSE 1 END
+            RETURNING hits""",(bucket,window)).fetchone()
+        permitted &= row['hits']<=limit
+    db.commit()  # Count denied requests even if application validation rolls back.
+    if not permitted:
+        raise StaffError(429)
+
+
+def recruiter(db,uid):
+    if not db.execute("""SELECT id FROM users WHERE role='hr_recruiter' AND id=?
+            AND deleted_at IS NULL AND is_active=1""",(uid,)).fetchone():
+        raise StaffError(403)
+
+
+def public(db,token):
+    rate(db,token)
+    if not re.fullmatch('[A-Za-z0-9_-]{32}',token):
+        raise StaffError()
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    valid = """token_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)
+               AND (max_uses=0 OR used_count<max_uses)"""
+    link = db.execute('SELECT id,recruiter_id,source FROM staff_invite_links WHERE '+valid,
+                      (digest,datetime.utcnow())).fetchone()
+    if not link:
+        raise StaffError()
+    uid = link['recruiter_id']
+    if request.method!='POST':
+        recruiter(db,uid)
+        return jsonify(ok=True)
+    data = body()
+    if data.get('website') or data.keys()-{'full_name','phone','notes','website'}:
+        raise StaffError()
+    lock_users(db,uid)
+    recruiter(db,uid)
+    if not db.execute('UPDATE staff_invite_links SET used_count=used_count+1 WHERE '+valid,
+                      (digest,datetime.utcnow())).rowcount:
+        raise StaffError()
+    flow.create(db,data,uid,None,link)
+    db.commit()
+    return jsonify(ok=True),201
+
+
+def scoped_owner(db,user,data):
+    if user['role'] not in ('admin','hr_recruiter'):
+        raise StaffError(403)
+    owner = integer(data,'recruiter_id') if 'recruiter_id' in data else user['id']
+    if user['role']!='admin' and owner!=user['id']:
+        raise StaffError(403)
+    flow.actor_lock(db,user,owner)
+    recruiter(db,owner)
+    return owner
+
+
+def install(app,get_db,login_required,admin_required,permissions):
+    @app.after_request
+    def protect_staff_link(response):
+        if request.endpoint=='staff_apply':
+            response.headers['Referrer-Policy']='no-referrer'
+        return response
+
+    @app.route('/api/staff/apply/<token>',methods=['GET','POST'])
+    def staff_apply(token):
+        db = get_db()
+        try:
+            return public(db,token)
+        except StaffError as exc:
+            db.rollback()
+            return jsonify(error='No es posible procesar esta solicitud / 当前无法受理此申请'),(429 if exc.status==429 else 400)
+
+    @app.route('/api/staff/links',methods=['GET','POST'])
+    @login_required
+    def staff_links():
+        db,user = get_db(),g.user
+        if user['role'] not in ('admin','hr_recruiter'):
+            raise StaffError(403)
+        where,args = ('1=1',()) if user['role']=='admin' else ('recruiter_id=?',(user['id'],))
+        if request.method=='GET':
+            rows = db.execute(f"""SELECT id,recruiter_id,label,source,max_uses,used_count,expires_at,revoked_at,created_at
+                FROM staff_invite_links WHERE {where} ORDER BY created_at DESC""",args).fetchall()
+            return jsonify(links=[dict(r) for r in rows])
+        data = body()
+        now = datetime.utcnow()
+        if 'revoke' in data:
+            flow.actor_lock(db,user)
+            if not db.execute(f"""UPDATE staff_invite_links SET revoked_at=? WHERE id=? AND revoked_at IS NULL
+                              AND {where}""",(now,text(data,'revoke',True),*args)).rowcount:
+                raise StaffError(409)
+            db.commit()
+            return jsonify(ok=True)
+        owner = scoped_owner(db,user,data)
+        token,key = secrets.token_urlsafe(24),uuid4().hex
+        expires = now+timedelta(minutes=integer(data,'ttl_minutes',1,525600) if 'ttl_minutes' in data else 10080)
+        db.execute("""INSERT INTO staff_invite_links
+            (id,token_hash,recruiter_id,label,source,max_uses,expires_at,created_at) VALUES (?,?,?,?,?,?,?,?)""",
+            (key,hashlib.sha256(token.encode()).hexdigest(),owner,text(data,'label',size=100),
+             text(data,'source',size=100),integer(data,'max_uses',0) if 'max_uses' in data else 1,expires,now))
+        db.commit()
+        return jsonify(id=key,token=token),201
+
+    @app.route('/api/staff/candidates',methods=['GET','POST'])
+    @app.get('/api/staff/candidates/<pid>')
+    @login_required
+    def staff_candidates(pid=None):
+        db,user = get_db(),g.user
+        if request.method=='POST':
+            data = body()
+            owner = scoped_owner(db,user,data)
+            key = flow.create(db,data,owner,user['id'])
+            db.commit()
+            return jsonify(id=key,revision=1),201
+        where,args = flow.scope(db,user,permissions)
+        role = user['role']
+        if request.args.get('history')=='1' and role=='trainer' and not pid:
+            rows = db.execute("""SELECT profile_id,action,from_stage,to_stage,occurred_at
+                FROM staff_review_log WHERE actor=? ORDER BY occurred_at DESC""",(user['id'],)).fetchall()
+            return jsonify(history=[dict(r) for r in rows])
+        cols = 'id,full_name,training_number,stage,revision,team_id,lead_id,created_at'
+        if role in ('hr_recruiter','admin'):
+            cols+=',number,recruiter_id,source,contact_phone,notes,reject_reason'
+        sql = f'SELECT {cols} FROM staff_profiles WHERE ({where})'
+        if not pid:
+            return jsonify(candidates=[dict(r) for r in db.execute(sql+' ORDER BY created_at DESC',args).fetchall()])
+        row = db.execute(sql+' AND id=?',(*args,pid)).fetchone()
+        if not row:
+            raise StaffError(403)
+        result = dict(row)
+        if role in ('admin','hr_recruiter'):
+            result['history'] = [dict(r) for r in db.execute("""SELECT h.stage,h.created_at,h.rejected_at,h.confirmed_at
+                FROM staff_profiles h JOIN staff_profiles p ON p.id=? AND h.id<>p.id
+                  AND (h.phone_hash=p.phone_hash OR h.identity_hash=p.identity_hash)
+                WHERE h.created_at<p.created_at ORDER BY h.created_at DESC""",(pid,)).fetchall()]
+        if role=='admin':
+            result['reviews'] = [dict(r) for r in db.execute(
+                'SELECT * FROM staff_review_log WHERE profile_id=? ORDER BY occurred_at',(pid,)).fetchall()]
+        return jsonify(result)
+
+    @app.post('/api/staff/candidates/<pid>/review')
+    @login_required
+    def staff_review(pid):
+        db = get_db()
+        result = flow.review(db,g.user,permissions,pid,body())
+        db.commit()
+        return jsonify(result)
+
+    @app.get('/api/staff/targets')
+    @login_required
+    def staff_targets():
+        if g.user['role'] not in ('admin','trainer'):
+            raise StaffError(403)
+        db = get_db()
+        teams = [dict(r) for r in db.execute("""SELECT id,username FROM users WHERE role='team_admin'
+                     AND is_active=1 AND deleted_at IS NULL ORDER BY id""").fetchall()]
+        if 'team_id' in request.args:
+            team = request.args.get('team_id',type=int)
+            if team not in {r['id'] for r in teams}:
+                raise StaffError(403)
+            return jsonify(leads=leaders(db,team))
+        return jsonify(teams=teams)
+
+    @app.route('/api/staff/lead-codes',methods=['GET','POST'])
+    @admin_required
+    def staff_codes():
+        db = get_db()
+        if request.method=='GET':
+            return jsonify(codes=[dict(r) for r in db.execute('SELECT * FROM staff_lead_codes').fetchall()])
+        data = body()
+        lead,code = integer(data,'lead_id'),text(data,'code',True,8)
+        if not re.fullmatch('[A-Z0-9]{2,8}',code):
+            raise StaffError()
+        row = db.execute('SELECT team_creator_id FROM users WHERE id=?',(lead,)).fetchone()
+        if not row:
+            raise StaffError(400)
+        team = row['team_creator_id']
+        flow.actor_lock(db,g.user,team,lead)
+        flow.lead_valid(db,team,lead)
+        if db.db_type=='postgres':
+            db.execute("SELECT pg_advisory_xact_lock(hashtext('staff_lead_codes'))").fetchone()
+        if db.execute('SELECT 1 FROM staff_lead_codes WHERE code=? AND lead_id<>?',(code,lead)).fetchone():
+            raise StaffError(409)
+        db.execute("""INSERT INTO staff_lead_codes(lead_id,code,updated_by,updated_at) VALUES (?,?,?,?)
+           ON CONFLICT(lead_id) DO UPDATE SET code=excluded.code,updated_by=excluded.updated_by,
+           updated_at=excluded.updated_at""",(lead,code,g.user['id'],datetime.utcnow()))
+        db.commit()
+        return jsonify(ok=True)
+
+    @app.route('/api/staff/blacklist',methods=['GET','POST'])
+    @admin_required
+    def staff_blacklist():
+        db = get_db()
+        if request.method=='GET':
+            return jsonify(entries=[dict(r) for r in db.execute("""SELECT id,full_name,source_profile_id,
+                reason,created_by,created_at,lifted_by,lifted_at,lift_reason FROM staff_blacklist
+                ORDER BY created_at DESC""").fetchall()])
+        data = body()
+        flow.actor_lock(db,g.user)
+        uid,now = g.user['id'],datetime.utcnow()
+        if 'lift' in data:
+            risk.risk_lock(db,True)
+            if not db.execute("""UPDATE staff_blacklist SET lifted_at=?,lifted_by=?,lift_reason=?
+                WHERE id=? AND lifted_at IS NULL""",(now,uid,text(data,'lift_reason',True),text(data,'lift',True))).rowcount:
+                raise StaffError(409)
+            db.commit()
+            return jsonify(ok=True)
+        pid = text(data,'profile_id') or None
+        if pid:
+            person = flow.profile(db,pid,True)
+            phone,identity = risk.hashes(db,person)
+            name = person['full_name']
+        else:
+            phone = risk.fingerprint('phone',data['phone']) if 'phone' in data else None
+            identity = risk.fingerprint('identity',data['identity']) if 'identity' in data else None
+            name = text(data,'full_name',size=100)
+        if not phone and not identity:
+            raise StaffError()
+        risk.risk_lock(db,True)
+        key = uuid4().hex
+        if not db.execute("""INSERT INTO staff_blacklist
+            (id,phone_hash,identity_hash,full_name,source_profile_id,reason,created_by,created_at)
+            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+            (key,phone,identity,name,pid,text(data,'reason',True),uid,now)).rowcount:
+            raise StaffError(409)
+        db.commit()
+        return jsonify(id=key),201
+
+    @app.get('/api/staff/recruiter-summary')
+    @login_required
+    def staff_summary():
+        if g.user['role'] not in ('admin','hr_recruiter'):
+            raise StaffError(403)
+        db = get_db()
+        where,args = flow.scope(db,g.user,permissions)
+        result = {}
+        if g.user['role']=='hr_recruiter':
+            result[g.user['id']] = dict.fromkeys(flow.STAGES,0)
+        for r in db.execute(f"""SELECT recruiter_id,stage,count(*) AS n FROM staff_profiles
+                    WHERE recruiter_id IS NOT NULL AND {where} GROUP BY recruiter_id,stage""",args).fetchall():
+            counts = result.setdefault(r['recruiter_id'],dict.fromkeys(flow.STAGES,0))
+            counts[r['stage']] = r['n']
+        return jsonify(recruiters=[dict(recruiter_id=k,counts=c,total=sum(c.values()),
+            conversion_rate=c['confirmed']/max(sum(c.values()),1)) for k,c in result.items()])

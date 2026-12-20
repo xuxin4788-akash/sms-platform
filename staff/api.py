@@ -5,3 +5,13 @@ def install(app, get_db, login_required, admin_required, lock, permissions):
     from . import documents, routes
     routes.install(app, get_db, login_required, lock, permissions)
     documents.install(app, get_db, admin_required, lock)
+    from . import onboarding
+    from .risk import StaffError
+    from flask import jsonify
+
+    @app.errorhandler(StaffError)
+    def staff_failure(error):
+        get_db().rollback()
+        return jsonify(error=error.message), error.status
+
+    onboarding.install(app, get_db, login_required, admin_required, permissions)

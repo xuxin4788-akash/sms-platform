@@ -9,6 +9,8 @@ from flask import g, jsonify, request
 # Permissions API (admin manages menu access for each user)
 # ============================================================
 
+STAFF_ROLES = ('hr_recruiter', 'trainer')
+
 # Available menu pages that can be assigned
 AVAILABLE_PAGES = [
     {'id': 'agent-report', 'label': 'Resumen de agentes', 'icon': 'grid'},
@@ -106,6 +108,8 @@ def install(app, deps):
 
 
     def _role_menu(role):
+        if role in STAFF_ROLES:
+            return ['staff-onboarding']
         raw = _setting_get(_sidebar_key(role), None)
         # Virtual menu only. The hyphen cannot collide with a custom account role.
         if raw is None and role == 'group-lead':
@@ -149,6 +153,8 @@ def install(app, deps):
         by_role = {r['role']: dict(r) for r in roles}
         role_perms = []
         for key in dict.fromkeys([*DEFAULT_ROLE_PERMISSIONS, 'group-lead', 'data_agent', *by_role]):
+            if key in STAFF_ROLES:
+                continue  # isolated roles are never editable business menus
             row = by_role.get(key, {})
             label = row.get('label') or ''
             raw = row.get('permissions')
@@ -175,11 +181,13 @@ def install(app, deps):
                                    label=label, permissions=permissions))
         return jsonify(available_pages=[dict(p, admin_only=p['id'] in ADMIN_ONLY_PAGES,
                                              automatic=p['id'] in AUTO_GRANT_PAGES)
-                                        for p in AVAILABLE_PAGES], roles=role_perms)
+                                        for p in AVAILABLE_PAGES], roles=role_perms, locked_roles=STAFF_ROLES)
 
     @app.route('/api/role-permissions/<role>', methods=['PUT'])
     @admin_required
     def update_role_permissions(role):
+        if role in STAFF_ROLES:
+            return jsonify(error="Rol restringido"), 403
         """Update permissions for a specific role."""
         import json as _json
         db = get_db()
@@ -250,7 +258,7 @@ def install(app, deps):
             return jsonify({'error': 'El identifador del rol no puede superar 40 caracteres'}), 400
         if not label:
             return jsonify({'error': 'El nombre del rol es requerido'}), 400
-        if role in ('admin', 'team_admin', 'team_member', 'data_agent'):
+        if role in STAFF_ROLES or role in ('admin', 'team_admin', 'team_member', 'data_agent'):
             return jsonify({'error': 'No puede crear un rol con un identifador reservado'}), 400
 
         if 'menu' in data:
@@ -276,6 +284,8 @@ def install(app, deps):
     @app.route('/api/role-permissions/<role>', methods=['DELETE'])
     @admin_required
     def delete_role_permission(role):
+        if role in STAFF_ROLES:
+            return jsonify(error="Rol restringido"), 403
         if role in ('data_agent','group-lead'):
             return jsonify(error='Rol reservado. Use Usuarios → Accesos.'), 403
         db = get_db()
@@ -310,6 +320,8 @@ def install(app, deps):
             except Exception:
                 perms = []
             # Admin always has all permissions
+            if u['role'] in STAFF_ROLES:
+                continue
             if u['role'] == 'admin':
                 perms = [p['id'] for p in AVAILABLE_PAGES]
             else:
@@ -342,7 +354,7 @@ def install(app, deps):
         target = db.execute("SELECT id, role, team_creator_id, permissions FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not target:
             return jsonify({'error': 'Usuario no encontrado'}), 404
-        if target['role'] in ('admin', 'data_agent'):
+        if target['role'] in STAFF_ROLES or target['role'] in ('admin', 'data_agent'):
             return jsonify({'error': 'No se pueden modificar los permisos del administrador'}), 403
 
         data = request.get_json()

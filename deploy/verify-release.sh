@@ -52,6 +52,7 @@ else
     echo "兼容模式，后台任务仍由 Web 进程启动"
 fi
 docker compose exec -T nginx nginx -t
+docker compose exec -T nginx nginx -T 2>/dev/null | grep -F '/api/staff/apply/ 0;' >/dev/null || fail "Nginx 缺少邀请链接日志保护"
 docker compose exec -T nginx curl --noproxy '*' -kfSs --max-time 10 https://127.0.0.1/panel | grep 'js/app.js' >/dev/null || fail "Nginx 登录页"
 docker compose exec -T app python -B - <<'PY'
 import os, urllib.request, psycopg2
@@ -62,7 +63,7 @@ with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as conn:
         role, privileged = cur.fetchone()
         from staff.schema import contract
         cur.execute(contract())
-        print("员工档案版本、字段、权限及唯一约束通过")
+        print("员工档案 v2 版本、字段、权限及唯一约束通过")
         import extension_keys
         extension_keys.cipher()
         cur.execute("SELECT extension_id,ciphertext FROM extension_secrets")

@@ -91,7 +91,7 @@ with ExitStack() as stack:
         pass
     else:
         stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
-    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms','settings'):
+    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms','settings','staff'):
         package = importlib.import_module(name)
         for item in pkgutil.walk_packages(package.__path__, name+'.'):
             importlib.import_module(item.name)
@@ -425,7 +425,7 @@ with ExitStack() as stack:
                     not part.isidentifier() for part in relative.parts[:-1]):
                 continue
             self.assertNotRegex(source.read_text(),
-                r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|documents|document_log)\b',
+                r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|documents|document_log|review_log|invite_links|lead_codes|sequences|blacklist|attachments|apply_rate)\b',
                 f'{source.name} must use staff interfaces')
 
 

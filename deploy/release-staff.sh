@@ -197,8 +197,8 @@ main() {
     preflight
     echo "3. 仅安装档案模块，旧应用继续运行"
     if [[ $(db -c "SELECT to_regclass('public.module_migrations') IS NOT NULL") == t ]] &&
-       [[ $(db -c "SELECT EXISTS(SELECT FROM module_migrations WHERE module='staff' AND version=1)") == t ]]; then
-        echo "已有档案 v1，仅只读校验结构及权限"
+       [[ $(db -c "SELECT EXISTS(SELECT FROM module_migrations WHERE module='staff' AND version=2)") == t ]]; then
+        echo "已有档案 v2，仅只读校验结构及权限"
         {
             echo 'BEGIN READ ONLY;'
             sed -n '/^-- BEGIN STAFF CONTRACT$/,/^-- END STAFF CONTRACT$/p' "$d/install-staff.sql"

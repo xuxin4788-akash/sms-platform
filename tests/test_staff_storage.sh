@@ -17,12 +17,38 @@ CREATE TABLE users (id INTEGER PRIMARY KEY);
 INSERT INTO users VALUES (1);
 SQL
 for pass in 1 2; do query <deploy/install-staff.sql; done
-[[ $(query -c "SELECT count(*) FROM module_migrations WHERE module='staff'") == 1 ]]
+[[ $(query -c "SELECT count(*) FROM module_migrations WHERE module='staff'") == 2 ]]
 contract() {
     python -c 'from staff.schema import contract; print(contract())' |
         PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
 }
 contract
+# Exercise a v1 upgrade with real child references and existing numbers.
+createdb fresh
+query -d fresh -c 'CREATE TABLE users(id INTEGER PRIMARY KEY)'
+# Switch the disposable databases, keeping the installer guard intact.
+query -d postgres -c 'ALTER DATABASE sms_platform RENAME TO initial'
+query -d postgres -c 'ALTER DATABASE fresh RENAME TO sms_platform'
+query <<'SQL'
+INSERT INTO users VALUES (1);
+CREATE TABLE module_migrations(module TEXT,version INTEGER,applied_at timestamp DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(module,version));
+INSERT INTO module_migrations(module,version) VALUES ('staff',1);
+CREATE TABLE staff_profiles(id TEXT PRIMARY KEY,number TEXT NOT NULL UNIQUE,full_name TEXT NOT NULL,
+ team_id INTEGER NOT NULL REFERENCES users(id),lead_id INTEGER REFERENCES users(id),
+ enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),revision INTEGER NOT NULL DEFAULT 1,
+ created_by INTEGER NOT NULL REFERENCES users(id),created_at TIMESTAMP NOT NULL);
+INSERT INTO staff_profiles VALUES ('old','A','Old',1,NULL,1,7,1,CURRENT_TIMESTAMP);
+CREATE TABLE staff_documents(profile_id TEXT REFERENCES staff_profiles(id),field TEXT,ciphertext TEXT,version TEXT,PRIMARY KEY(profile_id,field));
+INSERT INTO staff_documents VALUES ('old','identity','fixture','v1');
+SQL
+for pass in 1 2; do query <deploy/install-staff.sql; done
+contract
+[[ $(query -c "SELECT stage,number,revision,ciphertext FROM staff_profiles JOIN staff_documents ON profile_id=id") == 'confirmed|A|7|fixture' ]]
+query -d postgres -c 'ALTER DATABASE sms_platform RENAME TO upgraded'
+query -d postgres -c 'ALTER DATABASE initial RENAME TO sms_platform'
+query -c 'GRANT UPDATE ON staff_review_log TO sms_runtime'
+if contract 2>"$tmp/error"; then exit 1; fi
+query -c 'REVOKE UPDATE ON staff_review_log FROM sms_runtime'
 query -c 'GRANT DELETE ON staff_profiles TO sms_runtime'
 if contract 2>"$tmp/error"; then exit 1; fi
 grep -q 'privilege mismatch' "$tmp/error"

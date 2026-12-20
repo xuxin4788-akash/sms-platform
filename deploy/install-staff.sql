@@ -16,12 +16,98 @@ CREATE TABLE IF NOT EXISTS module_migrations (
     applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY(module,version)
 );
-CREATE TABLE IF NOT EXISTS staff_profiles (
-    id TEXT PRIMARY KEY, number TEXT NOT NULL UNIQUE, full_name TEXT NOT NULL,
-    team_id INTEGER NOT NULL REFERENCES users(id), lead_id INTEGER REFERENCES users(id),
-    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), revision INTEGER NOT NULL DEFAULT 1,
-    created_by INTEGER NOT NULL REFERENCES users(id), created_at TIMESTAMP NOT NULL
+CREATE TABLE IF NOT EXISTS staff_invite_links (
+    id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, recruiter_id INTEGER NOT NULL REFERENCES users(id),
+    label TEXT, source TEXT, max_uses INTEGER NOT NULL DEFAULT 1 CHECK(max_uses>=0),
+    used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count>=0), expires_at TIMESTAMP,
+    revoked_at TIMESTAMP, created_at TIMESTAMP NOT NULL
 );
+CREATE TABLE IF NOT EXISTS staff_apply_rate (
+    bucket INTEGER PRIMARY KEY, window_id BIGINT NOT NULL, hits INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS staff_lead_codes (
+    lead_id INTEGER PRIMARY KEY REFERENCES users(id), code TEXT NOT NULL UNIQUE
+    CHECK(length(code) BETWEEN 2 AND 8 AND upper(code)=code), next_seq INTEGER NOT NULL DEFAULT 1 CHECK(next_seq>=1),
+    updated_by INTEGER NOT NULL REFERENCES users(id), updated_at TIMESTAMP NOT NULL
+);
+CREATE TABLE IF NOT EXISTS staff_sequences (
+    seq_key TEXT PRIMARY KEY, next_val INTEGER NOT NULL DEFAULT 1 CHECK(next_val>=1)
+);
+-- BEGIN PG UPGRADE
+DO $upgrade$
+BEGIN
+    IF to_regclass('staff_profiles') IS NOT NULL AND NOT EXISTS (
+        SELECT FROM pg_attribute WHERE attrelid=to_regclass('staff_profiles') AND attname='stage' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE staff_profiles ALTER COLUMN number DROP NOT NULL, ALTER COLUMN team_id DROP NOT NULL,
+            DROP CONSTRAINT IF EXISTS staff_profiles_number_key,
+            ADD COLUMN stage TEXT NOT NULL DEFAULT 'confirmed',
+            ADD COLUMN recruiter_id INTEGER REFERENCES users(id),
+            ADD COLUMN invite_link_id TEXT REFERENCES staff_invite_links(id),
+            ADD COLUMN training_number TEXT,
+            ADD COLUMN phone_hash TEXT,
+            ADD COLUMN identity_hash TEXT,
+            ADD COLUMN contact_phone TEXT,
+            ADD COLUMN source TEXT,
+            ADD COLUMN notes TEXT,
+            ADD COLUMN updated_at TIMESTAMP,
+            ADD COLUMN training_issued_at TIMESTAMP,
+            ADD COLUMN confirmed_at TIMESTAMP,
+            ADD COLUMN rejected_at TIMESTAMP,
+            ADD COLUMN reject_reason TEXT,
+            ADD CONSTRAINT staff_stage CHECK(stage IN ('hr_review','training_review','in_training','lead_review','final_review','confirmed','rejected')),
+            ADD CONSTRAINT staff_confirmed CHECK(stage<>'confirmed' OR (number IS NOT NULL AND team_id IS NOT NULL)),
+            ADD CONSTRAINT staff_disabled CHECK(stage='confirmed' OR enabled=0),
+            ADD CONSTRAINT staff_trained CHECK(stage NOT IN ('in_training','lead_review','final_review') OR training_number IS NOT NULL);
+    END IF;
+END $upgrade$;
+-- END PG UPGRADE
+CREATE TABLE IF NOT EXISTS staff_profiles (
+    id TEXT PRIMARY KEY, number TEXT, full_name TEXT NOT NULL,
+    team_id INTEGER REFERENCES users(id), lead_id INTEGER REFERENCES users(id),
+    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), revision INTEGER NOT NULL DEFAULT 1,
+    created_by INTEGER NOT NULL REFERENCES users(id), created_at TIMESTAMP NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'confirmed',
+    recruiter_id INTEGER REFERENCES users(id), invite_link_id TEXT REFERENCES staff_invite_links(id),
+    training_number TEXT, phone_hash TEXT, identity_hash TEXT, contact_phone TEXT,
+    source TEXT, notes TEXT, updated_at TIMESTAMP, training_issued_at TIMESTAMP,
+    confirmed_at TIMESTAMP, rejected_at TIMESTAMP, reject_reason TEXT,
+    CONSTRAINT staff_stage CHECK(stage IN ('hr_review','training_review','in_training','lead_review','final_review','confirmed','rejected')),
+    CONSTRAINT staff_confirmed CHECK(stage<>'confirmed' OR (number IS NOT NULL AND team_id IS NOT NULL)),
+    CONSTRAINT staff_disabled CHECK(stage='confirmed' OR enabled=0),
+    CONSTRAINT staff_trained CHECK(stage NOT IN ('in_training','lead_review','final_review') OR training_number IS NOT NULL)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS staff_number ON staff_profiles(number) WHERE number IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS staff_training ON staff_profiles(training_number) WHERE training_number IS NOT NULL;
+CREATE INDEX IF NOT EXISTS staff_recruiter ON staff_profiles(recruiter_id);
+CREATE INDEX IF NOT EXISTS staff_phone ON staff_profiles(phone_hash);
+CREATE INDEX IF NOT EXISTS staff_identity ON staff_profiles(identity_hash);
+CREATE TABLE IF NOT EXISTS staff_review_log (
+    id TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES staff_profiles(id), from_stage TEXT,
+    to_stage TEXT NOT NULL, action TEXT NOT NULL, actor INTEGER REFERENCES users(id), note TEXT,
+    target_team_id INTEGER REFERENCES users(id), target_lead_id INTEGER REFERENCES users(id),
+    issued_number TEXT, occurred_at TIMESTAMP NOT NULL
+);
+CREATE INDEX IF NOT EXISTS staff_reviews ON staff_review_log(profile_id,occurred_at);
+CREATE TABLE IF NOT EXISTS staff_blacklist (
+    id TEXT PRIMARY KEY, phone_hash TEXT, identity_hash TEXT, full_name TEXT,
+    source_profile_id TEXT REFERENCES staff_profiles(id), reason TEXT NOT NULL CHECK(length(trim(reason))>0),
+    created_by INTEGER NOT NULL REFERENCES users(id), created_at TIMESTAMP NOT NULL,
+    lifted_at TIMESTAMP, lifted_by INTEGER REFERENCES users(id), lift_reason TEXT,
+    CHECK(phone_hash IS NOT NULL OR identity_hash IS NOT NULL),
+    CHECK(lifted_at IS NULL OR (lifted_by IS NOT NULL AND lift_reason IS NOT NULL AND length(trim(lift_reason))>0))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS staff_block_phone ON staff_blacklist(phone_hash) WHERE phone_hash IS NOT NULL AND lifted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS staff_block_identity ON staff_blacklist(identity_hash) WHERE identity_hash IS NOT NULL AND lifted_at IS NULL;
+CREATE TABLE IF NOT EXISTS staff_attachments (
+    id TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
+    field TEXT NOT NULL CHECK(field IN ('resume','portrait','front','back')),
+    storage TEXT NOT NULL CHECK(storage='oss'), object_key TEXT NOT NULL UNIQUE,
+    mime TEXT NOT NULL, size_bytes BIGINT NOT NULL, sha256 TEXT NOT NULL, version TEXT NOT NULL,
+    uploaded_by INTEGER REFERENCES users(id), uploaded_at TIMESTAMP NOT NULL,
+    deleted_at TIMESTAMP, deleted_by INTEGER REFERENCES users(id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS staff_current_attachment ON staff_attachments(profile_id,field) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS staff_roster ON staff_profiles(team_id,lead_id);
 CREATE TABLE IF NOT EXISTS staff_bindings (
     id TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
@@ -49,7 +135,27 @@ CREATE TABLE IF NOT EXISTS staff_document_log (
     operation TEXT NOT NULL, field TEXT NOT NULL, occurred_at TIMESTAMP NOT NULL
 );
 INSERT INTO module_migrations(module,version) VALUES ('staff',1) ON CONFLICT(module,version) DO NOTHING;
+INSERT INTO module_migrations(module,version) VALUES ('staff',2) ON CONFLICT(module,version) DO NOTHING;
 -- END SHARED SCHEMA
+-- PG INVARIANTS
+DO $constraints$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='staff_lead_codes'::regclass AND conname='staff_code_chars') THEN
+        ALTER TABLE staff_lead_codes ADD CONSTRAINT staff_code_chars CHECK(code ~ '^[A-Z0-9]{2,8}$');
+    END IF;
+END $constraints$;
+CREATE OR REPLACE FUNCTION staff_keep_owner() RETURNS trigger LANGUAGE plpgsql AS $owner$
+BEGIN
+    IF OLD.recruiter_id IS DISTINCT FROM NEW.recruiter_id OR OLD.invite_link_id IS DISTINCT FROM NEW.invite_link_id THEN
+        RAISE EXCEPTION 'Immutable recruitment attribution';
+    END IF;
+    RETURN NEW;
+END $owner$;
+CREATE OR REPLACE TRIGGER staff_keep_owner BEFORE UPDATE ON staff_profiles
+FOR EACH ROW EXECUTE FUNCTION staff_keep_owner();
+-- END PG INVARIANTS
+GRANT SELECT, INSERT ON staff_review_log TO sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON staff_invite_links,staff_lead_codes,staff_sequences,staff_blacklist,staff_attachments,staff_apply_rate TO sms_runtime;
 GRANT SELECT ON module_migrations TO sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON staff_documents TO sms_runtime;
 GRANT INSERT ON staff_document_log TO sms_runtime;
@@ -58,12 +164,19 @@ GRANT SELECT, INSERT, UPDATE ON staff_profiles,staff_bindings,staff_requests TO 
 DO $contract$
 DECLARE problem text;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=1)
-       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>1) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=2)
+       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>2) THEN
         RAISE EXCEPTION 'Unexpected staff migration version';
     END IF;
     WITH expected(rel,cols,rights) AS (VALUES
-        ('staff_profiles','id number full_name team_id lead_id enabled revision created_by created_at','SELECT INSERT UPDATE'),
+        ('staff_review_log','id profile_id from_stage to_stage action actor note target_team_id target_lead_id issued_number occurred_at','SELECT INSERT'),
+        ('staff_apply_rate','bucket window_id hits','SELECT INSERT UPDATE'),
+        ('staff_invite_links','id token_hash recruiter_id label source max_uses used_count expires_at revoked_at created_at','SELECT INSERT UPDATE'),
+        ('staff_lead_codes','lead_id code next_seq updated_by updated_at','SELECT INSERT UPDATE'),
+        ('staff_sequences','seq_key next_val','SELECT INSERT UPDATE'),
+        ('staff_blacklist','id phone_hash identity_hash full_name source_profile_id reason created_by created_at lifted_at lifted_by lift_reason','SELECT INSERT UPDATE'),
+        ('staff_attachments','id profile_id field storage object_key mime size_bytes sha256 version uploaded_by uploaded_at deleted_at deleted_by','SELECT INSERT UPDATE'),
+        ('staff_profiles','id number full_name team_id lead_id enabled revision created_by created_at stage recruiter_id invite_link_id training_number phone_hash identity_hash contact_phone source notes updated_at training_issued_at confirmed_at rejected_at reject_reason','SELECT INSERT UPDATE'),
         ('staff_bindings','id profile_id account_id slot bound_by started_at ended_at ended_by end_reason','SELECT INSERT UPDATE'),
         ('staff_requests','id binding_id requested_by requested_at decision decided_by decided_at','SELECT INSERT UPDATE'),
         ('staff_documents','profile_id field ciphertext version','SELECT INSERT UPDATE'),
@@ -82,8 +195,31 @@ BEGIN
     LIMIT 1;
     IF FOUND THEN RAISE EXCEPTION 'Staff table or runtime privilege mismatch: %',problem; END IF;
 
+    IF (SELECT count(*) FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass
+        AND convalidated AND contype='c' AND conname IN ('staff_stage','staff_confirmed','staff_disabled','staff_trained')) <> 4
+       OR EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.staff_profiles'::regclass
+                  AND attname IN ('team_id','number') AND attnotnull)
+       OR EXISTS (SELECT FROM unnest(ARRAY['staff_phone','staff_identity','staff_recruiter','staff_reviews']) idx
+           WHERE NOT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('public.'||idx)
+                             AND indisvalid AND NOT indisunique)) THEN
+        RAISE EXCEPTION 'Invalid onboarding constraints or indexes';
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.staff_profiles'::regclass
+                   AND tgname='staff_keep_owner' AND tgenabled IN ('O','A'))
+       OR EXISTS (SELECT FROM pg_index i JOIN pg_attribute a ON a.attrelid=i.indrelid
+                  AND a.attnum=ANY(i.indkey) WHERE i.indrelid='public.staff_profiles'::regclass
+                  AND i.indisunique AND a.attname IN ('phone_hash','identity_hash')) THEN
+        RAISE EXCEPTION 'Invalid recruiter or rehire contract';
+    END IF;
     WITH expected(rel,keys,pred) AS (VALUES
-        ('staff_profiles',ARRAY['number'],''),
+        ('staff_profiles',ARRAY['number'],'(number IS NOT NULL)'),
+        ('staff_profiles',ARRAY['training_number'],'(training_number IS NOT NULL)'),
+        ('staff_invite_links',ARRAY['token_hash'],''),
+        ('staff_lead_codes',ARRAY['code'],''),
+        ('staff_attachments',ARRAY['object_key'],''),
+        ('staff_attachments',ARRAY['profile_id','field'],'(deleted_at IS NULL)'),
+        ('staff_blacklist',ARRAY['phone_hash'],'((phone_hash IS NOT NULL) AND (lifted_at IS NULL))'),
+        ('staff_blacklist',ARRAY['identity_hash'],'((identity_hash IS NOT NULL) AND (lifted_at IS NULL))'),
         ('staff_profiles',ARRAY['id'],''),
         ('staff_bindings',ARRAY['id'],''),
         ('staff_bindings',ARRAY['account_id'],'(ended_at IS NULL)'),

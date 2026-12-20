@@ -17,7 +17,7 @@ def install(app, deps):
 
     # Built-in roles that own system-level scope; anything else is a custom role
     # (e.g. data agent) that must be treated like a member of the team that created it.
-    _BUILTIN_ROLES = ('admin', 'team_admin', 'team_member')
+    _BUILTIN_ROLES = ('admin', 'team_admin', 'team_member', 'hr_recruiter', 'trainer')
 
 
     def _is_custom_role(role) -> bool:
@@ -59,6 +59,8 @@ def install(app, deps):
                    custom role -> the team of the team_admin who created this user
                    team_member -> own only
     """
+        if role in ('hr_recruiter','trainer'):
+            return '1=0', []
         if mode == 'own':
             return f"{alias}.created_by = ?", [uid]
         if role == 'admin':
@@ -98,6 +100,8 @@ def install(app, deps):
         """Like _scope_where but for tables queried without an alias (the fragment
     references `created_by` directly). Admin returns ("1=1", []). See _scope_where
     for the semantics of mode ('auto' | 'own' | 'team')."""
+        if role in ('hr_recruiter','trainer'):
+            return '1=0', []
         if mode == 'own':
             return "created_by = ?", [uid]
         if role == 'admin':
@@ -118,6 +122,8 @@ def install(app, deps):
     def _scope_user_ids(uid: int, role) -> list[int]:
         """Return the list of user ids whose data is visible to the current user
     (for `IN (...)` filters). Admin returns [] meaning "all" (caller chooses)."""
+        if role in ('hr_recruiter','trainer'):
+            return [-1]  # Empty list means unrestricted to some callers.
         if role == 'admin':
             return []
         db = get_db()

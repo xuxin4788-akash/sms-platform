@@ -35,7 +35,7 @@ def leaders(db, team):
 def directory(db, team, lead):
     scope = access_policy.lead_members(db,lead,team) if lead else None
     profiles = {r['id']:dict(r, bindings=[]) for r in db.execute(
-        """SELECT id,number,full_name,enabled,lead_id,revision FROM staff_profiles WHERE team_id=?"""
+        """SELECT id,number,full_name,enabled,lead_id,revision FROM staff_profiles WHERE stage='confirmed' AND team_id=?"""
         + (' AND lead_id=? AND enabled=1' if lead else '') + ' ORDER BY number',
         (team,lead) if lead else (team,)).fetchall()}
     for r in db.execute("""SELECT b.id,b.profile_id,b.account_id,u.username,b.started_at,

@@ -8,7 +8,7 @@ import sms_audit
 from flask import g, jsonify, request
 from database.locks import lock_users
 from auth.passwords import MAX_PASSWORD_LENGTH
-from .permissions import RETIRED_PAGE_IDS
+from .permissions import RETIRED_PAGE_IDS, STAFF_ROLES
 
 
 def install(app, deps):
@@ -418,6 +418,8 @@ def install(app, deps):
         password = (data.get('password') or '').strip()
         full_name = (data.get('full_name') or '').strip()
         role = data.get('role', 'team_member')
+        if role in STAFF_ROLES and (current['role'] != 'admin' or data.get('assign_extension')):
+            return jsonify(error='Rol restringido'), 403
         group_lead = data.get('group_lead', False)
         if type(group_lead) is not bool or (group_lead and role != 'data_agent'):
             return jsonify(error='Permiso de líder no válido / 组长权限无效'), 400
@@ -446,9 +448,9 @@ def install(app, deps):
                 return jsonify({'error': 'El Administrador del Sistema no puede crear otra cuenta de administrador'}), 400
             # Ensure the role exists in role_permissions (built-ins or custom).
             rp = db.execute("SELECT role FROM role_permissions WHERE role = ?", (role,)).fetchone()
-            if not rp:
+            if not rp and role not in STAFF_ROLES:
                 return jsonify({'error': 'El rol no existe'}), 400
-            if role == 'team_admin':
+            if role == 'team_admin' or role in STAFF_ROLES:
                 # A team leader does not belong to another team.
                 team_creator_id = None
             else:
@@ -557,6 +559,12 @@ def install(app, deps):
         user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not user:
             return jsonify({'error': 'Usuario no encontrado'}), 404
+        requested = data.get('role',user['role'])
+        if requested in STAFF_ROLES or user['role'] in STAFF_ROLES:
+            if (current['role'] != 'admin' or requested != user['role'] or data.get('assign_extension')
+                    or data.get('team_creator_id') or data.get('equipo_id')):
+                return jsonify(error='Rol restringido'), 403
+            data.pop('role', None)
         # Permission checks
         if current['role'] == 'admin':
             # System admin can edit anyone except changing their own role
