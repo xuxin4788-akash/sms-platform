@@ -58,6 +58,9 @@ class OverviewSort(unittest.TestCase):
             calls.press('Enter')
             self.assertEqual(names.all_text_contents(), ['A1','A10','A2','B'])
             page.select_option('[name=team]', 'T')
+            page.click('[data-columns] summary')
+            page.locator('[data-columns] label').filter(has_text='SMS enviados').locator('input').uncheck()
+            page.click('[data-columns] summary')
             interval = page.locator('[data-report-updates] select')
             page.clock.fast_forward(310000)
             self.assertEqual(page.evaluate('modes'), ['start'])
@@ -67,6 +70,7 @@ class OverviewSort(unittest.TestCase):
             page.clock.fast_forward(5000)
             self.assertEqual(page.evaluate('modes'), ['start','start','check'])
             self.assertEqual(names.all_text_contents(), ['A1','A10','A2'])
+            self.assertEqual(page.locator('[data-sort=sms_ok]').count(), 0)
             interval.select_option('5')
             page.clock.fast_forward(290000)
             self.assertEqual(len(page.evaluate('modes')), 3)
@@ -79,4 +83,87 @@ class OverviewSort(unittest.TestCase):
             page.evaluate('document.querySelector("main").replaceChildren()')
             page.clock.fast_forward(310000)
             self.assertEqual(len(page.evaluate('modes')), 5)
+            browser.close()
+
+    def test_column_preferences(self):
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+            page = browser.new_page()
+            page.set_default_timeout(4000)
+            errors = []
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            page.route('https://example.test/**', lambda route: route.fulfill(
+                content_type='text/html', body='<main></main>'))
+            page.goto('https://example.test/')
+            storage = 'agent-overview-hidden-cols:v1:7'
+
+            def load():
+                page.add_script_tag(path=str(Path(__file__).resolve().parents[1]/'static/js/access.js'))
+                page.evaluate("""() => {
+                    window.smsText=(es,zh)=>es;
+                    window.todayLocalStr=()=> '2026-12-15';
+                    window.escapeHtml=window.voiceCdrClock=String;
+                    window.api=async()=>({start:todayLocalStr(),end:todayLocalStr(),coverage:[],
+                        rows:[{id:1,name:'A',calls:1},{id:2,name:'B',calls:3}]});
+                    window.render=id=>{
+                        window.state={user:{id,role:id===7?'admin':'data_agent'}};
+                        return renderAgentReport(document.querySelector('main'));
+                    };
+                }""")
+                page.evaluate('render(7)')
+
+            load()
+            headers = page.locator('th [data-sort]')
+            columns = headers.evaluate_all('buttons => buttons.map(b=>b.dataset.sort)')
+            checks = page.locator('[data-columns] input')
+
+            def verify(*hidden):
+                self.assertEqual(headers.evaluate_all('buttons => buttons.map(b=>b.dataset.sort)'),
+                                 [key for key in columns if key not in hidden])
+                self.assertEqual(checks.evaluate_all('items => items.map(i=>i.checked)'),
+                                 [key not in hidden for key in columns if key != 'name'])
+
+            def hide(key):
+                checks.nth(columns.index(key)-1).uncheck()
+
+            page.click('[data-sort=calls]')
+            page.click('[data-columns] summary')
+            hide('calls')
+            hide('team')
+            verify('calls', 'team')
+            self.assertEqual(page.locator('th[aria-sort=ascending] button').get_attribute('data-sort'), 'name')
+            self.assertEqual(page.evaluate('k=>JSON.parse(localStorage.getItem(k))', storage), ['calls','team'])
+            page.reload()
+            load()
+            verify('calls', 'team')
+            page.click('[data-reset]')
+            verify('calls', 'team')
+            page.evaluate('render(8)')
+            verify()
+            page.click('[data-columns] summary')
+            hide('sms')
+            page.evaluate('render(7)')
+            verify('calls', 'team')
+            page.click('[data-columns] summary')
+            page.click('[data-show-all]')
+            verify()
+            self.assertIsNone(page.evaluate('k=>localStorage.getItem(k)', storage))
+            page.evaluate('render(8)')
+            verify('sms')
+            for value, expected in (('{', []), ('{"team":true}', []),
+                                    ('["name","obsolete",null,"sms"]', ['sms'])):
+                page.evaluate('([k,v])=>localStorage.setItem(k,v)', [storage,value])
+                page.evaluate('render(7)')
+                verify(*expected)
+            page.evaluate("""() => {
+                Object.defineProperty(window,'localStorage',{get(){throw new Error('blocked')}});
+            }""")
+            page.evaluate('render(7)')
+            verify()
+            page.click('[data-columns] summary')
+            hide('team')
+            verify('team')
+            page.click('[data-show-all]')
+            verify()
+            self.assertEqual(errors, [])
             browser.close()

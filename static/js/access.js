@@ -391,7 +391,9 @@ async function renderAgentReport(container) {
         <label>País de cuenta<select name="country"><option value="">Todos</option></select></label>
         <label>Buscar cuenta<input name="query" type="search" placeholder="Nombre de usuario"></label>
         <details class="agent-picker"><summary>Miembros</summary><div></div></details>
-        <details class="agent-picker" data-columns><summary>Columnas</summary><div></div></details>
+        <details class="agent-picker" data-columns><summary>Columnas</summary><div>
+            <button type="button" data-show-all>${document.documentElement.lang.startsWith('en') ? 'Show all' : smsText('Mostrar todas','全部显示')}</button>
+        </div></details>
         <button class="btn btn-primary">Consultar</button>
         <button type="button" class="btn btn-secondary" data-reset>Restablecer</button>
         <button type="button" class="btn btn-secondary" data-export disabled>Excel</button></form>
@@ -401,6 +403,32 @@ async function renderAgentReport(container) {
     const picker = form.querySelector('details'), excel = form.querySelector('[data-export]');
     let data, visible=[], sequence=0, sort='name', sign=1;
     const hidden = new Set(), hiddenColumns = new Set();
+    const columnPicker = form.querySelector('[data-columns] div');
+    const storageKey = viewer.id == null ? null : `agent-overview-hidden-cols:v1:${viewer.id}`;
+    if (storageKey) {
+        try {
+            const saved = JSON.parse(localStorage.getItem(storageKey));
+            if (Array.isArray(saved)) {
+                for (const key of Object.keys(cols)) {
+                    if (key !== 'name' && saved.includes(key)) hiddenColumns.add(key);
+                }
+            }
+        } catch { /* Unavailable storage or invalid JSON: show all columns. */ }
+    }
+    function updateColumns() {
+        if (storageKey) {
+            try {
+                if (hiddenColumns.size) localStorage.setItem(storageKey, JSON.stringify([...hiddenColumns]));
+                else localStorage.removeItem(storageKey);
+            } catch { /* Keep the current selection in memory. */ }
+        }
+        draw();
+    }
+    columnPicker.querySelector('[data-show-all]').onclick = () => {
+        hiddenColumns.clear();
+        for (const check of columnPicker.querySelectorAll('input')) check.checked = true;
+        updateColumns();
+    };
     const ascendingFirst = new Set(['name','team','lead_name','country','extensions','first','last']);
     const collator = new Intl.Collator('es',{numeric:true});
     function compareRows(a,b) {
@@ -414,16 +442,16 @@ async function renderAgentReport(container) {
     for (const [key,title] of Object.entries(cols)) {
         if (key==='name') continue;
         const label=document.createElement('label'), check=document.createElement('input');
-        check.type='checkbox'; check.checked=true;
+        check.type='checkbox'; check.checked=!hiddenColumns.has(key);
         check.onchange=()=>{
             if (check.checked) hiddenColumns.delete(key);
             else {
                 hiddenColumns.add(key);
                 if (sort===key) { sort='name'; sign=1; }
             }
-            draw();
+            updateColumns();
         };
-        label.append(check,title); form.querySelector('[data-columns] div').append(label);
+        label.append(check,title); columnPicker.append(label);
     }
     start.value = end.value = todayLocalStr();
     let pinned = false;
