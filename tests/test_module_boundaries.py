@@ -30,7 +30,9 @@ class ModuleBoundaries(unittest.TestCase):
                 paths.extend(package.parent.rglob('*.py'))
         modules = {'.'.join(p.relative_to(ROOT).with_suffix('').parts).removesuffix('.__init__'):p
                    for p in paths}
-        self.assertTrue({'core','core.time_utils','core.http_utils','core.errors','cli'} <= modules.keys())
+        self.assertTrue({'core','core.time_utils','core.http_utils','core.errors','cli',
+                         'users','users.api','users.routes','users.batch','users.permissions',
+                         'contacts','contacts.api','contacts.routes','contacts.cleanup'} <= modules.keys())
         graph = {name:set(dependencies(path)) & modules.keys() for name,path in modules.items()}
         for name, deps in graph.items():
             self.assertNotIn('app',deps, name+' must receive its Flask dependencies at registration')
@@ -83,13 +85,78 @@ with ExitStack() as stack:
         pass
     else:
         stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
-    for name in ('core','reports','database','auth'):
+    for name in ('core','reports','database','auth','users','contacts'):
         package = importlib.import_module(name)
         for item in pkgutil.walk_packages(package.__path__, name+'.'):
             importlib.import_module(item.name)
     import cli
     assert 'app' not in sys.modules
 """], cwd=ROOT, check=True, timeout=30)
+
+    def test_domain_endpoints_match_b789396(self):
+        # Test real routing without importing the web application or executing handlers.
+        import re
+        from flask import Flask, request
+        from unittest.mock import Mock
+        from users import api as users
+        from contacts import api as contacts
+
+        server = Flask('boundary', static_folder=None)
+        deps = Mock()
+        deps.login_required = deps.manager_required = deps.admin_required = lambda fn: fn
+        users.install(server, deps)
+        contacts.install(server, deps)
+        expected = [
+            ('/api/apps', 'GET', 'list_apps'),
+            ('/api/config/auto-clear', 'GET', 'api_auto_clear_config'),
+            ('/api/config/auto-clear', 'PUT', 'api_auto_clear_update'),
+            ('/api/config/auto-clear/run-now', 'POST', 'api_auto_clear_run_now'),
+            ('/api/contacts', 'GET', 'list_contacts'),
+            ('/api/contacts', 'POST', 'create_contact'),
+            ('/api/contacts/<int:cid>/card', 'GET', 'contact_card'),
+            ('/api/contacts/<int:contact_id>', 'DELETE', 'delete_contact'),
+            ('/api/contacts/<int:contact_id>', 'PUT', 'update_contact'),
+            ('/api/contacts/import', 'POST', 'import_contacts'),
+            ('/api/contacts/import-device', 'POST', 'import_device_contacts'),
+            ('/api/contacts/quick', 'POST', 'quick_contacts'),
+            ('/api/contacts/template', 'GET', 'download_contact_template'),
+            ('/api/contacts/template-xlsx', 'GET', 'download_contact_template_xlsx'),
+            ('/api/groups', 'GET', 'list_groups'),
+            ('/api/groups', 'POST', 'create_group'),
+            ('/api/groups/<int:group_id>', 'DELETE', 'delete_group'),
+            ('/api/groups/<int:group_id>', 'PUT', 'update_group'),
+            ('/api/permissions/<int:user_id>', 'PUT', 'update_permissions'),
+            ('/api/role-permissions', 'GET', 'get_role_permissions'),
+            ('/api/role-permissions', 'POST', 'create_role_permission'),
+            ('/api/role-permissions/<role>', 'DELETE', 'delete_role_permission'),
+            ('/api/role-permissions/<role>', 'PUT', 'update_role_permissions'),
+            ('/api/teams', 'GET', 'list_teams'),
+            ('/api/user-categories', 'GET', 'list_user_categories'),
+            ('/api/user-categories', 'POST', 'create_user_category'),
+            ('/api/user-categories/<int:cat_id>', 'DELETE', 'delete_user_category'),
+            ('/api/user-categories/<int:cat_id>', 'PUT', 'update_user_category'),
+            ('/api/users', 'GET', 'list_users'),
+            ('/api/users', 'POST', 'create_user'),
+            ('/api/users/<int:user_id>', 'DELETE', 'delete_user'),
+            ('/api/users/<int:user_id>', 'PUT', 'update_user'),
+            ('/api/users/bulk', 'POST', 'bulk_create_users'),
+            ('/api/users/bulk-delete', 'POST', 'bulk_delete_users'),
+            ('/api/users/bulk-import', 'POST', 'bulk_import_users'),
+            ('/api/users/bulk-password', 'POST', 'bulk_update_passwords'),
+            ('/api/users/export', 'GET', 'export_users'),
+            ('/api/users/export-passwords', 'POST', 'export_passwords'),
+            ('/api/users/extension-availability', 'GET', 'extension_availability'),
+            ('/api/users/extension-preview', 'POST', 'preview_extension_countries'),
+            ('/api/users/template', 'GET', 'download_user_template'),
+        ]
+        self.assertCountEqual(
+            [(r.rule, method, r.endpoint) for r in server.url_map.iter_rules()
+             for method in r.methods - {'HEAD', 'OPTIONS'}], expected)
+        for path, method, endpoint in expected:
+            url = re.sub(r'<int:\w+>', '123', path).replace('<role>', 'team_member')
+            with server.test_request_context(url, method=method):
+                self.assertEqual(request.endpoint, endpoint, (method, url))
+        deps.get_db.assert_not_called()
 
     def test_staff_table_ownership(self):
         for source in ROOT.glob('*.py'):

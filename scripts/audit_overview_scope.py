@@ -20,15 +20,24 @@ EXPECTED = {133, 134, 136, 137, 138}
 PAGE = 'agent-report'
 
 
+def definitions(domain):
+    """Select source nodes without importing Flask startup or registering routes."""
+    for node in ast.parse(Path(domain).read_bytes()).body:
+        if isinstance(node, ast.FunctionDef) and node.name == 'install':
+            yield from (item for item in node.body if isinstance(item, ast.FunctionDef))
+        else:
+            yield node
+    yield from ast.parse(Path('app.py').read_bytes()).body
+
+
 def helpers(db_conn):
     # Load only the deployed pure definitions. Importing app would start workers.
     wanted = set("""_voice_server_tz_hours parse_infinity_time _parse_cdr_datetime _resolve_user_permissions _agent_pages _is_group_lead
         _setting_get _role_menu _sidebar_key _real_infin8linx_rows
         AVAILABLE_PAGES ADMIN_ONLY_PAGES DEFAULT_ROLE_PERMISSIONS AUTO_GRANT_PAGES
         RETIRED_PAGE_IDS ROLE_MENU_KEY""".split())
-    tree = ast.parse(Path('app.py').read_bytes())
     keep = []
-    for node in tree.body:
+    for node in definitions('users/permissions.py'):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef)):
             name = node.name
         elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):

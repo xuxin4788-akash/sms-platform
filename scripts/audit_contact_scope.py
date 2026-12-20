@@ -2,11 +2,10 @@
 import ast
 import os
 from collections import Counter
-from pathlib import Path
 
 import psycopg2
 from flask import Flask, g, jsonify, request, session
-from scripts.audit_overview_scope import helpers
+from scripts.audit_overview_scope import definitions, helpers
 
 
 def load(conn):
@@ -16,7 +15,7 @@ def load(conn):
         _email_scope_where _row_with_dates _last_call_map _phone_digits_tail
         _call_result_label _call_ts list_contacts list_groups email_replies_api""".split())
     nodes = []
-    for node in ast.parse(Path('app.py').read_bytes()).body:
+    for node in definitions('contacts/routes.py'):
         if isinstance(node, ast.FunctionDef) and node.name in names:
             node.decorator_list = []
             nodes.append(node)

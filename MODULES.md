@@ -11,6 +11,11 @@
 | 维护命令和后台任务 | cli.py、worker.py | 旧命令入口、信号退出、单实例、缓存清理 |
 | 数据库和认证 | database/、auth/ | 连接回收、锁顺序、最小权限和密码校验 |
 | 团队统计 | reports/team_summary.py | 查询次数、团队归属、金额和导出 |
+| 用户、团队、员工类别 | users/api.py、routes.py | 团队范围、分机库存、归档后同名重建 |
+| 批量建号、改密、删除和 Excel | users/batch.py | 预哈希、加锁后复验、签名、凭据交付失败时回滚、禁止缓存 |
+| 角色、菜单和用户权限 | users/permissions.py | 个人覆盖、组长与 Data Agent 隔离、管理权限 |
+| 联系人、分组、导入和卡片 | contacts/api.py、routes.py | APP 和分组可见性、归属校验、跨团队访问 |
+| 联系人保留与定时清理 | contacts/cleanup.py | 事务锁、委内瑞拉日期、清理与成功标记原子提交 |
 | 授权写入、审计与撤权 | account_grants.py | 组长、Data Agent、档案解绑、监控接收人 |
 | 报表范围与导出授权 | access_policy.py | 报表、Excel、跨团队隔离 |
 | 业务配置、国家线路 | business_policy.py | 路由、分机、额度与结算 |
@@ -24,7 +29,11 @@
 
 ## 依赖和维护入口
 
-app.py 负责组装服务并保留公共助手的旧名称。向子模块显式传入所需回调，禁止传递整个应用模块。core、reports、database 和 auth 可单独导入，导入时不得加载 app、连接数据库或启动线程。
+app.py 负责组装服务并保留公共助手的旧名称。向子模块显式传入所需回调，禁止传递整个应用模块。core、reports、database、auth、users 和 contacts 可单独导入，导入时不得加载 app、连接数据库或启动线程。
+
+用户和联系人模块通过各自的 `api.install(app, deps)` 直接注册 Flask 路由，保留原函数名作为 endpoint。变更时核对登录检查、Data Agent 白名单和报表超时条件。共用的团队范围和分机库存服务由 app.py 注入，补分配接口继续由 app.py 注册。批量改密先计算哈希，持锁后再次校验会话、权限和确认签名。清理循环由现有任务入口启动，跨进程防重依赖数据库中的成功日期。
+
+只读审计通过 `scripts/audit_overview_scope.py` 的 `definitions` 读取模块定义。改动权限或联系人助手时联测 `audit_contact_scope.py`，避免只读脚本意外执行应用初始化。
 
 维护命令可用 `python cli.py <命令>` 或原有的 `python app.py <命令>`。两个入口共用应用初始化和命令分发，执行命令时强制关闭 Web 内嵌后台任务。独立后台任务由 worker.py 运行。
 
@@ -50,6 +59,7 @@ export PYTHONPATH=.:tests
 python tests/test_module_boundaries.py
 python -m unittest discover -s tests -p 'test_*policy.py'
 python -m unittest test_cli_policy test_timezone_audit
+python -m unittest test_user_archive test_user_filters test_contact_scope_audit
 python -m unittest test_group_lead_browser test_work_watch_browser test_work_watch test_user_archive
 node --test tests/test_*.js
 ```
@@ -58,6 +68,6 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 ## 后续拆分顺序
 
-1. 先抽离用户管理、批量创建与导出页面，保留现有 API 和角色判断。
+1. 后续前端拆分时抽离用户管理、批量创建与导出页面，保留现有 API 和角色判断。
 2. 员工综合报表提取一套查询、排序和导出逻辑，核对相同范围的账号集合和金额。
 3. 短信、电话和邮件分别抽离发送与回执流程。分批验证幂等性、历史快照及计费，不在一次发布中同时改写三条线路。

@@ -18,7 +18,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 APP_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'app.py')
 _SRC = open(APP_PATH, encoding='utf-8').read()
-for module in ('core/time_utils.py', 'core/http_utils.py', 'core/errors.py', 'cli.py'):
+for module in ('core/time_utils.py', 'core/http_utils.py', 'core/errors.py', 'cli.py',
+               'users/routes.py', 'users/permissions.py', 'users/batch.py',
+               'contacts/routes.py', 'contacts/cleanup.py'):
     with open(os.path.join(os.path.dirname(APP_PATH), module), encoding='utf-8') as source:
         _SRC += '\n' + source.read()
 _SPEC = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'DATA_SPEC.md'),
@@ -171,8 +173,8 @@ class TimezoneAuditTest(unittest.TestCase):
         self.assertIn("_setting_set('auto_clear_last_success_ve_date', ve_today, commit=False)", _SRC)
         # The guard runs AFTER acquiring the cross-worker lock. Round-3 (P1-4):
         # it must report 'locked' as an explicit status (never treated as done).
-        self.assertIn("if not lock_acquired:\n            return {'status': 'locked', 'deleted': 0,", _SRC)
-        self.assertIn("if last_done == ve_today:\n                return {'status': 'already_done', 'deleted': 0,", _SRC)
+        self.assertIn("if not lock_acquired:\n                return {'status': 'locked', 'deleted': 0,", _SRC)
+        self.assertIn("if last_done == ve_today:\n                    return {'status': 'already_done', 'deleted': 0,", _SRC)
         # In-process date cache in the scheduler loop reduces redundant DB polls;
         # round-3: updated ONLY on success/already_done.
         self.assertIn("_AUTO_CLEAR_DONE_VE", _SRC)
