@@ -34,12 +34,43 @@ class StaffRelease(unittest.TestCase):
 
     def test_detects_undeclared_or_changed_mail_settings(self):
         live = dict(Config=dict(Env=['SES_MX_FEEDBACK_TOPIC=original']),State=dict(Running=True,OOMKilled=False),
-                    Mounts=[dict(Destination='/app/logs')])
+                    Mounts=[dict(Destination='/app/logs',Type='volume',Name='sms-platform_app-logs',RW=True)])
+        plan = {'/app/logs': ('volume','sms-platform_app-logs',True)}
         for env in [{},dict(SES_MX_FEEDBACK_TOPIC='wrong')]:
             with self.assertRaises(SystemExit) as result:
-                GUARD['compare']([live],env)
+                GUARD['compare']([live],env,plan)
             self.assertNotIn('original',str(result.exception))
-        GUARD['compare']([live],dict(SES_MX_FEEDBACK_TOPIC='original'))
+        GUARD['compare']([live],dict(SES_MX_FEEDBACK_TOPIC='original'),plan)
+
+    def test_live_compose_mount_contract(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root, patch.object(Path,'cwd',return_value=Path(root)/'app'):
+            template = Path.cwd()/'templates/index.html'
+            template.parent.mkdir(parents=True)
+            template.write_text('page')
+            secret = Path(root)/'sample'
+            secret.write_text('dummy')
+            mounts = [dict(type='volume',source='app-logs',target=GUARD['LOG']),
+                      dict(type='bind',source=str(template),target=GUARD['TEMPLATE'],read_only=True),
+                      dict(type='bind',source=str(secret),target=GUARD['SES'],read_only=True)]
+            config = dict(services=dict(app=dict(volumes=mounts)),
+                          volumes={'app-logs':dict(name='sms-platform_app-logs')})
+            plan = GUARD['mount_plan'](config)
+            live = [dict(Destination=d,Type=t,Source=s,Name=s,RW=w) for d,(t,s,w) in plan.items()]
+            check = GUARD['check_mounts']
+            check(live[::-1],plan)
+            for bad in [live[:2],live+live[:1],live[:2]+live[:1],
+                        [dict(live[0],Name='other')]+live[1:],
+                        live[:2]+[dict(live[2],Source='/other')],
+                        [live[0],dict(live[1],RW=True),live[2]]]:
+                with self.assertRaises(SystemExit):
+                    check(bad,plan)
+            for changed in [dict(read_only=False),dict(target='/app/app.py'),dict(source=str(template))]:
+                before = mounts[-1]
+                mounts[-1] = dict(before,**changed)
+                with self.assertRaises(SystemExit):
+                    GUARD['mount_plan'](config)
+                mounts[-1] = before
 
     def test_exit_trap_restores_both_workers_and_keeps_overlay(self):
         # Only use local functions. CI images need not include git.

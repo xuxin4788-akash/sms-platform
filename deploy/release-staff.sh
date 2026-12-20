@@ -81,11 +81,11 @@ rollback() {
     guard restore
     start_pair "$old"
     resume_timer
-    guard pre
     snapshot false rollback
     cmp "$d/before" "$d/rollback"
     grants rolled-grants
     cmp "$d/grants" "$d/rolled-grants"
+    guard pre
     echo "旧版主应用与监控已恢复，保留新增表，未回写历史数据"
 }
 cleanup() {
@@ -102,6 +102,7 @@ cleanup() {
 }
 verify() {
     guard post
+    bash deploy/check-db-modules.sh
     check_local
     for c in "$app" "$watch"; do
         docker exec -i "$c" sha256sum --quiet -c - < "$d/files"
@@ -194,7 +195,17 @@ main() {
     tail -4 "$d/test.log"
     preflight
     echo "3. 仅安装档案模块，旧应用继续运行"
-    db < "$d/install-staff.sql"
+    if [[ $(db -c "SELECT to_regclass('public.module_migrations') IS NOT NULL") == t ]] &&
+       [[ $(db -c "SELECT EXISTS(SELECT FROM module_migrations WHERE module='staff' AND version=1)") == t ]]; then
+        echo "已有档案 v1，仅只读校验结构及权限"
+        {
+            echo 'BEGIN READ ONLY;'
+            sed -n '/^-- BEGIN STAFF CONTRACT$/,/^-- END STAFF CONTRACT$/p' "$d/install-staff.sql"
+            echo 'ROLLBACK;'
+        } | db
+    else
+        db < "$d/install-staff.sql"
+    fi
     preflight
     changed=no
     paused=yes
