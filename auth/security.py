@@ -59,7 +59,8 @@ def configure(app):
         origin = request.headers.get('Origin')
         def denied():
             return jsonify(error='Origen inválido'),403
-        if site in ('cross-site','same-site'):
+        external = site in ('cross-site', 'same-site')
+        if external and not origin:
             return denied()
         if origin is None:
             # Native clients may send neither browser header.
@@ -74,7 +75,7 @@ def configure(app):
         if not valid_origin(origin):
             return denied()
         scheme = 'https' if production else request.scheme
-        if origin == scheme+'://'+request.host.lower():
+        if not external and origin == scheme+'://'+request.host.lower():
             return
         if re.fullmatch('/'+PRIVATE, request.path) or not any(p.fullmatch(origin) for p in patterns):
             return denied()

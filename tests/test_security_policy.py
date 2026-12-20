@@ -1,5 +1,7 @@
 """Exercise authentication and browser policy using disposable databases only."""
 import hashlib
+from inspect import unwrap
+from io import BytesIO
 import os
 import unittest
 from unittest.mock import Mock, patch
@@ -27,6 +29,11 @@ class Login(base.PolicyTest):
         def login(**changes):
             return client.post('/api/auth/login',json={**credentials,**changes})
 
+        with patch.object(a, 'verify_and_upgrade', return_value=(False, None)) as verify:
+            self.assertEqual(login(password='x'*257).status_code, 400)
+            verify.assert_not_called()
+            self.assertEqual(login(password='x'*256).status_code, 401)
+            verify.assert_called_once()
         for body in ['[1]', 'null', '{', '{"username":1,"password":true}', '{"username":"a","password":"\\ud800"}']:
             self.assertEqual(client.post('/api/auth/login',data=body,content_type='application/json').status_code,400)
         self.assertEqual(login(password='wrong').status_code,401)
@@ -90,6 +97,51 @@ class BrowserSecurity(unittest.TestCase):
             self.assertEqual(res.status_code,403)
             self.assertNotIn('Access-Control-Allow-Origin',res.headers)
         self.assertEqual(c.post('/api/save',headers={'Origin':'https://localhost'}).status_code,200)
+
+    def test_fetch_site_requires_explicit_allowed_origin(self):
+        c = self.build(CORS_ALLOWED_ORIGINS='https://trusted.example,capacitor://localhost').test_client()
+        for site in ('same-site', 'cross-site'):
+            headers = {'Sec-Fetch-Site': site, 'Referer': 'https://trusted.example/page'}
+            self.assertEqual(c.post('/api/save', headers=headers).status_code, 403)
+            for origin in ('null', 'https://other.example', 'https://localhost', 'https://trusted.example/path'):
+                self.assertEqual(c.post('/api/save', headers=dict(headers, Origin=origin)).status_code, 403)
+            for origin in ('https://trusted.example', 'capacitor://localhost'):
+                allowed = dict(headers, Origin=origin)
+                self.assertEqual(c.post('/api/save', headers=allowed).status_code, 200)
+                for path in ('/api/staff', '/api/staff/1', '/api/extensions', '/api/my-extension', '/api/users/refill-extensions'):
+                    self.assertEqual(c.post(path, headers=allowed).status_code, 403)
+        self.assertEqual(c.post('/api/save', headers={'Sec-Fetch-Site':'none', 'Referer':'https://trusted.example/page'}).status_code, 200)
+
+    def test_scrypt_login_compatibility(self):
+        from werkzeug.security import generate_password_hash
+        from auth.passwords import verify_and_upgrade
+        for cost in (16384, 32768):
+            stored = generate_password_hash('fixture', method=f'scrypt:{cost}:8:1')
+            self.assertEqual(verify_and_upgrade(stored, 'fixture'), (True, None))
+            self.assertEqual(verify_and_upgrade(stored, 'invalid'), (False, None))
+
+    def test_redacted_failures(self):
+        a = base.V.A
+        failure = RuntimeError('private-fixture')
+        def check(body):
+            self.assertRegex(body['error_id'], r'^[0-9a-f]{16}$')
+            self.assertNotIn('private-fixture', str(body))
+        with self.assertLogs(a.app.logger), patch.object(a, 'OPENAI_API_KEY', 'fixture'), patch.object(
+                a.http_requests, 'post', side_effect=failure), patch('openpyxl.load_workbook', side_effect=failure):
+            with a.app.test_request_context(method='POST', json={'prompt':'test'}):
+                check(unwrap(a.ai_assist)()[0].get_json())
+            with a.app.test_request_context(method='POST', data={'file':(BytesIO(b'x'), 'test.xlsx')}):
+                check(unwrap(a.import_contacts)()[0].get_json())
+            with a.app.test_request_context(method='POST', json={'to':'test@example.org'}), patch.object(
+                    a, 'get_email_config', return_value={'from_email':'test@example.org'}), patch.object(
+                    a, 'email_paused', return_value=False), patch.object(a, '_test_recipient_allowed', return_value=True), patch.object(
+                    a, 'send_email_via_smtp', side_effect=failure):
+                check(unwrap(a.test_email_config_api)()[0].get_json())
+            db = Mock()
+            db.execute.side_effect = failure
+            with patch.object(a, 'get_db', return_value=db), patch.dict(os.environ, SMS_RETENTION_DAYS='1'):
+                check(a.run_sms_retention())
+                db.rollback.assert_called_once()
 
     def test_routes(self):
         app = base.V.A.app

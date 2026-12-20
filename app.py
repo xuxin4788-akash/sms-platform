@@ -34,7 +34,7 @@ import infinity_archive
 import report_refresh
 import sys
 from flask import Flask, request, jsonify, render_template, session, g, send_from_directory, send_file, redirect, Response
-from auth.passwords import hash_password, verify_and_upgrade
+from auth.passwords import MAX_PASSWORD_LENGTH, hash_batch, hash_password, verify_and_upgrade
 from auth.security import configure as configure_security
 from flask_compress import Compress
 from werkzeug.utils import secure_filename
@@ -4047,7 +4047,7 @@ def login():
     username = username.strip() if isinstance(username, str) else ''
     if not isinstance(password, str):
         password = ''
-    if not username or not password or re.search(r'[\x00\ud800-\udfff]', username + password):
+    if not username or not password or len(password) > MAX_PASSWORD_LENGTH or re.search(r'[\x00\ud800-\udfff]', username + password):
         return jsonify({'error': 'Usuario y contrasena son requeridos'}), 400
     db = get_db()
     user = db.execute("SELECT * FROM users WHERE username=? AND deleted_at IS NULL", (username,)).fetchone()
@@ -4704,6 +4704,8 @@ def create_user():
         # Auto-generate a 10-character alphanumeric password if not provided
         password = generate_password(10)
         generated_password = password
+    if len(password) > MAX_PASSWORD_LENGTH:
+        return jsonify(error='Contraseña demasiado larga'), 400
     if len(password) < 6:
         return jsonify({'error': 'La contrasena debe tener minimo 6 caracteres'}), 400
     # Role assignment rules
@@ -4928,6 +4930,8 @@ def update_user(user_id):
         updates.append("category_id=?")
         params.append(new_category)
     if password:
+        if not isinstance(password, str) or len(password) > MAX_PASSWORD_LENGTH:
+            return jsonify(error='Contraseña inválida'), 400
         if len(password) < 6:
             return jsonify({'error': 'La contrasena debe tener minimo 6 caracteres'}), 400
         work_watch.stop(db,user_id)
@@ -5033,7 +5037,7 @@ def delete_user(user_id):
     invalidate_stats_cache()
     return jsonify({'message': 'Usuario eliminado'})
 
-def _bulk_create_users_core(current_user, users, default_api_config_id, default_password=None, assign_extensions=False, default_country=None, default_category_id=None):
+def _bulk_create_users_core(current_user, users, default_api_config_id, credentials, assign_extensions=False, default_country=None, default_category_id=None):
     """Core bulk-creation logic shared by JSON and Excel upload.
 
     Returns (created, errors, role). Each created item includes the plain-text
@@ -5118,15 +5122,9 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             errors.append({'index': idx, 'username': username, 'error': 'Usuario requerido'})
             continue
 
-        # Solo el usuario es obligatorio. Si no hay contrasena (ni por fila ni por defecto),
-        # se genera una combinacion irregular de 10 caracteres alfanumericos.
-        password = (u.get('password') or '').strip() or (default_password or '').strip()
-        generated_password = False
-        if not password:
-            password = generate_password(10)
-            generated_password = True
-        elif len(password) < 6:
-            errors.append({'index': idx, 'username': username, 'error': 'Contrasena minimo 6 caracteres'})
+        password, generated_password, digest = credentials[idx]
+        if digest is None:
+            errors.append({'index': idx, 'username': username, 'error': 'Contraseña de 6 a 256 caracteres'})
             continue
 
         uname_lower = _username_key(username)
@@ -5163,7 +5161,7 @@ def _bulk_create_users_core(current_user, users, default_api_config_id, default_
             new_user_row = db.execute(
                 """INSERT INTO users (username, password_hash, full_name, role, team_creator_id, extnumber, country, category_id)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
-                (username, hash_password(password), full_name, role, team_creator_id, extnumber, country or None, row_cat)
+                (username, digest, full_name, role, team_creator_id, extnumber, country or None, row_cat)
             ).fetchone()
             new_user_id = new_user_row['id']
             if role == 'team_admin':
@@ -5416,16 +5414,24 @@ def _create_batch(users, defaults, assign_extensions):
             any(not isinstance(u.get(k) or '', str) for k in ('username','password','full_name','country'))
             for u in users):
         return jsonify(error='Formato inválido'), 400
+    supplied = [(u.get('password') or '').strip() or default.strip() for u in users]
+    if not all(supplied) and business_policy.user_actions(db, g.user).get('export', True) is not True:
+        return jsonify(error='Sin permiso de exportación, indique todas las contraseñas.'), 403
+    db.rollback()  # End the read transaction before expensive password work.
+    passwords = [plain or generate_password(10) for plain in supplied]
+    hashes = iter(hash_batch(p for p in passwords if 6 <= len(p) <= MAX_PASSWORD_LENGTH))
+    credentials = [(p, not original, next(hashes) if 6 <= len(p) <= MAX_PASSWORD_LENGTH else None)
+                   for p, original in zip(passwords, supplied)]
     # SQLite SAVEPOINTs must have an outer transaction.
     denial = _lock_batch(db)
     if denial:
         return denial
     export = business_policy.user_actions(db, g.user).get('export', True) is True
-    if not export and not default.strip() and any(not (u.get('password') or '').strip() for u in users):
+    if not export and not all(supplied):
         db.rollback()
         return jsonify(error='Sin permiso de exportación, indique todas las contraseñas.'), 403
     created, errors, _ = _bulk_create_users_core(
-        g.user, users, defaults.get('api_config_id'), default, assign_extensions=assign_extensions,
+        g.user, users, defaults.get('api_config_id'), credentials, assign_extensions=assign_extensions,
         default_country=defaults.get('country'), default_category_id=defaults.get('category_id'))
     if created is None:
         db.rollback()
@@ -5451,16 +5457,15 @@ def bulk_update_passwords():
     if not preview and not isinstance(data.get('confirmation'), str):
         return jsonify(error='Confirme la selección'), 400
     db = get_db()
-    if not preview:
-        denial = _lock_batch(db, ids)
-        if denial:
-            return denial
     marks = ','.join('?' for _ in ids)
-    rows = [dict(r) for r in db.execute(f"""
+    def selection():
+        return [dict(r) for r in db.execute(f"""
         SELECT u.id,u.username,u.full_name,u.role,u.team_creator_id,u.password_hash,
                CASE WHEN u.role='team_admin' THEN u.username ELSE t.username END AS team
           FROM users u LEFT JOIN users t ON t.id=u.team_creator_id
          WHERE u.id IN ({marks}) AND u.deleted_at IS NULL ORDER BY u.id""", ids).fetchall()]
+
+    rows = selection()
     if len(rows) != len(ids) or any(
             r['id'] == g.user['id'] or r['role'] == 'admin' or
             (g.user['role'] == 'team_admin' and
@@ -5482,11 +5487,26 @@ def bulk_update_passwords():
     if not valid:
         db.rollback()
         return jsonify(error='Confirmación caducada o selección modificada'), 409
+    db.rollback()
+    passwords = [generate_password(10) for _ in rows]
+    hashes = hash_batch(passwords)
+    denial = _lock_batch(db, ids)
+    if denial:
+        return denial
+    # Recheck the complete signed selection after hashing and any lock wait.
+    try:
+        valid = selection() == rows and secrets.compare_digest(
+            signer.loads(data['confirmation'], max_age=120), digest)
+    except BadSignature:
+        valid = False
+    if not valid:
+        db.rollback()
+        return jsonify(error='Confirmación caducada o selección modificada'), 409
     updates = []
-    for row in rows:
+    for row, password, hashed in zip(rows, passwords, hashes):
         del row['password_hash']
-        row['password'] = generate_password(10)
-        updates.append((hash_password(row['password']), row['id']))
+        row['password'] = password
+        updates.append((hashed, row['id']))
     if db.db_type == 'postgres':
         # Only hashes enter SQL. Each pair is bound together, independent of selection order.
         pairs = ','.join('(?,?)' for _ in updates)
@@ -7322,7 +7342,7 @@ def import_contacts():
             result['errors'] = errors[:10]
         return jsonify(result), 201
     except Exception as e:
-        return jsonify({'error': f'Error al procesar el archivo: {str(e)}'}), 400
+        return jsonify({'error': 'Error al procesar el archivo', 'error_id': _log_error(e)}), 400
 
 
 @app.route('/api/apps', methods=['GET'])
@@ -9247,7 +9267,7 @@ def create_sms_config():
         db.commit()
         return jsonify({'message': 'Configuracion creada', 'id': cursor.lastrowid})
     except Exception as e:
-        return jsonify({'error': str(e)}), 400
+        return jsonify({'error': 'Error de configuración', 'error_id': _log_error(e)}), 400
 
 @app.route('/api/config/sms/<int:config_id>', methods=['PUT'])
 @admin_required
@@ -11518,8 +11538,7 @@ def run_sms_retention(triggered_by='scheduler'):
         return {'deleted': deleted, 'retention_days': days, 'enabled': True}
     except Exception as exc:
         db.rollback()
-        app.logger.warning('[sms-retention] run failed: %s', exc)
-        return {'deleted': 0, 'retention_days': days, 'enabled': True, 'error': str(exc)}
+        return {'deleted': 0, 'retention_days': days, 'enabled': True, 'error': 'Error de limpieza', 'error_id': _log_error(exc)}
     finally:
         if lock_acquired and get_db_type() == 'postgres':
             try:
@@ -14956,9 +14975,8 @@ def voice_test_config():
                                '(mostrando %d).' % (total, len(sample))
                 })
             except Exception as e:  # noqa: BLE001
-                app.logger.warning('[voice-test] pull exception: %s', str(e)[:200])
                 return jsonify({'success': False,
-                                'error': 'Error al leer registros: ' + str(e)[:300]}), 400
+                                'error': 'Error al leer registros', 'error_id': _log_error(e)}), 400
         label = COUNTRY_LABELS.get(cfg.get('country'), 'General')
         return jsonify({'success': True,
                         'message': 'Conexion OK con Infinity (%s) via %s' % (label, scheme.upper()),
@@ -15576,7 +15594,7 @@ def test_email_config_api():
         used = from_email or (cfg.get('from_email') or '').strip()
         return jsonify({'message': f'Correo de prueba enviado a {to} (remitente: {used})'})
     except Exception as e:
-        return jsonify({'error': f'No se pudo enviar: {str(e)}'}), 400
+        return jsonify({'error': 'No se pudo enviar', 'error_id': _log_error(e)}), 400
 
 
 # ----- Per-APP sender addresses (direcciones de envio por APP) -------------
@@ -17906,8 +17924,7 @@ def ai_assist():
     try:
         upstream = http_requests.post(url, json=payload, headers=headers, stream=True, timeout=(10, 180))
     except Exception as e:
-        app.logger.error('ai_assist upstream connect error: %s', e)
-        return jsonify({'error': 'No se pudo conectar con OpenAI: %s' % str(e)}), 502
+        return jsonify({'error': 'No se pudo conectar con OpenAI', 'error_id': _log_error(e)}), 502
 
     # SSE is defined as UTF-8. requests' iter_lines(decode_unicode=True) below
     # falls back to ISO-8859-1 when the upstream omits a charset on the

@@ -1,9 +1,20 @@
 """Legacy digests are accepted only for verification, never for new writes."""
+from concurrent.futures import ThreadPoolExecutor
+import os
 import hashlib
 import hmac
 import re
 
 from werkzeug.security import check_password_hash, generate_password_hash
+
+
+MAX_PASSWORD_LENGTH = 256
+# One bounded pool per worker process. Only plain strings enter the workers.
+_pool = ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2))
+
+
+def hash_batch(passwords):
+    return list(_pool.map(hash_password, passwords))
 
 
 def hash_password(password):

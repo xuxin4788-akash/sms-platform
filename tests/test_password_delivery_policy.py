@@ -1,5 +1,6 @@
 """Use disposable accounts only, on both supported engines."""
 import base64
+from time import perf_counter
 from werkzeug.security import check_password_hash
 from io import BytesIO
 from unittest.mock import patch
@@ -54,7 +55,23 @@ class Delivery(base.PolicyTest):
         with patch.object(a,'_password_file',side_effect=ValueError()):
             self.assertEqual(c.post(create,json=dict(users=[dict(username='rollback')])).status_code,500)
         check('rollback',None)
-        r = c.post(create,json=dict(users=[dict(username='local'),dict(username='new',full_name='=1+1')]))
+        phases = []
+        original_hash, original_lock = a.hash_batch, a._lock_batch
+        def hashed(passwords):
+            values = original_hash(passwords)
+            phases.append(('hashed', len(values), perf_counter()))
+            return values
+        def locked(*args):
+            phases.append(('lock', None, perf_counter()))
+            return original_lock(*args)
+        with patch.object(a, 'hash_batch', hashed), patch.object(a, '_lock_batch', locked):
+            r = c.post(create,json=dict(users=[dict(username='local'),dict(username='new',full_name='=1+1')]))
+        self.assertEqual([step[0] for step in phases], ['hashed', 'lock'])
+        with patch.object(a, 'hash_batch', return_value=[]) as batch:
+            rejected = c.post(create,json=dict(users=[dict(username='oversize', password='x'*257)]))
+            self.assertEqual(rejected.json['error_count'], 1)
+            self.assertEqual(list(batch.call_args.args[0]), [])
+        check('oversize', None)
         self.assertEqual(r.json['error_count'],1)
         team_name,name,full,pwd = read(r)
         self.assertEqual((team_name,name,full),('leader','new','=1+1'))
@@ -85,6 +102,16 @@ class Delivery(base.PolicyTest):
             self.assertEqual(c.post(reset,json=body).status_code,500)
         check('local','before')
         self.assertEqual(c.post(reset,json=dict(body,ids=[outside])).status_code,403)
+        def changed(passwords):
+            values = original_hash(passwords)
+            db = a.get_db()
+            db.execute("UPDATE users SET full_name='changed' WHERE id=?", (target,))
+            db.commit()
+            return values
+        with patch.object(a, 'hash_batch', changed):
+            self.assertEqual(c.post(reset,json=body).status_code,409)
+        check('local','before')
+        body['confirmation'] = c.post(reset,json=dict(ids=[target],preview=True)).json['confirmation']
         result = read(c.post(reset,json=body))
         self.assertEqual(result[:2],('leader','local'))
         self.assertEqual(c.post(reset,json=body).status_code,409)
@@ -113,8 +140,13 @@ class Delivery(base.PolicyTest):
         def count(db, sql, params=None):
             statements.append(sql.strip().upper())
             return execute(db,sql,params)
-        with patch.object(a.DBWrapper,'execute',count):
+        phases.clear()
+        start = perf_counter()
+        with patch.object(a.DBWrapper,'execute',count), patch.object(a, 'hash_batch', hashed), patch.object(a, '_lock_batch', locked):
             result = c.post(reset,json=body)
+        end = perf_counter()
+        self.assertEqual([step[:2] for step in phases], [('hashed', 500), ('lock', None)])
+        print('500 reset total %.3fs, lock request through response %.3fs' % (end-start, end-phases[1][2]))
         self.assertEqual(result.status_code,200)
         self.assertEqual(result.json['updated_count'],500)
         self.assertTrue(result.cache_control.no_store)
