@@ -31,6 +31,7 @@ class ModuleBoundaries(unittest.TestCase):
         modules = {'.'.join(p.relative_to(ROOT).with_suffix('').parts).removesuffix('.__init__'):p
                    for p in paths}
         self.assertTrue({'core','core.time_utils','core.http_utils','core.errors','cli',
+                         'sms','sms.api','sms.dispatch','sms.dr','sms.records','sms.routes','sms.shortlinks',
                          'voice','voice.api','voice.routes','voice.extensions','voice.infinity','voice.callbacks',
                          'mailer','mailer.api','mailer.config','mailer.queue','mailer.feedback','mailer.routes',
                          'reports.api','reports.routes','users','users.api','users.routes','users.batch','users.permissions',
@@ -87,7 +88,7 @@ with ExitStack() as stack:
         pass
     else:
         stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
-    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice'):
+    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms'):
         package = importlib.import_module(name)
         for item in pkgutil.walk_packages(package.__path__, name+'.'):
             importlib.import_module(item.name)
@@ -333,6 +334,48 @@ with ExitStack() as stack:
                         self.assertEqual(server.make_response(server.preprocess_request()).status_code, 403)
                     response = server.process_response(server.response_class())
                     self.assertNotIn('Access-Control-Allow-Origin', response.headers)
+        deps.get_db.assert_not_called()
+
+    def test_sms_endpoints_match_51d33a0(self):
+        from flask import Flask
+        from unittest.mock import Mock
+        from auth import security
+        from sms import api
+
+        server = Flask('sms-test', static_folder=None)
+        server.config['APP_ENVIRONMENT'] = 'test'
+        security.configure(server)
+        deps = Mock()
+        deps.login_required = deps.manager_required = deps.admin_required = lambda fn: fn
+        api.install(server, deps)
+        expected = [
+            ('/api/activity', 'GET', 'activity_feed'),
+            ('/api/config/sms', 'GET', 'get_sms_configs'),
+            ('/api/config/sms', 'POST', 'create_sms_config'),
+            ('/api/config/sms/<int:config_id>', 'DELETE', 'delete_sms_config'),
+            ('/api/config/sms/<int:config_id>', 'PUT', 'update_sms_config'),
+            ('/api/config/sms/pricing', 'GET', 'list_sms_pricing'),
+            ('/api/config/sms/pricing', 'POST', 'add_sms_pricing'),
+            ('/api/config/sms/pricing/<int:pid>', 'DELETE', 'delete_sms_pricing'),
+            ('/api/config/sms/pricing/<int:pid>', 'PUT', 'update_sms_pricing'),
+            ('/api/config/sms/reconciliation', 'GET', 'sms_carrier_report'),
+            ('/api/config/sms/test', 'POST', 'test_sms_config'),
+            ('/api/records/filters', 'GET', 'records_filters_api'),
+            ('/api/sms/check-charset', 'POST', 'check_sms_charset'),
+            ('/api/sms/dr-sync', 'POST', 'api_sms_dr_sync'),
+            ('/api/sms/query-status', 'POST', 'query_sms_status_endpoint'),
+            ('/api/sms/recompute-billing', 'POST', 'api_sms_recompute_billing'),
+            ('/api/sms/records', 'GET', 'list_sms_records'),
+            ('/api/sms/records/export', 'GET', 'export_sms_records'),
+            ('/api/sms/send', 'POST', 'send_sms'),
+            ('/api/templates', 'GET', 'list_templates'),
+            ('/api/templates', 'POST', 'create_template'),
+            ('/api/templates/<int:template_id>', 'DELETE', 'delete_template'),
+            ('/api/templates/<int:template_id>', 'PUT', 'update_template'),
+            ('/l/<code>', 'GET', 'short_link_redirect'),
+        ]
+        self.assertCountEqual([(r.rule, ','.join(sorted(r.methods - {'OPTIONS', 'HEAD'})), r.endpoint)
+                               for r in server.url_map.iter_rules()], expected)
         deps.get_db.assert_not_called()
 
     def test_staff_table_ownership(self):

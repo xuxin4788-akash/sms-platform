@@ -25,7 +25,7 @@ def load(conn):
         _sms_report_source _pg_sms_page _record_query _record_list _export_records _export_filename _utc_to_ve
         activity_feed _activity_csv _activity_cap """.split())
     nodes = []
-    for node in definitions('voice/infinity.py'):
+    for node in definitions('voice/infinity.py', 'sms/records.py'):
         if isinstance(node, ast.FunctionDef) and node.name in wanted:
             node.decorator_list = []
             nodes.append(node)
@@ -36,6 +36,8 @@ def load(conn):
         raise SystemExit('Version mismatch')
     app = Flask('audit')
     app.config['DATABASE_URL'] = 'snapshot-only'
+    from types import SimpleNamespace
+    env['deps'] = SimpleNamespace(export_limit=lambda: env['SMS_EXPORT_MAX_ROWS'])
     env.update(app=app, translate=translate, sms_billing=sms_billing, infinity_archive=infinity_archive, get_db_type=lambda: 'postgres', g=g, jsonify=jsonify,
                request=request, timezone=timezone, VE_TZ=ZoneInfo('America/Caracas'),
                SMS_EXPORT_MAX_ROWS=int(os.getenv('SMS_EXPORT_MAX_ROWS') or 100000))

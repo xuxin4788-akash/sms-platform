@@ -2,8 +2,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { test } = require('node:test');
-const src = fs.readFileSync('static/js/app.js', 'utf8');
-const helpers = src.slice(src.indexOf('function newClientRef('), src.indexOf('// Reusable loading placeholder'));
+const src = ['sms', 'records'].map(name =>
+    fs.readFileSync('static/js/pages/' + name + '.js', 'utf8')).join('\n');
+const helpers = src.slice(src.indexOf('function newClientRef('), src.indexOf('// SMS content rules'));
 
 test('same task survives network errors, refresh, partial success and pending responses', async () => {
     const saved = new Map();
@@ -105,7 +106,7 @@ test('Android embed and web quick send share one in-flight guard and keep recipi
     });
     for (const name of ['submitQuickSend', 'submitQuickSms']) {
         const start = src.indexOf('async function ' + name + '(');
-        vm.runInContext(src.slice(start, src.indexOf('\n}', start) + 2), ctx);
+        vm.runInContext(src.slice(start, src.indexOf('\n    }', start) + 6), ctx);
     }
     await Promise.all([ctx.submitQuickSend(), ctx.submitQuickSms()]);
     await Promise.all([ctx.submitQuickSms(), ctx.submitQuickSend()]);

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
-const src = ['app','pages/voice-filters','pages/voice'].map(name =>
+const src = ['app','pages/sms','pages/voice-filters','pages/voice'].map(name =>
     fs.readFileSync(path.join(__dirname, '../static/js/'+name+'.js'), 'utf8')).join('\n');
 function block(start, end) {
     const i = src.indexOf(start);
