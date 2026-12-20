@@ -7,6 +7,10 @@
 | 功能 | 维护入口 | 变更时联测 |
 |---|---|---|
 | 应用启动、会话、旧业务路由 | app.py | 登录、账户归档、报表与业务策略 |
+| 时间、HTTP 参数、错误处理 | core/time_utils.py、http_utils.py、errors.py | UTC 存储、委内瑞拉日期边界、分页、单价和错误响应 |
+| 维护命令和后台任务 | cli.py、worker.py | 旧命令入口、信号退出、单实例、缓存清理 |
+| 数据库和认证 | database/、auth/ | 连接回收、锁顺序、最小权限和密码校验 |
+| 团队统计 | reports/team_summary.py | 查询次数、团队归属、金额和导出 |
 | 授权写入、审计与撤权 | account_grants.py | 组长、Data Agent、档案解绑、监控接收人 |
 | 报表范围与导出授权 | access_policy.py | 报表、Excel、跨团队隔离 |
 | 业务配置、国家线路 | business_policy.py | 路由、分机、额度与结算 |
@@ -17,6 +21,16 @@
 | 邮件 | mail_guard.py、ses_feedback.py 及 app.py 邮件路由 | 离线模拟频率、授权、回执与暂停保护 |
 | 电话与报表同步 | infinity_archive.py、report_refresh.py | 话单时间、分机归属、重复统计 |
 | 心跳和提醒 | work_watch.py、scripts/idle_intervals.py | 在线状态、警告统计、管辖范围 |
+
+## 依赖和维护入口
+
+app.py 负责组装服务并保留公共助手的旧名称。向子模块显式传入所需回调，禁止传递整个应用模块。core、reports、database 和 auth 可单独导入，导入时不得加载 app、连接数据库或启动线程。
+
+维护命令可用 `python cli.py <命令>` 或原有的 `python app.py <命令>`。两个入口共用应用初始化和命令分发，执行命令时强制关闭 Web 内嵌后台任务。独立后台任务由 worker.py 运行。
+
+- `audit-routes`、`audit-infinity [YYYY-MM-DD]`、`watch-work`、`scan-work` 要求 SMS_DB_MODE=runtime。运行账户不做 DDL。
+- `sync-infinity` 和 `sync-ses` 会同步外部服务，离线测试仅用模拟依赖。
+- `import-mail-permissions` 从标准输入逐行读取 JSON，使用维护账户，跳过表结构初始化。
 
 ## 新功能如何接入
 
@@ -35,6 +49,7 @@ export APP_ENVIRONMENT=test
 export PYTHONPATH=.:tests
 python tests/test_module_boundaries.py
 python -m unittest discover -s tests -p 'test_*policy.py'
+python -m unittest test_cli_policy test_timezone_audit
 python -m unittest test_group_lead_browser test_work_watch_browser test_work_watch test_user_archive
 node --test tests/test_*.js
 ```

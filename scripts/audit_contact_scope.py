@@ -13,7 +13,7 @@ def load(conn):
     api = helpers(conn)
     names = set("""_scope_where _scope_where_unnamed _team_scope_owner_id _is_custom_role
         _contact_visible_where _group_shared_owner _group_visible_where _contact_scope_for_group
-        _email_scope_where pagination_params _row_with_dates _last_call_map _phone_digits_tail
+        _email_scope_where _row_with_dates _last_call_map _phone_digits_tail
         _call_result_label _call_ts list_contacts list_groups email_replies_api""".split())
     nodes = []
     for node in ast.parse(Path('app.py').read_bytes()).body:

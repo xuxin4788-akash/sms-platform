@@ -7,7 +7,12 @@ try:
     from psycopg2.extensions import parse_dsn
     from psycopg2.pool import ThreadedConnectionPool
 except ImportError:  # SQLite-only installation
+    from urllib.parse import parse_qs, urlsplit
     ThreadedConnectionPool = None
+
+    def parse_dsn(url):
+        # Offline URL inspection only. Real PG connections still require the driver.
+        return {k: v[-1] for k, v in parse_qs(urlsplit(url).query).items() if k == 'options'}
 
 OPTIONS = ('-c timezone=UTC -c statement_timeout=15000 -c lock_timeout=5000 '
            '-c idle_in_transaction_session_timeout=30000')

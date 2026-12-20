@@ -13,6 +13,8 @@ from flask import Flask, g
 import access_policy
 import business_policy
 from database.core import Database
+from core.time_utils import ve_day_utc_bounds, _today_range_sql
+from core.http_utils import date_range_params, pagination_params
 
 EXPECTED = {133, 134, 136, 137, 138}
 PAGE = 'agent-report'
@@ -21,7 +23,7 @@ PAGE = 'agent-report'
 def helpers(db_conn):
     # Load only the deployed pure definitions. Importing app would start workers.
     wanted = set("""_voice_server_tz_hours parse_infinity_time _parse_cdr_datetime _resolve_user_permissions _agent_pages _is_group_lead
-        _setting_get _role_menu _sidebar_key _real_infin8linx_rows ve_day_utc_bounds
+        _setting_get _role_menu _sidebar_key _real_infin8linx_rows
         AVAILABLE_PAGES ADMIN_ONLY_PAGES DEFAULT_ROLE_PERMISSIONS AUTO_GRANT_PAGES
         RETIRED_PAGE_IDS ROLE_MENU_KEY""".split())
     tree = ast.parse(Path('app.py').read_bytes())
@@ -39,7 +41,9 @@ def helpers(db_conn):
     if wanted:
         raise RuntimeError('Version mismatch')
     env = dict(json=json, re=re, datetime=datetime, timedelta=timedelta, timezone=timezone, os=os,
-               business_policy=business_policy)
+               business_policy=business_policy, ve_day_utc_bounds=ve_day_utc_bounds,
+               date_range_params=date_range_params, pagination_params=pagination_params,
+               _today_range_sql=_today_range_sql)
     exec(compile(ast.Module(keep, []), 'app.py', 'exec'), env)
     db = Database(db_conn, 'postgres')
     env['get_db'] = lambda: db

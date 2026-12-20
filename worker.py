@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import threading
+from types import SimpleNamespace
 
 
 def cleanup_cache(application):
@@ -50,7 +51,9 @@ def main():
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         application = importlib.import_module('app')
         if not stop.is_set():
-            serve(application, stop)
+            serve(SimpleNamespace(app=application.app, get_db=application.get_db,
+                                  _now_ts=application._now_ts,
+                                  start_background_jobs=application.start_background_jobs), stop)
 
 
 if __name__ == '__main__':

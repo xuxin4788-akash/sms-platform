@@ -30,7 +30,7 @@ def reports(conn, day):
     require(snap['ro']=='on' and snap['paused'],'read-only or SMTP')
     day = day or str(snap['ve'].date())
     lo, hi = api['ve_day_utc_bounds'](day,day)
-    names = {'admin_work_quality','date_range_params','_phone_digits_tail',
+    names = {'admin_work_quality','_phone_digits_tail',
              '_quality_voice_gaps','_quality_touches','_utc_to_ve'}
     nodes = []
     for node in ast.parse(Path('app.py').read_bytes()).body:

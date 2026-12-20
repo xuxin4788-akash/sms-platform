@@ -30,6 +30,7 @@ class ModuleBoundaries(unittest.TestCase):
                 paths.extend(package.parent.rglob('*.py'))
         modules = {'.'.join(p.relative_to(ROOT).with_suffix('').parts).removesuffix('.__init__'):p
                    for p in paths}
+        self.assertTrue({'core','core.time_utils','core.http_utils','core.errors','cli'} <= modules.keys())
         graph = {name:set(dependencies(path)) & modules.keys() for name,path in modules.items()}
         for name, deps in graph.items():
             self.assertNotIn('app',deps, name+' must receive its Flask dependencies at registration')
@@ -41,6 +42,54 @@ import sys
 import account_grants, business_policy, access_policy, work_watch, infinity_archive
 assert not {'app','staff.documents','staff.photos','staff.routes'} & sys.modules.keys()
 """],cwd=ROOT,check=True)
+
+    def test_no_self_module_injection(self):
+        # Ban even storing a module reference for indirect forwarding later.
+        for source in ROOT.rglob('*.py'):
+            relative = source.relative_to(ROOT)
+            if relative.parts[0] in ('tests','instance','node_modules') or not all(
+                    part.isidentifier() for part in relative.parts[:-1]):
+                continue
+            tree = ast.parse(source.read_bytes(), filename=str(source))
+            aliases = {'sys'}
+            tables = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    aliases.update(a.asname or a.name for a in node.names if a.name == 'sys')
+                if isinstance(node, ast.ImportFrom) and node.module == 'sys':
+                    tables.update(a.asname or a.name for a in node.names if a.name == 'modules')
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Subscript) or not isinstance(node.slice, ast.Name):
+                    continue
+                table = node.value
+                registry = (isinstance(table, ast.Name) and table.id in tables) or (
+                    isinstance(table, ast.Attribute) and table.attr == 'modules'
+                    and isinstance(table.value, ast.Name) and table.value.id in aliases)
+                self.assertFalse(registry and node.slice.id == '__name__', f'{relative}:{node.lineno}')
+
+    def test_library_imports_are_inert(self):
+        subprocess.run([sys.executable, '-B', '-c', """
+import importlib, pkgutil, sys, sqlite3, threading
+from unittest.mock import patch
+from contextlib import ExitStack
+def forbidden(*args, **kwargs):
+    raise AssertionError('Unexpected startup during library import')
+with ExitStack() as stack:
+    for target in (threading.Thread, sqlite3):
+        stack.enter_context(patch.object(target, 'connect' if target is sqlite3 else 'start', forbidden))
+    try:
+        import psycopg2
+    except ImportError:
+        pass
+    else:
+        stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
+    for name in ('core','reports','database','auth'):
+        package = importlib.import_module(name)
+        for item in pkgutil.walk_packages(package.__path__, name+'.'):
+            importlib.import_module(item.name)
+    import cli
+    assert 'app' not in sys.modules
+"""], cwd=ROOT, check=True, timeout=30)
 
     def test_staff_table_ownership(self):
         for source in ROOT.glob('*.py'):

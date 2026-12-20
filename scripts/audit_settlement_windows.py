@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import psycopg2
 from flask import Flask, g, jsonify, request
 
+from database import provider_secrets
 import sms_billing
 import infinity_archive
 from scripts.audit_overview_scope import helpers
@@ -24,7 +25,7 @@ def check(ok, reason):
 def load_api(conn):
     # Compile only read handlers; no module initialization, sessions or writes.
     env = helpers(conn)
-    names = set("""date_range_params _settlement_report team_settlement team_export_check
+    names = set("""_archive_reader _settlement_report team_settlement team_export_check
         _make_sms_price_resolver _unassigned_sms_price get_country_sms_unit_price
         get_sms_unit_price BILLING_PRICE_KEY DEFAULT_SMS_UNIT_PRICE get_agent_country
         get_effective_sms_country table_columns _mail_baseline _mail_amounts _mail_micros
@@ -45,11 +46,9 @@ def load_api(conn):
     check(not names,'application version')
     env.update(sms_billing=sms_billing,app=Flask('window-audit'),g=g,jsonify=jsonify,request=request,
                infinity_archive=infinity_archive,timezone=timezone,VE_TZ=ZoneInfo('America/Caracas'),
-               __name__='audit',sys=SimpleNamespace(modules={}))
+               SimpleNamespace=SimpleNamespace,provider_secrets=provider_secrets)
     exec(compile(ast.Module(nodes,[]),'app.py','exec'),env)
-    api = SimpleNamespace(**env)
-    api.sys.modules['audit'] = api
-    return api
+    return SimpleNamespace(**env)
 
 
 def voice(data):

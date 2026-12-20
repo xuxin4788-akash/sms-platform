@@ -6,6 +6,7 @@ import time
 import re
 import psycopg2
 import access_policy
+from reports import team_summary
 from datetime import date
 from pathlib import Path
 from datetime import timedelta
@@ -24,10 +25,10 @@ def run():
     c.set_session(readonly=True, isolation_level="REPEATABLE READ")
     a = load_api(c)
     env = a._settlement_report.__globals__
-    env.update(access_policy=access_policy)
+    env.update(access_policy=access_policy, team_summary=team_summary)
     names = set(
         """admin_work_quality _phone_digits_tail _quality_voice_gaps _quality_touches
-    get_unified_stats _date_range_sql _today_range_sql _team_scope_owner_id _is_custom_role
+    get_unified_stats _date_range_sql _admin_team_rows _team_scope_owner_id _is_custom_role
     _BUILTIN_ROLES sms_segment_breakdown_grouped normalize_country _SUPPORTED_COUNTRIES get_sms_unit_price_for""".split()
     )
     for n in ast.parse(Path("app.py").read_bytes()).body:

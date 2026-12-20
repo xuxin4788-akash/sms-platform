@@ -3,6 +3,7 @@ import ast
 import argparse
 import infinity_archive
 import sms_billing
+from database.core import translate
 import csv
 import io
 import os
@@ -19,8 +20,8 @@ from scripts.audit_overview_scope import helpers
 
 def load(conn):
     env = helpers(conn)
-    wanted = set("""_record_scope_ids _scope_where _team_user_ids records_filters_api
-        date_range_params pagination_params _row_with_dates has_page_permission
+    wanted = set("""_scope_user_ids _team_scope_owner_id _is_custom_role _record_scope_ids _scope_where _team_user_ids records_filters_api
+        _row_with_dates has_page_permission
         _sms_report_source _pg_sms_page _record_query _record_list _export_records _export_filename _utc_to_ve
         activity_feed _activity_csv _activity_cap """.split())
     nodes = []
@@ -29,11 +30,13 @@ def load(conn):
             node.decorator_list = []
             nodes.append(node)
             wanted.remove(node.name)
+        elif isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == '_BUILTIN_ROLES':
+            nodes.append(node)
     if wanted:
         raise SystemExit('Version mismatch')
     app = Flask('audit')
     app.config['DATABASE_URL'] = 'snapshot-only'
-    env.update(app=app, sms_billing=sms_billing, infinity_archive=infinity_archive, get_db_type=lambda: 'postgres', g=g, jsonify=jsonify,
+    env.update(app=app, translate=translate, sms_billing=sms_billing, infinity_archive=infinity_archive, get_db_type=lambda: 'postgres', g=g, jsonify=jsonify,
                request=request, timezone=timezone, VE_TZ=ZoneInfo('America/Caracas'),
                SMS_EXPORT_MAX_ROWS=int(os.getenv('SMS_EXPORT_MAX_ROWS') or 100000))
     exec(compile(ast.Module(nodes, []), 'app.py', 'exec'), env)

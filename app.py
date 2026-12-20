@@ -21,7 +21,12 @@ import requests as http_requests
 import urllib.request
 from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from types import SimpleNamespace
+
+from core import time_utils
+from core.time_utils import REPORT_TZ, REPORT_TZ_CHOICES, VE_TZ, ve_day_utc_bounds, _today_range_sql
+from core.http_utils import date_range_params, json_body, pagination_params, parse_unit_price
+from core import errors
 from functools import wraps
 import access_policy
 from database.core import Database, CursorWrapper, translate
@@ -73,21 +78,19 @@ configure_security(app)
 # Ensure instance folder exists
 os.makedirs(app.instance_path, exist_ok=True)
 
+def _log_error(cause):
+    return errors.log_error(cause, logger=app.logger)
+
+
 @app.errorhandler(500)
 def internal_error(exc):
-    cause = getattr(exc, 'original_exception', None) or exc
-    return jsonify(error='Error interno del servidor', error_id=_log_error(cause)), 500
+    return errors.internal_error(exc, logger=app.logger)
 
 
 @app.errorhandler(provider_secrets.SecretError)
 def provider_key_error(exc):
     return jsonify(error='Revise la clave de proveedores', error_id=_log_error(exc)), 503
 
-
-def _log_error(cause):
-    error_id = secrets.token_hex(8)
-    app.logger.error('Internal error id=%s', error_id, exc_info=(type(cause), cause, cause.__traceback__))
-    return error_id
 
 # ============================================================
 # Database abstraction (SQLite + PostgreSQL)
@@ -104,32 +107,12 @@ def get_db_type():
 # ---------------------------------------------------------------------------
 # Shared request/db helpers (deduplicated across ~17000 lines)
 # ---------------------------------------------------------------------------
-def json_body():
-    """Parse the JSON request body (empty dict when absent/invalid)."""
-    return request.get_json(silent=True) or {}
+def tz_date_expr(col, offset_hours=None):
+    return time_utils.tz_date_expr(col, offset_hours, db_type=get_db_type())
 
 
-def pagination_params(default_per_page=20, max_per_page=500):
-    """Return (page, per_page, offset) from query args, clamped to sane bounds."""
-    page = max(1, request.args.get('page', 1, type=int) or 1)
-    per_page = request.args.get('per_page', default_per_page, type=int) or default_per_page
-    per_page = max(1, min(per_page, max_per_page))
-    return page, per_page, (page - 1) * per_page
-
-
-def date_range_params():
-    """Stripped (date_from, date_to) query args ('' when absent)."""
-    from flask import abort
-    start, end = (request.args.get(k, '').strip() for k in ('date_from', 'date_to'))
-    try:
-        for day in (start, end):
-            if day and (datetime.strptime(day, '%Y-%m-%d').date().isoformat() != day or day == '9999-12-31'):
-                raise ValueError
-        if start and end and start > end:
-            raise ValueError
-    except ValueError:
-        abort(app.make_response((jsonify(error='Rango de fechas inválido'), 400)))
-    return start, end
+def _halfhour_bucket_expr(col, offset_hours=None):
+    return time_utils._halfhour_bucket_expr(col, offset_hours, db_type=get_db_type())
 
 
 def db_error(exc, db=None):
@@ -151,19 +134,6 @@ def log_send(action, details, status='success'):
     db.commit()
 
 
-def parse_unit_price(data, label=''):
-    """Parse a non-negative unit price from request data. Returns (value, error).
-    label (e.g. 'por SMS') customizes the error messages for channel-specific rows."""
-    noun = (' ' + label) if label else ''
-    try:
-        value = round(float(data.get('unit_price') or 0), 6)
-    except (TypeError, ValueError):
-        return 0.0, f'El precio{noun} debe ser un numero valido'
-    if value < 0:
-        return 0.0, f'El precio{noun} no puede ser negativo'
-    return value, None
-
-
 def table_columns(table):
     """Return the ordered column names of a table on the current backend."""
     db = get_db()
@@ -173,78 +143,6 @@ def table_columns(table):
             "WHERE table_schema=current_schema() AND table_name=? ORDER BY ordinal_position", (table,)).fetchall()
         return [r['column_name'] if isinstance(r, dict) else r[0] for r in rows]
     return [r[1] for r in db.execute(f"PRAGMA table_info({table})").fetchall()]
-
-
-# Business timezone: the operations team is Venezuela-based. Stats are
-# bucketed by local day (UTC-4, America/Caracas, no DST since 2007).
-REPORT_TZ = 'America/Caracas'
-
-
-def ve_day_utc_bounds(date_from, date_to):
-    """Convert a Venezuela calendar-day range (YYYY-MM-DD) into naive-UTC
-    timestamp bounds that cover exactly that local day. Because Venezuela is
-    UTC-4, local 00:00 == UTC 04:00 and local day END = next-day UTC 04:00.
-    Used by record lists whose storage is naive UTC (string comparison).
-
-    The upper bound is EXCLUSIVE (`<`), never `<= '23:59:59'`: a record stored
-    at 23:59:59.500 (microseconds, PG timestamp) must still belong to the local
-    day, while `<= 23:59:59` would silently drop it."""
-    if not date_from and not date_to:
-        return None, None
-    lo = None
-    hi = None
-    if date_from:
-        lo = (datetime.strptime(date_from, '%Y-%m-%d') + timedelta(hours=4)
-              ).strftime('%Y-%m-%d %H:%M:%S')
-    if date_to:
-        hi = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(hours=4)
-              + timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S')
-    return lo, hi
-
-
-def tz_date_expr(col, offset_hours=None):
-    """SQL expression returning the local calendar date of a stored UTC
-    timestamp, for both PostgreSQL and SQLite.
-
-    offset_hours: fixed integer hours offset from UTC (e.g. 8 for the
-    carrier's Beijing-time export, -4 for Venezuela). When None, uses the
-    business timezone (REPORT_TZ) with proper named-zone handling.
-    Stored columns are naive UTC (TIMESTAMP / ISO strings)."""
-    if offset_hours is not None:
-        if get_db_type() == 'postgres':
-            return f"({col} AT TIME ZONE 'UTC' + INTERVAL '{int(offset_hours)} hours')::date"
-        mod = f"{int(offset_hours):+d} hours"
-        return f"date({col}, '{mod}')"
-    if get_db_type() == 'postgres':
-        return f"({col} AT TIME ZONE 'UTC' AT TIME ZONE '{REPORT_TZ}')::date"
-    # SQLite stores ISO UTC strings; Venezuela is UTC-4 (no DST).
-    return f"date({col}, '-4 hours')"
-
-
-def _halfhour_bucket_expr(col, offset_hours=None):
-    """SQL expression returning the half-hour bucket (0..47) of a stored UTC
-    timestamp in the selected report timezone, for the per-half-hour line
-    chart. 0 = 00:00-00:29, 47 = 23:30-23:59. Works on PostgreSQL and SQLite."""
-    if offset_hours is not None:
-        if get_db_type() == 'postgres':
-            t = f"{col} AT TIME ZONE 'UTC' + INTERVAL '{int(offset_hours)} hours'"
-            return (f"(EXTRACT(HOUR FROM {t})::int * 2 + EXTRACT(MINUTE FROM {t})::int / 30)")
-        mod = f'{int(offset_hours):+d} hours'
-        return (f"(CAST(strftime('%H', {col}, '{mod}') AS INTEGER)*2 + "
-                f"CAST(strftime('%M', {col}, '{mod}') AS INTEGER)/30)")
-    if get_db_type() == 'postgres':
-        t = f"{col} AT TIME ZONE 'UTC' AT TIME ZONE '{REPORT_TZ}'"
-        return (f"(EXTRACT(HOUR FROM {t})::int * 2 + EXTRACT(MINUTE FROM {t})::int / 30)")
-    return (f"(CAST(strftime('%H', {col}, '-4 hours') AS INTEGER)*2 + "
-            f"CAST(strftime('%M', {col}, '-4 hours') AS INTEGER)/30)")
-
-
-# Reconciliation report bases the carrier dashboard can export in.
-REPORT_TZ_CHOICES = {
-    'carrier': 8,    # Rileci export uses Beijing time (UTC+8)
-    'local': None,   # business local time (America/Caracas, Venezuela)
-    'utc': 0,
-}
 
 
 import re as _re
@@ -489,7 +387,8 @@ class DBWrapper(Database):
             self.binding_change = True
 
     def before_binding_commit(self):
-        infinity_archive.capture(sys.modules[__name__], self)
+        infinity_archive.capture(SimpleNamespace(
+            _normalize_extnumber=_normalize_extnumber, normalize_country=normalize_country), self)
 
 
 # Preserve the existing per-worker handle for tools using isolated schemas.
@@ -2844,19 +2743,6 @@ def _date_range_sql(column, date_from, date_to):
     return sql, params
 
 
-def _today_range_sql(column, db):
-    """Sargable 'today' predicate: `column >= today AND column < tomorrow`,
-    using Venezuela local day (UTC-4). The `date(column) = today` form wraps
-    the column in a function and forces a full scan of sms_records on every
-    stats request (production-size table), defeating idx_sms_records_created_at."""
-    _ve_now = datetime.utcnow() - timedelta(hours=4)
-    _lo_t = (_ve_now.replace(hour=0, minute=0, second=0, microsecond=0)
-             + timedelta(hours=4)).strftime('%Y-%m-%d %H:%M:%S')
-    _hi_t = (_ve_now.replace(hour=0, minute=0, second=0, microsecond=0)
-             + timedelta(hours=28)).strftime('%Y-%m-%d %H:%M:%S')
-    return f"{column} >= '{_lo_t}' AND {column} < '{_hi_t}'"
-
-
 def _make_sms_price_resolver(db):
     """Request-scoped per-account SMS unit-price resolver.
 
@@ -3987,7 +3873,7 @@ def refresh_current_report(response):
             and response.is_json and 'export' not in request.args):
         try:
             status, finished = report_refresh.request_update(
-                sys.modules[__name__], request.headers['X-Report-Refresh'] == 'start',
+                _sync_services(), request.headers['X-Report-Refresh'] == 'start',
                 g.report_country, g.report_began)
             if finished:
                 response.headers['X-Report-Finished'] = str(int(finished * 1000))
@@ -10096,7 +9982,7 @@ def _settlement_report(team_scope=None, *, can_export=False):
     if team_scope is not None:
         if len(teams) != 1 or teams[0]['team_id'] != team_scope:
             return jsonify(error='Equipo no disponible'), 403
-        basis = infinity_archive.settlement_basis(sys.modules[__name__], db, lo, hi, team_scope)
+        basis = infinity_archive.settlement_basis(_archive_reader(), db, lo, hi, team_scope)
         preview = infinity_archive.preview_totals(basis)
         summary = rollup(list(acc.values()))
         preview['combined'] = infinity_archive.combined_preview(preview, summary, teams, {}, {}, team_only=True)
@@ -10171,7 +10057,7 @@ def _settlement_report(team_scope=None, *, can_export=False):
                   unowned_mail_sent=sum(r['sent'] for r in mail_rows if r['created_by'] not in acc),
                   unowned_calls=sum(r['completed'] for r in voice_rows if r['created_by'] not in acc),
                   zero_price_segments=zero_price_segments)
-    basis = infinity_archive.settlement_basis(sys.modules[__name__], db, lo, hi)
+    basis = infinity_archive.settlement_basis(_archive_reader(), db, lo, hi)
     preview = infinity_archive.preview_totals(basis)
     preview['combined'] = infinity_archive.combined_preview(preview, summary, teams, outside, pool)
     return jsonify({
@@ -12632,7 +12518,6 @@ def parse_infinity_time(value, tz_hours=None):
     return dt.astimezone(timezone.utc)
 
 
-VE_TZ = ZoneInfo("America/Caracas")
 
 
 def _voice_ts_to_ve(ts, tz_hours=None):
@@ -17264,113 +17149,59 @@ def email_statistics_api():
     })
 
 
+def _archive_reader():
+    return SimpleNamespace(_real_infin8linx_rows=_real_infin8linx_rows, _utc_to_ve=_utc_to_ve)
+
+
+def _sync_services():
+    return SimpleNamespace(
+        app=app, get_db=get_db, _real_infin8linx_rows=_real_infin8linx_rows,
+        _normalize_extnumber=_normalize_extnumber, normalize_country=normalize_country,
+        _parse_cdr_datetime=_parse_cdr_datetime, _voice_id=_voice_id,
+        _voice_server_tz_hours=_voice_server_tz_hours, _infinity_walk_records=_infinity_walk_records,
+        get_voice_config=get_voice_config, _infinity_ready=_infinity_ready,
+        _voice_cfg_to_dict=_voice_cfg_to_dict)
+
+
+def _audit_infinity(day):
+    reader = _archive_reader()
+    reader.app = app
+    reader.get_db = get_db
+    reader._settlement_report = _settlement_report
+    reader.ve_day_utc_bounds = ve_day_utc_bounds
+    reader.access_policy = SimpleNamespace(voice_members=access_policy.voice_members)
+    return infinity_archive.audit_day(reader, day)
+
+
 def audit_member_routes():
-    """Current permissions and quota headroom. No provider requests or background threads."""
-    from collections import Counter
-    db = get_db()
-    db.rollback()
-    try:
-        db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
-        db.execute("SET LOCAL statement_timeout='60s'")
-        if db.execute('SHOW transaction_read_only').fetchone()['transaction_read_only'] != 'on':
-            raise RuntimeError('Read-only transaction required')
-        if db.execute('SELECT bool_or(is_active) AS active FROM email_config').fetchone()['active'] is not False:
-            raise RuntimeError('Cannot verify mail pause')
-        today = (datetime.now(timezone.utc)-timedelta(hours=4)).date().isoformat()
-        print('READ ONLY, mail paused, VE',today)
-        latest = db.execute('SELECT bindings FROM infinity_bindings ORDER BY observed_at DESC LIMIT 1').fetchone()
-        bindings = json.loads(latest['bindings']) if latest else {}
-        active = {r['id']:dict(r) for r in db.execute("""SELECT u.id,u.role,u.team_creator_id,
-            t.is_active AS team_active,t.deleted_at AS team_deleted FROM users u
-            LEFT JOIN users t ON t.id=u.team_creator_id AND t.role='team_admin'
-            WHERE u.is_active=1 AND u.deleted_at IS NULL AND u.role='team_member'""").fetchall()}
-        for leader in db.execute("SELECT id,country FROM users WHERE role='team_admin' AND is_active=1 AND deleted_at IS NULL ORDER BY id").fetchall():
-            policy = business_policy.load(db,leader['id'])
-            home = normalize_country(leader['country'])
-            caps = {cc:policy.get('sms_cap_'+cc,0) for cc in business_policy.COUNTRIES}
-            print('team',leader['id'],'home',home,'SMS',business_policy.countries(policy,'sms'),
-                  'voice',business_policy.countries(policy,'voice'),'country caps',caps)
-        groups = Counter()
-        mismatches = []
-        for staff in business_policy.staff_routes(sys.modules[__name__],db):
-            uid = staff['id']
-            if uid not in active:
-                continue
-            user = active.pop(uid)
-            team = user['team_creator_id']
-            route = business_policy.member(db,user)
-            cc,vc = route['sms_country'],route['voice_country']
-            quota = member_sms_quota(db,user)
-            ceiling = quota.get('total_limit',quota['limit'])
-            cap = quota.get('country_limit',0)
-            used = quota.get('total_used',quota['used'])
-            local = quota.get('country_used',0)
-            balances = [n-n_used for n,n_used in [(ceiling,used),(cap,local)] if n]
-            remaining = max(0,min(balances)) if balances else None
-            actual = max(0,quota['limit']-quota['used']) if quota['limit'] else None
-            if (actual != remaining or ceiling != staff['total_cap'] or cap != staff['country_cap']
-                    or any(route[k]!=staff[k] for k in ('sms','voice','sms_country','voice_country'))):
-                mismatches.append(uid)
-            channel = get_team_sms_config(uid)
-            sms = ('blocked' if not route['sms'] else 'no_channel' if not channel else
-                   'country_conflict' if normalize_country(channel['country']) not in ('',cc) else
-                   'incomplete' if not sms_audit.ready(channel) else 'configured')
-            number = _normalize_extnumber(staff['extnumber'])
-            user['extnumber'] = number
-            config = resolve_voice_config(vc) if vc else None
-            voice = ('blocked' if not route['voice'] else 'no_extension' if not number else
-                     'binding_conflict' if not _voice_binding_valid(db,user,vc,route) else
-                     'no_provider' if not _infinity_ready(config) or config['country']!=vc else 'configured')
-            owner = bindings.get(vc+':'+number.lower())
-            snapshot = ('none' if not number else 'matched' if isinstance(owner,list)
-                        and owner[0]==uid and owner[2]==team else 'review')
-            groups[(team,cc,sms,channel['id'] if channel else 0,ceiling,cap,vc,voice,snapshot)] += 1
-            if sms!='configured':
-                remaining = 0
-            if not cc or (number and not vc):
-                print('unbound team/member', team, uid, 'SMS', cc or '-', 'voice', vc or '-')
-            if used or remaining == 0:
-                print('quota team/member',team,uid,cc,'total used',used,'country used',local if cap else '-',
-                      'remaining',remaining if remaining is not None else 'unlimited')
-            if not user['team_active'] or user['team_deleted'] or snapshot=='review' or sms=='country_conflict':
-                print('review team/member',team,uid,'SMS',sms,'voice',voice,'snapshot',snapshot)
-        for key,n in sorted(groups.items()):
-            print('team/sms/status/channel/shared_cap/country_cap/voice/status/snapshot',*key,'members',n)
-        if (datetime.now(timezone.utc)-timedelta(hours=4)).date().isoformat()!=today:
-            raise RuntimeError('VE date changed, repeat the audit')
-        print('Members checked',sum(groups.values()),'without team',sorted(active),'policy mismatches',mismatches)
-        return int(bool(mismatches))
-    finally:
-        db.rollback()
+    from cli import audit_member_routes as audit
+    return audit(get_db(), normalize_country=normalize_country,
+                 get_sms_config_for_country=get_sms_config_for_country, member_sms_quota=member_sms_quota,
+                 get_team_sms_config=get_team_sms_config, normalize_extnumber=_normalize_extnumber,
+                 resolve_voice_config=resolve_voice_config, voice_binding_valid=_voice_binding_valid,
+                 infinity_ready=_infinity_ready)
 
 
 staff_api.install(app, get_db, login_required, admin_required, lock_user_row, _resolve_user_permissions)
 work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
-business_policy.install(sys.modules[__name__], infinity_archive.report)
+business_policy.install(SimpleNamespace(
+    app=app, get_db=get_db, admin_required=admin_required, manager_required=manager_required,
+    get_sms_config_for_country=get_sms_config_for_country, get_voice_config=get_voice_config,
+    get_team_sms_config=get_team_sms_config, _infinity_ready=_infinity_ready,
+    sms_audit=SimpleNamespace(ready=sms_audit.ready), work_watch=SimpleNamespace(stop_many=work_watch.stop_many),
+    invalidate_stats_cache=invalidate_stats_cache, _sms_row_matches_country=_sms_row_matches_country,
+    normalize_country=normalize_country, AVAILABLE_PAGES=AVAILABLE_PAGES, ADMIN_ONLY_PAGES=ADMIN_ONLY_PAGES,
+    _resolve_user_permissions=_resolve_user_permissions, effective_daily_sms_limit=effective_daily_sms_limit,
+    effective_daily_email_limit=effective_daily_email_limit, VE_TZ=VE_TZ, _utc_to_ve=_utc_to_ve,
+    date_range_params=date_range_params, ve_day_utc_bounds=ve_day_utc_bounds,
+    get_email_config=get_email_config, email_paused=email_paused,
+), lambda _policy, *args: infinity_archive.report(_archive_reader(), *args))
 access_policy.install(app, get_db, manager_required, login_required, lock_user_row,
                       ve_day_utc_bounds, _utc_to_ve, resolve_voice_config, lambda *args: infin8linx_get_record_url(*args),
                       lambda: _real_infin8linx_rows(), _resolve_user_permissions, hash_password, _parse_cdr_datetime)
 
-# init_db() runs migrations that query schema via get_db()/table_columns(),
-# which require a Flask app context (they read flask.g). At import time there
-# is no request context, so wrap the call explicitly: without this, on a
-# fresh install every migration silently fails with "Working outside of
-# application context" and the users table is left missing login-columns,
-# breaking login with a 500.
-with app.app_context():
-    if __name__ == '__main__' and sys.argv[1:] == ['import-mail-permissions']:
-        # Maintenance identity, never the public sender or the runtime role.
-        db = get_db()
-        for line in sys.stdin:
-            mail_guard.import_permission(db, json.loads(line))
-            db.commit()  # Release address and loan locks before reading the next line.
-        sys.exit(0)
-
-    db_mode = os.environ.get('SMS_DB_MODE', 'legacy')
-    audit_voice = __name__ == '__main__' and sys.argv[1:2] == ['audit-infinity']
-    audit_routes = __name__ == '__main__' and sys.argv[1:2] == ['audit-routes']
-    if (audit_voice or audit_routes) and db_mode != 'runtime':
-        raise RuntimeError('Audit requires runtime mode')
+def _prepare_database(db_mode):
+    # Called inside an application context, including maintenance processes.
     if db_mode == 'runtime':
         if get_db_type() != 'postgres':
             raise RuntimeError('Runtime mode requires PostgreSQL')
@@ -17408,33 +17239,19 @@ with app.app_context():
     else:
         raise RuntimeError('Unknown SMS_DB_MODE')
 
-    if audit_routes:
-        sys.exit(audit_member_routes())
-    if audit_voice:
-        day = (datetime.utcnow()-timedelta(hours=4)).date() if len(sys.argv)==2 else datetime.fromisoformat(sys.argv[2]).date()
-        sys.exit(infinity_archive.audit_day(sys.modules[__name__],day.isoformat()))
+if __name__ == '__main__' and sys.argv[1:]:
+    import cli
+    with app.app_context():
+        sys.exit(cli.main(sys.argv[1:], prepare=_prepare_database, get_db=get_db,
+                          audit_routes=audit_member_routes, audit_infinity=_audit_infinity,
+                          watch=lambda: work_watch.serve(app, get_db, _real_infin8linx_rows, _parse_cdr_datetime),
+                          scan=lambda: work_watch.scan(get_db(), _real_infin8linx_rows, _parse_cdr_datetime),
+                          close=lambda: close_db(None), sync=lambda: report_refresh.scheduled(_sync_services())))
 
-    if __name__ == '__main__' and sys.argv[1:] == ['sync-ses']:
-        import boto3
-        client = boto3.client('sesv2', region_name=os.getenv('SES_GUARD_REGION','us-east-1'))
-        state, scanned = mail_guard.sync(get_db(), client)
-        print(state, scanned)
-        sys.exit(0 if state == 'HEALTHY' else 2)
 
-    # One-shot systemd job. Never start the other delivery/retention workers.
-    if __name__ == '__main__' and sys.argv[1:] == ['watch-work']:
-        if db_mode!='runtime':
-            raise RuntimeError('Runtime only')
-        close_db(None)
-        work_watch.serve(app,get_db,_real_infin8linx_rows,_parse_cdr_datetime)
-        sys.exit(0)
-    if __name__ == '__main__' and sys.argv[1:] == ['scan-work']:
-        if db_mode!='runtime':
-            raise RuntimeError('Runtime only')
-        work_watch.scan(get_db(),_real_infin8linx_rows,_parse_cdr_datetime)
-        sys.exit(0)
-    if __name__ == '__main__' and sys.argv[1:] == ['sync-infinity']:
-        sys.exit(report_refresh.scheduled(sys.modules[__name__]))
+with app.app_context():
+    _prepare_database(os.getenv('SMS_DB_MODE', 'legacy'))
+
 
 def start_background_jobs(stop=None):
     # One startup-only billing check plus five recurring jobs. In-process mode

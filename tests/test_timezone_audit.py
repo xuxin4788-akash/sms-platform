@@ -18,6 +18,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 APP_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'app.py')
 _SRC = open(APP_PATH, encoding='utf-8').read()
+for module in ('core/time_utils.py', 'core/http_utils.py', 'core/errors.py', 'cli.py'):
+    with open(os.path.join(os.path.dirname(APP_PATH), module), encoding='utf-8') as source:
+        _SRC += '\n' + source.read()
 _SPEC = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'DATA_SPEC.md'),
              encoding='utf-8').read()
 
