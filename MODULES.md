@@ -6,12 +6,17 @@
 
 | 功能 | 维护入口 | 变更时联测 |
 |---|---|---|
-| 应用启动、会话、旧业务路由 | app.py | 登录、账户归档、报表与业务策略 |
+| 启动与装配 | app.py | Flask 配置、请求钩子、连接生命周期、依赖注册、兼容导出、CLI 和后台任务入口 |
+| 登录与会话 | auth/api.py、routes.py、scope.py | 登录、单会话、强制下线、个人额度、角色和团队范围。/login 与 /panel 共用 panel |
+| 系统设置与 AI | settings/api.py、routes.py、limits.py、prices.py | 账单设置、每日额度、团队通道、日志、AI 状态与流式响应 |
+| 数据库启动模式 | database/runtime.py、legacy_schema.py | runtime 只读校验运行账户和契约。legacy 和 migrate 调用 init_db，保留测试接口 |
+| 联系人与国家助手 | contacts/normalization.py | 号码、默认前缀、模板变量与联系人范围 |
+| 报表缓存与取价 | reports/cache.py、pricing.py | 缓存键、有效期、分段、历史价格和未归属记录。单价通过回调取值 |
 | 时间、HTTP 参数、错误处理 | core/time_utils.py、http_utils.py、errors.py | UTC 存储、委内瑞拉日期边界、分页、单价和错误响应 |
 | 维护命令和后台任务 | cli.py、worker.py | 旧命令入口、信号退出、单实例、缓存清理 |
 | 数据库和认证 | database/、auth/ | 连接回收、锁顺序、最小权限和密码校验 |
 | 通道统计、管理员报表与团队结算 | reports/api.py、reports/routes.py | 原 endpoint、缓存命名空间、长查询超时、团队权限与金额 |
-| 离线只读审计 | scripts/report_sources.py | 从报表注册函数和 app.py 提取白名单函数，禁止启动应用和后台任务 |
+| 离线只读审计 | scripts/report_sources.py | 通过 shared_nodes 和 report_nodes 读取模块内的白名单定义，禁止启动应用和后台任务 |
 | 团队统计 | reports/team_summary.py | 查询次数、团队归属、金额和导出 |
 | 用户、团队、员工类别 | users/api.py、routes.py | 团队范围、分机库存、归档后同名重建 |
 | 批量建号、改密、删除和 Excel | users/batch.py | 预哈希、加锁后复验、签名、凭据交付失败时回滚、禁止缓存 |
@@ -24,6 +29,9 @@
 | 员工档案 | staff/api.py、routes.py、directory.py、bindings.py、schema.py | 同一账户唯一、每人两户、并发、审批和撤权 |
 | 证件 | staff/documents.py、photos.py | 仅系统管理员、密钥缺失、无效文件、脱敏和审计 |
 | 面板基础层 | core/assets.py、templates/index.html、static/js/core/ | 资源版本、登录失效、签到、双语和委内瑞拉时间 |
+| 导航与首屏 | static/js/app.js | 登录、签到、导航、仪表盘、页面加载与统一弹窗。初始化不加载业务页 |
+| 报表页面 | static/js/pages/reports.js | 用量、账户、团队、结算、工作质量、图表、导出与个人浮窗设置 |
+| 配置页面 | static/js/pages/config.js | 团队 API、角色菜单、统一配置、留存、清理和 AI 助手 |
 | 用户管理页面 | static/js/pages/users.js | 按路由加载、角色搜索、批量建号、改密、导出、分机和 StaffUI |
 | 联系人和分组页面 | static/js/pages/contacts.js、groups.js | 首次加载、快速切换、联系人卡片、分组编辑和导入导出 |
 | 员工档案页面 | static/js/staff.js、static/js/staff/ | 点击加载、管理端与组长端、证件按需读取 |
@@ -44,9 +52,9 @@
 
 ## 依赖和维护入口
 
-app.py 负责组装服务并保留公共助手的旧名称。向子模块显式传入所需回调，禁止传递整个应用模块。core、reports、database、auth、watch、users 和 contacts 可单独导入，导入时不得加载 app、连接数据库或启动线程。
+app.py 负责组装服务并保留公共助手的旧名称。向子模块显式传入所需回调，禁止传递整个应用模块。core、reports、database、auth、settings、watch、users、contacts、sms、voice 和 mailer 可单独导入，导入时不得加载 app、连接数据库或启动线程。
 
-短信、语音、邮件、用户和联系人模块通过各自的 `api.install(app, deps)` 直接注册 Flask 路由，保留原函数名作为 endpoint。变更时核对登录检查、Data Agent 白名单和报表超时条件。app.py 注入团队范围及分机服务。短信模块注册 24 条规则，短信统计汇总仍由 reports 注册。语音模块直接注册 26 个 endpoint、27 条规则，包括补分配。通话统计汇总 voice_statistics 仍由 reports 注册。批量改密先计算哈希，持锁后再次校验会话、权限和确认签名。清理循环由现有任务入口启动，跨进程防重依赖数据库中的成功日期。
+认证、设置、短信、语音、邮件、用户和联系人模块通过各自的 `api.install(app, deps)` 直接注册 Flask 路由，保留原函数名作为 endpoint。变更时核对登录检查、Data Agent 白名单和报表超时条件。app.py 注入团队范围及分机服务。短信模块注册 24 条规则，短信统计汇总仍由 reports 注册。语音模块直接注册 26 个 endpoint、27 条规则，包括补分配。通话统计汇总 voice_statistics 仍由 reports 注册。批量改密先计算哈希，持锁后再次校验会话、权限和确认签名。清理循环由现有任务入口启动，跨进程防重依赖数据库中的成功日期。
 
 只读审计通过 `scripts/audit_overview_scope.py` 的 `definitions` 读取模块定义。改动权限或联系人助手时联测 `audit_contact_scope.py`，避免只读脚本意外执行应用初始化。
 
@@ -56,12 +64,19 @@ app.py 负责组装服务并保留公共助手的旧名称。向子模块显式�
 - `sync-infinity` 和 `sync-ses` 会同步外部服务，离线测试仅用模拟依赖。
 - `import-mail-permissions` 从标准输入逐行读取 JSON，使用维护账户，跳过表结构初始化。
 
+## 壳与页面的约定
+
+- 认证和设置合计 16 个 endpoint、17 条规则。登录页及 API 缓存头由 app.py 统一处理，模块直接注册原 endpoint，保留请求鉴权、超时、导出与回调判断。
+- 各 install 返回的 SimpleNamespace 只列出明确公开的名称。入口通过 _publish 导出新模块的服务，通过 _publish_names 限定旧模块的兼容名称。跨模块可替换函数通过延迟回调解析。
+- 角色菜单原始文案在首屏翻译前由壳保存。切换页面时通过 pageAction 调用 createPage 返回的方法。通话和无行为时长共用 core/format.js 中的 voiceCdrClock，报表无需预先打开语音页。
+- 仅在隔离环境执行测试。回退本批只需撤销代码提交，前后端资产保持同一版本，无数据库迁移。
+
 ## 新功能如何接入
 
 - 每项独立业务建立自己的目录、接口、数据访问、页面及测试。应用入口负责注册和传入依赖。业务模块避免反向导入 app 或启动后台进程。
 - 权限校验保留在后端。账户授权与员工解绑共用同一事务，失败一并回滚。其他业务模块通过员工模块公开函数访问绑定，证件只走独立管理员接口。
 - 面板脚本与样式按路径和内容生成统一版本，首次计算后在进程内缓存。发布时应用和 Nginx 使用同一构建并重启应用进程。模板通过 import map 统一嵌套依赖版本，要求浏览器支持 ES 模块和 import map。不要手写版本参数。
-- 新页面从 core/ 显式导入 API、状态、格式和语言助手。bridge.js 为旧脚本提供全局兼容。短信、记录、语音、分机、邮件、用户管理、联系人和分组按需动态导入，createPage(ui) 接收界面回调，复用已加载页面并避免迟到的响应覆盖新页面。
+- 新页面从 core/ 显式导入 API、状态、格式和语言助手。bridge.js 为旧脚本提供全局兼容。报表、配置、短信、记录、语音、分机、邮件、用户管理、联系人和分组按需动态导入，createPage(ui) 接收界面回调，复用已加载页面并避免迟到的响应覆盖新页面。
 - 报表以 DATA_SPEC.md 和现有回归基准为依据。后续甲方分案回款导入和绩效计算各自独立，按业务时间查询绑定历史，无需读取证件。
 - 数据库新增结构提供可重复执行的安装脚本和最小权限。部署前核对运行环境差异及自定义补丁。验收检查代码、镜像及静态资源。模块拆分本身不要求增加容器。
 

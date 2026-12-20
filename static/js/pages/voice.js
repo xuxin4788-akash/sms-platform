@@ -1,6 +1,6 @@
 import { api } from '../core/api.js';
 import { state } from '../core/state.js';
-import { escapeHtml, todayLocalStr, withToday } from '../core/format.js';
+import { escapeHtml, todayLocalStr, withToday, voiceCdrClock } from '../core/format.js';
 import { changeVoiceAccount, resetVoiceAccounts, voiceAccountCells, voiceAccountFilters, voiceAccountView, voiceReportUrl, voiceSourceNotice } from './voice-filters.js';
 
 export function createPage({ loadingHtml, showToast, panelConfirm, refreshConfigPage, VOICE_COUNTRY_LABELS, navigateTo, watchReport }) {
@@ -48,13 +48,6 @@ export function createPage({ loadingHtml, showToast, panelConfirm, refreshConfig
         '0': '任意', '1': '内部分机', '2': '手拨', '3': 'API呼叫',
         '4': '双呼', '5': '预测外呼', '6': 'IVR/群呼'
     };
-
-    function voiceCdrClock(sec) {
-        var s = Number(sec) || 0;
-        var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), s2 = s % 60;
-        function p(n) { return (n < 10 ? '0' : '') + n; }
-        return p(h) + ':' + p(m) + ':' + p(s2);
-    }
 
     function setCdrToday() {
         const day = todayLocalStr();

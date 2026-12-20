@@ -61,3 +61,10 @@ export function formatDate(dateStr) {
         return d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: APP_TZ });
     } catch { return dateStr; }
 }
+
+export function voiceCdrClock(sec) {
+    var s = Number(sec) || 0;
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), s2 = s % 60;
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return p(h) + ':' + p(m) + ':' + p(s2);
+}

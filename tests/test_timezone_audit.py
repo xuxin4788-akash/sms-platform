@@ -21,10 +21,9 @@ APP_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 _SRC = open(APP_PATH, encoding='utf-8').read()
 for module in ('core/time_utils.py', 'core/http_utils.py', 'core/errors.py', 'cli.py',
                'users/routes.py', 'users/permissions.py', 'users/batch.py',
-               'contacts/routes.py', 'contacts/cleanup.py', *sorted(Path(APP_PATH).parent.glob('reports/*.py')),
-               *sorted(Path(APP_PATH).parent.glob('mailer/*.py')),
-               *sorted(Path(APP_PATH).parent.glob('voice/*.py')),
-               *sorted(Path(APP_PATH).parent.glob('sms/*.py'))):
+               *(path for package in ('contacts', 'reports', 'mailer', 'voice', 'sms',
+                                      'auth', 'database', 'settings')
+                 for path in sorted(Path(APP_PATH).parent.glob(package+'/*.py')))):
     with open(os.path.join(os.path.dirname(APP_PATH), module), encoding='utf-8') as source:
         _SRC += '\n' + source.read()
 _SPEC = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'DATA_SPEC.md'),
@@ -197,7 +196,7 @@ class TimezoneAuditTest(unittest.TestCase):
 
     def test_sms_limit_editor(self):
         js = Path(__file__).resolve().parents[1] / 'static/js'
-        code = (js/'app.js').read_text() + (js/'access.js').read_text()
+        code = (js/'app.js').read_text() + (js/'access.js').read_text() + (js/'pages/config.js').read_text()
         for old in ['global-daily-limit','team-limit-', 'daily-limit-input','sms_limit']:
             self.assertNotIn(old, code)
         self.assertIn("number('sms_cap'", code)

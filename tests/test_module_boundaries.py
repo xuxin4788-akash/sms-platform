@@ -30,7 +30,10 @@ class ModuleBoundaries(unittest.TestCase):
                 paths.extend(package.parent.rglob('*.py'))
         modules = {'.'.join(p.relative_to(ROOT).with_suffix('').parts).removesuffix('.__init__'):p
                    for p in paths}
-        self.assertTrue({'core','core.time_utils','core.http_utils','core.errors','cli',
+        self.assertTrue({'settings','settings.api','settings.routes','settings.limits','settings.prices',
+                         'database.legacy_schema','database.runtime','auth.api','auth.routes','auth.scope',
+                         'reports.pricing','reports.cache','contacts.normalization',
+                         'core','core.time_utils','core.http_utils','core.errors','cli',
                          'sms','sms.api','sms.dispatch','sms.dr','sms.records','sms.routes','sms.shortlinks',
                          'voice','voice.api','voice.routes','voice.extensions','voice.infinity','voice.callbacks',
                          'mailer','mailer.api','mailer.config','mailer.queue','mailer.feedback','mailer.routes',
@@ -88,7 +91,7 @@ with ExitStack() as stack:
         pass
     else:
         stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
-    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms'):
+    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms','settings'):
         package = importlib.import_module(name)
         for item in pkgutil.walk_packages(package.__path__, name+'.'):
             importlib.import_module(item.name)
@@ -373,6 +376,43 @@ with ExitStack() as stack:
             ('/api/templates/<int:template_id>', 'DELETE', 'delete_template'),
             ('/api/templates/<int:template_id>', 'PUT', 'update_template'),
             ('/l/<code>', 'GET', 'short_link_redirect'),
+        ]
+        self.assertCountEqual([(r.rule, ','.join(sorted(r.methods - {'OPTIONS', 'HEAD'})), r.endpoint)
+                               for r in server.url_map.iter_rules()], expected)
+        deps.get_db.assert_not_called()
+
+    def test_shell_and_settings_endpoints_match_e9ce9d6(self):
+        from flask import Flask
+        from unittest.mock import Mock
+        from auth import api as auth
+        from settings import api as settings
+
+        server = Flask('boundary', static_folder=None)
+        deps = Mock()
+        session = auth.install(server, deps)
+        deps.login_required = session.login_required
+        deps.manager_required = session.manager_required
+        deps.admin_required = session.admin_required
+        settings.install(server, deps)
+        # /login and /panel both dispatch to panel.
+        expected = [
+            ('/', 'GET', 'index'),
+            ('/api/ai/assist', 'POST', 'ai_assist'),
+            ('/api/ai/status', 'GET', 'ai_status'),
+            ('/api/auth/login', 'POST', 'login'),
+            ('/api/auth/logout', 'POST', 'logout'),
+            ('/api/auth/me', 'GET', 'get_me'),
+            ('/api/config/daily-limit', 'GET', 'get_daily_limit'),
+            ('/api/config/daily-limit', 'POST', 'set_daily_limit'),
+            ('/api/config/logs', 'GET', 'get_send_logs'),
+            ('/api/config/team-api-config', 'GET', 'get_team_api_configs'),
+            ('/api/config/team-api-config', 'PUT', 'update_team_api_config'),
+            ('/api/my/send-quota', 'GET', 'my_send_quota'),
+            ('/api/settings/billing', 'GET', 'get_billing_settings'),
+            ('/api/settings/billing', 'PUT', 'update_billing_settings'),
+            ('/home', 'GET', 'public_landing'),
+            ('/login', 'GET', 'panel'),
+            ('/panel', 'GET', 'panel'),
         ]
         self.assertCountEqual([(r.rule, ','.join(sorted(r.methods - {'OPTIONS', 'HEAD'})), r.endpoint)
                                for r in server.url_map.iter_rules()], expected)

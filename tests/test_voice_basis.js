@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 test('compares paged CDRs with both reports and rejects owner, duration or cutoff drift',async () => {
-    const src = fs.readFileSync(path.join(__dirname,'../static/js/app.js'),'utf8');
+    const src = fs.readFileSync(path.join(__dirname,'../static/js/pages/reports.js'),'utf8');
     const route = {country:'mx',until:'2026-12-15 12:17:21',status:'partial',usd_per_minute:'0.05',increment_seconds:60,rated_seconds:30060,estimate_usd:'25.050000',first:'2026-12-15 00:00:00',
         groups:[{state:'matched',owner_id:17,owner_name:'AK-MX',calls:501,connected:501,seconds:1002,rated_seconds:30060,estimate_usd:"25.050000"}]};
     const row = {binding:'matched',extension:'12',team_id:17,team:'AK-MX',account_id:4,account:'a'};

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
-const src = fs.readFileSync(path.join(__dirname,'../static/js/app.js'),'utf8');
+const src = fs.readFileSync(path.join(__dirname,'../static/js/pages/reports.js'),'utf8');
 const ctx = vm.createContext({});
 vm.runInContext(src.slice(src.indexOf('function estimateUnits'),src.indexOf('function renderSettlementLines')),ctx);
 

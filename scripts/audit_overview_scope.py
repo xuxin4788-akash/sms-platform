@@ -29,7 +29,8 @@ def definitions(*domains):
                             (isinstance(item, ast.Assign) and isinstance(item.value, (ast.Dict, ast.Constant))))
             else:
                 yield node
-    yield from ast.parse(Path('app.py').read_bytes()).body
+    from scripts.report_sources import shared_nodes
+    yield from shared_nodes()
 
 
 def helpers(db_conn):
