@@ -2,11 +2,16 @@
 import os
 import unittest
 import uuid
+from unittest.mock import patch
 
 import voice_test_util as V
 
 
 class PolicyTest(unittest.TestCase):
+    def setUp(self):
+        # Disposable keys for isolated provider save paths, never use deployment secrets.
+        self.enterContext(patch.dict(os.environ, PROVIDER_SECRET_KEY=os.urandom(32).hex()))
+
     def test_sqlite(self):
         a = V.setup_db()
         self.addCleanup(V.teardown_db)

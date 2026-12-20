@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 from functools import wraps
 import access_policy
 from database.core import Database, CursorWrapper
-from database import connections
+from database import connections, provider_secrets
 from staff import api as staff_api
 from staff import schema as staff_schema
 import work_watch
@@ -74,6 +74,11 @@ os.makedirs(app.instance_path, exist_ok=True)
 def internal_error(exc):
     cause = getattr(exc, 'original_exception', None) or exc
     return jsonify(error='Error interno del servidor', error_id=_log_error(cause)), 500
+
+
+@app.errorhandler(provider_secrets.SecretError)
+def provider_key_error(exc):
+    return jsonify(error='Revise la clave de proveedores', error_id=_log_error(exc)), 503
 
 
 def _log_error(cause):
@@ -689,7 +694,7 @@ def init_db():
                 use_ssl BOOLEAN DEFAULT FALSE,
                 use_tls BOOLEAN DEFAULT TRUE,
                 username VARCHAR(255) DEFAULT '',
-                password VARCHAR(255) DEFAULT '',
+                password TEXT DEFAULT '',
                 from_email VARCHAR(255) DEFAULT '',
                 from_name VARCHAR(255) DEFAULT '',
                 unit_price NUMERIC(14,4) NOT NULL DEFAULT 0,
@@ -810,7 +815,7 @@ def init_db():
                 id SERIAL PRIMARY KEY,
                 domain VARCHAR(500) DEFAULT '',
                 spid VARCHAR(255) DEFAULT '',
-                api_pwd VARCHAR(255) DEFAULT '',
+                api_pwd TEXT DEFAULT '',
                 sender_name VARCHAR(255) DEFAULT '',
                 updated_at TIMESTAMP NOT NULL DEFAULT NOW()
             );
@@ -894,11 +899,11 @@ def init_db():
                 provider VARCHAR(50) NOT NULL DEFAULT 'infin8linx',
                 api_domain VARCHAR(500) DEFAULT '',
                 voice_appid VARCHAR(255) DEFAULT '',
-                voice_accesskey VARCHAR(255) DEFAULT '',
+                voice_accesskey TEXT DEFAULT '',
                 from_number VARCHAR(100) DEFAULT '',
                 dest_prefix VARCHAR(20) DEFAULT '',
                 voice_scheme VARCHAR(10) NOT NULL DEFAULT 'https',
-                voice_token VARCHAR(255) DEFAULT '',
+                voice_token TEXT DEFAULT '',
                 voice_token_expiry BIGINT DEFAULT 0,
                 is_active BOOLEAN DEFAULT TRUE,
                 updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
@@ -1284,7 +1289,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
             old = cur.fetchone()
             if old:
                 cur.execute("INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name) VALUES ('Mexico', 'MX', %s, %s, %s, %s)",
-                            (old[0] or '', old[1] or '', old[2] or '', old[3] or ''))
+                            (old[0] or '', old[1] or '', provider_secrets.seal('sms_api_configs.api_pwd', old[2] or ''), old[3] or ''))
             else:
                 cur.execute("INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name) VALUES ('Mexico', 'MX', '', '', '', '')")
             cur.execute("INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name) VALUES ('Colombia', 'CO', '', '', '', '')")
@@ -1333,7 +1338,8 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
                 cur.execute(
                     "INSERT INTO voice_configs (name, country, provider, api_domain, voice_appid, voice_accesskey,"
                     " from_number, voice_token, voice_token_expiry, is_active) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,TRUE)",
-                    (name, cc, provider, domain, appid, accesskey, from_num, token, token_exp)
+                    (name, cc, provider, domain, appid, provider_secrets.seal('voice_configs.voice_accesskey', accesskey),
+                     from_num, provider_secrets.seal('voice_configs.voice_token', token), token_exp)
                 )
 
         # Performance indexes (idempotent). Critical for large teams:
@@ -1777,7 +1783,8 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
                 db.execute(
                     "INSERT INTO voice_configs (name, country, provider, api_domain, voice_appid, voice_accesskey,"
                     " from_number, voice_token, voice_token_expiry, is_active) VALUES (?,?,?,?,?,?,?,?,?,1)",
-                    (name, cc, provider, domain, appid, accesskey, from_num, token, token_exp)
+                    (name, cc, provider, domain, appid, provider_secrets.seal('voice_configs.voice_accesskey', accesskey),
+                     from_num, provider_secrets.seal('voice_configs.voice_token', token), token_exp)
                 )
             db.commit()
         # Migration: add new columns if they don't exist
@@ -2068,7 +2075,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
                 old_config = old_cursor.fetchone()
                 if old_config:
                     db.execute("INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name) VALUES ('Mexico', 'MX', ?, ?, ?, ?)",
-                        (old_config['domain'] or '', old_config['spid'] or '', old_config['api_pwd'] or '', old_config['sender_name'] or ''))
+                        (old_config['domain'] or '', old_config['spid'] or '', provider_secrets.seal('sms_api_configs.api_pwd', old_config['api_pwd'] or ''), old_config['sender_name'] or ''))
                     db.execute("INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name) VALUES ('Colombia', 'CO', '', '', '', '')")
                 else:
                     db.execute("INSERT INTO sms_api_configs (name, country, domain, spid, api_pwd, sender_name) VALUES ('Mexico', 'MX', '', '', '', '')")
@@ -3106,7 +3113,7 @@ def get_sms_api_config(config_id=None):
         'country': config['country'] or '',
         'domain': config['domain'] or '',
         'spid': config['spid'] or '',
-        'api_pwd': config['api_pwd'] or '',
+        'api_pwd': provider_secrets.reveal('sms_api_configs.api_pwd', config['api_pwd']) or '',
         'sender_name': config['sender_name'] or '',
         'sms_format': config['sms_format'], 'sms_prefix': config['sms_prefix'],
         'unit_price': uprice,
@@ -3150,7 +3157,7 @@ def get_sms_config_for_country(country, channel_id=None):
         'country': cc,
         'domain': config['domain'] or '',
         'spid': config['spid'] or '',
-        'api_pwd': config['api_pwd'] or '',
+        'api_pwd': provider_secrets.reveal('sms_api_configs.api_pwd', config['api_pwd']) or '',
         'sender_name': config['sender_name'] or '',
         'sms_format': config['sms_format'], 'sms_prefix': config['sms_prefix'],
         'unit_price': uprice,
@@ -9212,7 +9219,7 @@ def get_sms_configs():
             'country': c['country'] or '',
             'domain': c['domain'] or '',
             'spid': c['spid'] or '',
-            'api_pwd': c['api_pwd'] or '',
+            'api_pwd': provider_secrets.reveal('sms_api_configs.api_pwd', c['api_pwd']) or '',
             'sender_name': c['sender_name'] or '',
             'sms_format': c['sms_format'], 'sms_prefix': c['sms_prefix'],
             'ready': sms_audit.ready(dict(c)),
@@ -9248,7 +9255,7 @@ def create_sms_config():
     country = data.get('country', '').strip()
     domain = data.get('domain', '').strip()
     spid = data.get('spid', '').strip()
-    api_pwd = data.get('api_pwd', '').strip()
+    api_pwd = provider_secrets.seal('sms_api_configs.api_pwd', data.get('api_pwd', '').strip())
     sender_name = data.get('sender_name', '').strip()
     if not name:
         return jsonify({'error': 'Nombre es requerido'}), 400
@@ -9278,12 +9285,12 @@ def update_sms_config(config_id):
     if not existing:
         return jsonify(error='Canal no encontrado'), 404
     is_active = data.get('is_active', existing['is_active'])
-    data = {**dict(existing), **data}
+    data = {**provider_secrets.read_row('sms_api_configs', existing), **data}
     name = data.get('name', '').strip()
     country = data.get('country', '').strip()
     domain = data.get('domain', '').strip()
     spid = data.get('spid', '').strip()
-    api_pwd = data.get('api_pwd', '').strip()
+    api_pwd = provider_secrets.seal('sms_api_configs.api_pwd', data.get('api_pwd', '').strip())
     sender_name = data.get('sender_name', '').strip()
     try:
         mode, prefix = sms_numbers.settings(data)
@@ -12028,7 +12035,7 @@ VOICE_STATUS_LABELS = {
 
 def _voice_cfg_to_dict(row, cc=''):
     """Convert a raw voice_configs row to the dict shape used everywhere."""
-    d = dict(row)
+    d = provider_secrets.read_row('voice_configs', row)
     return {
         'id': d.get('id'),
         'name': d.get('name') or '',
@@ -12257,15 +12264,18 @@ def _parse_infin_login_response(resp):
 
 def _persist_voice_scheme_and_token(config, scheme, token, expiry):
     _INFIN_TOKEN_CACHE[_token_cache_key(config)] = {'token': token, 'expiry': expiry}
+    if not os.getenv('PROVIDER_SECRET_KEY'):
+        return  # Legacy read-only mode. Cache new tokens in this process only.
+    db = get_db()
     try:
-        db = get_db()
         tok_col, exp_col = _token_db_columns(config)
         db.execute(
             "UPDATE voice_configs SET voice_scheme=?, %s=?, %s=? WHERE id=?" % (tok_col, exp_col),
-            (scheme, token, expiry, config.get('id')))
+            (scheme, provider_secrets.seal('voice_configs.voice_token', token), expiry, config.get('id')))
         db.commit()
     except Exception:
-        pass
+        db.rollback()
+        app.logger.warning('Voice token persistence unavailable')
 
 
 def infin8linx_get_token(config, force=False):
@@ -12397,7 +12407,7 @@ def infin8linx_make_call(phone, config, extnumber=None, forced_ext='', customuui
         fresh = db.execute(
             'SELECT * FROM voice_configs WHERE id=?', (config.get('id'),)).fetchone()
         if fresh:
-            config = dict(fresh)
+            config = provider_secrets.read_row('voice_configs', fresh)
     except Exception:
         pass
     extnumber = resolved_ext
@@ -12645,7 +12655,7 @@ def infin8linx_get_records(config, starttime, endtime, page=1, perpage=50,
         fresh = db.execute(
             'SELECT * FROM voice_configs WHERE id=?', (config.get('id'),)).fetchone()
         if fresh:
-            config = dict(fresh)
+            config = provider_secrets.read_row('voice_configs', fresh)
     except Exception:
         pass
 
@@ -14814,7 +14824,7 @@ def voice_update_config(config_id):
     row = db.execute("SELECT * FROM voice_configs WHERE id = ?", (config_id,)).fetchone()
     if not row:
         return jsonify({'error': 'Configuracion no encontrada'}), 404
-    row = dict(row)
+    row = provider_secrets.read_row('voice_configs', row)
     name = (data.get('name') or row.get('name') or '').strip()
     country = normalize_country(data.get('country', row.get('country')))
     provider = (data.get('provider') or row.get('provider') or 'infin8linx').strip().lower()
@@ -14849,7 +14859,7 @@ def voice_update_config(config_id):
     sets = ("name=?, country=?, provider=?, api_domain=?, voice_appid=?, voice_accesskey=?,"
             " from_number=?, dest_prefix=?, is_active=?, updated_at=datetime('now')")
     params = [name, country, provider, api_domain.strip(), voice_appid.strip(),
-              voice_accesskey, from_number.strip(), dest_prefix, is_active]
+              provider_secrets.seal('voice_configs.voice_accesskey', voice_accesskey), from_number.strip(), dest_prefix, is_active]
     if token_reset:
         sets += ", voice_token='', voice_token_expiry=0"
         _INFIN_TOKEN_CACHE.pop('vcfg:%s' % config_id, None)
@@ -14885,7 +14895,7 @@ def voice_test_config():
         row = db.execute("SELECT * FROM voice_configs WHERE id = ?", (config_id,)).fetchone()
         if not row:
             return jsonify({'error': 'Configuracion no encontrada'}), 404
-        cfg = dict(row)
+        cfg = provider_secrets.read_row('voice_configs', row)
         cfg['provider'] = (cfg.get('provider') or '').lower()
     else:
         country = normalize_country(data.get('country') or request.args.get('country'))
@@ -14921,24 +14931,15 @@ def voice_test_config():
         token = ((body.get('result') or {}).get('token') or '').strip()
         if not token:
             return jsonify({'error': 'El servidor no devolvio token'}), 400
-        # Persist the working scheme + token so real calls use the right protocol.
-        try:
-            db.execute(
-                "UPDATE voice_configs SET voice_scheme = ?, voice_token = ?, "
-                "voice_token_expiry = ? WHERE id = ?",
-                (scheme, token, int(time.time()) + 12 * 3600, cfg['id']))
-            db.commit()
-        except Exception:
-            pass
-        _INFIN_TOKEN_CACHE[_token_cache_key(cfg)] = {
-            'token': token, 'expiry': int(time.time()) + 12 * 3600}
+        # Use the same encrypted persistence path as normal token refresh.
+        _persist_voice_scheme_and_token(cfg, scheme, token, int(time.time()) + 12 * 3600)
         if pull_requested:
             # Data-call probe: after a successful login, pull a small sample of
             # records via App.Sip_Cdr.GetBill to prove the CDR endpoint works.
             try:
                 fresh = db.execute(
                     "SELECT * FROM voice_configs WHERE id=?", (cfg['id'],)).fetchone()
-                fresh_cfg = dict(fresh) if fresh else cfg
+                fresh_cfg = provider_secrets.read_row('voice_configs', fresh) if fresh else cfg
                 # Infinity interpreta starttime/endtime en SU zona horaria local
                 # (_voice_server_tz_hours, default +8) — igual que en cdr/consulta
                 # activa. Enviar UTC crudo desplazaria la ventana 8h y el probe
@@ -15292,7 +15293,10 @@ def get_email_config():
     row = get_email_config_row()
     if not row:
         return None
-    return dict(row)
+    result = provider_secrets.read_row('email_config', row)
+    if result.get('smtp_password'):
+        result['password'] = result['smtp_password']
+    return result
 
 
 def get_email_fixed_template_row():
@@ -15490,10 +15494,11 @@ def get_email_config_api():
     cfg = get_email_config()
     if not cfg:
         return jsonify({'configured': False, 'has_password': False})
-    cfg.pop('password', None)
-    cfg['is_active'] = bool(cfg['is_active'])
     cfg['configured'] = is_email_configured(cfg)
-    cfg['has_password'] = bool(get_email_config_row()['password'])
+    cfg['has_password'] = bool(cfg.get('password'))
+    for field in provider_secrets.FIELDS['email_config']:
+        cfg.pop(field, None)
+    cfg['is_active'] = bool(cfg['is_active'])
     return jsonify(cfg)
 
 
@@ -15516,15 +15521,19 @@ def save_email_config_api():
     is_active = data.get('is_active')
     if 'is_active' in data and not isinstance(is_active, bool):
         return jsonify({'error': 'Estado SMTP invalido'}), 400
-    password = data.get('password')  # None/'' => keep existing
+    password = data.get('smtp_password') or data.get('password')  # None/'' => keep existing
 
     db = get_db()
     row = get_email_config_row()
     now = datetime.utcnow()
     if row:
+        provider_secrets.read_row('email_config', row)
         new_pwd = row['password']
         if password not in (None, ''):
-            new_pwd = password
+            new_pwd = provider_secrets.seal('email_config.password', password)
+        elif new_pwd and os.getenv('PROVIDER_SECRET_KEY'):
+            previous = provider_secrets.reveal('email_config.password', new_pwd)
+            new_pwd = provider_secrets.seal('email_config.password', previous)
         db.execute(
             "UPDATE email_config SET provider=?, host=?, port=?, use_ssl=?, use_tls=?, "
             "username=?, password=?, from_email=?, from_name=?, unit_price=COALESCE(?,unit_price), is_active=COALESCE(?,is_active), updated_at=? "
@@ -15537,8 +15546,20 @@ def save_email_config_api():
             "INSERT INTO email_config (provider, host, port, use_ssl, use_tls, username, password, "
             "from_email, from_name, unit_price, is_active, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (provider, host, port, use_ssl, use_tls, username,
-             password or '', from_email, from_name, unit_price, data.get('is_active', True), now)
+             provider_secrets.seal('email_config.password', password or ''), from_email, from_name, unit_price, data.get('is_active', True), now)
         )
+    # Some installations have separate SMTP/IMAP fields. Never add columns at runtime.
+    saved = get_email_config_row()
+    for name in ('smtp_password', 'imap_password'):
+        if name not in saved.keys():
+            continue
+        incoming = data.get(name) or (password if name == 'smtp_password' else None)
+        if not incoming and not (saved[name] and os.getenv('PROVIDER_SECRET_KEY')):
+            continue
+        field = 'email_config.' + name
+        value = incoming or provider_secrets.reveal(field, saved[name])
+        db.execute(f'UPDATE email_config SET {name}=? WHERE id=?',
+                   (provider_secrets.seal(field, value), saved['id']))
     db.commit()
     invalidate_stats_cache()
     return jsonify({'message': 'Configuracion de correo guardada'})
@@ -17763,6 +17784,7 @@ with app.app_context():
         """).fetchone()
         if not role:
             raise RuntimeError('Invalid runtime database privileges')
+        provider_secrets.check_runtime(db)
         db.execute(staff_schema.contract())
         db.execute('SELECT quota_country,quota_used FROM sms_attempts LIMIT 0')
         db.execute('SELECT billing_country,billing_micros,quota_used FROM sms_billed_attempts LIMIT 0')

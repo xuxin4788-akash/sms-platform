@@ -37,6 +37,7 @@ services:
       - DEPLOY_RUN_PORT=5000
       - WATCH_STATE_DIR=/app/logs/.work-pulses
       - FLASK_ENV=production
+      - PROVIDER_SECRET_KEY=${PROVIDER_SECRET_KEY:-}
       - STAFF_DOCUMENT_KEY=${STAFF_DOCUMENT_KEY:-}
       - EXTENSION_KEY=${EXTENSION_KEY:-}
       - FLASK_SECRET_KEY=${FLASK_SECRET_KEY:?Set FLASK_SECRET_KEY in .env}
