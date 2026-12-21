@@ -60,3 +60,29 @@ printf '%s\n' 'FROM sms-local:staff-browser-deps' 'RUN chromium --version && pyt
 镜像存在不代表测试通过。阶段 0 必须通过 13 项浏览器测试且无跳过。OSS 使用 boto3 s3 签名和虚拟主机寻址。
 新探针通过后才核查上次固定的虚构对象，只有授权 GET 成功时才删除旧对象，必须确认 404 NoSuchKey。
 403 无法证明对象是否存在。不得以修改桶公开权限、关闭匿名检查或忽略清理失败作为放行手段。
+
+## 2026-12-21 单机预检及切换
+
+生产应用固定 b23f1b0。运维提交只通过 git show 导出，不把 main 最新提交直接合入生产。
+没有第二台构建机时，先 git fetch origin main，使用如下两文件上下文。此步骤需要访问 Docker Hub、Debian 和 PyPI，
+不传入生产配置、构建参数或凭据，不在宿主安装 Python 包。代理站点只允许临时挂载经审核的公开 CA 链，禁止关闭 TLS 校验。
+
+```bash
+( set -euo pipefail; cd /opt/sms-platform; umask 077
+d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT
+git archive 7bd63dc7225deefdf66713742b07c2a0d940ac1c requirements.txt deploy/staff-browser.Dockerfile | tar -xC "$d"
+DOCKER_BUILDKIT=1 docker build -t sms-local:staff-browser-qa -f "$d/deploy/staff-browser.Dockerfile" "$d" )
+```
+
+浏览器用例通过独立临时源码树运行，断网执行，不修改发布镜像。阶段 0 通过后保留证据目录和候选镜像。
+维护窗口为北京时间 15:00–16:00，建议 15:00 开始。剩余不足 15 分钟不启动，停写、迁移、开放前还会复核剩余时间。
+脚本由值班人员手动启动。建议在 tmux 中执行，避免控制台断开。不会生成定时器。
+
+停写前运行全量备份及隔离验证。停写后使用 PG16 CREATE DATABASE ... TEMPLATE 保留禁连 v1 副本，
+独立校验数据库级权限，逐字节比对迁移前后摘要。旧数据目录、阶段 0 证据及本次备份都按敏感数据保护。
+要求 Compose 支持 !reset，公网关闭时先重建不映射端口的 Nginx 检查新配置和 HTTPS 静态文件。
+正式启动 worker 前写入 writes-open。此前失败，自动恢复停写点 v1、配置和原镜像；
+此后任何后台任务都可能已经写入或发送通知，只允许用 v2 恢复服务并人工排查，禁止覆盖新数据。
+中断计时从请求停止 Nginx 到重新发布 443 并通过容器内 HTTPS 登录页检查，不包含外网客户端链路。
+成功后禁连副本仍占用空间，审核确认及备份留存期满足前不要删除。切换完成后无需浏览器镜像时，
+确认没有容器使用再执行 docker image rm sms-local:staff-browser-qa。禁止全局清理镜像。
