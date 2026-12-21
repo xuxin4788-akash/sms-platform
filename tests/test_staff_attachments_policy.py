@@ -36,12 +36,30 @@ class Limits(unittest.TestCase):
                 STAFF_OSS_ACCESS_KEY_ID='fake',STAFF_OSS_ACCESS_KEY_SECRET='fake'):
             store=storage.backend()
             cfg=client.call_args.kwargs['config']
+            self.assertEqual(cfg.signature_version,'s3')
             self.assertEqual(cfg.s3['addressing_style'],'virtual')
             self.assertEqual(cfg.request_checksum_calculation,'when_required')
             self.assertEqual(cfg.response_checksum_validation,'when_required')
             store.put('test',b'cipher')
             store.delete('test')
             client.return_value.delete_object.assert_called_once()
+
+    @patch.dict(os.environ, {"AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull}, clear=True)
+    def test_signed_wire_requests(self):
+        # Inspect the final signed request without opening a socket.
+        from urllib.parse import urlsplit
+        store = storage.OSS('fixture', storage.ENDPOINT, storage.REGION, 'fake', 'fake')
+        with patch.object(store.client._endpoint.http_session, 'send', side_effect=RuntimeError) as send:
+            for method, operation, args in [('PUT',store.put,(b'cipher',)),('GET',store.get,()),('DELETE',store.delete,())]:
+                with self.subTest(method=method), self.assertRaises(RuntimeError):
+                    operation('staff/v1/fixture', *args)
+                request = send.call_args.args[0]
+                self.assertEqual(request.method,method)
+                self.assertEqual(urlsplit(request.url).hostname,'fixture.'+storage.ENDPOINT)
+                self.assertTrue(request.headers['Authorization'].startswith(b'AWS '))
+                self.assertNotIn(b'aws-chunked',request.headers.get('Content-Encoding',b''))
+                if method=='PUT':
+                    self.assertEqual(request.headers['Content-Length'],'6')
 
     def test_schedule(self):
         stop=Mock()

@@ -2,7 +2,15 @@
 # Run against a disposable database on loopback only. Never pass host env files.
 set -euo pipefail
 image=${1:?candidate image}
-pg=$(docker run -d --rm --network none --memory 384m --cpus 0.6   --tmpfs /var/lib/postgresql/data:rw,size=200m   -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16-alpine)
+# The full suite generates WAL through the final DROP SCHEMA. Only the
+# disposable --staff test database gets additional headroom, never the app.
+memory=384m
+data_size=200m
+if [[ ${2:-} == --staff ]]; then
+    memory=640m
+    data_size=384m
+fi
+pg=$(docker run -d --rm --network none --memory "$memory" --cpus 0.6 --tmpfs "/var/lib/postgresql/data:rw,size=$data_size"   -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16-alpine)
 trap 'docker stop -t 3 "$pg" >/dev/null || true' EXIT
 for i in {1..45}; do
   if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi

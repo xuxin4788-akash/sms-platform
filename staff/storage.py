@@ -21,7 +21,7 @@ class OSS:
         self.bucket = bucket
         self.client = boto3.client('s3', endpoint_url='https://'+endpoint,
             aws_access_key_id=access, aws_secret_access_key=secret, region_name=region,
-            config=Config(s3={'addressing_style':'virtual'}, signature_version='s3v4',
+            config=Config(s3={'addressing_style':'virtual'}, signature_version='s3',
                 request_checksum_calculation='when_required',response_checksum_validation='when_required',
                 connect_timeout=3,read_timeout=6,retries={'total_max_attempts':2}))
 
