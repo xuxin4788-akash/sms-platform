@@ -60,7 +60,7 @@ class ReviewBrowser(unittest.TestCase):
                 expect(p.locator('.sidebar-nav a:visible')).to_have_count(1)
                 expect(p.locator('#quick-sms-fab')).not_to_be_visible()
                 p.evaluate("location.hash='#/send'")
-                p.wait_for_url('**#/staff-onboarding',timeout=4000)
+                expect(p).to_have_url(re.compile(r'#/staff-onboarding$'),timeout=4000)
                 expect(p.locator('.hire h1')).to_be_visible()
                 return p
             hr=login('hr_recruiter')
