@@ -459,50 +459,25 @@ def install(app, deps):
         if rec_scope_eml.strip():
             _eml_cond = "(" + rec_scope_eml.strip().replace("WHERE", "", 1).strip() + ") AND (" + _win_eml + ")"
 
-        stats_join = (
-            f" LEFT JOIN (SELECT {sms_key} AS k, COUNT(*) AS n FROM sms_records sr WHERE {_sms_cond} GROUP BY k) sms_s "
-        f"ON sms_s.k = {c_key}"
-        f" LEFT JOIN (SELECT {voc_key} AS k, COUNT(*) AS n, COALESCE(SUM(CASE WHEN vr.status='completed' THEN vr.duration ELSE 0 END),0) AS t FROM voice_records vr WHERE {_voc_cond} GROUP BY k) voc_s "
-        f"ON voc_s.k = {c_key}"
-        f" LEFT JOIN (SELECT LOWER(TRIM(er.recipient_email)) AS ek, COUNT(*) AS n FROM email_records er WHERE {_eml_cond} GROUP BY ek) eml_s "
-        f"ON eml_s.ek = LOWER(TRIM(COALESCE(c.email,'')))"
-        )
-
-        where, scope_params = _contact_scope_for_group(
+        where, params = _contact_scope_for_group(
             "c", g.user['id'], g.user['role'], group_id)
-        query = ("SELECT c.*, cg.name as group_name, "
-                 "COALESCE(NULLIF(TRIM(u.full_name), ''), u.username) AS owner_name, "
-                 "COALESCE(sms_s.n,0) AS sms_count, COALESCE(voc_s.n,0) AS call_count, COALESCE(voc_s.t,0) AS talk_time, "
-                 "COALESCE(eml_s.n,0) AS email_count "
-                 "FROM contacts c "
-                 "LEFT JOIN contact_groups cg ON c.group_id = cg.id "
-                 "LEFT JOIN users u ON c.created_by = u.id " + stats_join + " WHERE " + where)
-        count_query = ("SELECT COUNT(*) as total FROM contacts c " + stats_join + " WHERE " + where)
-        # Param order follows SQL placeholder order: the rec-scope ?s live inside
-        # the SMS/voice/email aggregation subqueries (which appear BEFORE the outer WHERE),
-        # so rec_params must be bound first (once per subquery), then the contact-scope
-        # params + group_id.
-        params = list(rec_params) + list(rec_params) + list(rec_params) + list(scope_params)
+        params = list(params)
         if 'contact_id' in request.args:
             cid = request.args.get('contact_id', type=int)
             if not cid or not 0 < cid <= 2147483647:
                 return jsonify(error='Contacto inválido'), 400
-            query += " AND c.id=?"
-            count_query += " AND c.id=?"
+            where += " AND c.id=?"
             params.append(cid)
         if search:
             condition = " AND (c.name LIKE ? OR c.phone LIKE ? OR c.notes LIKE ? OR c.email LIKE ?)"
-            query += condition
-            count_query += condition
+            where += condition
             params.extend([f'%{search}%'] * 4)
         if group_id:
-            query += " AND c.group_id = ?"
-            count_query += " AND c.group_id = ?"
+            where += " AND c.group_id = ?"
             params.append(int(group_id))
         remark = request.args.get('remark', '').strip()
         if remark:
-            query += " AND c.remark = ?"
-            count_query += " AND c.remark = ?"
+            where += " AND c.remark = ?"
             params.append(remark)
         # Activity range filters (reference the aggregated join aliases).
         activity_filters = []
@@ -512,27 +487,96 @@ def install(app, deps):
                 op = '<=' if ismax else '>='
                 cond = f"COALESCE({alias}.n,0) {op} ?"
                 activity_filters.append((cond, int(val)))
-        for cond, val in activity_filters:
-            query += " AND " + cond
-            count_query += " AND " + cond
-            params.append(val)
-        total = db.execute(count_query, params).fetchone()['total']
-        # Ordering (default: call_count ascending, so least-called come first).
-        order = {
-            'calls_asc': "call_count ASC, sms_count ASC, c.created_at DESC",
-            'calls_desc': "call_count DESC, sms_count DESC, c.created_at DESC",
-            'sms_asc': "sms_count ASC, call_count ASC, c.created_at DESC",
-            'sms_desc': "sms_count DESC, call_count DESC, c.created_at DESC",
-            'newest': "c.created_at DESC",
-        }.get(sort, "call_count ASC, sms_count ASC, c.created_at DESC")
-        query += f" ORDER BY {order}, c.id DESC LIMIT ? OFFSET ?"
-        params.extend([per_page, offset])
-        contacts = db.execute(query, params).fetchall()
+        # A pure contact count needs no history. With activity filters, count
+        # and page share a single filtered result, including out-of-range pages.
+        if not activity_filters:
+            total = db.execute("SELECT COUNT(*) AS total FROM contacts c WHERE " + where,
+                               params).fetchone()['total']
+            if offset >= total:
+                return jsonify(contacts=[], total=total, page=page, per_page=per_page,
+                               total_pages=(total + per_page - 1) // per_page)
+
+        orders = {
+            'calls_asc': 'call_count ASC, sms_count ASC, ',
+            'calls_desc': 'call_count DESC, sms_count DESC, ',
+            'sms_asc': 'sms_count ASC, call_count ASC, ',
+            'sms_desc': 'sms_count DESC, call_count DESC, ',
+            'newest': '',
+        }
+        order = orders.get(sort, orders['calls_asc']) + 'created_at DESC, id DESC'
+        early = sort == 'newest' and not activity_filters
+        limit = ' ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?' if early else ''
+        if early:
+            params.extend([per_page, offset])
+
+        # Collapse repeated raw numbers before normalizing. Group again by tail
+        # so different formats combine and duplicate contacts never multiply counts.
+        # Keep the original record visibility independent of contact ownership.
+        filters = ''.join(' AND ' + cond for cond, _ in activity_filters)
+        params.extend(rec_params * 2)
+        params.extend(val for _, val in activity_filters)
+        page_limit = '' if early else ' LIMIT ? OFFSET ?'
+        if not early:
+            params.extend([per_page, offset])
+        params.extend(rec_params)
+        totals = ('SELECT COUNT(*) AS n FROM ranked' if activity_filters
+                  else 'SELECT 0 AS n')
+        query = f"""
+            WITH visible AS (
+                SELECT c.id, c.created_at, {c_key} AS k
+                FROM contacts c WHERE {where}{limit}
+            ), phones AS (SELECT DISTINCT k FROM visible),
+            sms AS (
+                SELECT {sms_key} AS k, SUM(sr.n) AS n FROM (
+                    SELECT sr.phone, COUNT(*) AS n FROM sms_records sr
+                    WHERE {_sms_cond} GROUP BY sr.phone
+                ) sr GROUP BY 1
+            ), calls AS (
+                SELECT {voc_key} AS k, SUM(vr.n) AS n, SUM(vr.t) AS t FROM (
+                    SELECT vr.phone, COUNT(*) AS n,
+                           SUM(CASE WHEN vr.status='completed' THEN vr.duration ELSE 0 END) AS t
+                    FROM voice_records vr WHERE {_voc_cond} GROUP BY vr.phone
+                ) vr GROUP BY 1
+            ), metrics AS (
+                SELECT p.k, COALESCE(sms_s.n,0) AS sms_count,
+                       COALESCE(voc_s.n,0) AS call_count, COALESCE(voc_s.t,0) AS talk_time
+                FROM phones p LEFT JOIN sms sms_s ON sms_s.k=p.k
+                LEFT JOIN calls voc_s ON voc_s.k=p.k WHERE 1=1 {filters}
+            ), ranked AS (
+                SELECT v.id, v.created_at, m.sms_count, m.call_count, m.talk_time
+                FROM visible v JOIN metrics m ON m.k=v.k
+            ), selected AS (
+                SELECT * FROM ranked ORDER BY {order}{page_limit}
+            ), page_keys AS (
+                SELECT s.*, LOWER(TRIM(COALESCE(c.email,''))) AS ek
+                FROM selected s JOIN contacts c ON c.id=s.id
+            ), mail AS (
+                SELECT LOWER(TRIM(er.recipient_email)) AS ek, COUNT(*) AS n
+                FROM email_records er WHERE {_eml_cond}
+                  AND LOWER(TRIM(er.recipient_email)) IN (SELECT ek FROM page_keys)
+                GROUP BY 1
+            )
+            SELECT c.*, cg.name AS group_name,
+                   COALESCE(NULLIF(TRIM(u.full_name), ''), u.username) AS owner_name,
+                   p.sms_count, p.call_count, p.talk_time, COALESCE(mail.n,0) AS email_count,
+                   totals.n AS _filtered_total
+            FROM ({totals}) totals LEFT JOIN page_keys p ON 1=1
+            LEFT JOIN contacts c ON c.id=p.id
+            LEFT JOIN contact_groups cg ON c.group_id=cg.id
+            LEFT JOIN users u ON c.created_by=u.id
+            LEFT JOIN mail ON mail.ek=p.ek
+            ORDER BY {', '.join('p.' + part for part in order.split(', '))}
+        """
+        rows = db.execute(query, params).fetchall()
+        if activity_filters:
+            total = rows[0]['_filtered_total']
+        contacts = [row for row in rows if row['id'] is not None]
         last_call = _last_call_map(contacts)
 
         contact_list = []
         for c in contacts:
             d = dict(c)
+            d.pop('_filtered_total')
             d['last_call'] = last_call.get(_phone_digits_tail(d.get('phone')))
             try:
                 d['sms_count'] = int(d.get('sms_count') or 0)
