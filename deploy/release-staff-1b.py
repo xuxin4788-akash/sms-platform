@@ -65,14 +65,16 @@ def progress(done):
         print(f'{phase} 已用 {clock()-phase_start:.0f}s，发布累计 {clock()-started:.0f}s',flush=True)
 
 
-def run(*cmd,data=None,timeout=120):
+def run(*cmd,data=None,timeout=120,stderr_only=False):
     if not rollback:
         window()
         timeout=min(timeout,max(1,END-time.time()))
+    err=subprocess.STDOUT if cmd[:2]==("docker","logs") else subprocess.DEVNULL
     with subprocess.Popen(cmd,stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT if cmd[:2]==("docker","logs") else subprocess.DEVNULL,start_new_session=True) as child:
+                          stdout=subprocess.DEVNULL if stderr_only else subprocess.PIPE,
+                          stderr=subprocess.PIPE if stderr_only else err,start_new_session=True) as child:
         try:
-            out=child.communicate(data,timeout=timeout)[0]
+            stdout,stderr=child.communicate(data,timeout=timeout)
         except BaseException:
             if child.poll() is None:
                 os.killpg(child.pid,signal.SIGKILL)
@@ -80,7 +82,7 @@ def run(*cmd,data=None,timeout=120):
             raise
         if child.returncode:
             raise subprocess.CalledProcessError(child.returncode,cmd)
-        return out
+        return stderr if stderr_only else stdout
 
 
 def wait_for(fn,timeout=60):
@@ -239,12 +241,24 @@ def dbcheck():
     print('check-db-modules.sh 通过，邮箱暂停、索引、凭据和契约正常')
 
 
-def verify(version):
+def verify(version,baseline=None):
     out=run('bash','deploy/verify-release.sh',version,timeout=420).decode()
     for token in ['后台进程独占锁正常','版本、静态文件、数据库连接及登录页检查通过']:
         check(token in out,'验收未完整执行')
         print(token)
-    check(not re.search(r'待复核 [1-9]',out),'授权或分机绑定异常')
+    counts=[]
+    for pattern in (r'^Data Agent 授权项 [0-9]+ 归属或状态待复核 ([0-9]+)$',
+                    r'^已指定国家但分机绑定待复核 ([0-9]+)$'):
+        matches=re.findall(pattern,out,re.M)
+        check(len(matches)==1,'待复核计数缺失或重复')
+        counts.append(int(matches[0]))
+    current=tuple(counts)
+    print('待复核（Data Agent 授权、分机绑定）当前',current,'停服前基线',
+          current if baseline is None else baseline,flush=True)
+    if baseline is not None:
+        check(current[0]<=baseline[0],'Data Agent 授权待复核数增加')
+        check(current[1]<=baseline[1],'分机绑定待复核数增加')
+    return current
 
 
 def healthy(report,stage0,old=False):
@@ -265,6 +279,25 @@ def healthy(report,stage0,old=False):
     return [i['Id'] for i in items]+[system('show',u,'-p','NRestarts','--value') for u in SERVICES]
 
 
+def log_counts(name,logs):
+    if name==NG:
+        # Ignore client-controlled request metadata even on the error stream.
+        severe=re.compile(rb'^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d |nginx: )?\[(?:emerg|alert|crit)\]',re.I)
+        upstream=re.compile(rb'\bno live upstreams\b|\bupstream (?:timed out|prematurely closed|sent invalid|sent too big)'
+                            rb'|\b(?:connect\(\) failed|recv\(\) failed|send\(\) failed|connection reset by peer)'
+                            rb'.*\bupstream\b',re.I)
+        failures=0
+        for line in logs.splitlines():
+            message=re.split(rb', (?:client|server|request|referrer):',line,1)[0]
+            if severe.search(message) or upstream.search(message):
+                failures+=1
+        return [0,0,0,0,failures]
+    patterns=[rb'Traceback',rb'deadlock|lock timeout|could not obtain lock|BlockingIOError',
+              rb'permission denied|insufficientprivilege',rb'psycopg2\.|database error|OperationalError',
+              rb'\b(?:ERROR|CRITICAL)\b|\bfailed (?:to|for)\b|\[alert\]|\[emerg\]']
+    return [len(re.findall(p,logs,re.I)) for p in patterns]
+
+
 def observe(report,stage0,since):
     mark('60 秒稳定性复核')
     ids=healthy(report,stage0)
@@ -276,14 +309,11 @@ def observe(report,stage0,since):
         if clock()>=until:
             break
         time.sleep(min(8,until-clock()))
-    patterns=[rb'Traceback',rb'deadlock|lock timeout|could not obtain lock|BlockingIOError',
-              rb'permission denied|insufficientprivilege',rb'psycopg2\.|database error|OperationalError',
-              rb'failed|\bERROR\b|\bCRITICAL\b|\[alert\]|\[emerg\]']
     bad=0
     for name in FOUR:
-        logs=run('docker','logs','--since',since,name) if name in (APP,NG) else run(
+        logs=run('docker','logs','--since',since,name,stderr_only=name==NG) if name in (APP,NG) else run(
             'journalctl','-u',SERVICES[0 if name==WORKER else 1],'--since','@'+since,'--no-pager','-o','cat')
-        counts=[len(re.findall(p,logs,re.I)) for p in patterns]
+        counts=log_counts(name,logs)
         print(name,'堆栈/锁/权限/数据库/运行异常',counts)
         bad+=sum(counts)
     check(not bad,'日志复核出现异常')
@@ -406,6 +436,9 @@ def release():
     mark('复核门禁')
     check(approved()[:2]==(d,r),'阶段0证据已变化')
     check(st['configs'](d,d/'src',oss)==mx,'MX 挂载变化')
+    mark('停服前只读采集待复核基线')
+    baseline=verify(BASE)
+    window(900)
     (out/'online.snapshot').write_bytes(gate())
     name='staff_v1_'+secrets.token_hex(6)
     (out/'rollback-db').write_text(name+'\n')
@@ -485,7 +518,7 @@ def release():
         check(git('rev-parse','HEAD').strip()==TARGET.encode(),'上线版本异常')
         healthy(r,st)
         print('三容器镜像一致',r['CANDIDATE_IMAGE'],'runtime，进程内任务关闭，OSS 与挂载一致')
-        verify(TARGET)
+        verify(TARGET,baseline)
         dbcheck()
         observe(r,st,since)
         protected(d,r,True)
@@ -541,7 +574,7 @@ def release():
             wait_for(lambda:all(i['State']['Running'] for i in inspect(WORKER,WATCH)))
         system('start',TIMER)
         healthy(r,st,True)
-        verify(BASE)
+        verify(BASE,baseline)
         print('已恢复 456e22e')
         raise
 

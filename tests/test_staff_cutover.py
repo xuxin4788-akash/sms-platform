@@ -7,7 +7,7 @@ import runpy
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 SCRIPT=Path(__file__).resolve().parents[1]/'deploy/release-staff-1b.py'
 
@@ -37,8 +37,66 @@ class Cutover(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 n['nginx']()
 
+    def test_observe_streams(self):
+        n=self.ns
+        with patch.dict(n,run=Mock(return_value=b''),mark=Mock(),healthy=Mock(return_value=[]),
+                        clock=Mock(side_effect=[0,60]),panel=lambda:True):
+            n['observe']({}, {}, '100')
+            for name in (n['APP'],n['NG']):
+                n['run'].assert_any_call('docker','logs','--since','100',name,stderr_only=name==n['NG'])
+        with patch.dict(n,window=Mock()),patch('subprocess.Popen') as popen:
+            child=popen.return_value.__enter__.return_value
+            child.returncode=0
+            child.communicate.return_value=(None,b'[crit] failure')
+            self.assertEqual(n['run']('docker','logs',n['NG'],stderr_only=True),b'[crit] failure')
+            self.assertEqual(popen.call_args.kwargs['stdout'],subprocess.DEVNULL)
+            self.assertEqual(popen.call_args.kwargs['stderr'],subprocess.PIPE)
+
+    def test_nginx_service_errors_only(self):
+        n=self.ns
+        logs=(b'GET /?status=failed HTTP/1.1\n'
+              b'[error] open() "/.env" failed (13: Permission denied), client: test, request: "GET /[crit] upstream timed out"\n'
+              b'[info] client prematurely closed connection while connecting to upstream\n')
+        self.assertEqual(sum(n['log_counts'](n['NG'],logs)),0)
+        for msg in (b'nginx: [emerg] bad config',b'[alert] failure',b'2026/12/21 07:01:00 [crit] failure',
+                    b'[error] connect() failed (111: Connection refused) while connecting to upstream, client: x',
+                    b'[error] upstream timed out',b'[error] no live upstreams'):
+            self.assertEqual(sum(n['log_counts'](n['NG'],msg)),1,msg)
+
+    def test_application_log_counts(self):
+        n=self.ns
+        for name in n['FOUR'][:3]:
+            count=n['log_counts']
+            self.assertEqual(sum(count(name,b'failed=0 failed: 0 ?status=failed')),0)
+            for msg in (b'ERROR',b'CRITICAL',b'Worker failed to boot',b'Failed for job',b'[alert]',b'[emerg]'):
+                self.assertEqual(count(name,msg)[4],1,msg)
+            self.assertEqual(count(name,b'Traceback deadlock permission denied OperationalError'),[1,1,1,1,0])
+
+    def test_review_counts(self):
+        n=self.ns
+        def output(a,b):
+            return ('后台进程独占锁正常\n'
+                    f'Data Agent 授权项 200 归属或状态待复核 {a}\n'
+                    f'已指定国家但分机绑定待复核 {b}\n'
+                    '版本、静态文件、数据库连接及登录页检查通过\n').encode()
+        with patch.dict(n,run=Mock(return_value=output(12,3)),print=Mock()):
+            baseline=n['verify'](n['BASE'])
+            self.assertEqual(baseline,(12,3))
+            for version in (n['BASE'],n['TARGET']):
+                for pair in (baseline,(10,2),(0,0)):
+                    n['run'].return_value=output(*pair)
+                    self.assertEqual(n['verify'](version,baseline),pair)
+                for pair in ((13,0),(0,4)):
+                    n['run'].return_value=output(*pair)
+                    with self.assertRaisesRegex(RuntimeError,'待复核数增加'):
+                        n['verify'](version,baseline)
+                for bad in (output('?',0),output(0,''),output(1,2)*2):
+                    n['run'].return_value=bad
+                    with self.assertRaisesRegex(RuntimeError,'计数缺失或重复'):
+                        n['verify'](version,baseline)
+
     def test_rollback_only_before_open(self):
-        for fault in ['busy','migration','summary','dbcheck','observe']:
+        for fault in ['busy','baseline','migration','summary','dbcheck','observe']:
             with self.subTest(fault=fault):
                 self.simulate(fault)
 
@@ -80,6 +138,9 @@ class Cutover(unittest.TestCase):
         mocks={k:Mock() for k in ['active','idle','clean','protected','lock','contract','config','window',
                'permissions','healthy','verify','restore','system','start_web','wait_for','nginx','dbcheck','observe']}
         mocks['config'].side_effect=lambda d,r,apply: (work/'.env').write_bytes(b'candidate' if apply else b'')
+        mocks['verify'].return_value=(12,3)
+        if fault=='baseline':
+            mocks['verify'].side_effect=RuntimeError(fault)
         mocks['gate']=Mock(return_value=b'ok')
         mocks['snapshot']=Mock(return_value=b'ok')
         if fault=='summary':
@@ -94,8 +155,11 @@ class Cutover(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 n['release']()
             self.assertEqual(mocks['restore'].called,fault in ('migration','summary','dbcheck'))
-            if fault=='busy':
+            if fault in ('busy','baseline'):
                 mocks['system'].assert_not_called()
+            else:
+                version=n['TARGET'] if fault=='observe' else n['BASE']
+                self.assertEqual(mocks['verify'].call_args_list,[call(n['BASE']),call(version,(12,3))])
             if fault=='observe':
                 mocks['observe'].assert_called_once()
                 self.assertFalse(n['rollback'] and mocks['restore'].called)
