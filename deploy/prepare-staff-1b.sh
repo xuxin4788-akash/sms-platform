@@ -583,7 +583,15 @@ def main():
     dump=latest_dump()
     for name in ['postgres:16-alpine','node:22-alpine']:
         run('docker','image','inspect',name)
-    ok=browser(src,d)
+    # Use the tested SPA assertion only in the disposable browser tree.
+    # The deployment image and its manifest still use the untouched TARGET tests.
+    qa='7bd63dc7225deefdf66713742b07c2a0d940ac1c'
+    with tempfile.TemporaryDirectory(dir=d) as temp:
+        browser_tree=Path(temp)/'qa'
+        shutil.copytree(src,browser_tree)
+        test='tests/test_staff_onboarding_browser.py'
+        (browser_tree/test).write_bytes(run('git','show',qa+':'+test))
+        ok=browser(browser_tree,d)
     require(ok,'BROWSER_OK=0，先准备 sms-local:staff-browser-qa 后重跑，未上传对象')
     stage('隐藏输入 OSS 凭据，仅生成 0600 的候选配置')
     oss=credential_input(d)
