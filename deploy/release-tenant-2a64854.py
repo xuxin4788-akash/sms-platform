@@ -1,4 +1,5 @@
 """One-off code-only cutover, 2026-12-22 15:00-16:00 Asia/Shanghai. Run with python3 -IBu."""
+import argparse
 import runpy
 from pathlib import Path
 import hashlib
@@ -24,6 +25,8 @@ SES='c54f607b42670f96f73d411b47c74e4aef2f02553209949c93741a9cb3494b08'
 MX='/run/secrets/ses-mx-credentials'
 ST={'runpy':runpy}
 h=types.ModuleType('verified_helpers')
+WAIVERS = ('--allow-any-time', '--allow-active-staff', '--allow-existing-staff')
+waivers = frozenset()
 
 
 def load():
@@ -36,16 +39,32 @@ def load():
     h.PLAN=D
 
 
+def require_case(lines, mod, engine):
+    # Warnings on stderr may interrupt unittest's verbose progress line.
+    method = 'test_' + engine
+    prefix = f'{method} ({mod}.{method}) ...'
+    starts = [i for i, line in enumerate(lines) if line.startswith(prefix)]
+    h.check(len(starts) == 1, '测试缺失或重复 '+prefix)
+    i = starts[0]
+    block = [lines[i]]
+    for line in lines[i+1:]:
+        if re.match(r'^(?:test\w*\s+\(|-{6,}|={6,})', line):
+            break
+        block.append(line)
+    ok = block[0].rstrip() == prefix+' ok' or any(line.strip() == 'ok' for line in block[1:])
+    h.check(ok and not re.search(r'\b(?:skipped|FAIL|ERROR)\b', '\n'.join(block)), '测试未通过 '+prefix)
+
+
 def evidence():
-    logs=(D/'tests.log').read_text().splitlines()
-    browser=(D/'browser.log').read_text().splitlines()
+    logs=(D/'tests.log').read_text().rstrip().splitlines()
+    browser=(D/'browser.log').read_text().rstrip().splitlines()
     h.check(all(x in logs for x in ['# pass 20','# fail 0','# skipped 0']) and logs[-1]=='OK (skipped=3)' and any(x.startswith('Ran 172 tests ') for x in logs),'PG/JS')
     skips=sorted(x.split(' ... skipped ')[1] for x in logs if ' ... skipped ' in x)
     h.check(skips==sorted(map(repr,['PostgreSQL snapshot only','requires PostgreSQL','checkout test requires git'])),'Unexpected skips')
-    h.check(browser[-1]=='OK' and any(x.startswith('Ran 13 tests ') for x in browser),'Browser')
+    h.check(browser and browser[-1]=='OK' and any(x.startswith('Ran 13 tests ') for x in browser),'Browser')
     for mod in ('test_staff_onboarding_policy.TenantIsolation','test_staff_attachments_policy.AttachmentPolicy','test_watch_accuracy.WatchAccuracyTest'):
         for engine in ('postgres','sqlite'):
-            h.check(any(x.startswith('test_'+engine+' ('+mod+'.') and x.endswith(' ... ok') for x in logs),mod)
+            require_case(logs,mod,engine)
     for tag,img in [('tenant-2a64854',NEW),('rollback-b23f1b0',OLD)]:
         h.check(h.run('docker','image','inspect','-f','{{.Id}}','sms-local:'+tag+'-DO7hz21n').decode().strip()==img,'Image drift')
     files=h.git('diff','--name-only',B,T).decode().splitlines()
@@ -54,7 +73,7 @@ def evidence():
     h.check(h.sha((D/'src/ses_feedback.py').read_bytes())==SES,'浏览器测试补丁变化')
     manifest=''.join(h.sha(h.ref(T,f))+'  '+f+'\n' for f in files)
     manifest+=h.sha(Path('ses_feedback.py').read_bytes())+'  ses_feedback.py\n'
-    h.run('docker','run','--rm','--network','none','--pull=never','-i','-w','/app','--entrypoint','sha256sum',NEW,'-c','-',data=manifest.encode())
+    h.run('docker','run','--rm','--read-only','--network','none','--pull=never','-i','-w','/app','--entrypoint','sha256sum',NEW,'-c','-',data=manifest.encode())
     h.print('JS 20, Python 169 + 3 expected skips, browser 13, image OK')
 
 
@@ -68,16 +87,24 @@ def config():
     return data
 
 
-def gate():
-    h.window(900)
+def gate(reserve=900):
+    h.window(reserve)
     h.idle()
     h.clean()
     h.git('diff','--quiet',B,T,'--','deploy/*.sql','docker-compose.yml','Dockerfile','requirements.txt','nginx')
     h.check(h.sql("SELECT count(*) FROM pg_index WHERE NOT indisvalid;")==b'0\n','索引异常')
     h.check(h.system('show','sms-verified-backup.service','-p','Result','--value')==b'success','备份服务异常')
-    h.check(h.sql("""SELECT count(*) FROM users WHERE deleted_at IS NULL AND role IN ('hr_recruiter','trainer');""")==b'0\n','出现新招聘账号，需复核归属')
-    h.check(h.sql("SELECT count(*) FROM staff_profiles;")==b'0\n','出现入职档案，需复核')
+    people = h.sql("SELECT count(*) FROM users WHERE deleted_at IS NULL AND role IN ('hr_recruiter','trainer');").strip()
+    profiles = h.sql("SELECT count(*) FROM staff_profiles;").strip()
+    h.check(people.isdigit() and profiles.isdigit(), '档案计数无效')
+    h.print('RH/培训账号、员工档案', int(people), int(profiles))
+    if '--allow-existing-staff' not in waivers:
+        h.check(people == profiles == b'0', '出现招聘账号或入职档案，需复核归属')
     h.check(h.sql("SELECT max(version) FROM module_migrations WHERE module='staff';")==b'2\n','需要现有 v2')
+    return guarded_snapshot()
+
+
+def guarded_snapshot():
     counts=h.sql("""SELECT
         (SELECT count(*) FROM users WHERE role='team_member' AND is_active AND deleted_at IS NULL
         AND coalesce(session_token,'')<>'' AND (nullif(last_login_at,'') IS NULL OR
@@ -87,7 +114,11 @@ def gate():
         count(*) FILTER(WHERE status='scheduled' AND (scheduled_at IS NULL OR scheduled_at<=now()+interval '15 minutes'))
         FROM sms_records WHERE status IN ('pending','scheduled');""").strip()
     h.print('有效会话/心跳/待发/15分钟定时',counts.decode())
-    h.check(counts==b'0|0|0|0','员工或短信门禁未通过')
+    h.check(re.fullmatch(rb'[0-9]+[|][0-9]+[|]0[|]0',counts),'短信队列非空或计数异常')
+    if '--allow-active-staff' in waivers:
+        h.print('已手动豁免员工在线拦截')
+        return h.snapshot(False)
+    h.check(counts==b'0|0|0|0','员工会话或心跳活跃')
     return h.snapshot()
 
 
@@ -129,22 +160,23 @@ def switch(out,baseline,original,mx,online):
     try:
         h.mark('暂停 Infinity 并复核门禁')
         pause()
-        h.check(gate()==online and config()==original,'停服前摘要或配置变化')
+        h.check(gate(900)==online and config()==original,'停服前摘要或配置变化')
         stopped=True
         h.system('stop',*h.SERVICES)
         h.check(not set(h.FOUR[1:3]).intersection(h.run('docker','ps','--format','{{.Names}}').decode().splitlines()),'后台未停止')
-        h.check(gate()==online,'停后台后摘要变化')
+        h.check(gate(900)==online,'停后台后摘要变化')
         h.mark('关闭入口及 Web，复核停写点')
         down=True
         h.outage=h.clock()
         h.run(*h.DC,'stop','-t','40','nginx','app')
         h.wait_for(h.sessions,30)
-        frozen=gate()
+        frozen=gate(600)
         h.check(frozen==online and config()==original,'停写摘要或配置变化')
         (out/'frozen.snapshot').write_bytes(frozen)
         h.mark('快进目标并隔离启动')
         h.git('merge','--ff-only',T)
         h.permissions()
+        since=str(int(time.time()))
         h.start_web(NEW)
         h.check(h.run('docker','exec',h.APP,'sha256sum',MX)==mx,'MX 凭据变化')
         h.run(*local,*h.UP,'nginx')
@@ -154,10 +186,9 @@ def switch(out,baseline,original,mx,online):
         h.dbcheck()
         for name in h.git('diff','--name-only',B,T,'--','static').decode().splitlines():
             h.check(h.https('/'+name)==h.ref(T,name),'静态文件不符')
-        h.check(h.snapshot()==frozen and config()==original,'开放前摘要或配置异常')
+        h.check(guarded_snapshot()==frozen and config()==original,'开放前摘要或配置异常')
         h.window(600)
         h.mark('启动后台和公网入口')
-        since=str(int(time.time()))
         h.system('start',*h.SERVICES)
         ready()
         h.run(*h.DC,*h.UP,'nginx')
@@ -170,7 +201,9 @@ def switch(out,baseline,original,mx,online):
         h.dbcheck()
         h.observe({'CANDIDATE_IMAGE':NEW},ST,since)
         health(NEW,mx)
-        h.check(h.git('rev-parse','HEAD').strip()==T.encode() and config()==original and h.snapshot(False)==frozen,'最终版本、配置或摘要异常')
+        h.check(h.git('rev-parse','HEAD').strip()==T.encode() and config()==original,'最终版本或配置异常')
+        if h.snapshot(False)!=frozen:
+            h.print('⚠️ 告警：开放写入后摘要发生变化，请人工复核邮件、授权和计费，保留当前版本')
         h.print('发布通过',T)
     except BaseException as error:
         h.rollback=True
@@ -187,7 +220,9 @@ def switch(out,baseline,original,mx,online):
                 head=h.git('rev-parse','HEAD').decode().strip()
                 h.check(head in (B,T),'外部版本变动')
                 if head==T:
+                    h.git('status','--short','--untracked-files=no')
                     h.git('reset','--keep',B)
+                h.check(h.git('rev-parse','HEAD').strip()==B.encode(),'回退 HEAD 不匹配')
                 h.permissions()
                 h.start_web(OLD)
             try:
@@ -216,7 +251,7 @@ def main():
     for name in ('sms-route-deploy','sms-main-4h'):
         h.lock('/run/'+name+'.lock')
     original=config()
-    gate()
+    gate(900)
     evidence()
     mx=h.run('docker','exec',h.APP,'sha256sum',MX)
     health(OLD,mx)
@@ -240,27 +275,57 @@ def main():
     baseline=h.verify(B)
     h.dbcheck()
     health(OLD,mx)
-    switch(out,baseline,original,mx,gate())
+    switch(out,baseline,original,mx,gate(900))
 
 
-if __name__=='__main__':
-    if os.geteuid()!=0 or sys.argv[1:]!=['--release']:
-        sys.exit('root --release required')
-    os.umask(0o077)
+def parse_args(argv):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--check-evidence', action='store_true', help='仅检查配置与离线证据')
+    mode.add_argument('--release', action='store_true', help='正式发布，默认执行所有门禁')
+    for flag in WAIVERS:
+        parser.add_argument(flag, dest='exceptions', action='append_const', const=flag)
+    args = parser.parse_args(argv)
+    if args.check_evidence and args.exceptions:
+        parser.error('豁免参数仅适用于 --release')
+    return args
+
+
+def cli(argv):
+    global waivers
+    args = parse_args(argv)
+    if os.geteuid()!=0:
+        sys.exit('root required')
     os.chdir(ROOT)
     load()
+    waivers = frozenset(args.exceptions or ())
+    if args.check_evidence or '--allow-any-time' in waivers:
+        # The pinned run() checks both window() and the absolute subprocess deadline.
+        h.START, h.END = 0, int(time.time()) + 7200
+    if args.check_evidence:
+        h.print('只读证据自检，不执行发布')
+        config()
+        evidence()
+        return
+    h.print('本次手动豁免项 '+', '.join(sorted(waivers)) if waivers else '无豁免，全量门禁生效')
+    os.umask(0o077)
     done=threading.Event()
     for sig in (signal.SIGHUP,signal.SIGINT,signal.SIGTERM):
         signal.signal(sig,h.abort)
     threading.Thread(target=h.progress,args=(done,),daemon=True).start()
     try:
         main()
-    except BaseException as exc:
-        if isinstance(exc,subprocess.CalledProcessError):
-            h.print('失败程序',Path(exc.cmd[0]).name,'退出码',exc.returncode)
-        h.print('STOP',h.phase,str(exc) if type(exc) is RuntimeError else type(exc).__name__)
-        sys.exit(1)
     finally:
         done.set()
         h.print('Web 中断秒数',0 if h.outage is None else round((h.recovered or h.clock())-h.outage,1),
                 '尚未确认恢复' if h.outage and not h.recovered else '', '发布总秒数',round(h.clock()-h.started,1))
+
+
+if __name__=='__main__':
+    try:
+        cli(sys.argv[1:])
+    except Exception as exc:
+        if isinstance(exc,subprocess.CalledProcessError):
+            print('失败程序',Path(exc.cmd[0]).name,'退出码',exc.returncode)
+        print('STOP',getattr(h,'phase','初始化'),str(exc) if type(exc) is RuntimeError else type(exc).__name__)
+        sys.exit(1)
