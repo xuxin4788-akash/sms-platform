@@ -138,6 +138,12 @@ const WorkWatch = (() => {
             area.scrollTop=scroll;
         }
         // Coordinate regular pulses only. Shift changes and recovery bypass the lease.
+        function timed(url, options) {
+            if (typeof AbortController !== 'function') return api(url, options);
+            const ctrl = new AbortController();
+            const abort = setTimeout(() => ctrl.abort(), 10000);
+            return api(url, { ...options, signal: ctrl.signal }).finally(() => clearTimeout(abort));
+        }
         async function pulse(regular, headers) {
             const key='watch-beat:'+user.id;
             const send=async()=>{
@@ -150,7 +156,7 @@ const WorkWatch = (() => {
                             return last;
                     } catch (_) {} // storage disabled or missing
                 }
-                const res=await api('/api/work/pulse',{method:'POST',headers,body:{}});
+                const res=await timed('/api/work/pulse',{method:'POST',headers,body:{}});
                 try { localStorage.setItem(key,JSON.stringify({at:Date.now(),phase:res.phase})); } catch (_) {}
                 return res;
             };
@@ -186,10 +192,10 @@ const WorkWatch = (() => {
                     }
                 } else {
                     if (value) await api(watch+filter,post({eid:value}));
-                    const data=await api(watch+(box.open?filter+'&offset='+offset+(unread?'&unread=1':''):'badge=1'),{headers});
+                    const data=await timed(watch+(box.open?filter+'&offset='+offset+(unread?'&unread=1':''):'badge=1'),{headers});
                     if (token!==seq) return;
                     if (box.open) draw(data);
-                    const count=filter && box.open ? (await api(watch+'badge=1',{headers})).unread : data.unread;
+                    const count=filter && box.open ? (await timed(watch+'badge=1',{headers})).unread : data.unread;
                     if (token!==seq) return;
                     badge.hidden=!count;
                     badge.textContent=count>99?'99+':count;

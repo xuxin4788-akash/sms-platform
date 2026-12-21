@@ -18,7 +18,7 @@ for i in {1..45}; do
 done
 docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres
 cases=(test_ses_policy test_email_policy test_mail_billing_policy test_group_lead_policy
-  test_role_menu_policy test_access_policy test_business_policy test_work_watch test_team_clock test_sms_charge_policy)
+  test_role_menu_policy test_access_policy test_business_policy test_work_watch test_watch_accuracy test_team_clock test_sms_charge_policy)
 if [[ ${2:-} != --baseline ]]; then
   if [[ ${2:-} == --staff ]]; then
     cases+=(test_sms_carrier_policy test_sms_review_policy test_sms_route_billing_policy test_employee_sms_route_policy test_filter_consistency

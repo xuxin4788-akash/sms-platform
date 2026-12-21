@@ -20,14 +20,17 @@ def calls(db, active, routes, now, parse_time):
     # Read only the authorized, current shift and immutable call-time owner.
     if not active:
         return {}
+    day, _, _ = shift_window(now)
     earliest = min(r['since_ms'] for r in active.values())
     start = datetime.fromtimestamp(earliest/1000, timezone.utc).replace(tzinfo=None)
+    cdr_start = datetime.fromtimestamp(max(day, earliest - core.HOUR)/1000, timezone.utc).replace(tzinfo=None)
+    until = datetime.fromtimestamp(now/1000, timezone.utc).replace(tzinfo=None)
     marks = ','.join('?' for _ in active)
     # Live calls placed through this application take priority while answered.
     for call in db.execute(f"""SELECT created_by,initiated_at,status,finished_at FROM voice_records
-            WHERE initiated_at>=? AND created_by IN ({marks}) AND provider='infin8linx'
+            WHERE initiated_at>=? AND initiated_at<=? AND created_by IN ({marks}) AND provider='infin8linx'
             AND status<>'failed' AND (status='answered' OR finished_at IS NOT NULL)""",
-            (infinity_archive.stamp(start),*active)).fetchall():
+            (infinity_archive.stamp(start),infinity_archive.stamp(until),*active)).fetchall():
         r = active[call['created_by']]
         at = epoch(call['initiated_at'])
         if not r['since_ms'] <= at <= now:
@@ -42,31 +45,29 @@ def calls(db, active, routes, now, parse_time):
                 else "json_extract(raw_json,'$.endtime')")
     direction = ("raw_json::json->>'direction'" if db.db_type=='postgres'
                  else "json_extract(raw_json,'$.direction')")
-    until = datetime.fromtimestamp(now/1000, timezone.utc).replace(tzinfo=None)
     coverage = {}
     for cfg in routes():
         span = db.execute('SELECT first_start,through_utc FROM infinity_progress WHERE source=? AND country=?',
                           (infinity_archive.source(cfg),cfg['country'])).fetchone()
-        if span and span['through_utc']:
+        if span and span['first_start'] and span['through_utc']:
             coverage[cfg['country'].lower()] = (epoch(span['first_start']),epoch(span['through_utc']))
-        args = (infinity_archive.source(cfg),cfg['country'],infinity_archive.stamp(start),infinity_archive.stamp(until),*active)
-        rows = db.execute(f"""SELECT *,{endfield} AS ended FROM (
-            SELECT c.account_id,c.team_id,c.started_at,c.seconds,c.answered,c.raw_json,
-                   ROW_NUMBER() OVER (PARTITION BY c.account_id,c.team_id
-                                      ORDER BY c.started_at DESC,c.seconds DESC,c.call_key) AS rn
+        args = (infinity_archive.source(cfg),cfg['country'],infinity_archive.stamp(cdr_start),infinity_archive.stamp(until),*active)
+        rows = db.execute(f"""SELECT c.account_id,c.team_id,c.started_at,c.seconds,c.answered,{endfield} AS ended
             FROM infinity_cdr c JOIN infinity_progress p ON p.source=c.source AND p.country=c.country
             WHERE c.source=? AND c.country=? AND c.started_at>=? AND c.started_at<=? AND c.started_at>=p.first_start
             AND c.started_at<p.through_utc AND c.binding='matched' AND c.account_id IN ({marks})
-            AND TRIM(CAST({direction} AS TEXT))='2') ranked WHERE rn=1""", args).fetchall()
+            AND TRIM(CAST({direction} AS TEXT))='2'""", args).fetchall()
         for call in rows:
             r = active[call['account_id']]
-            at = epoch(call['started_at'])
-            if call['team_id'] != r['team'] or at < r['since_ms']:
+            if call['team_id'] != r['team']:
                 continue
+            at = epoch(call['started_at'])
             end = at + (call['seconds']*1000 if call['answered'] else 0)
             actual = parse_time(call['ended'])
             if actual and at <= epoch(actual) <= now:
                 end = epoch(actual)
+            if end < r['since_ms']:
+                continue
             if r['last_ms'] < end <= now:
                 r.update(last_ms=end, kind='infinity')
 
@@ -124,7 +125,7 @@ def scan(db,routes,parse_time, *, read_calls=calls):
         elapsed = now-anchor
         covered = elapsed
         phone = phones.get(uid)
-        if phone or old['extnumber']:
+        if phone or (old['extnumber'] or '').strip():
             span = spans.get(phone[1]) if phone else None
             if not span or span[0]>anchor:
                 continue

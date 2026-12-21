@@ -85,29 +85,41 @@ def intervals(db, day, now, routes, parse_time, *, members=None, spans=None):
             continue
         at=watch.epoch(c['started_at'])
         actual=parse_time(raw.get('endtime'))
-        finish=at+(c['seconds']*1000 if c['answered'] else 0)
-        if actual and watch.epoch(actual)>=at:
-            finish=watch.epoch(actual)
+        finish=min(end,at+(c['seconds']*1000 if c['answered'] else 0))
+        if actual:
+            actual_ms=watch.epoch(actual)
+            if at<=actual_ms<=end:
+                finish=actual_ms
         calls[c['account_id'],c['team_id']].append((at,finish))
     for c in db.execute(f"""SELECT created_by,initiated_at,finished_at,status FROM voice_records
             WHERE initiated_at>=? AND initiated_at<? AND provider='infin8linx'
             AND created_by IN ({params}) AND status<>'failed'
             AND (finished_at IS NOT NULL OR status='answered')""",(lo,hi,*staff)).fetchall():
         at=watch.epoch(c['initiated_at'])
-        finish=watch.epoch(c['finished_at']) if c['finished_at'] else at+900000
-        calls[c['created_by'],None].append((at,finish))
+        if c['finished_at']:
+            finish=min(end,max(at,watch.epoch(c['finished_at'])))
+            calls[c['created_by'],None].append((at,finish,False))
+        else:
+            finish=min(end,at+900000)
+            calls[c['created_by'],None].append((at,finish,True))
 
     for (uid,team,shift),marks in timelines.items():
         limit=min((m['at_ms'] for m in marks if m['kind']=='stop'),default=end)
         points=[(m['at_ms'],m['at_ms'],m['phone_country']) for m in marks if m['kind']!='stop']
         if not points:
             continue
-        for at,finish in calls.get((uid,team),[])+calls.get((uid,None),[]):
-            if shift<=at<limit:
-                points.append((at,max(at,finish),None))
+        cdr_calls=calls.get((uid,team),[])
+        for at,finish in cdr_calls:
+            if finish>shift and at<limit:
+                points.append((max(at,shift),min(max(at,finish),limit),None))
+        for at,finish,synthetic in calls.get((uid,None),[]):
+            if synthetic and any(abs(c_at-at)<=60000 for c_at,_ in cdr_calls):
+                continue
+            if finish>shift and at<limit:
+                points.append((max(at,shift),min(max(at,finish),limit),None))
         cursor = points[0][0]
         country = points[0][2]
-        points.sort(key=lambda point:point[0])
+        points.sort(key=lambda point:(point[0],0 if point[2] is not None else 1))
         for at,finish,cc in points+[(limit,limit,None)]:
             while cursor+INTERVAL_MS<=at:
                 until=cursor+INTERVAL_MS

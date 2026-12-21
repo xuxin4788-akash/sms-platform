@@ -154,6 +154,8 @@ def shift(db, user, target):
     if target=='lunch':
         from flask import session
         record_mark(db,[uid],now,'stop')
+        db.execute("""UPDATE work_event SET recovered=? WHERE uid=? AND team=?
+            AND anchor>=? AND kind IN ('lost','logout') AND recovered IS NULL""",(now,uid,team,day))
         db.execute("UPDATE work_watch SET phase='break',kind='lunch',since_ms=?,last_ms=? WHERE uid=? AND team=?",
                    (now,now,uid,team))
         db.execute("UPDATE users SET session_token=NULL WHERE id=?",(uid,))
@@ -167,6 +169,8 @@ def shift(db, user, target):
             emit(db,uid,team,'lunch_late',start,start+LUNCH_MS+1)
         db.execute("""UPDATE work_event SET recovered=? WHERE uid=? AND team=? AND anchor=?
             AND kind IN ('lunch','lunch_late') AND recovered IS NULL""",(now,uid,team,start))
+    db.execute("""UPDATE work_event SET recovered=? WHERE uid=? AND team=?
+        AND anchor>=? AND kind IN ('lost','logout') AND recovered IS NULL""",(now,uid,team,day))
     pulse(db, user, now, reset=phase!="working")
     db.execute("""INSERT INTO work_watch(uid,team,phase,since_ms,last_ms,kind)
         VALUES (?,?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET team=excluded.team,
@@ -252,7 +256,7 @@ def pulse(db, user, now, reset=False, login=False, leaving=False, regular=False)
             emit(db,uid,team,'replace',now,now)
         if not regular or p['exit_ms'] or now-beat >= 180000:
             db.execute("""UPDATE work_event SET recovered=? WHERE uid=? AND team=?
-                AND kind IN ('lost','logout') AND recovered IS NULL""",(now,uid,team))
+                AND anchor>=? AND kind IN ('lost','logout') AND recovered IS NULL""",(now,uid,team,day))
         if leaving:
             emit(db,uid,team,'logout',now,now)
     db.execute("""INSERT INTO work_presence(uid,team,beat,exit_ms) VALUES(?,?,?,?)
@@ -267,8 +271,10 @@ def stop(db,uid):
 def stop_many(db,ids):
     if not ids:
         return
+    now = clock()
+    day, end, _ = shift_window(now)
     marks = ','.join('?' for _ in ids)
-    record_mark(db,ids,clock(),'stop')
+    record_mark(db,ids,now,'stop')
     db.execute(f"UPDATE work_watch SET phase='off' WHERE uid IN ({marks}) AND phase<>'off'",tuple(ids))
-    db.execute(f"""UPDATE work_event SET recovered=? WHERE uid IN ({marks}) AND recovered IS NULL
-        AND kind IN ('lost','logout')""",(clock(),*ids))
+    db.execute(f"""UPDATE work_event SET recovered=? WHERE uid IN ({marks}) AND anchor>=?
+        AND recovered IS NULL AND kind IN ('lost','logout')""",(min(now,end),*ids,day))

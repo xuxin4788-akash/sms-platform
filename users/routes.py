@@ -640,6 +640,11 @@ def install(app, deps):
         if changed_scope or not is_active:
             if user['role']=='team_member':
                 work_watch.stop(db,user_id)
+            elif user['role']=='team_admin' and not is_active:
+                ids = [r['id'] for r in db.execute(
+                    "SELECT id FROM users WHERE team_creator_id=? AND role='team_member' AND deleted_at IS NULL",
+                    (user_id,)).fetchall()]
+                work_watch.stop_many(db, ids)
             access_policy.revoke(db, user_id, current['id'])
             if not password:
                 updates.append('session_token=NULL')
