@@ -15,8 +15,12 @@ CASES = ('test_staff_onboarding_policy.TenantIsolation',
 
 
 class TenantCutover(unittest.TestCase):
+    script = 'release-tenant-2a64854.py'
+    cases = CASES
+    count = 172
+
     def setUp(self):
-        self.m = runpy.run_path(str(DEPLOY/'release-tenant-2a64854.py'))['cli'].__globals__
+        self.m = runpy.run_path(str(DEPLOY/self.script))['cli'].__globals__
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.m.update(ROOT=self.tmp, D=self.tmp)
         self.enterContext(patch('subprocess.check_output', return_value=(DEPLOY/'release-staff-1b.py').read_bytes()))
@@ -27,12 +31,12 @@ class TenantCutover(unittest.TestCase):
 
     def evidence_fixture(self):
         lines = ['# pass 20', '# fail 0', '# skipped 0']
-        for mod in CASES:
+        for mod in self.cases:
             for db in ('postgres','sqlite'):
                 lines.append(f'test_{db} ({mod}.test_{db}) ... ok')
         for i,why in enumerate(('PostgreSQL snapshot only','requires PostgreSQL','checkout test requires git')):
             lines.append(f'test_skip{i} (other.C.test_skip{i}) ... skipped {why!r}')
-        lines += ['------','Ran 172 tests in 110.846s','','OK (skipped=3)','','']
+        lines += ['------',f'Ran {self.count} tests in 110.846s','','OK (skipped=3)','','']
         (self.tmp/'browser.log').write_text('Ran 13 tests in 82.969s\nOK\n\n ')
         (self.tmp/'src').mkdir()
         (self.tmp/'src/ses_feedback.py').write_bytes(b'fixture')
@@ -274,3 +278,172 @@ class TenantCutover(unittest.TestCase):
         self.assertEqual(entry['sqlstates'],['57014'])
         self.assertNotIn('private',str(entry))
         self.assertTrue(h.run.call_args.kwargs['stderr_only'])
+
+
+class TenantContactCutover(TenantCutover):
+    script = 'release-tenant-c82b2c6.py'
+    cases = CASES + ('test_contact_page_policy.ContactPage',)
+    count = 174
+
+    def test_contact_evidence_mandatory(self):
+        logs = self.evidence_fixture()
+        for engine in ('postgres', 'sqlite'):
+            with self.subTest(engine=engine):
+                missing = logs.replace(f'ContactPage.test_{engine}', 'Other.test_method')
+                (self.tmp/'tests.log').write_text(missing)
+                self.assertRaises(RuntimeError, self.m['evidence'])
+        self.h.run.assert_not_called()
+
+    def test_extended_paths_only(self):
+        paths = ('business_policy', 'watch/core', 'staff/onboarding', 'staff/workflow', 'staff/attachments')
+        logs = b''.join(f'File "/app/{path}.py", line 23, in private\n'.encode()
+                        for path in (*paths, 'private/staff/attachments', 'staff/workflow_backup'))
+        self.assertEqual(self.m['error_summary'](logs)['frames'], [[p+'.py',23] for p in paths])
+
+    def setUp(self):
+        super().setUp()
+        self.m.update(BACKUP=self.tmp, RECEIPT=self.tmp/'candidate.json')
+        self.h.lock = Mock()
+
+    def test_read_only_outside_window(self):
+        m,h = self.m,self.h
+        m['load'] = Mock()
+        for key in ('prepare','main','keep_backup'):
+            m[key] = Mock(side_effect=AssertionError)
+        for key in ('config','bind_candidate','evidence'):
+            m[key] = Mock()
+        with patch('os.geteuid',return_value=0), patch('os.chdir'), patch('time.time',return_value=123):
+            m['cli'](['--check-evidence'])
+        m['load'].assert_called_once_with()
+        for key in ('config','bind_candidate','evidence'):
+            m[key].assert_called_once_with()
+        h.lock.assert_not_called()
+
+    def test_invalid_flags(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for args in ([],['--release','--prepare'],['--release','--check-evidence'],
+                         ['--release','--allow-any-time'],['--prepare','--fresh-backup'],
+                         ['--check-evidence','--require-quiet']):
+                self.assertRaises(SystemExit,self.m['parse_args'],args)
+
+    def test_default_and_dynamic_window(self):
+        for now in (123, 2000000000):
+            with patch('time.time',return_value=now):
+                self.m['load']()
+                self.assertEqual((self.h.START,self.h.END),(0,now+7200))
+                self.h.window(1500)
+        args = self.m['parse_args'](['--release'])
+        self.assertFalse(args.require_quiet or args.fresh_backup)
+        args = self.m['parse_args'](['--release','--require-quiet','--fresh-backup'])
+        self.assertTrue(args.require_quiet and args.fresh_backup)
+        self.h.lock = Mock()
+        self.m['deployment_locks']()
+        self.assertEqual(self.h.lock.call_args_list,[call('/run/sms-route-deploy.lock'),
+                                                   call('/run/sms-main-4h.lock')])
+
+    def test_waivers_are_independent(self):
+        self.gate(counts=b'8|3|0|0', people=b'4',profiles=b'7')
+        self.h.snapshot.assert_called_once_with(False)
+        self.m['require_quiet'] = True
+        for counts in (b'1|0|0|0',b'0|1|0|0'):
+            self.assertRaises(RuntimeError,self.gate,counts=counts)
+        self.gate(people=b'2',profiles=b'1')
+        self.h.snapshot.assert_called_once_with()
+
+    def test_queue_cannot_be_waived(self):
+        for strict in (True,False):
+            self.m['require_quiet'] = strict
+            for counts in (b'0|0|1|0',b'0|0|0|1',b'0|0|0',b''):
+                self.assertRaises(RuntimeError,self.gate,counts=counts)
+                self.h.snapshot.assert_not_called()
+
+    def test_candidate_binding(self):
+        m = self.m
+        folder = self.tmp/'tenant-c82b2c6-abcd1234'
+        folder.mkdir(mode=0o700)
+        for name in ('tests.log','browser.log'):
+            (folder/name).touch(mode=0o600)
+        m.update(D=folder,NEW='sha256:'+'a'*64)
+        self.h.atomic(m['RECEIPT'],json.dumps(m['receipt']()).encode())
+        with self.subTest('receipt'):
+            m['bind_candidate']()
+            (folder/'tests.log').write_text('changed')
+            self.assertRaises(RuntimeError,m['bind_candidate'])
+
+    def backup_fixture(self):
+        daily = self.tmp/'daily'
+        daily.mkdir()
+        self.h.idle = Mock()
+        def create(name):
+            dump = daily/(name+'.dump')
+            self.h.atomic(dump,b'fixture')
+            self.h.atomic(daily/(name+'.dump.sha256'),digest(dump))
+            return dump
+        def digest(path):
+            return f'{self.h.sha(path.read_bytes())}  {path}\n'.encode()
+        def run(op,arg,**kw):
+            if op == 'sha256sum':
+                return digest(arg)
+            self.assertEqual((op,arg),('bash','deploy/backup-verified.sh'))
+            create('fresh')
+        self.h.run = Mock(side_effect=run)
+        return create
+
+    def test_recent_backup_and_fresh(self):
+        import os
+        old = self.backup_fixture()('old')
+        self.m['keep_backup'](self.tmp)
+        self.assertTrue(old.samefile(self.tmp/'before.dump'))
+        self.h.run.assert_called_once_with('sha256sum',old,timeout=300)
+        self.h.lock.assert_called_once_with(self.tmp/'daily/backup.lock')
+        self.assertEqual(self.h.idle.call_count,2)
+        new = self.tmp/'next'
+        new.mkdir()
+        os.utime(str(old)+'.sha256',(1,1))
+        self.m['fresh_backup'] = True
+        self.m['keep_backup'](new)
+        self.assertTrue((new/'before.dump').samefile(self.tmp/'daily/fresh.dump'))
+
+    def test_bad_backup(self):
+        import os
+        create = self.backup_fixture()
+        keep = self.m['keep_backup']
+        self.assertRaises(RuntimeError,keep,self.tmp)
+        dump = create('old')
+        os.utime(dump,(1,1))
+        self.assertRaises(RuntimeError,keep,self.tmp)
+        os.utime(dump,None)
+        os.utime(str(dump)+'.sha256',(1,1))
+        create('latest').write_bytes(b'tampered')
+        self.assertRaises(RuntimeError,keep,self.tmp)
+        self.h.idle.side_effect = RuntimeError('busy')
+        self.assertRaisesRegex(RuntimeError,'busy',keep,self.tmp)
+        self.assertFalse((self.tmp/'before.dump').exists())
+
+    def test_prepare_never_switches_or_certifies_failed_tests(self):
+        m,h = self.m,self.h
+        h.clean = h.git = h.mark = Mock(return_value=b'')
+        m['main'] = m['switch'] = m['keep_backup'] = Mock(side_effect=AssertionError)
+        m['config'] = Mock(return_value={'ses_feedback.py':b'local patch'})
+        m['evidence'] = Mock()
+        image = 'sha256:'+'b'*64
+        def docker(*cmd,**kwargs):
+            if cmd[:2] == ('docker','inspect'):
+                return (m['OLD']+' true').encode()
+            if '{{.Id}}' in cmd:
+                return image.encode()
+            return b''
+        h.run = Mock(side_effect=docker)
+        with patch('subprocess.run',side_effect=[None,RuntimeError('tests')]):
+            self.assertRaisesRegex(RuntimeError,'tests',m['prepare'])
+        self.assertFalse(m['RECEIPT'].exists())
+        m['evidence'].assert_not_called()
+        with patch('subprocess.run') as run:
+            m['prepare']()
+        self.assertEqual(run.call_count,3)
+        self.assertEqual(run.call_args_list[1].args[0][-2:],(image,'--staff'))
+        self.assertIn('--network',run.call_args_list[2].args[0])
+        self.assertEqual((m['D']/'src/ses_feedback.py').read_bytes(),b'local patch')
+        self.assertEqual(json.loads(m['RECEIPT'].read_bytes())['image'],image)
+        m['evidence'].assert_called_once_with()
+        m['switch'].assert_not_called()
