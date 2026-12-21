@@ -335,13 +335,17 @@ def install(app, deps):
         out: dict = {}
         if not contacts:
             return out
-        uid = session.get('user_id')
-        role = session.get('role')
+        uid, role = g.user['id'], g.user['role']
         keys = {k for c in contacts
                 for k in (_phone_digits_tail(c['phone']),) if k}
         if not keys:
             return out
-        scope, sparams = _scope_where_unnamed(uid, role)
+        if role == 'team_admin':
+            # Latest call follows the contact scope, excluding onboarding roles.
+            sparams = [uid] + _team_member_ids(uid)
+            scope = "created_by IN (" + ",".join("?" for _ in sparams) + ")"
+        else:
+            scope, sparams = _scope_where_unnamed(uid, role)
         scope = ' AND (' + scope + ')'
         sparams = list(sparams)
 
@@ -430,16 +434,21 @@ def install(app, deps):
             sms_key = "substr(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(sr.phone,''),'+',''),' ',''),'-',''),'(',''),')',''),'.',''),'#',''),'*',''),'/',''),',',''), -10)"
             voc_key = "substr(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(vr.phone,''),'+',''),' ',''),'-',''),'(',''),')',''),'.',''),'#',''),'*',''),'/',''),',',''), -10)"
 
-        # Record-visibility scope (same rule as SMS/voice list).
-        rec_scope_sms = ""
-        rec_scope_voc = ""
-        rec_scope_eml = ""
-        rec_params: list = []
-        if session.get('role') != 'admin':
-            rec_scope_sms = " WHERE sr.created_by = ? OR sr.created_by IN (SELECT id FROM users WHERE team_creator_id = ?)"
-            rec_scope_voc = " WHERE vr.created_by = ? OR vr.created_by IN (SELECT id FROM users WHERE team_creator_id = ?)"
-            rec_scope_eml = " WHERE er.created_by = ? OR er.created_by IN (SELECT id FROM users WHERE team_creator_id = ?)"
-            rec_params = [session.get('user_id'), session.get('user_id')]
+        uid, role = g.user['id'], g.user['role']
+        rec_params = []
+        if role == 'team_admin':
+            # Historical aggregates include ALL direct reports, even archived
+            # and onboarding accounts. _team_member_ids would narrow this set.
+            rec_params = [uid] + [row['id'] for row in db.execute(
+                "SELECT id FROM users WHERE team_creator_id = ?", (uid,)).fetchall()]
+        elif role != 'admin':
+            rec_params = [uid]
+
+        def record_condition(alias, window):
+            if not rec_params:
+                return window
+            predicate = "= ?" if len(rec_params) == 1 else "IN (" + ",".join("?" for _ in rec_params) + ")"
+            return f"{alias}.created_by {predicate} AND ({window})"
 
         if get_db().db_type == 'postgres':
             _win_sms = "sr.created_at >= CURRENT_TIMESTAMP - INTERVAL '180 days'"
@@ -451,13 +460,9 @@ def install(app, deps):
             _win_eml = "er.created_at >= datetime('now','-180 days')"
         # Bounded aggregation: the 180-day window keeps the GROUP BY on the
         # large history tables indexed/bounded instead of a full-table scan.
-        _sms_cond, _voc_cond, _eml_cond = _win_sms, _win_voc, _win_eml
-        if rec_scope_sms.strip():
-            _sms_cond = "(" + rec_scope_sms.strip().replace("WHERE", "", 1).strip() + ") AND (" + _win_sms + ")"
-        if rec_scope_voc.strip():
-            _voc_cond = "(" + rec_scope_voc.strip().replace("WHERE", "", 1).strip() + ") AND (" + _win_voc + ")"
-        if rec_scope_eml.strip():
-            _eml_cond = "(" + rec_scope_eml.strip().replace("WHERE", "", 1).strip() + ") AND (" + _win_eml + ")"
+        _sms_cond = record_condition('sr', _win_sms)
+        _voc_cond = record_condition('vr', _win_voc)
+        _eml_cond = record_condition('er', _win_eml)
 
         where, params = _contact_scope_for_group(
             "c", g.user['id'], g.user['role'], group_id)
