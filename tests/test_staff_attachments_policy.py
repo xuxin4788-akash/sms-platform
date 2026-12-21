@@ -189,6 +189,22 @@ class AttachmentPolicy(base.PolicyTest):
                 view(who,field,403)
         for who in ('trainer','lead2','cross','agent'):
             view(who,'resume',403)
+        # Close onboarding during the object read without changing the reviewer's token.
+        read = storage.read
+        def close_during_read(row):
+            data = read(row)
+            db = a.get_db()
+            db.execute("UPDATE business_access SET settings='{}' WHERE uid=?",(team,))
+            db.commit()
+            return data
+        for who in ('boss','lead'):
+            with patch('staff.storage.read',side_effect=close_during_read) as fetch:
+                view(who,'resume',403)
+                fetch.assert_called_once()
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute('UPDATE business_access SET settings=? WHERE uid=?',('{"staff_onboarding":true}',team))
+                db.commit()
         step('lead',4,'reject',reason='test')
         view('lead','portrait',403)
         view('hr','resume')

@@ -49,9 +49,15 @@ export function createPage({
 
     // Equipo dropdown for member/custom-role accounts (admin only). selectedId is
     // the currently assigned team_creator_id ('' = no team).
-    async function equipoSelectHtml(selectedId, staff = false) {
+    async function equipoSelectHtml(selectedId, staff = false, currentLabel = '') {
         var teams = await loadTeams(true);
-        if (staff) teams = teams.filter(t => t.staff_onboarding);
+        if (staff) {
+            // Only an existing assignment may survive a closed or inactive team.
+            teams = teams.filter(t => t.staff_onboarding || t.id === selectedId);
+            if (selectedId && !teams.some(t => t.id === selectedId)) {
+                teams.push({id: selectedId, label: currentLabel || '#' + selectedId, staff_onboarding: false});
+            }
+        }
         var opts = '<option value="">Sin equipo</option>';
         opts += teams.map(function(t) {
             return '<option data-onboarding="' + Number(t.staff_onboarding) + '" value="' + t.id + '"' + (String(selectedId || '') === String(t.id) ? ' selected' : '') + '>' + escapeHtml(t.label) + '</option>';
@@ -443,7 +449,7 @@ export function createPage({
         // Equipo assignment for system admin (member/custom-role accounts only).
         var editEquipoHtml = '';
         if (state.user.role === 'admin' && u.role !== 'team_admin' && u.role !== 'admin') {
-            editEquipoHtml = await equipoSelectHtml(u.team_creator_id, staffRole(u.role));
+            editEquipoHtml = await equipoSelectHtml(u.team_creator_id, staffRole(u.role), u.team_affiliation);
         }
         showModal('Editar Usuario', '<form onsubmit="handleEditUser(event, ' + id + ')"><div class="form-group"><label>Nombre de usuario</label><input type="text" value="' + escapeHtml(u.username) + '" disabled style="background:var(--bg);"></div><div class="form-group"><label>Rol</label><input type="text" value="' + escapeHtml(ROLE_LABELS[u.role]||u.role) + '" disabled style="background:var(--bg);"><small class="text-secondary">El rol no se puede cambiar despues de la creacion</small></div>' + editEquipoHtml + '<div class="form-group"><label>Nombre completo</label><input type="text" name="full_name" value="' + escapeHtml(u.full_name || '') + '"></div>' + countryHtml + categoryHtml + extHtml + '<div class="form-group"><label>Nueva contrasena (dejar vacio para no cambiar)</label><input type="password" name="password" minlength="6"></div><div class="form-group"><label>Estado</label><select name="is_active"><option value="1"' + (u.is_active?' selected':'') + '>Activo</option><option value="0"' + (!u.is_active?' selected':'') + '>Desactivado</option></select></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Actualizar</button></div></form>');
     }

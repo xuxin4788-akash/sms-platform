@@ -673,6 +673,8 @@ def install(app, deps):
             if user['role']=='team_member':
                 work_watch.stop(db,user_id)
             elif user['role']=='team_admin' and not is_active:
+                db.execute("""UPDATE users SET session_token=NULL WHERE team_creator_id=?
+                              AND role IN ('hr_recruiter','trainer')""",(user_id,))
                 ids = [r['id'] for r in db.execute(
                     "SELECT id FROM users WHERE team_creator_id=? AND role='team_member' AND deleted_at IS NULL",
                     (user_id,)).fetchall()]

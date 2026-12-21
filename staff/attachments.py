@@ -4,6 +4,7 @@ from io import BytesIO
 import json
 from uuid import uuid4
 
+import business_policy
 from flask import current_app, g, jsonify, request, send_file
 
 from . import application, crypto, risk, storage, workflow
@@ -104,6 +105,9 @@ def allowed(db,user,p,permissions):
     sensitive = {'front','identity'}
     if role=='admin':
         return basic | sensitive | {'back'}
+    team = uid if role=='team_admin' else user['team_creator_id']
+    if not business_policy.onboarding_enabled(db,team):
+        return set()
     if role=='hr_recruiter' and p['recruiter_id']==uid:
         return basic | sensitive if stage=='hr_review' else basic
     if role=='trainer' and stage in ('training_review','in_training') and db.execute(

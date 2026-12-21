@@ -2,6 +2,7 @@
 from datetime import datetime
 from uuid import uuid4
 
+import business_policy
 from database.locks import lock_users
 from . import application, risk
 from .directory import leaders, teams
@@ -33,7 +34,13 @@ def integer(data, name, minimum=1, maximum=2147483647):
 
 
 def actor_lock(db, user, *ids):
-    lock_users(db,user['id'],*ids)
+    if user['role']=='admin':
+        lock_users(db,user['id'],*ids)
+    else:
+        team = user['id'] if user['role']=='team_admin' else user['team_creator_id']
+        lock_users(db,user['id'],team,*ids)
+        if not business_policy.onboarding_enabled(db,team):
+            raise StaffError(403)
     if not db.execute("""SELECT id FROM users WHERE id=? AND role=? AND is_active=1
                          AND deleted_at IS NULL AND session_token=?""",
                       (user['id'],user['role'],user['session_token'])).fetchone():

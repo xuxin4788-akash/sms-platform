@@ -4,6 +4,7 @@ import os
 from staff_test_storage import Memory, multipart
 import json
 from staff import application, crypto, risk
+from auth.passwords import verify_and_upgrade
 import unittest
 from unittest.mock import patch
 import test_access_policy as base
@@ -521,6 +522,15 @@ class TenantIsolation(base.PolicyTest):
             self.assertEqual(client.post(C,data=multipart(candidate())).status_code,409)
             self.assertEqual(client.get(B).status_code,403)
         review(tb,second,2,'training_confirm',409)
+        from staff import workflow
+        lock = workflow.lock_users
+        def close_at_lock(db,uid,team,*rest):
+            self.assertEqual((uid,team),(ids['legacy'],ids['alpha']))
+            lock(db,uid,team,*rest)
+            db.execute("UPDATE business_access SET settings='{}' WHERE uid=?",(team,))
+        with patch('staff.workflow.lock_users',side_effect=close_at_lock) as locked:
+            self.assertEqual(hr.post(L,json={}).status_code,403)
+            locked.assert_called_once()
         policy('alpha',False)
         for client,name in ((hr,'legacy'),(ta,'ta')):
             self.assertEqual(client.get('/api/auth/me').status_code,403)
@@ -534,3 +544,24 @@ class TenantIsolation(base.PolicyTest):
         self.assertEqual(tb.get(C).status_code,200)
         self.assertEqual(alpha.get(H).status_code,403)
         self.assertTrue(admin.get(C+'/'+pid).json['reviews'])
+
+        for name in ('legacy','ta'):
+            path = '/api/users/%s'%ids[name]
+            change = dict(team_creator_id=ids['alpha'],full_name='Disabled',password='changed123',is_active=False)
+            self.assertEqual(admin.put(path,json=change).status_code,200)
+            self.assertEqual(admin.put(path,json=dict(team_creator_id=ids['beta'])).status_code,409)
+            with a.app.app_context():
+                row = a.get_db().execute('SELECT * FROM users WHERE id=?',(ids[name],)).fetchone()
+                self.assertEqual((row['team_creator_id'],row['full_name'],row['is_active']),(ids['alpha'],'Disabled',0))
+                self.assertTrue(verify_and_upgrade(row['password_hash'],change['password'])[0])
+        create(beta,'unused','trainer')
+        self.assertEqual(admin.put('/api/users/%s'%ids['unused'],json=dict(team_creator_id=ids['alpha'])).status_code,403)
+
+        owner = '/api/users/%s'%ids['beta']
+        self.assertEqual(admin.put(owner,json=dict(is_active=False)).status_code,200)
+        with a.app.app_context():
+            for name in ('hb','tb'):
+                self.assertIsNone(a.get_db().execute('SELECT session_token FROM users WHERE id=?',(ids[name],)).fetchone()['session_token'])
+        self.assertEqual(admin.put(owner,json=dict(is_active=True)).status_code,200)
+        for client in (hb,tb):
+            self.assertEqual(client.get('/api/auth/me').status_code,401)

@@ -162,5 +162,35 @@ class ReviewBrowser(unittest.TestCase):
             expect(trainer.locator('[role=status]')).to_contain_text('TR-')
             trainer.click('[data-tab=history]')
             expect(trainer.locator('[data-area]')).to_contain_text('Asignar código')
+            # A closed team remains selectable only on its own existing staff accounts.
+            with a.app.app_context():
+                db=a.get_db()
+                db.execute("UPDATE users SET password_hash=? WHERE role='admin'",(a.hash_password('sample123'),))
+                root=db.execute("SELECT username FROM users WHERE role='admin'").fetchone()['username']
+                db.execute("UPDATE business_access SET settings='{}' WHERE uid=?",(team,))
+                db.commit()
+            p=page()
+            p.goto(host+'/login#/users')
+            p.fill('#login-username',root)
+            p.fill('#login-password','sample123')
+            p.press('#login-password','Enter')
+            expect(p.locator('.sidebar-nav')).to_be_visible()
+            p.evaluate("navigateTo('users')")
+            for name in ('hr_recruiter','trainer'):
+                if name=='trainer':
+                    with a.app.app_context():
+                        db=a.get_db()
+                        db.execute("UPDATE users SET is_active=0 WHERE id=?",(team,))
+                        db.commit()
+                p.locator('tr').filter(has=p.get_by_text(name,exact=True)).locator('[onclick^="showEditUserModal"]').click()
+                team_select=p.locator('#user-equipo-select')
+                expect(team_select).to_have_value(str(team))
+                expect(team_select.locator('option:checked')).to_have_text('staff_owner')
+                form=p.locator('form[onsubmit^="handleEditUser"]')
+                form.locator('[name=is_active]').select_option('0')
+                with p.expect_response(lambda r:r.request.method=='PUT' and '/api/users/' in r.url) as saved:
+                    form.locator('button[type=submit]').click()
+                self.assertEqual(saved.value.status,200)
+                expect(form).not_to_be_visible()
             self.assertFalse(errors,errors)
             browser.close()
