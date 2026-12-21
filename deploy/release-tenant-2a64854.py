@@ -95,7 +95,10 @@ def gate(reserve=900):
     h.check(h.sql("SELECT count(*) FROM pg_index WHERE NOT indisvalid;")==b'0\n','索引异常')
     h.check(h.system('show','sms-verified-backup.service','-p','Result','--value')==b'success','备份服务异常')
     people = h.sql("SELECT count(*) FROM users WHERE deleted_at IS NULL AND role IN ('hr_recruiter','trainer');").strip()
-    profiles = h.sql("SELECT count(*) FROM staff_profiles;").strip()
+    # The standalone script runs before checkout. Pin staff/tenant-cutover-count.sql
+    # by Git blob ID so fetching the release script also fetches the read-only query.
+    count_sql = h.git('cat-file','blob','22e6cc698a3c9378e4830b2621478408591d7817')
+    profiles = h.sql(count_sql).strip()
     h.check(people.isdigit() and profiles.isdigit(), '档案计数无效')
     h.print('RH/培训账号、员工档案', int(people), int(profiles))
     if '--allow-existing-staff' not in waivers:
@@ -148,7 +151,96 @@ def pause():
     h.wait_for(lambda:h.system('show','sms-infinity.service','-p','ActiveState','--value') in (b'inactive',b'failed'),480)
 
 
-def switch(out,baseline,original,mx,online):
+class WebTiming:
+    """Monotonic stop-to-HTTPS intervals. A failed closed switch stays one interval."""
+    def __init__(self):
+        self.start = None
+        self.intervals = []
+
+    def stop(self):
+        if self.start is None:
+            self.start = h.clock()
+
+    def ready(self):
+        elapsed = h.clock() - self.start
+        self.intervals.append(elapsed)
+        self.start = None
+        h.print('Web 第',len(self.intervals),'段中断秒数',round(elapsed,1))
+
+    def total(self):
+        pending = 0 if self.start is None else h.clock() - self.start
+        return sum(self.intervals) + pending
+
+
+def error_summary(logs):
+    # Never copy free-form log text, SQL, query strings, exception messages or
+    # arbitrary paths. Even a forged traceback can only select known labels.
+    frames = []
+    for match in re.finditer(
+        rb'File "/app/(app|worker|work_watch|(?:contacts|users|auth|reports|staff|sms|voice|mailer|watch|settings)/routes|database/core)\.py", line ([1-9][0-9]{0,3}), in ',
+        logs,
+    ):
+        frames.append([match[1].decode()+'.py',int(match[2])])
+        if len(frames) == 32:
+            break
+    tags = ('QueryCanceled','statement timeout','OperationalError','IntegrityError',
+            'UndefinedColumn','UndefinedTable','InsufficientPrivilege','DeadlockDetected',
+            'LockNotAvailable','InFailedSqlTransaction','connection reset','Traceback')
+    # Only explicit SQLSTATE markers count. Do not infer a code from a message.
+    codes = ('57014','40P01','55P03','42501','42P01','42703','23505','25P02','40001')
+    states = [code for code in codes
+              if re.search(rb'\bSQLSTATE[ :=]+'+code.encode()+rb'\b', logs)]
+    return dict(frames=frames, tags=[t for t in tags if t.encode() in logs],
+                sqlstates=states, contacts_get=b'/api/contacts [GET]' in logs)
+
+
+def observe(out, since):
+    # Capture the exact buffers already checked by the pinned helper. Do not
+    # re-read logs after the failed container is replaced or alter the gate.
+    original = h.log_counts
+    failures = {}
+    inspected = set()
+
+    def capture(name, logs):
+        counts = original(name, logs)
+        inspected.add(name)
+        if any(counts):
+            try:
+                failures[name] = dict(counts=counts, **error_summary(logs))
+                report = dict(target=T, since_utc=int(since), captured_utc=int(time.time()),
+                              services=failures)
+                h.atomic(out/'errors.json', json.dumps(report,sort_keys=True).encode(),0o600)
+                h.print('已留存脱敏异常摘要 errors.json',name)
+            except Exception:
+                h.print('脱敏异常摘要留存失败，继续原有验收与回退')
+        return counts
+
+    h.log_counts = capture
+    try:
+        h.observe({'CANDIDATE_IMAGE':NEW},ST,since)
+    except Exception:
+        # Health/HTTPS may fail before the normal log pass. Best effort only,
+        # bounded time and line count, never replace the original failure.
+        for name in h.FOUR:
+            if name in inspected:
+                continue
+            try:
+                if name in (h.APP,h.NG):
+                    logs = h.run('docker','logs','--tail','300','--since',since,name,
+                                 stderr_only=name==h.NG,timeout=2)
+                else:
+                    unit = h.SERVICES[0 if name==h.WORKER else 1]
+                    logs = h.run('journalctl','-u',unit,'--since','@'+since,
+                                 '--no-pager','-o','cat','-n','300',timeout=2)
+                capture(name,logs)
+            except Exception:
+                h.print('未能补采异常摘要',name)
+        raise
+    finally:
+        h.log_counts = original
+
+
+def switch(out,baseline,original,mx,online,timing):
     # Never restore or rewind a database. Both images require the same v2 schema.
     closed=out/'closed.yml'
     closed.write_text('services:\n  nginx:\n    ports: !reset []\n')
@@ -167,7 +259,7 @@ def switch(out,baseline,original,mx,online):
         h.check(gate(900)==online,'停后台后摘要变化')
         h.mark('关闭入口及 Web，复核停写点')
         down=True
-        h.outage=h.clock()
+        timing.stop()
         h.run(*h.DC,'stop','-t','40','nginx','app')
         h.wait_for(h.sessions,30)
         frozen=gate(600)
@@ -193,13 +285,13 @@ def switch(out,baseline,original,mx,online):
         ready()
         h.run(*h.DC,*h.UP,'nginx')
         h.wait_for(h.panel)
-        h.recovered=h.clock()
+        timing.ready()
         h.system('start',h.TIMER)
         h.mark('目标版本及后台独占锁验收')
         health(NEW,mx)
         h.verify(T,baseline)
         h.dbcheck()
-        h.observe({'CANDIDATE_IMAGE':NEW},ST,since)
+        observe(out,since)
         health(NEW,mx)
         h.check(h.git('rev-parse','HEAD').strip()==T.encode() and config()==original,'最终版本或配置异常')
         if h.snapshot(False)!=frozen:
@@ -215,6 +307,7 @@ def switch(out,baseline,original,mx,online):
             if down:
                 h.system('stop',h.TIMER)
                 h.system('stop',*h.SERVICES)
+                timing.stop()
                 h.run(*h.DC,'stop','-t','40','nginx','app')
                 h.check(config()==original,'检测到外部配置变更')
                 head=h.git('rev-parse','HEAD').decode().strip()
@@ -232,7 +325,7 @@ def switch(out,baseline,original,mx,online):
                 if down:
                     h.run(*h.DC,*h.UP,'nginx')
                     h.wait_for(h.panel)
-                    h.recovered=h.clock()
+                    timing.ready()
         finally:
             h.system('start',h.TIMER)
         ready()
@@ -245,7 +338,7 @@ def switch(out,baseline,original,mx,online):
         raise
 
 
-def main():
+def main(timing):
     h.mark('双部署锁、窗口及候选证据')
     h.window(1500)
     for name in ('sms-route-deploy','sms-main-4h'):
@@ -275,7 +368,7 @@ def main():
     baseline=h.verify(B)
     h.dbcheck()
     health(OLD,mx)
-    switch(out,baseline,original,mx,gate(900))
+    switch(out,baseline,original,mx,gate(900),timing)
 
 
 def parse_args(argv):
@@ -309,16 +402,17 @@ def cli(argv):
         return
     h.print('本次手动豁免项 '+', '.join(sorted(waivers)) if waivers else '无豁免，全量门禁生效')
     os.umask(0o077)
+    timing=WebTiming()
     done=threading.Event()
     for sig in (signal.SIGHUP,signal.SIGINT,signal.SIGTERM):
         signal.signal(sig,h.abort)
     threading.Thread(target=h.progress,args=(done,),daemon=True).start()
     try:
-        main()
+        main(timing)
     finally:
         done.set()
-        h.print('Web 中断秒数',0 if h.outage is None else round((h.recovered or h.clock())-h.outage,1),
-                '尚未确认恢复' if h.outage and not h.recovered else '', '发布总秒数',round(h.clock()-h.started,1))
+        h.print('Web 中断秒数',round(timing.total(),1),
+                '尚未确认恢复' if timing.start is not None else '', '发布总秒数',round(h.clock()-h.started,1))
 
 
 if __name__=='__main__':

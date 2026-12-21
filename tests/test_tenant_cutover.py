@@ -141,6 +141,8 @@ class TenantCutover(unittest.TestCase):
                 return head.encode()
             return b''
         def run(*args,**kw):
+            if drift=='logs' and 'stop' in args and h.rollback:
+                self.assertTrue((self.tmp/'errors.json').is_file())
             if 'config' in args:
                 return json.dumps({'services':dict(nginx={'image':'ng'},app={},db={})}).encode()
             if 'image' in args:
@@ -154,6 +156,12 @@ class TenantCutover(unittest.TestCase):
         h.inspect = Mock(return_value=[{'Image':'ng'}])
         h.run = Mock(side_effect=run)
         h.snapshot = Mock(return_value=b'changed')
+        h.clock = Mock(side_effect=[10,18,100,115])
+        if drift=='logs':
+            def fail(*args):
+                self.assertEqual(h.log_counts(h.APP,b'Traceback')[0],1)
+                raise RuntimeError('logs')
+            h.observe.side_effect = fail
         if drift=='guard':
             h.snapshot.side_effect=[RuntimeError('mail guard'),b'ok']
         for key in ('config','health','ready','pause','gate','guarded_snapshot'):
@@ -162,7 +170,7 @@ class TenantCutover(unittest.TestCase):
             m['guarded_snapshot'].return_value=b'changed'
         with patch('signal.signal'),patch('time.time',return_value=123) as now:
             h.start_web.side_effect=lambda image:setattr(now,'return_value',456)
-            args=(self.tmp,(),b'ok',b'mx',b'ok')
+            args=(self.tmp,(),b'ok',b'mx',b'ok',m['WebTiming']())
             if drift=='after':
                 m['switch'](*args)
                 self.assertEqual(head,m['T'])
@@ -174,9 +182,13 @@ class TenantCutover(unittest.TestCase):
                 h.git.assert_has_calls([call('status','--short','--untracked-files=no'),
                                         call('reset','--keep',m['B']),call('rev-parse','HEAD')])
                 h.start_web.assert_called_with(m['OLD'])
+        self.assertEqual(args[-1].intervals,[8] if drift in ('before','after') else [8,15])
         self.assertEqual(m['gate'].call_args_list,[call(900),call(900),call(600)])
         if drift!='before':
             self.assertEqual(h.observe.call_args.args[-1],'123')
+
+    def test_log_failure_saves_before_recreating_app(self):
+        self.scenario('logs')
 
     def test_closed_drift_rolls_back(self):
         self.scenario('before')
@@ -186,3 +198,79 @@ class TenantCutover(unittest.TestCase):
 
     def test_open_guard_still_rolls_back(self):
         self.scenario('guard')
+
+    def test_count_is_pinned_to_staff_query(self):
+        import hashlib
+        sql = (DEPLOY.parent/'staff/tenant-cutover-count.sql').read_bytes()
+        digest = hashlib.sha1(b'blob %d\0' % len(sql)+sql).hexdigest()
+        self.gate()
+        self.h.git.assert_any_call('cat-file','blob',digest)
+        self.assertEqual(sql.strip(),b'SELECT count(*) FROM public.staff_profiles;')
+
+    def test_disjoint_outages_and_failed_closed_switch(self):
+        timer = self.m['WebTiming']()
+        self.h.clock = Mock(side_effect=[10,18,100,115])
+        timer.stop()
+        timer.ready()
+        timer.stop()
+        timer.ready()
+        self.assertEqual(timer.intervals,[8,15])
+        self.assertEqual(timer.total(),23)
+        timer = self.m['WebTiming']()
+        self.h.clock = Mock(side_effect=[0,20,31])
+        timer.stop()
+        timer.stop()
+        self.assertEqual(timer.total(),20)
+        timer.ready()
+        self.assertEqual(timer.intervals,[31])
+
+    def test_capture_before_rollback(self):
+        h = self.h
+        original = h.log_counts
+        logs = (b'ERROR Exception on /api/contacts [GET]\nTraceback\n'
+                b'  File "/app/contacts/routes.py", line 530, in list_contacts\n'
+                b'  File "/app/private-name.py", line 8, in secret\n'
+                b'psycopg2.errors.QueryCanceled: statement timeout\n'
+                b'SELECT secret FROM users; STAFF_DOCUMENT_KEY=hidden 1234567890 test@example.test')
+        h.healthy = Mock(return_value=['stable'])
+        h.panel = Mock(return_value=True)
+        h.mark = Mock()
+        h.clock = Mock(side_effect=[0,60])
+        h.run = Mock(side_effect=[b'stats',logs,b'',b'',b''])
+        with self.assertRaisesRegex(RuntimeError,'日志复核出现异常'):
+            self.m['observe'](self.tmp,'123')
+        path = self.tmp/'errors.json'
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        text = path.read_text()
+        entry = json.loads(text)['services'][h.APP]
+        self.assertEqual(entry['counts'],original(h.APP,logs))
+        self.assertEqual(entry['frames'],[['contacts/routes.py',530]])
+        self.assertIn('QueryCanceled',entry['tags'])
+        self.assertTrue(entry['contacts_get'])
+        self.assertNotRegex(text,r'private-name|secret|SELECT|DOCUMENT_KEY|hidden|1234567890|example')
+        self.assertIs(h.log_counts,original)
+
+    def test_failed_capture_does_not_mask_failure(self):
+        h = self.h
+        original = h.log_counts
+        h.atomic = Mock(side_effect=OSError('sensitive'))
+        def observe(*args):
+            self.assertEqual(h.log_counts(h.APP,b'ERROR'),[0,0,0,0,1])
+            raise RuntimeError('gate failed')
+        h.observe = observe
+        with self.assertRaisesRegex(RuntimeError,'gate failed'):
+            self.m['observe'](self.tmp,'123')
+        h.atomic.assert_called_once()
+        self.assertNotIn('sensitive',str(h.print.call_args_list))
+        self.assertIs(h.log_counts,original)
+
+    def test_early_health_failure_still_captures_available_logs(self):
+        h = self.h
+        h.observe = Mock(side_effect=RuntimeError('panel'))
+        h.run = Mock(side_effect=[b'ERROR SQLSTATE=57014 private',OSError(),b'',b''])
+        with self.assertRaisesRegex(RuntimeError,'panel'):
+            self.m['observe'](self.tmp,'123')
+        entry = json.loads((self.tmp/'errors.json').read_text())['services'][h.APP]
+        self.assertEqual(entry['sqlstates'],['57014'])
+        self.assertNotIn('private',str(entry))
+        self.assertTrue(h.run.call_args.kwargs['stderr_only'])
