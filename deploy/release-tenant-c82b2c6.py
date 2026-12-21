@@ -306,6 +306,50 @@ def error_summary(logs):
                 sqlstates=states, contacts_get=b'/api/contacts [GET]' in logs)
 
 
+# Match severity only in Flask/Gunicorn/Python log headers. Request metadata
+# and provider response bodies can contain arbitrary text, including "error".
+_HEADER = re.compile(
+    rb'^\s*(?:\[\d[\dT :,./+\-Z]*\]\s*|\d{4}-\d\d-\d\d[ T][\d:,.\-+Z]+\s+)?'
+    rb'(?:\[\d+\]\s*)?'
+    rb'(?:\[(ERROR|CRITICAL|FATAL|WARNING|INFO|DEBUG|alert|emerg|ALERT|EMERG)\]'
+    rb'|(ERROR|CRITICAL|FATAL|WARNING|INFO|DEBUG)(?=[:\s]|$))\s*')
+_FATAL = re.compile(rb'^(?:Worker failed to boot\b|Booting worker\b.*\bfailed\b|WORKER TIMEOUT\b)', re.I)
+_MODULES = {
+    b'[voice-token]': 'voice-token', b'[voice-makecall]': 'voice-makecall',
+    b'[voice-cdr]': 'voice-cdr', b'[voice-query-status]': 'voice-query-status',
+    b'ai_assist upstream': 'ai-assist', b'Internal error id=': 'internal',
+    b'Exception on /api/contacts [GET]': 'contacts', b'Exception on /api/groups [GET]': 'groups',
+    b'Watch savepoint recovery failed': 'watch', b'Infinity archive refresh failed': 'infinity',
+    b'Staff upload compensation failed': 'staff', b'[email-queue]': 'email-queue',
+    b'[sms-dr]': 'sms-dr', b'[sms-retention]': 'sms-retention', b'[auto-clear]': 'auto-clear',
+}
+
+
+def classify(name, logs, original):
+    counts = original(name, logs)
+    events = []
+    if name == h.NG:
+        return counts, events
+    # Keep the pinned helper's first four checks over the entire byte stream.
+    counts[4] = 0
+    for line in logs.splitlines():
+        match = _HEADER.match(line)
+        level = (match[1] or match[2]).decode().upper() if match else 'UNKNOWN'
+        body = line[match.end():] if match else line.lstrip()
+        fatal = _FATAL.match(body)
+        if fatal or level in ('ERROR','CRITICAL','FATAL','ALERT','EMERG'):
+            counts[4] += 1
+            rule = 'worker-fatal' if fatal else 'severity'
+        elif any(counts[:4]) and any(original(name,line)[:4]):
+            rule = 'strict'
+        else:
+            continue
+        if len(events) < 32:
+            module = next((label for token,label in _MODULES.items() if token in body), 'other')
+            events.append(dict(level=level, module='gunicorn' if fatal else module, rule=rule))
+    return counts, events
+
+
 def observe(out, since):
     # Capture the exact buffers already checked by the pinned helper. Do not
     # re-read logs after the failed container is replaced or alter the gate.
@@ -314,11 +358,11 @@ def observe(out, since):
     inspected = set()
 
     def capture(name, logs):
-        counts = original(name, logs)
+        counts, events = classify(name, logs, original)
         inspected.add(name)
         if any(counts):
             try:
-                failures[name] = dict(counts=counts, **error_summary(logs))
+                failures[name] = dict(counts=counts, events=events, **error_summary(logs))
                 report = dict(target=T, since_utc=int(since), captured_utc=int(time.time()),
                               services=failures)
                 h.atomic(out/'errors.json', json.dumps(report,sort_keys=True).encode(),0o600)

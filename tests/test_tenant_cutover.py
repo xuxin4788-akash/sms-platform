@@ -134,7 +134,7 @@ class TenantCutover(unittest.TestCase):
             self.assertRaises(RuntimeError,self.gate,self.m['WAIVERS'],counts,b'1',b'1')
             self.h.snapshot.assert_not_called()
 
-    def scenario(self, drift):
+    def scenario(self, drift, failure=b'Traceback'):
         m,h = self.m,self.h
         head = m['B']
         def git(op,*args):
@@ -163,8 +163,7 @@ class TenantCutover(unittest.TestCase):
         h.clock = Mock(side_effect=[10,18,100,115])
         if drift=='logs':
             def fail(*args):
-                self.assertEqual(h.log_counts(h.APP,b'Traceback')[0],1)
-                raise RuntimeError('logs')
+                h.check(not any(h.log_counts(h.APP,failure)), 'logs')
             h.observe.side_effect = fail
         if drift=='guard':
             h.snapshot.side_effect=[RuntimeError('mail guard'),b'ok']
@@ -447,3 +446,47 @@ class TenantContactCutover(TenantCutover):
         self.assertEqual(json.loads(m['RECEIPT'].read_bytes())['image'],image)
         m['evidence'].assert_called_once_with()
         m['switch'].assert_not_called()
+
+    def test_business_warning_payloads_do_not_trigger_rollback(self):
+        h = self.h
+        for name in h.FOUR[:3]:
+            for line in (
+                b'[2026-12-21 13:47:01,123] WARNING in infinity: [voice-token] business error via provider',
+                b'WARNING in infinity: [voice-makecall] resp status=200 body={"error":null}',
+                b'[WARNING] [voice-cdr] received raw: {"error":"[ERROR] failed to parse"}',
+                b'WARNING:queue:failed for record error=retry',
+                b'127.0.0.1 - - [time] "GET /api/contacts?q=critical HTTP/1.1" 200 0 "-" "[ERROR]"',
+            ):
+                with self.subTest(service=name, line=line):
+                    self.assertGreater(h.log_counts(name,line)[4],0)
+                    self.assertEqual(self.m['classify'](name,line,h.log_counts),([0]*5,[]))
+
+    def test_strict_categories_and_service_levels(self):
+        h = self.h
+        for name in h.FOUR[:3]:
+            for i,token in enumerate((b'Traceback',b'lock timeout',b'permission denied',b'psycopg2.errors')):
+                line = b'WARNING in callbacks: [voice-cdr] error '+token
+                counts, events = self.m['classify'](name,line,h.log_counts)
+                self.assertEqual(counts,h.log_counts(name,line)[:4]+[0])
+                self.assertEqual(counts[i],1)
+                self.assertEqual(events,[dict(level='WARNING',module='voice-cdr',rule='strict')])
+            for line in (b'[2026-12-21 10:20:30,901] ERROR in routes: ai_assist upstream HTTP 502',
+                         b'[2026-12-21 10:20:30 +0000] [123] [CRITICAL] WORKER TIMEOUT',
+                         b'ERROR:root:service failed',b'[ERROR] error error',b'[alert] down',
+                         b'[emerg] down',b'Worker failed to boot.',b'Booting worker 123 failed'):
+                with self.subTest(service=name,line=line):
+                    self.assertEqual(self.m['classify'](name,line,h.log_counts)[0],[0,0,0,0,1])
+        for line in (b'[emerg] failure',b'[error] connect() failed while connecting to upstream'):
+            self.assertEqual(self.m['classify'](h.NG,line,h.log_counts)[0],h.log_counts(h.NG,line))
+
+    def test_real_errors_roll_back_and_only_emit_safe_metadata(self):
+        for line in (b'[2026-12-21 13:00:00] ERROR in routes: ai_assist upstream HTTP 502',
+                     b'[CRITICAL] failure',b'Traceback',b'psycopg2.errors.QueryCanceled'):
+            with self.subTest(line=line):
+                self.scenario('logs',line+b' sensitive-name 5551234567 secret@example.test')
+                text = (self.tmp/'errors.json').read_text()
+                self.assertNotRegex(text,r'sensitive|5551234567|example|HTTP 502')
+                events = json.loads(text)['services'][self.h.APP]['events']
+                self.assertEqual(len(events),1)
+                if b'ai_assist' in line:
+                    self.assertEqual(events,[dict(level='ERROR',module='ai-assist',rule='severity')])
