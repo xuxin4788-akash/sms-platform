@@ -1,0 +1,266 @@
+"""One-off code-only cutover, 2026-12-22 15:00-16:00 Asia/Shanghai. Run with python3 -IBu."""
+import runpy
+from pathlib import Path
+import hashlib
+import os
+import subprocess
+import signal
+import sys
+import threading
+import tempfile
+import time
+import types
+import json
+import re
+
+ROOT=Path('/opt/sms-platform')
+B='b23f1b0035a97d8221144228c50c9c5322855668'
+T='2a648545682e756ac24386518821d91c79e34cf4'
+D=Path('/opt/sms-platform-backup/tenant-2a64854-DO7hz21n')
+OLD='sha256:9b44d5d378cdd23b3d64334abeb9affef9ac6264db7a8d9e861d756bbb0bc90e'
+NEW='sha256:019f410401152ac42d72cb310d5e14c7e6c7e4133d3bb4a62b9a1e274cde5cfc'
+PIN='051b8b4f2d7b24ca8046399dabec7ffd439be9f454e339f0fd17434a1f6e5bbc'
+SES='c54f607b42670f96f73d411b47c74e4aef2f02553209949c93741a9cb3494b08'
+MX='/run/secrets/ses-mx-credentials'
+ST={'runpy':runpy}
+h=types.ModuleType('verified_helpers')
+
+
+def load():
+    # Use the reviewed helper functions only. Never invoke the old migration entry point.
+    lib=subprocess.check_output(['git','show',T+':deploy/release-staff-1b.py'],stderr=subprocess.DEVNULL)
+    if hashlib.sha256(lib).hexdigest()!=PIN:
+        raise SystemExit('Helper mismatch')
+    exec(compile(lib,'verified_helpers','exec'),vars(h))
+    h.BASE,h.TARGET,h.START,h.END=B,T,1797922800,1797926400
+    h.PLAN=D
+
+
+def evidence():
+    logs=(D/'tests.log').read_text().splitlines()
+    browser=(D/'browser.log').read_text().splitlines()
+    h.check(all(x in logs for x in ['# pass 20','# fail 0','# skipped 0']) and logs[-1]=='OK (skipped=3)' and any(x.startswith('Ran 172 tests ') for x in logs),'PG/JS')
+    skips=sorted(x.split(' ... skipped ')[1] for x in logs if ' ... skipped ' in x)
+    h.check(skips==sorted(map(repr,['PostgreSQL snapshot only','requires PostgreSQL','checkout test requires git'])),'Unexpected skips')
+    h.check(browser[-1]=='OK' and any(x.startswith('Ran 13 tests ') for x in browser),'Browser')
+    for mod in ('test_staff_onboarding_policy.TenantIsolation','test_staff_attachments_policy.AttachmentPolicy','test_watch_accuracy.WatchAccuracyTest'):
+        for engine in ('postgres','sqlite'):
+            h.check(any(x.startswith('test_'+engine+' ('+mod+'.') and x.endswith(' ... ok') for x in logs),mod)
+    for tag,img in [('tenant-2a64854',NEW),('rollback-b23f1b0',OLD)]:
+        h.check(h.run('docker','image','inspect','-f','{{.Id}}','sms-local:'+tag+'-DO7hz21n').decode().strip()==img,'Image drift')
+    files=h.git('diff','--name-only',B,T).decode().splitlines()
+    for name in files:
+        h.check((D/'src'/name).read_bytes()==h.ref(T,name),'浏览器测试源码发生变化')
+    h.check(h.sha((D/'src/ses_feedback.py').read_bytes())==SES,'浏览器测试补丁变化')
+    manifest=''.join(h.sha(h.ref(T,f))+'  '+f+'\n' for f in files)
+    manifest+=h.sha(Path('ses_feedback.py').read_bytes())+'  ses_feedback.py\n'
+    h.run('docker','run','--rm','--network','none','--pull=never','-i','-w','/app','--entrypoint','sha256sum',NEW,'-c','-',data=manifest.encode())
+    h.print('JS 20, Python 169 + 3 expected skips, browser 13, image OK')
+
+
+def config():
+    names=['.env','docker-compose.override.yml','ses_feedback.py']
+    for name in names:
+        p=Path(name)
+        h.check(p.is_file() and not p.is_symlink() and (name==names[-1] or p.stat().st_mode&0o777==0o600),'配置类型或权限异常')
+    data={name:Path(name).read_bytes() for name in names}
+    h.check(h.sha(data[names[-1]])==SES,'SES 补丁变化')
+    return data
+
+
+def gate():
+    h.window(900)
+    h.idle()
+    h.clean()
+    h.git('diff','--quiet',B,T,'--','deploy/*.sql','docker-compose.yml','Dockerfile','requirements.txt','nginx')
+    h.check(h.sql("SELECT count(*) FROM pg_index WHERE NOT indisvalid;")==b'0\n','索引异常')
+    h.check(h.system('show','sms-verified-backup.service','-p','Result','--value')==b'success','备份服务异常')
+    h.check(h.sql("""SELECT count(*) FROM users WHERE deleted_at IS NULL AND role IN ('hr_recruiter','trainer');""")==b'0\n','出现新招聘账号，需复核归属')
+    h.check(h.sql("SELECT count(*) FROM staff_profiles;")==b'0\n','出现入职档案，需复核')
+    h.check(h.sql("SELECT max(version) FROM module_migrations WHERE module='staff';")==b'2\n','需要现有 v2')
+    counts=h.sql("""SELECT
+        (SELECT count(*) FROM users WHERE role='team_member' AND is_active AND deleted_at IS NULL
+        AND coalesce(session_token,'')<>'' AND (nullif(last_login_at,'') IS NULL OR
+        last_login_at::timestamp >= date_trunc('day',now() AT TIME ZONE 'America/Caracas')+interval '6 hours')),
+        (SELECT count(*) FROM work_presence WHERE exit_ms IS NULL AND beat>=extract(epoch FROM now()-interval '5 minutes')*1000),
+        count(*) FILTER(WHERE status='pending'),
+        count(*) FILTER(WHERE status='scheduled' AND (scheduled_at IS NULL OR scheduled_at<=now()+interval '15 minutes'))
+        FROM sms_records WHERE status IN ('pending','scheduled');""").strip()
+    h.print('有效会话/心跳/待发/15分钟定时',counts.decode())
+    h.check(counts==b'0|0|0|0','员工或短信门禁未通过')
+    return h.snapshot()
+
+
+def health(image,mx):
+    report={'CANDIDATE_IMAGE':image}
+    h.healthy(report,ST)
+    env=json.loads(h.run(*h.DC,'config','--format','json'))['services']['app']['environment']
+    h.check(env.get('SES_MX_FEEDBACK_TOPIC') and env.get('SES_FEEDBACK_TOPICS')
+            and env.get('MAIL_REQUIRE_PERMISSION','').lower() in ('1','on','true','yes'),'邮件保护配置异常')
+    h.check(env.get('STAFF_OSS_REGION')=='na-south-1' and
+            env.get('STAFF_OSS_ENDPOINT','').removeprefix('https://').rstrip('/')=='oss-na-south-1-internal.aliyuncs.com','OSS 地域异常')
+    h.check(not h.run('docker','port',h.APP) and not h.run('docker','port','sms-platform-db'),'应用或数据库端口暴露')
+    for name in h.FOUR[:3]:
+        h.check(h.run('docker','exec',name,'sha256sum',MX)==mx,'MX 凭据变化')
+        h.check(h.run('docker','exec',name,'sha256sum','/app/ses_feedback.py').split()[0].decode()==SES,'SES 补丁变化')
+    h.check(h.run('docker','port',h.NG,'443/tcp').strip() and h.panel(),'HTTPS')
+    h.nginx()
+    h.print('三容器同镜像、零重启/OOM、runtime、独立后台、OSS 和 SES 保护通过',image)
+
+
+def ready():
+    h.wait_for(lambda:all(c['State']['Running'] for c in h.inspect(h.WORKER,h.WATCH)))
+
+
+def pause():
+    h.system('stop',h.TIMER)
+    h.wait_for(lambda:h.system('show','sms-infinity.service','-p','ActiveState','--value') in (b'inactive',b'failed'),480)
+
+
+def switch(out,baseline,original,mx,online):
+    # Never restore or rewind a database. Both images require the same v2 schema.
+    closed=out/'closed.yml'
+    closed.write_text('services:\n  nginx:\n    ports: !reset []\n')
+    local=h.DC+['-f',str(closed)]
+    cfg=json.loads(h.run(*local,'config','--format','json'))['services']
+    h.check(not any(cfg[k].get('ports') for k in ('app','db','nginx')),'未能隔离端口')
+    h.check(h.inspect(h.NG)[0]['Image']==h.run('docker','image','inspect','-f','{{.Id}}',cfg['nginx']['image']).decode().strip(),'Nginx 标签漂移')
+    stopped=down=False
+    try:
+        h.mark('暂停 Infinity 并复核门禁')
+        pause()
+        h.check(gate()==online and config()==original,'停服前摘要或配置变化')
+        stopped=True
+        h.system('stop',*h.SERVICES)
+        h.check(not set(h.FOUR[1:3]).intersection(h.run('docker','ps','--format','{{.Names}}').decode().splitlines()),'后台未停止')
+        h.check(gate()==online,'停后台后摘要变化')
+        h.mark('关闭入口及 Web，复核停写点')
+        down=True
+        h.outage=h.clock()
+        h.run(*h.DC,'stop','-t','40','nginx','app')
+        h.wait_for(h.sessions,30)
+        frozen=gate()
+        h.check(frozen==online and config()==original,'停写摘要或配置变化')
+        (out/'frozen.snapshot').write_bytes(frozen)
+        h.mark('快进目标并隔离启动')
+        h.git('merge','--ff-only',T)
+        h.permissions()
+        h.start_web(NEW)
+        h.check(h.run('docker','exec',h.APP,'sha256sum',MX)==mx,'MX 凭据变化')
+        h.run(*local,*h.UP,'nginx')
+        h.check(not h.run('docker','port',h.NG),'隔离失败')
+        h.wait_for(h.panel)
+        h.nginx()
+        h.dbcheck()
+        for name in h.git('diff','--name-only',B,T,'--','static').decode().splitlines():
+            h.check(h.https('/'+name)==h.ref(T,name),'静态文件不符')
+        h.check(h.snapshot()==frozen and config()==original,'开放前摘要或配置异常')
+        h.window(600)
+        h.mark('启动后台和公网入口')
+        since=str(int(time.time()))
+        h.system('start',*h.SERVICES)
+        ready()
+        h.run(*h.DC,*h.UP,'nginx')
+        h.wait_for(h.panel)
+        h.recovered=h.clock()
+        h.system('start',h.TIMER)
+        h.mark('目标版本及后台独占锁验收')
+        health(NEW,mx)
+        h.verify(T,baseline)
+        h.dbcheck()
+        h.observe({'CANDIDATE_IMAGE':NEW},ST,since)
+        health(NEW,mx)
+        h.check(h.git('rev-parse','HEAD').strip()==T.encode() and config()==original and h.snapshot(False)==frozen,'最终版本、配置或摘要异常')
+        h.print('发布通过',T)
+    except BaseException as error:
+        h.rollback=True
+        for sig in (signal.SIGHUP,signal.SIGINT,signal.SIGTERM):
+            signal.signal(sig,signal.SIG_IGN)
+        h.print('失败阶段',h.phase,type(error).__name__)
+        h.mark('恢复原服务，仅回退代码和镜像')
+        try:
+            if down:
+                h.system('stop',h.TIMER)
+                h.system('stop',*h.SERVICES)
+                h.run(*h.DC,'stop','-t','40','nginx','app')
+                h.check(config()==original,'检测到外部配置变更')
+                head=h.git('rev-parse','HEAD').decode().strip()
+                h.check(head in (B,T),'外部版本变动')
+                if head==T:
+                    h.git('reset','--keep',B)
+                h.permissions()
+                h.start_web(OLD)
+            try:
+                if stopped:
+                    h.system('start',*h.SERVICES)
+            finally:
+                if down:
+                    h.run(*h.DC,*h.UP,'nginx')
+                    h.wait_for(h.panel)
+                    h.recovered=h.clock()
+        finally:
+            h.system('start',h.TIMER)
+        ready()
+        health(OLD,mx)
+        h.verify(B,baseline)
+        h.dbcheck()
+        h.snapshot(False)
+        h.print('原版本已恢复',B)
+        h.mark('已回退，发布未通过')
+        raise
+
+
+def main():
+    h.mark('双部署锁、窗口及候选证据')
+    h.window(1500)
+    for name in ('sms-route-deploy','sms-main-4h'):
+        h.lock('/run/'+name+'.lock')
+    original=config()
+    gate()
+    evidence()
+    mx=h.run('docker','exec',h.APP,'sha256sum',MX)
+    health(OLD,mx)
+    out=Path(tempfile.mkdtemp(dir=D,prefix='release-'))
+    h.print('记录目录',out)
+    for name,data in original.items():
+        h.atomic(out/name,data)
+    h.mark('最新隔离备份及恢复验证')
+    daily=D.parent/'daily'
+    previous=set(daily.glob('*.dump.sha256'))
+    h.run('bash','deploy/backup-verified.sh',timeout=1100)
+    h.lock(daily/'backup.lock')
+    new=set(daily.glob('*.dump.sha256'))-previous
+    h.check(len(new)==1,'新备份缺失或不唯一')
+    checksum=new.pop()
+    dump=checksum.with_suffix('')
+    h.check(h.run('sha256sum',dump).split()[0]==checksum.read_bytes().split()[0],'备份摘要不符')
+    os.link(dump,out/'before.dump')
+    h.print('备份验证通过',dump.name)
+    h.mark('采集待复核基线')
+    baseline=h.verify(B)
+    h.dbcheck()
+    health(OLD,mx)
+    switch(out,baseline,original,mx,gate())
+
+
+if __name__=='__main__':
+    if os.geteuid()!=0 or sys.argv[1:]!=['--release']:
+        sys.exit('root --release required')
+    os.umask(0o077)
+    os.chdir(ROOT)
+    load()
+    done=threading.Event()
+    for sig in (signal.SIGHUP,signal.SIGINT,signal.SIGTERM):
+        signal.signal(sig,h.abort)
+    threading.Thread(target=h.progress,args=(done,),daemon=True).start()
+    try:
+        main()
+    except BaseException as exc:
+        if isinstance(exc,subprocess.CalledProcessError):
+            h.print('失败程序',Path(exc.cmd[0]).name,'退出码',exc.returncode)
+        h.print('STOP',h.phase,str(exc) if type(exc) is RuntimeError else type(exc).__name__)
+        sys.exit(1)
+    finally:
+        done.set()
+        h.print('Web 中断秒数',0 if h.outage is None else round((h.recovered or h.clock())-h.outage,1),
+                '尚未确认恢复' if h.outage and not h.recovered else '', '发布总秒数',round(h.clock()-h.started,1))
