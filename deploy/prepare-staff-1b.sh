@@ -25,7 +25,7 @@ import time
 import warnings
 
 BASE = '456e22ef71d97467ccecd80a40faa2ca45ffb42d'
-TARGET = '6dc7fdd947bd5ff7da1f7e16b418d05e21e31d16'
+TARGET = 'b23f1b0035a97d8221144228c50c9c5322855668'
 ROOT = Path('/opt/sms-platform')
 BACKUPS = ROOT.parent/'sms-platform-backup'
 PLAN = BACKUPS/'staff-1b-20261221'
@@ -365,6 +365,92 @@ class StopRedirects(HTTPRedirectHandler):
 def require(ok):
     if not ok:
         raise RuntimeError
+ERRORS = frozenset('SignatureDoesNotMatch AccessDenied InvalidArgument NoSuchBucket NoSuchKey InvalidAccessKeyId InvalidSecurityToken RequestTimeTooSkewed AccessForbidden InvalidRequest InvalidDigest BadDigest InvalidBucketName MalformedXML RequestTimeout InternalError ServiceUnavailable SlowDown NotImplemented AuthorizationHeaderMalformed PermanentRedirect'.split())
+OLD='staff/v1/a2a9600e7d324a95ab63e4edaadb2808/resume/fa024556c4ac4d23a7aff9d82d267f9d'
+
+def report(kind,phase,exc):
+    code,status='Other',0
+    if isinstance(exc.__cause__, ClientError):
+        exc=exc.__cause__
+    if isinstance(exc,ClientError):
+        name=exc.response.get('Error',{}).get('Code')
+        if name in ERRORS:
+            code=name
+        status=exc.response.get('ResponseMetadata',{}).get('HTTPStatusCode')
+    elif isinstance(exc,HTTPError):
+        status=exc.code
+    if type(status) is not int or not 100<=status<=599:
+        status=0
+    print(kind,phase,code,'HTTP='+str(status or 'NA'),flush=True)
+
+def absent(store,key):
+    try:
+        store.get(key)
+    except ClientError as exc:
+        if (exc.response.get('ResponseMetadata',{}).get('HTTPStatusCode')==404
+                and exc.response.get('Error',{}).get('Code')=='NoSuchKey'):
+            return True
+        raise
+    return False
+
+def probe(store,host):
+    phase='seal'
+    attempted=False
+    failed=False
+    try:
+        pid=uuid4().hex
+        raw=b'%PDF-1.4\n%synthetic-'+secrets.token_hex(32).encode()+b'\n%%EOF'
+        meta,sealed=storage.seal(pid,'resume','application/pdf',raw)
+        key=meta[0]
+        row=dict(zip(('object_key','mime','size_bytes','sha256','version'),meta),profile_id=pid,field='resume')
+        require(raw not in sealed)
+        phase='PUT'
+        attempted=True
+        store.put(key,sealed)
+        phase='GET'
+        require(store.get(key)==sealed)
+        phase='decrypt'
+        require(storage.read(row)==(raw,'application/pdf'))
+        phase='anonymous'
+        try:
+            with build_opener(ProxyHandler({}),StopRedirects()).open('https://'+host+'/'+key,timeout=6):
+                raise RuntimeError
+        except HTTPError as exc:
+            exc.close()
+            if exc.code!=403:
+                raise
+    except Exception as exc:
+        report('STOP',phase,exc)
+        failed=True
+    finally:
+        if attempted:
+            try:
+                cleanup='DELETE1'
+                store.delete(key)
+                cleanup='DELETE2'
+                store.delete(key)
+                cleanup='absence'
+                require(absent(store,key))
+            except Exception as exc:
+                report('CLEANUP',cleanup,exc)
+                print('REVIEW',key)
+                failed=True
+    return not failed
+
+def previous(store):
+    # Never list the bucket or accept a user-supplied key. An ambiguous 403 blocks cleanup.
+    phase='previous-GET'
+    try:
+        if not absent(store,OLD):
+            phase='previous-DELETE'
+            store.delete(OLD)
+            phase='previous-absence'
+            require(absent(store,OLD))
+        return True
+    except Exception as exc:
+        report('STOP',phase,exc)
+        return False
+
 phase='configuration'
 try:
     env=json.load(sys.stdin)
@@ -377,39 +463,11 @@ try:
     with socket.create_connection((host,443),timeout=6) as sock:
         with ssl.create_default_context().wrap_socket(sock,server_hostname=host):
             pass
-    pid=uuid4().hex
-    raw=b'%PDF-1.4\n%synthetic-'+secrets.token_hex(32).encode()+b'\n%%EOF'
-    meta,sealed=storage.seal(pid,'resume','application/pdf',raw)
-    key=meta[0]
-    row=dict(zip(('object_key','mime','size_bytes','sha256','version'),meta),profile_id=pid,field='resume')
-    require(raw not in sealed)
-    try:
-        phase='signed PUT/GET'
-        store.put(key,sealed)
-        require(store.get(key)==sealed)
-        require(storage.read(row)==(raw,'application/pdf'))
-        phase='anonymous GET'
-        try:
-            with build_opener(ProxyHandler({}),StopRedirects()).open('https://'+host+'/'+key,timeout=6):
-                raise RuntimeError
-        except HTTPError as exc:
-            require(exc.code==403)
-            exc.close()
-    finally:
-        prior=phase
-        phase='DELETE or absence check, review synthetic object '+key
-        store.delete(key)
-        store.delete(key)
-        try:
-            store.get(key)
-            raise RuntimeError
-        except ClientError as exc:
-            require(exc.response['ResponseMetadata']['HTTPStatusCode']==404 and
-                    exc.response['Error']['Code']=='NoSuchKey')
-        phase=prior
-    print('OSS DNS/TLS, signed encrypted PUT/GET, anonymous 403, double DELETE, NoSuchKey OK')
-except BaseException:
-    print('STOP:',phase)
+    if not probe(store,host) or not previous(store):
+        sys.exit(1)
+    print('OSS DNS/TLS, signed encrypted PUT/GET, anonymous 403, double DELETE, previous and new NoSuchKey OK')
+except Exception as exc:
+    report('STOP',phase,exc)
     sys.exit(1)
 """
 
@@ -417,7 +475,7 @@ except BaseException:
 def candidate(src,d,old,tag):
     stage('离线构建和镜像文件校验')
     rollback='sms-local:rollback-456e22e-'+tag
-    img='sms-local:staff-6dc7fdd-'+tag
+    img='sms-local:staff-'+TARGET[:7]+'-'+tag
     run('docker','tag',old,rollback)
     with (d/'build.log').open('wb') as log:
         run('docker','build','--network','none','--pull=false','-t',img,'-f','-',src,
@@ -435,7 +493,7 @@ def candidate(src,d,old,tag):
         run('bash',src/'deploy/test-mail-image.sh',image,'--staff',log=log,timeout=1800)
     tests=(d/'tests.log').read_bytes()
     require(b'# fail 0\n' in tests and b'# pass 20\n' in tests and b'# skipped 0\n' in tests
-            and b'Ran 167 tests ' in tests and re.search(rb'\nOK( \(skipped=\d+\))?\s*$',tests),
+            and b'Ran 168 tests ' in tests and re.search(rb'\nOK( \(skipped=\d+\))?\s*$',tests),
             '离线测试结果不完整')
     skips=[line.split(b' ... skipped ')[-1] for line in tests.splitlines() if b' ... skipped ' in line]
     require(len(skips)<=3 and all(reason in (b"'PostgreSQL snapshot only'", b"'requires PostgreSQL'",
@@ -526,8 +584,7 @@ def main():
     for name in ['postgres:16-alpine','node:22-alpine']:
         run('docker','image','inspect',name)
     ok=browser(src,d)
-    if not ok:
-        print('BROWSER_OK=0 缺少浏览器环境，继续其余独立检查，禁止注册定时器')
+    require(ok,'BROWSER_OK=0，先准备 sms-local:staff-browser-qa 后重跑，未上传对象')
     stage('隐藏输入 OSS 凭据，仅生成 0600 的候选配置')
     oss=credential_input(d)
     require(mx==configs(d,src,oss))
@@ -540,11 +597,12 @@ def main():
                 '--entrypoint','python',report['CANDIDATE_IMAGE'],'-B','-c',PROBE,data=json.dumps(oss).encode(),timeout=240)
     except sp.CalledProcessError as exc:
         for line in exc.stdout.decode(errors='replace').splitlines():
-            if re.fullmatch(r'STOP: (configuration|DNS/TLS|signed PUT/GET|anonymous GET|DELETE or absence check, review synthetic object staff/v1/[a-f0-9]{32}/resume/[a-f0-9]{32})',line):
+            if (re.fullmatch(r'(STOP|CLEANUP) (configuration|DNS/TLS|seal|PUT|GET|decrypt|anonymous|DELETE[12]|absence|previous-(GET|DELETE|absence)) [A-Za-z]{1,48} HTTP=(NA|[1-5][0-9]{2})',line)
+                    or re.fullmatch(r'REVIEW staff/v1/[a-f0-9]{32}/resume/[a-f0-9]{32}',line)):
                 print(line)
         raise
     require(b'NoSuchKey OK' in msg)
-    print('OSS_OK=1 DNS/TLS、加密 PUT/GET、匿名 403、重复 DELETE、NoSuchKey 已核验')
+    print('OSS_OK=1 DNS/TLS、加密 PUT/GET、匿名 403、重复 DELETE、新旧探针 NoSuchKey 已核验')
     stage('15. 原生产状态及独立摘要复核')
     git_guard()
     require(before==production(src) and mx==configs(d,src,oss),'生产容器或 MX 凭据变化')
@@ -557,7 +615,6 @@ def main():
     report.update(BASE=BASE,TARGET=TARGET,PROTECTED={name:sha(d/name) for name in files},BROWSER_OK=int(ok),OSS_OK=1,TIMER_REGISTERED=0,
                   QUOTA_DRIFT=int(prior!=after),CANDIDATE_ENV_SHA256=sha(d/'candidate.env'))
     (d/'result.json').write_text(json.dumps(report,indent=2))
-    require(ok,'BROWSER_OK=0，禁止注册定时器或切服，需补齐浏览器环境后重跑')
     require(time.time()<WHEN,'已错过计划时间')
     (d/'stage0.ok').write_text(sha(d/'result.json')+'\n')
     ready(d)

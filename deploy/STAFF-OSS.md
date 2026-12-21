@@ -32,3 +32,31 @@ STAFF_OSS_ACCESS_KEY_SECRET=
 - 运行 bash deploy/verify-release.sh <完整提交号> 和 bash deploy/check-db-modules.sh。核对 HTTPS 静态文件、独占锁、服务稳定性、邮件暂停、授权与计费摘要。生产只读验收不提交申请、不打开证件。两者都会产生业务记录。
 - 清理任务按委内瑞拉日运行，重启可重扫，按每批 25 条删除已淘汰满 60 天的对象。核对 staff_review_log 的 attachment_cleanup、失败告警和滞留对象。对上传补偿失败按版本号核对元数据后人工复核，禁止批量清桶。
 - 异常时停止新申请和清理，保留审计与对象，恢复匹配 v2 契约且支持附件的已验证镜像及配置。若首次升级仅有 v1 回退点，须在开放写入前完成验证，失败按停写备份方案恢复匹配的数据库和镜像。开放写入后禁止覆盖新增档案或直接启动 v1。
+
+## 阶段 0 的离线浏览器镜像
+
+生产机不安装软件。首次需要在可信、可联网、与生产同架构的 Linux 构建机准备依赖。
+构建上下文仅包含 Dockerfile 和 requirements.txt。使用已核对的运维脚本提交作为 OPS。
+在构建机的项目目录执行以下命令，记录输出的镜像 ID。
+
+```bash
+set -euo pipefail
+git archive "$OPS" requirements.txt deploy/staff-browser.Dockerfile |
+  docker build -t sms-local:staff-browser-deps -f deploy/staff-browser.Dockerfile -
+docker image inspect -f '{{.Id}}' sms-local:staff-browser-deps
+docker save sms-local:staff-browser-deps | gzip -1 | ssh "$PROD" 'docker load'
+```
+
+也可经受控离线介质传输镜像并执行 docker load。生产机将 EXPECTED 设为上一步记录的完整镜像 ID，
+在本地按 ID 核对后断网构建一次性测试镜像。测试运行时由阶段 0 脚本只读挂载目标源码，不注入生产环境变量。
+
+```bash
+( set -euo pipefail
+test "$(docker image inspect -f '{{.Id}}' sms-local:staff-browser-deps)" = "${EXPECTED:?}"
+printf '%s\n' 'FROM sms-local:staff-browser-deps' 'RUN chromium --version && python -c "import playwright.sync_api"' |
+  docker build --network none --pull=false -t sms-local:staff-browser-qa - )
+```
+
+镜像存在不代表测试通过。阶段 0 必须通过 13 项浏览器测试且无跳过。OSS 使用 boto3 s3 签名和虚拟主机寻址。
+新探针通过后才核查上次固定的虚构对象，只有授权 GET 成功时才删除旧对象，必须确认 404 NoSuchKey。
+403 无法证明对象是否存在。不得以修改桶公开权限、关闭匿名检查或忽略清理失败作为放行手段。
