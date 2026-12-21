@@ -32,6 +32,13 @@ class ReviewBrowser(unittest.TestCase):
             for role in ('hr_recruiter','trainer'):
                 db.execute('INSERT INTO users(username,password_hash,role) VALUES (?,?,?)',
                            (role,a.hash_password('sample123'),role))
+            for owner in ('staff_owner','disabled_owner'):
+                db.execute("INSERT INTO users(username,password_hash,role) VALUES (?,?,'team_admin')",
+                           (owner,a.hash_password('sample123')))
+            team=db.execute("SELECT id FROM users WHERE username='staff_owner'").fetchone()['id']
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                       (team,team,'{"staff_onboarding":true}'))
+            db.execute("UPDATE users SET team_creator_id=? WHERE role IN ('hr_recruiter','trainer')",(team,))
             db.commit()
         server=make_server('127.0.0.1',0,a.app,threaded=True,request_handler=Quiet)
         self.addCleanup(server.server_close)
@@ -63,6 +70,26 @@ class ReviewBrowser(unittest.TestCase):
                 expect(p).to_have_url(re.compile(r'#/staff-onboarding$'),timeout=4000)
                 expect(p.locator('.hire h1')).to_be_visible()
                 return p
+            for owner,enabled in [('disabled_owner',False),('staff_owner',True)]:
+                p=page()
+                p.goto(host+'/login#/users')
+                p.fill('#login-username',owner)
+                p.fill('#login-password','sample123')
+                p.press('#login-password','Enter')
+                expect(p.locator('.sidebar-nav')).to_be_visible()
+                p.evaluate("navigateTo('users')")
+                expect(p.locator('#user-role-filter')).to_be_visible()
+                for role in ('hr_recruiter','trainer'):
+                    expect(p.locator(f'#user-role-filter option[value={role}]')).to_have_count(int(enabled))
+                self.assertEqual(p.locator('#staff-home').is_visible(),enabled)
+                p.click('button[onclick="showAddUserModal()"]')
+                expect(p.locator('#add-user-role')).to_be_visible()
+                for role in ('hr_recruiter','trainer'):
+                    expect(p.locator(f'#add-user-role option[value={role}]')).to_have_count(int(enabled))
+                    if enabled:
+                        p.select_option('#add-user-role',role)
+                        expect(p.locator('[name=assign_extension]')).to_be_disabled()
+                p.close()
             hr=login('hr_recruiter')
             hr.click('[data-tab=links]')
             hr.click('[data-area] .primary')

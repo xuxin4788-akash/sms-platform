@@ -35,6 +35,8 @@ export function createPage({
     }
 
     // Team units (team_admins) for the Equipo assignment dropdown.
+    const staffRole = role => ['hr_recruiter','trainer'].includes(role);
+    const staffOptions = '<option value="hr_recruiter">RR. HH.</option><option value="trainer">Capacitación</option>';
     var TEAMS_CACHE = null;
     async function loadTeams(force) {
         if (TEAMS_CACHE && !force) return TEAMS_CACHE;
@@ -47,13 +49,14 @@ export function createPage({
 
     // Equipo dropdown for member/custom-role accounts (admin only). selectedId is
     // the currently assigned team_creator_id ('' = no team).
-    async function equipoSelectHtml(selectedId) {
-        var teams = await loadTeams();
+    async function equipoSelectHtml(selectedId, staff = false) {
+        var teams = await loadTeams(true);
+        if (staff) teams = teams.filter(t => t.staff_onboarding);
         var opts = '<option value="">Sin equipo</option>';
         opts += teams.map(function(t) {
-            return '<option value="' + t.id + '"' + (String(selectedId || '') === String(t.id) ? ' selected' : '') + '>' + escapeHtml(t.label) + '</option>';
+            return '<option data-onboarding="' + Number(t.staff_onboarding) + '" value="' + t.id + '"' + (String(selectedId || '') === String(t.id) ? ' selected' : '') + '>' + escapeHtml(t.label) + '</option>';
         }).join('');
-        return '<div class="form-group" id="equipo-field-group"><label>Equipo (Administrador de equipo)</label><select name="team_creator_id" id="user-equipo-select">' + opts + '</select><small class="text-secondary">Asigna esta cuenta a un equipo. Comparte el alcance de datos de ese equipo.</small></div>';
+        return '<div class="form-group" id="equipo-field-group"><label>Equipo (Administrador de equipo)</label><select name="team_creator_id" id="user-equipo-select"' + (staff ? ' required' : '') + '>' + opts + '</select><small class="text-secondary">Asigna esta cuenta a un equipo. Comparte el alcance de datos de ese equipo.</small></div>';
     }
 
     async function renderUsers(container, resetFilters = false) {
@@ -119,12 +122,12 @@ export function createPage({
             var rows = data.users.map(function(u) {
                 var canEdit = false;
                 if (myRole === 'admin') canEdit = u.id !== state.user.id;
-                else if (myRole === 'team_admin') canEdit = ['team_member','data_agent'].includes(u.role) && u.team_creator_id === state.user.id;
+                else if (myRole === 'team_admin') canEdit = (['team_member','data_agent'].includes(u.role) || (actions.staff_onboarding && staffRole(u.role))) && u.team_creator_id === state.user.id;
                 const canViewPolicy = myRole === 'admin' || canEdit;
                 canEdit = canEdit && actions.manage !== false;
                 var checkbox = canEdit ? '<input type="checkbox" class="user-row-check" data-id="' + u.id + '" data-username="' + escapeHtml(u.username) + '" onchange="onBulkUserSelect()" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;">' : '';
                 var editBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="showEditUserModal(' + u.id + ')" title="Editar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg></button>' : '';
-                var roleBtn = u.role !== 'admin' && canViewPolicy
+                var roleBtn = u.role !== 'admin' && !staffRole(u.role) && canViewPolicy
                     ? '<button class="btn btn-secondary btn-sm" onclick="showPermModal(' + u.id + ')">Permisos</button>' : '';
                 var deleteBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="deleteUser(' + u.id + ')" title="Archivar" style="color:var(--danger);"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg></button>' : '';
                 var teamCell = u.team_affiliation ? '<span class="text-sm">' + escapeHtml(u.team_affiliation) + '</span>' : '<span class="text-sm text-secondary">-</span>';
@@ -154,12 +157,13 @@ export function createPage({
             var roleOptions = '<option value="">Todos los roles</option>';
             if (myRole === 'admin') {
                 roleOptions += '<option value="admin">Administrador del Sistema</option><option value="team_admin">Administrador de Equipo</option><option value="team_member">Miembro de Equipo</option>';
-                roleOptions += '<option value="hr_recruiter">RR. HH.</option><option value="trainer">Capacitación</option>';
+                roleOptions += staffOptions;
                 roleOptions += customRolesOptionHTML(customRoles);
             } else {
                 roleOptions += '<option value="team_member">Miembro de Equipo</option><option value="data_agent">Data Agent</option>';
             }
 
+            if (myRole === 'team_admin' && actions.staff_onboarding) roleOptions += staffOptions;
             roleOptions += '<option value="group-lead">' + smsText('Líder de grupo','组长') + '</option>';
             var userCols = (myRole === 'admin' || myRole === 'team_admin') ? 11 : 10;
             container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-secondary btn-sm" id="refill-phones"></button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Archivar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th><th>Extension</th><th>Pais</th>' + (userCols === 11 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
@@ -217,12 +221,13 @@ export function createPage({
         if (myRole === 'admin') {
             var customRoles = await loadCustomRoles();
             roleOptions = '<option value="team_admin">Administrador de Equipo</option><option value="team_member">Miembro de Equipo</option>';
-            roleOptions += '<option value="hr_recruiter">RR. HH.</option><option value="trainer">Capacitación</option>';
+            roleOptions += staffOptions;
             roleOptions += customRolesOptionHTML(customRoles);
         } else if (myRole === 'team_admin') {
             const actions = state.user.userActions || {};
             if (actions.create !== false) roleOptions += '<option value="team_member">Miembro de Equipo</option>';
             if (actions.create_data !== false) roleOptions += '<option value="data_agent">Data Agent</option>';
+            if (actions.staff_onboarding && actions.manage && actions.create) roleOptions += staffOptions;
             if (!roleOptions) return showToast('Creación no autorizada', 'error');
         }
         const grants = state.user.userActions || {};
@@ -364,8 +369,16 @@ export function createPage({
         const admin = role === 'team_admin', member = role === 'team_member';
         const group = document.getElementById('equipo-field-group');
         const teamSelect = document.getElementById('user-equipo-select');
-        if (teamSelect) teamSelect.required = role === 'data_agent' || document.getElementById('add-user-role').selectedOptions[0]?.dataset.lead === '1';
-        if (group) group.style.display = admin || ['hr_recruiter','trainer'].includes(role) ? 'none' : '';
+        if (teamSelect) {
+            for (const option of teamSelect.options) {
+                option.hidden = option.disabled = !!option.value && staffRole(role) && option.dataset.onboarding !== '1';
+            }
+            if (teamSelect.selectedOptions[0]?.disabled) teamSelect.value = '';
+        }
+        if (teamSelect) teamSelect.required = staffRole(role) || role === 'data_agent' || document.getElementById('add-user-role').selectedOptions[0]?.dataset.lead === '1';
+        if (group) group.style.display = admin ? 'none' : '';
+        const category = document.getElementById('add-user-role').form.elements.category_id;
+        if (category) category.closest('.form-group').hidden = staffRole(role);
         const select = document.getElementById('add-user-country');
         document.getElementById('add-country-group').style.display = admin || member ? '' : 'none';
         document.getElementById('add-country-label').textContent = admin ?
@@ -408,7 +421,7 @@ export function createPage({
         } else {
             extHtml = '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" name="assign_extension" style="width:16px;height:16px;accent-color:var(--primary);"><span>Asignar una extension/telefono automaticamente</span></label><small class="text-secondary">El sistema elige una extension libre del pool del pais. Si no hay disponibles, pida al administrador del sistema que agregue mas.</small></div>';
         }
-        if (u.role === 'data_agent' || state.user.userActions?.voice === false ||
+        if (staffRole(u.role) || u.role === 'data_agent' || state.user.userActions?.voice === false ||
             (!u.extnumber && state.user.userActions?.auto_voice === false)) extHtml = '';
         var currentCountry = u.country || '';
         var countryOpts = function(selected) {
@@ -425,11 +438,12 @@ export function createPage({
             var inheritLabel = currentCountry ? countryName(currentCountry) : smsText('Sin asignar','未指定');
             countryHtml = '<div class="form-group"><label>'+smsText('País','国家')+'</label><input type="hidden" name="country" id="edit-user-country-hidden" value="'+escapeHtml(u.country || '')+'"><strong id="edit-user-country-inherit">'+escapeHtml(inheritLabel)+'</strong></div>';
         }
-        var categoryHtml = await categoryFieldHtml(u.category_id);
+        var categoryHtml = staffRole(u.role) ? '' : await categoryFieldHtml(u.category_id);
+        if (staffRole(u.role)) countryHtml = '';
         // Equipo assignment for system admin (member/custom-role accounts only).
         var editEquipoHtml = '';
         if (state.user.role === 'admin' && u.role !== 'team_admin' && u.role !== 'admin') {
-            editEquipoHtml = await equipoSelectHtml(u.team_creator_id);
+            editEquipoHtml = await equipoSelectHtml(u.team_creator_id, staffRole(u.role));
         }
         showModal('Editar Usuario', '<form onsubmit="handleEditUser(event, ' + id + ')"><div class="form-group"><label>Nombre de usuario</label><input type="text" value="' + escapeHtml(u.username) + '" disabled style="background:var(--bg);"></div><div class="form-group"><label>Rol</label><input type="text" value="' + escapeHtml(ROLE_LABELS[u.role]||u.role) + '" disabled style="background:var(--bg);"><small class="text-secondary">El rol no se puede cambiar despues de la creacion</small></div>' + editEquipoHtml + '<div class="form-group"><label>Nombre completo</label><input type="text" name="full_name" value="' + escapeHtml(u.full_name || '') + '"></div>' + countryHtml + categoryHtml + extHtml + '<div class="form-group"><label>Nueva contrasena (dejar vacio para no cambiar)</label><input type="password" name="password" minlength="6"></div><div class="form-group"><label>Estado</label><select name="is_active"><option value="1"' + (u.is_active?' selected':'') + '>Activo</option><option value="0"' + (!u.is_active?' selected':'') + '>Desactivado</option></select></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Actualizar</button></div></form>');
     }
@@ -437,7 +451,8 @@ export function createPage({
     async function handleEditUser(event, id) {
         event.preventDefault(); var form = event.target;
         try {
-            var body = { full_name: form.full_name.value.trim(), country: form.country.value, is_active: parseInt(form.is_active.value) };
+            var body = { full_name: form.full_name.value.trim(), is_active: parseInt(form.is_active.value) };
+            if (form.country) body.country = form.country.value;
             if (form.password.value) body.password = form.password.value;
             if (form.assign_extension) body.assign_extension = !!form.assign_extension.checked;
             if (form.category_id) { body.category_id = form.category_id.value ? parseInt(form.category_id.value) : null; }

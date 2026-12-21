@@ -104,9 +104,10 @@ async function review(root,p,refresh){
 export function mount(root){
     const viewer=state.user, admin=viewer.role==='admin', hr=viewer.role==='hr_recruiter', trainer=viewer.role==='trainer';
     const menu=admin?['queue','links','entry','summary','codes','blocks','directory']:
-        hr?['queue','links','entry','summary']:trainer?['queue','history']:['queue','directory'];
+        hr?['queue','links','entry','summary']:trainer?['queue','history']:
+        viewer.role==='team_admin'?['queue','summary','directory']:['queue','directory'];
     root.innerHTML=`<div class="hire"><h1>Ingreso de personal</h1><div class="hire-actions">
-        ${menu.map(k=>`<button data-tab="${k}">${tabs[k]}</button>`).join('')}</div>
+        ${menu.map(k=>`<button data-tab="${k}">${k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>
         <p role="alert"></p><section data-area></section></div>`;
     const error=root.querySelector('[role=alert]');
     let selected=hr?'hr_review':trainer?'training_review':admin?'':'lead_review';

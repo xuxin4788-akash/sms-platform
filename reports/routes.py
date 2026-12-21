@@ -421,7 +421,7 @@ def install(app, deps):
             MAX(r.created_at) as last_activity
         FROM users u
         LEFT JOIN sms_attempts r ON u.id = r.created_by {date_filter}
-        WHERE 1=1 {user_filter}
+        WHERE u.role NOT IN ('hr_recruiter','trainer') {user_filter}
         GROUP BY u.id
         ORDER BY total DESC
     """
@@ -627,7 +627,7 @@ def install(app, deps):
                 team_name_default = 'Todos los Equipos'
             elif role == 'team_admin':
                 team_member_rows = db.execute(
-                    "SELECT id FROM users WHERE id = ? OR team_creator_id = ?",
+                    "SELECT id FROM users WHERE id = ? OR (team_creator_id = ? AND role NOT IN ('hr_recruiter','trainer'))",
                     (user_id, user_id)
                 ).fetchall()
                 team_ids = [r['id'] for r in team_member_rows]
@@ -638,7 +638,7 @@ def install(app, deps):
             else:
                 # custom role: the whole team of the team_admin that created it
                 team_member_rows = db.execute(
-                    "SELECT id FROM users WHERE id = ? OR team_creator_id = ?",
+                    "SELECT id FROM users WHERE id = ? OR (team_creator_id = ? AND role NOT IN ('hr_recruiter','trainer'))",
                     (team_owner_id, team_owner_id)
                 ).fetchall()
                 team_ids = [r['id'] for r in team_member_rows]
@@ -831,7 +831,7 @@ def install(app, deps):
             users_list = db.execute("SELECT id, username, full_name FROM users WHERE role IN ('team_admin','team_member') ORDER BY username").fetchall()
         elif role == 'team_admin' or _team_scope_owner_id(user_id, role):
             owner = user_id if role == 'team_admin' else _team_scope_owner_id(user_id, role)
-            users_list = db.execute("SELECT id, username, full_name FROM users WHERE id = ? OR team_creator_id = ? ORDER BY username", (owner, owner)).fetchall()
+            users_list = db.execute("SELECT id, username, full_name FROM users WHERE id = ? OR (team_creator_id = ? AND role NOT IN ('hr_recruiter','trainer')) ORDER BY username", (owner, owner)).fetchall()
         else:
             users_list = [{'id': user_id, 'username': session.get('username', ''), 'full_name': ''}]
 
@@ -914,7 +914,7 @@ def install(app, deps):
             return jsonify(error='Fechas de liquidación no válidas'), 400
 
         # Match the existing billing buckets (leader + members, including archives).
-        where = ''
+        where = " WHERE role NOT IN ('hr_recruiter','trainer')"
         scope_args = []
         if team_scope is not None:
             where = " WHERE (id=? AND role='team_admin') OR (team_creator_id=? AND role='team_member')"

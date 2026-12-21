@@ -48,7 +48,9 @@ class Limits(unittest.TestCase):
     def test_signed_wire_requests(self):
         # Inspect the final signed request without opening a socket.
         from urllib.parse import urlsplit
-        store = storage.OSS('fixture', storage.ENDPOINT, storage.REGION, 'fake', 'fake')
+        # Keep the offline OSS client's empty configuration out of subsequent SES tests.
+        with patch('boto3.DEFAULT_SESSION', None):
+            store = storage.OSS('fixture', storage.ENDPOINT, storage.REGION, 'fake', 'fake')
         with patch.object(store.client._endpoint.http_session, 'send', side_effect=RuntimeError) as send:
             for method, operation, args in [('PUT',store.put,(b'cipher',)),('GET',store.get,()),('DELETE',store.delete,())]:
                 with self.subTest(method=method), self.assertRaises(RuntimeError):
@@ -94,6 +96,10 @@ class AttachmentPolicy(base.PolicyTest):
                 client=clients[name]=a.app.test_client()
                 with client.session_transaction() as sess:
                     sess.update(user_id=uid,session_token='fixture')
+            team=ids['boss']
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                       (team,team,'{"staff_onboarding":true}'))
+            db.execute("UPDATE users SET team_creator_id=? WHERE role IN ('hr_recruiter','trainer')",(team,))
             for name in ('lead','lead2'):
                 a.access_policy.replace(db,ids['boss'],ids[name],ids['boss'],[a.access_policy.LEAD])
             db.commit()

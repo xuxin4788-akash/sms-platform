@@ -26,7 +26,7 @@ def units(db, sms_by_uid, date_filter_r, date_params, today_condition, price_for
     members = defaultdict(list)
     for user in db.execute("""
             SELECT id, username, full_name, role, team_creator_id, deleted_at
-            FROM users ORDER BY id""").fetchall():
+            FROM users WHERE role NOT IN ('hr_recruiter','trainer') ORDER BY id""").fetchall():
         uid = user['id']
         if user['deleted_at'] is not None:
             archived.add(uid)
@@ -205,11 +205,11 @@ def chart(db, lo, hi, day_expr):
                COALESCE(m.member_count,0) AS member_count
         FROM users u LEFT JOIN business_access b ON b.uid=u.id
         LEFT JOIN (SELECT team_creator_id, COUNT(*) AS member_count FROM users
-                   WHERE deleted_at IS NULL GROUP BY team_creator_id) m ON m.team_creator_id=u.id
+                   WHERE deleted_at IS NULL AND role NOT IN ('hr_recruiter','trainer') GROUP BY team_creator_id) m ON m.team_creator_id=u.id
         WHERE u.role='team_admin' ORDER BY u.username''').fetchall()
     membership = '''WITH membership AS (
         SELECT id AS uid, id AS team FROM users WHERE role='team_admin'
-        UNION SELECT id, team_creator_id FROM users WHERE team_creator_id IS NOT NULL
+        UNION SELECT id, team_creator_id FROM users WHERE team_creator_id IS NOT NULL AND role NOT IN ('hr_recruiter','trainer')
     )'''
     totals = defaultdict(dict)
     for row in db.execute(membership + '''

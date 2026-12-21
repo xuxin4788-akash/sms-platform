@@ -26,12 +26,14 @@ class Onboarding(base.PolicyTest):
             for name,role in [('boss','team_admin'),('other','team_admin'),('hr','hr_recruiter'),
                               ('hr2','hr_recruiter'),('teach','trainer'),('coach','trainer'),
                               ('one','data_agent'),('two','data_agent'),('member','team_member')]:
-                team = ids.get('boss') if role in ('data_agent','team_member') else None
+                team = ids.get('boss') if role in ('data_agent','team_member','hr_recruiter','trainer') else None
                 db.execute("INSERT INTO users(username,role,password_hash,team_creator_id) VALUES (?,?,'x',?)",
                            (name,role,team))
                 ids[name] = db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
             ids['root'] = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
             team = ids['boss']
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                       (team,team,'{"staff_onboarding":true}'))
             for name in ('one','two'):
                 rights = [a.access_policy.LEAD]
                 if name=='one':
@@ -87,8 +89,8 @@ class Onboarding(base.PolicyTest):
                 call(who,url,{},403)
             call('root','/api/role-permissions/'+me['role'],{'menu':['send']},403,'PUT')
             call('root','/api/permissions/'+str(ids[who]),{'permissions':['send']},403,'PUT')
-            call('boss','/api/users',dict(username='blocked',role=me['role']),403)
-            call('boss','/api/users/'+str(ids[who]),dict(is_active=False),403,'PUT')
+            call('other','/api/users',dict(username='blocked',role=me['role']),403)
+            call('other','/api/users/'+str(ids[who]),dict(is_active=False),403,'PUT')
             call('root','/api/users/'+str(ids[who]),dict(role='team_member'),403,'PUT')
             call('root','/api/users/'+str(ids['member']),dict(role=me['role']),403,'PUT')
             call('root','/api/users/'+str(ids[who]),dict(assign_extension=True),403,'PUT')
@@ -96,7 +98,7 @@ class Onboarding(base.PolicyTest):
             call('root','/api/users',dict(username='new'+who,role=me['role'],team_creator_id=team),201)
             with a.app.app_context():
                 row = a.get_db().execute("SELECT team_creator_id,extnumber FROM users WHERE username=?",('new'+who,)).fetchone()
-                self.assertIsNone(row['team_creator_id'])
+                self.assertEqual(row['team_creator_id'],team)
                 self.assertIsNone(row['extnumber'])
         call('teach',L,status=403)
         call('teach',H,status=403)
@@ -207,7 +209,7 @@ class Onboarding(base.PolicyTest):
         self.assertEqual(step('teach',pid,5,'training_confirm')['issued_number'],'TR-0001')
         step('teach',pid,6,'retrain')
         assign = dict(team_id=team,lead_id=ids['one'])
-        step('teach',pid,7,'training_pass',409,team_id=ids['other'],lead_id=ids['one'])
+        step('teach',pid,7,'training_pass',403,team_id=ids['other'],lead_id=ids['one'])
         step('teach',pid,7,'training_pass',**assign)
         bind = dict(action='bind',profile=pid,account=ids['member'],team=team)
         call('one',S,bind,403)
@@ -341,7 +343,7 @@ class Onboarding(base.PolicyTest):
                 call(None,S+'/apply/bad'+str(i),status=400)
             call(None,S+'/apply/other',status=429)
         for who in ('hr','teach'):
-            call('boss','/api/users/'+str(ids[who]),status=403,method='DELETE')
+            call('other','/api/users/'+str(ids[who]),status=403,method='DELETE')
             call('root','/api/users/'+str(ids[who]),dict(is_active=False),method='PUT')
             call(who,'/api/auth/me',status=401)
             call('root','/api/users/'+str(ids[who]),dict(is_active=True),method='PUT')
@@ -403,3 +405,132 @@ class Schema(unittest.TestCase):
                          ('Referral','',None,'fixture'))
         with self.assertRaises(sqlite3.IntegrityError):
             conn.execute('UPDATE staff_profiles SET recruiter_id=1')
+
+
+class TenantIsolation(base.PolicyTest):
+    def check_policy(self, a):
+        from staff_test_storage import candidate
+        import business_policy
+        for value in (None, False, 1, 'true'):
+            self.assertFalse(business_policy.allowed({'staff_onboarding':value},'staff_onboarding'))
+        self.assertFalse(business_policy.allowed({},'staff_onboarding'))
+        self.enterContext(patch.dict(os.environ,STAFF_DOCUMENT_KEY=os.urandom(32).hex()))
+        self.enterContext(patch("staff.storage.backend",return_value=Memory()))
+        with a.app.app_context():
+            db = a.get_db()
+            password = a.hash_password('sample123')
+            for login,role in [('alpha','team_admin'),('beta','team_admin'),('legacy','hr_recruiter')]:
+                db.execute('INSERT INTO users(username,password_hash,role) VALUES (?,?,?)',(login,password,role))
+            db.execute("UPDATE users SET session_token='root' WHERE role='admin'")
+            ids = {r['username']:r['id'] for r in db.execute('SELECT username,id FROM users').fetchall()}
+            root = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+            db.commit()
+        admin = a.app.test_client()
+        with admin.session_transaction() as s:
+            s.update(user_id=root,session_token='root')
+        public = a.app.test_client()
+
+        def login(name,status=200):
+            client = a.app.test_client()
+            self.assertEqual(client.post('/api/auth/login',json=dict(username=name,password='sample123')).status_code,status)
+            return client
+
+        def policy(team,value):
+            path = '/api/users/%s/policy'%ids[team]
+            before = admin.get(path).json['previous']
+            self.assertEqual(admin.put(path,json=dict(previous=before,changes=dict(staff_onboarding=value))).status_code,200)
+            self.assertTrue(admin.get(path).json['history'])
+
+        def create(client,name,role,status=201,**kw):
+            response = client.post('/api/users',json=dict(username=name,role=role,password='sample123',**kw))
+            self.assertEqual(response.status_code,status,response.json)
+            if status==201:
+                with a.app.app_context():
+                    ids[name] = a.get_db().execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
+
+        alpha,beta = login('alpha'),login('beta')
+        login('legacy',403)
+        create(admin,'disabled','hr_recruiter',403,team_creator_id=ids['alpha'])
+        create(admin,'empty','trainer',403)
+        create(alpha,'disabled','trainer',403)
+        self.assertEqual(alpha.get(C).status_code,403)
+        self.assertEqual(alpha.put('/api/users/%s/policy'%ids['alpha'],json={}).status_code,403)
+        for name in ('alpha','beta'):
+            policy(name,True)
+        legacy = '/api/users/%s'%ids['legacy']
+        self.assertEqual(alpha.put(legacy,json=dict(team_creator_id=ids['alpha'])).status_code,403)
+        self.assertEqual(admin.put(legacy,json=dict(team_creator_id=ids['alpha'])).status_code,200)
+        self.assertEqual(admin.put(legacy,json=dict(team_creator_id=None)).status_code,400)
+        create(alpha,'ta','trainer')
+        create(alpha,'temporary','trainer')
+        temporary = '/api/users/%s'%ids['temporary']
+        self.assertEqual(alpha.put(temporary,json=dict(full_name='Edited',password='replaced',is_active=False)).status_code,200)
+        self.assertEqual(alpha.delete(temporary).status_code,200)
+        create(beta,'hb','hr_recruiter')
+        create(admin,'tb','trainer',team_creator_id=ids['beta'])
+        create(alpha,'spoof','trainer',403,team_creator_id=ids['beta'])
+        hr,ta,hb,tb = map(login,('legacy','ta','hb','tb'))
+        for data in (dict(password='changed'),dict(is_active=False),dict(full_name='Other')):
+            self.assertEqual(beta.put(legacy,json=data).status_code,403)
+        self.assertEqual(beta.delete(legacy).status_code,403)
+        teams = admin.get('/api/admin/team-stats').json['teams']
+        self.assertEqual(next(t['member_count'] for t in teams if t['username']=='alpha'),0)
+        self.assertEqual([t['id'] for t in ta.get(S+'/targets').json['teams']],[ids['alpha']])
+        self.assertEqual(ta.get(S+'/targets?team_id='+str(ids['beta'])).status_code,403)
+
+        def link(client):
+            return S+'/apply/'+client.post(L,json=dict(max_uses=0)).json['token']
+        def apply(url,status=201):
+            response = public.post(url,data=multipart(candidate()))
+            self.assertEqual(response.status_code,status)
+            return response.json
+        def review(client,pid,rev,action,status=200,**kw):
+            response = client.post(C+'/'+pid+'/review',json=dict(revision=rev,action=action,**kw))
+            self.assertEqual(response.status_code,status,response.json)
+
+        for manager,lead in ((alpha,'lead_a'),(beta,'lead_b')):
+            create(manager,lead,'data_agent',group_lead=True)
+        leads = ta.get(S+'/targets?team_id='+str(ids['alpha'])).json['leads']
+        self.assertEqual([lead['id'] for lead in leads],[ids['lead_a']])
+        url1,url2 = link(hr),link(hb)
+        self.assertEqual(admin.put(legacy,json=dict(team_creator_id=ids['beta'])).status_code,409)
+        apply(url1)
+        pid = hr.get(C).json['candidates'][0]['id']
+        review(hr,pid,1,'hr_approve')
+        self.assertEqual(tb.get(C).json['candidates'],[])
+        self.assertEqual(tb.get(C+'/'+pid).status_code,403)
+        review(tb,pid,2,'training_confirm',403)
+        for field in ('identity','front','portrait','resume'):
+            path = S+'/'+pid+'/attachments/'+field
+            self.assertEqual(tb.get(path).status_code,403)
+            self.assertEqual(ta.get(path).status_code,200)
+        review(ta,pid,2,'training_confirm')
+        review(ta,pid,3,'training_pass',403,team_id=ids['beta'],lead_id=ids['lead_b'])
+        review(ta,pid,3,'reject',reason='private reason')
+        self.assertEqual(admin.put('/api/users/%s'%ids['ta'],json=dict(team_creator_id=ids['beta'])).status_code,409)
+        apply(url2)
+        second = hb.get(C).json['candidates'][0]['id']
+        review(hb,second,1,'hr_approve')
+        for client in (hb,tb):
+            self.assertEqual(client.get(C+'/'+second).json['history'],[])
+        self.assertEqual(admin.get(C+'/'+second).json['history'][0]['reject_reason'],'private reason')
+        self.assertEqual([r['recruiter_id'] for r in alpha.get(H).json['recruiters']],[ids['legacy']])
+        admin.post(B,json=dict(identity=candidate()['identity'],reason='private blacklist'))
+        for url,client in ((url1,hr),(url2,hb)):
+            self.assertNotIn('private',str(apply(url,400)))
+            self.assertEqual(client.post(C,data=multipart(candidate())).status_code,409)
+            self.assertEqual(client.get(B).status_code,403)
+        review(tb,second,2,'training_confirm',409)
+        policy('alpha',False)
+        for client,name in ((hr,'legacy'),(ta,'ta')):
+            self.assertEqual(client.get('/api/auth/me').status_code,403)
+            login(name,403)
+            with a.app.app_context():
+                self.assertIsNone(a.get_db().execute('SELECT session_token FROM users WHERE id=?',(ids[name],)).fetchone()['session_token'])
+        self.assertEqual(public.get(url1.replace('/api/staff','')).status_code,400)
+        self.assertEqual(public.get(url1).status_code,400)
+        apply(url1,400)
+        self.assertEqual(public.get(url2).status_code,200)
+        self.assertEqual(tb.get(C).status_code,200)
+        self.assertEqual(alpha.get(H).status_code,403)
+        self.assertTrue(admin.get(C+'/'+pid).json['reviews'])

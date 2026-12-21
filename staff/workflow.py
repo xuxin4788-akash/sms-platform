@@ -48,6 +48,12 @@ def profile(db, pid, lock=False):
     return dict(row)
 
 
+def has_activity(db,uid):
+    return bool(db.execute("""SELECT 1 WHERE EXISTS (SELECT 1 FROM staff_invite_links WHERE recruiter_id=?)
+        OR EXISTS (SELECT 1 FROM staff_profiles WHERE recruiter_id=?)
+        OR EXISTS (SELECT 1 FROM staff_review_log WHERE actor=?)""",(uid,uid,uid)).fetchone())
+
+
 def scope(db, user, permissions):
     role, uid = user['role'],user['id']
     if role=='admin':
@@ -55,7 +61,8 @@ def scope(db, user, permissions):
     if role=='hr_recruiter':
         return 'recruiter_id=?',(uid,)
     if role=='trainer':
-        return "stage IN ('training_review','in_training')",()
+        return """stage IN ('training_review','in_training') AND EXISTS (
+            SELECT 1 FROM users r WHERE r.id=staff_profiles.recruiter_id AND r.team_creator_id=?)""",(user['team_creator_id'],)
     if role in ('team_admin','data_agent'):
         allowed = teams(db,user,permissions)
         if allowed:
@@ -181,6 +188,8 @@ def review(db,user,permissions,pid,data):
         changes.update(training_number=issued,training_issued_at=now)
     elif action in ('training_pass','reassign_lead'):
         team = integer(data,'team_id') if action=='training_pass' else p['team_id']
+        if role=='trainer' and team!=user['team_creator_id']:
+            raise StaffError(403)
         lead = integer(data,'lead_id')
         if data.get('team_id',team)!=team:
             raise StaffError(403)

@@ -75,6 +75,10 @@ async function showPermModal(uid, onSaved) {
                         '\n' + newlyFree.map(cc => window.panelText(d.countries[cc])).join(', '))) return false;
                     return putPolicy(changes, newlyFree);
                 });
+            if (d.root) tab(smsText('Ingreso de personal','员工入职'),
+                check('staff_onboarding',smsText('Habilitar contratación y capacitación','开启招聘与培训'),
+                    cfg.staff_onboarding === true, d.active ? '' : 'disabled'),
+                d.active ? form => putPolicy({staff_onboarding:form.elements.staff_onboarding.checked}) : null);
             if (d.root) tab(smsText('Turnos','签到监控'),
                 check('work_watch', smsText('Exigir inicio de turno y verificar conexión','强制签到并开启在线心跳'), cfg.work_watch === true, d.active ? '' : 'disabled') +
                 '<p>'+smsText('Solo para miembros de este equipo. Al activar, deben iniciar turno antes de trabajar. El almuerzo cierra la sesión y suspende la supervisión durante la pausa. Si supera los 70 minutos se avisa al Data Agent asignado.',

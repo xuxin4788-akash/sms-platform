@@ -5,6 +5,7 @@ import hashlib
 import secrets
 import business_policy
 import work_watch
+from .permissions import STAFF_ROLES
 import sms_numbers
 from flask import g, jsonify, request, session
 from database.locks import lock_users
@@ -548,7 +549,7 @@ def install(app, deps, accounts):
             SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
                    u.team_creator_id, u.last_login_ip, u.last_login_at, u.extnumber
             FROM users u
-            WHERE u.deleted_at IS NULL AND (u.id=? OR (u.team_creator_id=? AND u.role NOT IN ('admin','team_admin')))
+            WHERE u.deleted_at IS NULL AND (u.id=? OR (u.team_creator_id=? AND u.role NOT IN ('admin','team_admin','hr_recruiter','trainer')))
             ORDER BY u.id
         """, (current_user['id'], current_user['id'])).fetchall()
         else:
@@ -762,10 +763,14 @@ def install(app, deps, accounts):
                     errors.append({'id': uid, 'username': user['username'], 'error': 'No puede eliminar a otro Administrador del Sistema'})
                     continue
             elif current['role'] == 'team_admin':
+                if user['role'] in STAFF_ROLES and (user['team_creator_id']!=current['id'] or
+                        not business_policy.onboarding_enabled(db,current['id'])):
+                    db.rollback()
+                    return jsonify(error='Equipo no autorizado'),403
                 if user['team_creator_id'] != current['id']:
                     errors.append({'id': uid, 'username': user['username'], 'error': 'No es miembro de su equipo'})
                     continue
-                if user['role'] not in ('team_member', 'data_agent'):
+                if user['role'] not in ('team_member', 'data_agent', *STAFF_ROLES):
                     errors.append({'id': uid, 'username': user['username'], 'error': 'Solo puede eliminar Miembros de Equipo'})
                     continue
             else:

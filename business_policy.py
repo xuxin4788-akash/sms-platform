@@ -25,7 +25,18 @@ def load(db, uid):
     return json.loads(row['settings']) if row else {}
 
 
+def onboarding_enabled(db, team):
+    if not team:
+        return False
+    row = db.execute("""SELECT b.settings FROM users t JOIN business_access b
+        ON b.uid=t.id AND b.team_id=t.id WHERE t.id=? AND t.role='team_admin'
+        AND t.is_active=1 AND t.deleted_at IS NULL""", (team,)).fetchone()
+    return bool(row and allowed(json.loads(row['settings']), 'staff_onboarding'))
+
+
 def allowed(settings, key):
+    if key == 'staff_onboarding':
+        return settings.get(key) is True
     if key == 'settlement':
         return settings.get('settlement') is True and settings.get('cost', True) is True
     return settings.get(key, True)
@@ -120,6 +131,7 @@ def user_actions(db, user):
         return {}
     settings = load(db, user['id'])
     flags = {key: can_delegate(settings, key) for key in MANAGEMENT}
+    flags['staff_onboarding'] = onboarding_enabled(db,user['id'])
     flags['auto_voice'] = flags['voice'] and bool(settings.get('voice_countries'))
     return flags
 
@@ -429,7 +441,7 @@ def install(api, archive_report):
             if not db.execute("""SELECT id FROM users WHERE id=? AND role='team_admin'
                     AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
                 return jsonify(error='Equipo inactivo'), 409
-            flags = (set(MANAGEMENT) | {'work_watch'}) if leader else {'sms','mail','voice'}
+            flags = (set(MANAGEMENT) | {'work_watch','staff_onboarding'}) if leader else {'sms','mail','voice'}
             nums = {'manager_channel_id','sms_cap','mail_cap', *('sms_cap_' + cc for cc in COUNTRIES)} if leader else {'mail_limit','extension','channel_id'}
             extra = {'sms_countries','voice_countries'} if leader else {'sms_country','voice_country'}
             if set(patch) - flags - nums - extra:
@@ -526,6 +538,9 @@ def install(api, archive_report):
             if leader and updated.get('work_watch',False) != config.get('work_watch',False):
                 ids = [r['uid'] for r in db.execute('SELECT uid FROM work_watch WHERE team=?',(team,)).fetchall()]
                 api.work_watch.stop_many(db,ids)
+            if leader and allowed(config,'staff_onboarding') and patch.get('staff_onboarding') is False:
+                db.execute("""UPDATE users SET session_token=NULL WHERE team_creator_id=?
+                              AND role IN ('hr_recruiter','trainer')""",(team,))
             save(db,uid,team,updated,config)
             db.commit()
             api.invalidate_stats_cache()

@@ -11,7 +11,7 @@ def install(app, deps):
     def _team_member_ids(team_admin_id: int) -> list[int]:
         db = get_db()
         return [r['id'] for r in db.execute(
-            "SELECT id FROM users WHERE team_creator_id=?", (team_admin_id,)
+            "SELECT id FROM users WHERE role NOT IN ('hr_recruiter','trainer') AND team_creator_id=?", (team_admin_id,)
         ).fetchall()]
 
 
@@ -75,7 +75,7 @@ def install(app, deps):
             owner = _team_scope_owner_id(uid, role)
         if owner is not None:
             return (f"({alias}.created_by = ? OR {alias}.created_by IN "
-                    f"(SELECT id FROM users WHERE team_creator_id = ?))", [owner, owner])
+                    f"(SELECT id FROM users WHERE role NOT IN ('hr_recruiter','trainer') AND team_creator_id = ?))", [owner, owner])
         return f"{alias}.created_by = ?", [uid]
 
 
@@ -115,7 +115,7 @@ def install(app, deps):
             owner = _team_scope_owner_id(uid, role)
         if owner is not None:
             return (f"(created_by = ? OR created_by IN "
-                    f"(SELECT id FROM users WHERE team_creator_id = ?))", [owner, owner])
+                    f"(SELECT id FROM users WHERE role NOT IN ('hr_recruiter','trainer') AND team_creator_id = ?))", [owner, owner])
         return "created_by = ?", [uid]
 
 
@@ -129,12 +129,12 @@ def install(app, deps):
         db = get_db()
         if role == 'team_admin':
             ids = [uid] + [r['id'] for r in db.execute(
-                "SELECT id FROM users WHERE team_creator_id=?", (uid,)).fetchall()]
+                "SELECT id FROM users WHERE role NOT IN ('hr_recruiter','trainer') AND team_creator_id=?", (uid,)).fetchall()]
             return ids
         owner = _team_scope_owner_id(uid, role)
         if owner is not None:
             ids = [owner] + [r['id'] for r in db.execute(
-                "SELECT id FROM users WHERE team_creator_id=?", (owner,)).fetchall()]
+                "SELECT id FROM users WHERE role NOT IN ('hr_recruiter','trainer') AND team_creator_id=?", (owner,)).fetchall()]
             if uid not in ids:
                 ids.append(uid)
             return ids

@@ -7,6 +7,7 @@ from flask import render_template
 from flask import request
 from flask import session
 from functools import wraps
+from database.locks import lock_users
 from types import SimpleNamespace
 from users.permissions import ADMIN_ONLY_PAGES, STAFF_ROLES
 from users.permissions import AUTO_GRANT_PAGES
@@ -64,6 +65,13 @@ def install(app, deps):
                 session.clear()
                 return jsonify({'error': 'Sesion expirada'}), 401
             user = dict(user_row)
+            if user['role'] != 'admin' and (user['role'] in STAFF_ROLES or request.endpoint in {
+                    'staff_candidates','staff_review','staff_links','staff_summary','staff_targets','staff_attachment'}):
+                team = user['id'] if user['role']=='team_admin' else user['team_creator_id']
+                if not business_policy.onboarding_enabled(get_db(),team):
+                    if user['role'] in STAFF_ROLES:
+                        session.clear()
+                    return jsonify(error='Acceso restringido'),403
             # Estrategia B: solo la ultima sesion iniciada es valida.
             # Si el token de la cookie no coincide con el de la base, se invalida.
             if not user.get('session_token') or session.get('session_token') != user.get('session_token'):
@@ -258,6 +266,8 @@ def install(app, deps):
     # ============================================================
 
     ROLE_LABELS = {
+        'hr_recruiter': 'RR. HH.',
+        'trainer': 'Capacitación',
         'admin': 'Administrador del Sistema',
         'team_admin': 'Administrador de Equipo',
         'team_member': 'Miembro de Equipo'
@@ -291,6 +301,13 @@ def install(app, deps):
         if not user['is_active']:
             return jsonify({'error': 'Cuenta desactivada. Contacte al administrador.'}), 403
 
+        if user['role'] in STAFF_ROLES:
+            team = user['team_creator_id']
+            lock_users(db, team, user['id'])
+            if not business_policy.onboarding_enabled(db,team) or not db.execute(
+                    'SELECT id FROM users WHERE id=? AND team_creator_id=? AND is_active=1 AND deleted_at IS NULL AND password_hash=?',
+                    (user['id'],team,user['password_hash'])).fetchone():
+                return jsonify(error='Acceso restringido'),403
         # Single-session policy: generate a new token for this login.
         # Any older session with a different token is invalidated.
         session_token = secrets.token_urlsafe(32)
@@ -350,6 +367,7 @@ def install(app, deps):
             pages = _agent_pages(is_lead)
             return jsonify(user=dict(id=g.user['id'], username=g.user['username'],
                                 full_name=g.user['full_name'], role='data_agent',
+                                staff_onboarding=is_lead and business_policy.onboarding_enabled(get_db(),g.user['team_creator_id']),
                                 group_lead=is_lead, work_inbox=work_watch.inbox_allowed(g.user,is_lead,pages),
                                 role_label='Líder de grupo' if is_lead else 'Data Agent', permissions=pages, permsConfigured=True,
                                 agent_voice=(not is_lead or 'voice-cdr' in menu) and bool(
@@ -486,6 +504,7 @@ def install(app, deps):
                 'role_label': ROLE_LABELS.get(g.user['role'], g.user['role']),
                 'permissions': [p for p in permissions if p not in RETIRED_PAGE_IDS],
                 'permsConfigured': perms_configured,
+                'staff_onboarding': role=='team_admin' and business_policy.onboarding_enabled(db,g.user['id']),
                 'work_watch': g.watch_enabled,
                 'server_ms': g.watch_now,
                 'watch_end': g.watch_end if g.watch_enabled else None,

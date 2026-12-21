@@ -171,6 +171,7 @@ window.panelLabels = {
   "Iniciar Sesion": "登录",
   "Hora de Venezuela · Todos los equipos activos": "委内瑞拉时间 · 全部启用团队",
   "Hora de Venezuela · Mi equipo": "委内瑞拉时间 · 本团队",
+  "Resumen": "汇总",
   "Resumen de agentes": "员工综合报表",
   "Panel Principal": "首页",
   "Contactos": "联系人",

@@ -202,7 +202,7 @@ def install(app, deps):
         if visible == []:
             # Admin sees all teams.
             rows = db.execute(
-                "SELECT id, username, full_name FROM users WHERE role='team_admin' AND is_active=1 ORDER BY COALESCE(NULLIF(full_name,''), username)"
+                "SELECT id, username, full_name FROM users WHERE role='team_admin' AND is_active=1 AND deleted_at IS NULL ORDER BY COALESCE(NULLIF(full_name,''), username)"
             ).fetchall()
         else:
             # The team_admin themselves plus any team_admin visible in this scope.
@@ -219,11 +219,16 @@ def install(app, deps):
                     (owner,)
                 ).fetchall() if owner else []
         teams = []
+        enabled = set()
+        if current['role']=='admin':
+            import json
+            enabled = {b['uid'] for b in db.execute("SELECT uid,settings FROM business_access WHERE uid=team_id").fetchall()
+                       if business_policy.allowed(json.loads(b['settings']),'staff_onboarding')}
         for r in rows:
             if not r:
                 continue
             label = (r['full_name'] or '').strip() or r['username']
-            teams.append({'id': r['id'], 'username': r['username'], 'label': label})
+            teams.append({'id': r['id'], 'username': r['username'], 'label': label, 'staff_onboarding': r['id'] in enabled})
         return jsonify({'teams': teams})
 
 
@@ -237,6 +242,8 @@ def install(app, deps):
         if current['role'] != 'admin':
             clauses.extend(["u.team_creator_id = ?", "u.role NOT IN ('admin','team_admin')"])
             params.append(current['id'])
+            if not business_policy.onboarding_enabled(get_db(),current['id']):
+                clauses.append("u.role NOT IN ('hr_recruiter','trainer')")
         role = request.args.get('role', '').strip()
         search = request.args.get('search', '').strip()
         if role in ('group-lead', 'data_agent'):
@@ -418,7 +425,7 @@ def install(app, deps):
         password = (data.get('password') or '').strip()
         full_name = (data.get('full_name') or '').strip()
         role = data.get('role', 'team_member')
-        if role in STAFF_ROLES and (current['role'] != 'admin' or data.get('assign_extension')):
+        if role in STAFF_ROLES and (data.get('assign_extension') or data.get('extnumber')):
             return jsonify(error='Rol restringido'), 403
         group_lead = data.get('group_lead', False)
         if type(group_lead) is not bool or (group_lead and role != 'data_agent'):
@@ -450,7 +457,7 @@ def install(app, deps):
             rp = db.execute("SELECT role FROM role_permissions WHERE role = ?", (role,)).fetchone()
             if not rp and role not in STAFF_ROLES:
                 return jsonify({'error': 'El rol no existe'}), 400
-            if role == 'team_admin' or role in STAFF_ROLES:
+            if role == 'team_admin':
                 # A team leader does not belong to another team.
                 team_creator_id = None
             else:
@@ -461,7 +468,9 @@ def install(app, deps):
                     team_creator_id = None
         elif current['role'] == 'team_admin':
             # Custom roles can expose team-wide data outside the Data Agent grant model.
-            if role not in ('team_member', 'data_agent'):
+            if role in STAFF_ROLES and any(k in data and str(data[k])!=str(current['id']) for k in ('team_creator_id','equipo_id')):
+                return jsonify(error='Equipo no autorizado'),403
+            if role not in ('team_member', 'data_agent', *STAFF_ROLES):
                 return jsonify(error='Solo puede crear miembros o Data Agents'), 403
             team_creator_id = current['id']
         else:
@@ -484,6 +493,11 @@ def install(app, deps):
             category_id = get_default_category_id()
         if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
             return jsonify({'error': 'El equipo seleccionado no existe'}), 400
+        if role in STAFF_ROLES:
+            if not business_policy.onboarding_enabled(db,team_creator_id) or (
+                    current['role']=='team_admin' and not business_policy.allowed(business_policy.load(db,team_creator_id),'manage')):
+                return jsonify(error='Equipo no autorizado'),403
+            category_id = None
         if group_lead:
             # Team row is locked above. Check the same conditions as promotion.
             settings = business_policy.load(db, team_creator_id)
@@ -561,9 +575,27 @@ def install(app, deps):
             return jsonify({'error': 'Usuario no encontrado'}), 404
         requested = data.get('role',user['role'])
         if requested in STAFF_ROLES or user['role'] in STAFF_ROLES:
-            if (current['role'] != 'admin' or requested != user['role'] or data.get('assign_extension')
-                    or data.get('team_creator_id') or data.get('equipo_id')):
-                return jsonify(error='Rol restringido'), 403
+            if requested != user['role'] or any(data.get(k) for k in (
+                    'assign_extension','extnumber','release_extension','group_lead')):
+                return jsonify(error='Rol restringido'),403
+            old_team = user['team_creator_id']
+            if current['role']=='team_admin' and (old_team!=current['id'] or
+                    not business_policy.onboarding_enabled(db,old_team)):
+                return jsonify(error='Equipo no autorizado'),403
+            if 'team_creator_id' in data or 'equipo_id' in data:
+                raw = data.get('team_creator_id',data.get('equipo_id'))
+                if not str(raw).isdecimal() or str(data.get('equipo_id',raw))!=str(raw):
+                    return jsonify(error='Equipo obligatorio'),400
+                dest = int(raw)
+                if current['role']!='admin' and dest!=old_team:
+                    return jsonify(error='Equipo no autorizado'),403
+                if dest!=old_team:
+                    from staff.workflow import has_activity
+                    if old_team is not None and has_activity(db,user_id):
+                        return jsonify(error='Desactive la cuenta y cree otra en el nuevo equipo / 请停用旧号并在新团队新建'),409
+                    if not business_policy.onboarding_enabled(db,dest):
+                        return jsonify(error='Equipo no autorizado'),403
+            data.pop('category_id',None)
             data.pop('role', None)
         # Permission checks
         if current['role'] == 'admin':
@@ -757,7 +789,9 @@ def install(app, deps):
             # Team admin can only delete their own team members
             if user['team_creator_id'] != current['id']:
                 return jsonify({'error': 'Solo puede eliminar miembros de su propio equipo'}), 403
-            if user['role'] not in ('team_member', 'data_agent'):
+            if user['role'] in STAFF_ROLES and not business_policy.onboarding_enabled(db,current['id']):
+                return jsonify(error='Equipo no autorizado'),403
+            if user['role'] not in ('team_member', 'data_agent', *STAFF_ROLES):
                 return jsonify({'error': 'Solo puede eliminar Miembros de Equipo'}), 403
         else:
             return jsonify({'error': 'Permisos insuficientes'}), 403

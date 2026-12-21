@@ -516,6 +516,7 @@ async function refreshManagerMenu() {
         Object.assign(prior,user);
         document.getElementById('staff-home').style.display=canReview(user)?'flex':'none';
         applyRoleSidebar(user.role,user.sidebar,user.permissions,user.team_settlement,false,user.blocked_pages);
+        if (state.currentPage === 'staff-onboarding' && !canReview(user)) navigateTo('dashboard');
         if ((state.currentPage === 'settlement' &&
              (before.team_settlement !== user.team_settlement || before.team_export !== user.team_export)) ||
             (state.currentPage === 'agent-report' &&
@@ -602,8 +603,8 @@ function renderAccessDenied(content) {
 function staffOnly(role){return role==='hr_recruiter'||role==='trainer';}
 function canReview(user){
     return user && (staffOnly(user.role)||user.role==='admin'||
-        (user.role==='team_admin' && user.permissions?.includes('users'))||
-        (user.group_lead && user.permissions?.includes('agent-report')));
+        (user.staff_onboarding && user.role==='team_admin' && user.permissions?.includes('users'))||
+        (user.staff_onboarding && user.group_lead && user.permissions?.includes('agent-report')));
 }
 function navigateTo(page) {
     if (document.getElementById('shift-required')) return;

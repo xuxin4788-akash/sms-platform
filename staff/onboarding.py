@@ -1,4 +1,5 @@
 """Registration, scoped read models and administrative controls for staff v2."""
+import business_policy
 import hashlib
 import re
 import secrets
@@ -47,8 +48,9 @@ def rate(db,token):
 
 
 def recruiter(db,uid):
-    if not db.execute("""SELECT id FROM users WHERE role='hr_recruiter' AND id=?
-            AND deleted_at IS NULL AND is_active=1""",(uid,)).fetchone():
+    row = db.execute("""SELECT team_creator_id FROM users WHERE role='hr_recruiter' AND id=?
+            AND deleted_at IS NULL AND is_active=1""",(uid,)).fetchone()
+    if not row or not business_policy.onboarding_enabled(db,row['team_creator_id']):
         raise StaffError(403)
 
 
@@ -205,10 +207,15 @@ def install(app,get_db,login_required,admin_required,permissions):
         result['events'] = [dict(r) for r in db.execute("""SELECT action,occurred_at FROM staff_review_log
             WHERE profile_id=? ORDER BY occurred_at""",(pid,)).fetchall()]
         if role in ('admin','hr_recruiter','trainer'):
-            result['history'] = [dict(r) for r in db.execute("""SELECT h.stage,h.created_at,h.rejected_at,h.confirmed_at,h.reject_reason
+            condition,params = '',(pid,)
+            if role!='admin':
+                condition = """WHERE h.team_id=? OR EXISTS (SELECT 1 FROM users r
+                    WHERE r.id=h.recruiter_id AND r.team_creator_id=?)"""
+                params += (user['team_creator_id'],)*2
+            result['history'] = [dict(r) for r in db.execute(f"""SELECT h.stage,h.created_at,h.rejected_at,h.confirmed_at,h.reject_reason
                 FROM staff_profiles h JOIN staff_profiles p ON p.id=? AND h.id<>p.id
                   AND (h.phone_hash=p.phone_hash OR h.identity_hash=p.identity_hash)
-                ORDER BY h.created_at DESC,h.id DESC""",(pid,)).fetchall()]
+                {condition} ORDER BY h.created_at DESC,h.id DESC""",params).fetchall()]
         if role=='admin':
             result['reviews'] = [dict(r) for r in db.execute(
                 'SELECT * FROM staff_review_log WHERE profile_id=? ORDER BY occurred_at',(pid,)).fetchall()]
@@ -230,6 +237,8 @@ def install(app,get_db,login_required,admin_required,permissions):
         db = get_db()
         teams = [dict(r) for r in db.execute("""SELECT id,username FROM users WHERE role='team_admin'
                      AND is_active=1 AND deleted_at IS NULL ORDER BY id""").fetchall()]
+        if g.user['role']=='trainer':
+            teams = [t for t in teams if t['id']==g.user['team_creator_id']]
         if 'team_id' in request.args:
             team = request.args.get('team_id',type=int)
             if team not in {r['id'] for r in teams}:
@@ -305,10 +314,14 @@ def install(app,get_db,login_required,admin_required,permissions):
     @app.get('/api/staff/recruiter-summary')
     @login_required
     def staff_summary():
-        if g.user['role'] not in ('admin','hr_recruiter'):
-            raise StaffError(403)
         db = get_db()
-        where,args = flow.scope(db,g.user,permissions)
+        if g.user['role']=='team_admin':
+            where = "recruiter_id IN (SELECT id FROM users WHERE role='hr_recruiter' AND team_creator_id=?)"
+            args = (g.user['id'],)
+        elif g.user['role'] in ('admin','hr_recruiter'):
+            where,args = flow.scope(db,g.user,permissions)
+        else:
+            raise StaffError(403)
         start, end = request.args.get('date_from'), request.args.get('date_to')
         for day in (start,end):
             if day is not None and not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}',day):
@@ -332,6 +345,10 @@ def install(app,get_db,login_required,admin_required,permissions):
         result = {}
         if g.user['role']=='hr_recruiter':
             result[g.user['id']] = empty(g.user['id'])
+        elif g.user['role']=='team_admin':
+            for row in db.execute("""SELECT id FROM users WHERE role='hr_recruiter'
+                    AND team_creator_id=? AND deleted_at IS NULL""",(g.user['id'],)).fetchall():
+                result[row['id']] = empty(row['id'])
         for r in db.execute(f"""SELECT recruiter_id,stage,count(*) AS n,count(training_number) AS trained
                     FROM staff_profiles WHERE recruiter_id IS NOT NULL AND {where}
                     GROUP BY recruiter_id,stage""",args).fetchall():
