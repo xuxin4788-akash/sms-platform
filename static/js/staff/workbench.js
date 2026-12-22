@@ -22,6 +22,8 @@ function linkTitle({source,label}){
     const origin=source==='Recomendado'?'<span>Recomendado</span>':plain(source);
     return [source && origin,label && plain(label)].filter(Boolean).join(' · ')||'—';
 }
+const channel=p=>p.source||p.referral_label
+    ? `<small data-channel>${linkTitle({source:p.source,label:p.referral_label})}</small>`:'';
 const stamp=v=>v?formatDate(v):'—';
 const request=(path,body)=>api('/api/staff/'+path,body?{method:'POST',body}:{});
 const options=rows=>'<option value="">—</option>'+rows.map(r=>`<option value="${r.id}" translate="no">${esc(r.username)}</option>`).join('');
@@ -45,7 +47,7 @@ async function review(root,p,refresh){
         <button data-close>Cerrar</button></div>
         <div class="steps">${Object.keys(moves).map(k=>`<span aria-current="${p.stage===k}">${stages[k]}</span>`).join('')}</div>
         <div class="split"><section><strong>${stages[p.stage]}</strong> · ${stamp(p.created_at)}
-        <p>${plain(p.number||p.training_number)}</p>${flags(p)}
+        ${channel(p)}<p>${plain(p.number||p.training_number)}</p>${flags(p)}
         ${p.history?.length?`<h3>Otras postulaciones</h3>${p.history.map(h=>`<p>${stamp(h.created_at)} · <b>${stages[h.stage]}</b> ${plain(h.reject_reason||'')}</p>`).join('')}`:''}
         <dl>${answers}</dl><p>${plain(p.notes||'')}</p>
         ${choices.length?`<form><div data-placement></div>
@@ -154,7 +156,7 @@ export function mount(root){
                     selected=stage.value;
                     const rows=candidates.filter(p=>!selected||p.stage===selected);
                     get('.hire-list').innerHTML=rows.map(p=>`<button class="person" data-person="${p.id}">
-                        <strong>${plain(p.full_name)}</strong><span>${stages[p.stage]}</span>
+                        <strong>${plain(p.full_name)}</strong>${channel(p)}<span>${stages[p.stage]}</span>
                         ${plain(p.training_number||'')}<small>${stamp(p.created_at)}</small>${flags(p)}</button>`).join('')||'Sin solicitudes';
                     handle('[data-person]',async d=>{
                         const p=await request('candidates/'+d.person);

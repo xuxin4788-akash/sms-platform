@@ -62,7 +62,7 @@ class Onboarding(base.PolicyTest):
                 return list(pool.map(fn,range(2)))
 
         def link(**opts):
-            r = call('hr',L,dict(source='Facebook',**opts),201)
+            r = call('hr',L,dict(source='Recomendado',label='Ana',**opts),201)
             return r['id'],S+'/apply/'+r['token']
 
         def step(who,pid,rev,action,status=200,**kw):
@@ -196,6 +196,18 @@ class Onboarding(base.PolicyTest):
             db.commit()
         call(None,url,status=400)
         pid = call('hr',C)['candidates'][0]['id']
+        def check_channel(who):
+            queue = next(r for r in call(who,C)['candidates'] if r['id']==pid)
+            for item in (queue,call(who,C+'/'+pid)):
+                self.assertEqual((item['source'],item['referral_label']),('Recomendado','Ana'))
+                if who not in ('hr','root'):
+                    self.assertFalse({'email','identity','contact_phone','invite_link_id'} & item.keys())
+        check_channel('root')
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_profiles SET source='' WHERE id=?",(pid,))
+            db.commit()
+        check_channel('hr')
         record = call('hr',C)['candidates'][0]
         self.assertEqual(record['full_name'],'Ana María Pérez López')
         self.assertEqual(record['qualification_flags'],['has_stable_internet','has_computer'])
@@ -225,6 +237,7 @@ class Onboarding(base.PolicyTest):
         self.assertEqual(edited['qualification_flags'],['has_stable_internet'])
         self.assertEqual(edited['full_name'],'Ana Pérez López')
         self.assertCountEqual(race(lambda i:step('hr',pid,2,'hr_approve',None)),[200,409])
+        check_channel('teach')
         step('teach',pid,3,'return_to_hr',400)
         step('teach',pid,3,'return_to_hr',reason='missing')
         step('hr',pid,4,'hr_approve')
@@ -233,6 +246,8 @@ class Onboarding(base.PolicyTest):
         assign = dict(team_id=team,lead_id=ids['one'])
         step('teach',pid,7,'training_pass',403,team_id=ids['other'],lead_id=ids['one'])
         step('teach',pid,7,'training_pass',**assign)
+        check_channel('one')
+        check_channel('boss')
         bind = dict(action='bind',profile=pid,account=ids['member'],team=team)
         call('one',S,bind,403)
         self.assertTrue(call('teach',C+'?history=1')['history'])

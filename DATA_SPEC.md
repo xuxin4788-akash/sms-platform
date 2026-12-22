@@ -627,7 +627,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - 招聘汇总可按申请创建日筛选。可单独传入 `date_from` 或 `date_to`，日期均按委内瑞拉日历日计算，含结束日。按创建时间筛选后，`counts` 反映当前阶段，`confirmed` 和 `rejected` 为当前已转正和已淘汰数。累计参训数 `trained` 按持有培训工号的档案计，含之后退回、转正或淘汰者。`training_rate` 和 `conversion_rate` 的分母均为筛选范围内该人事的申请总数，空集返回 0。
 - 公开申请的审核主体是招聘链接所属人事，申请流水的操作者为空。人事在后台代建的申请必须由管理员初审。手工建档兼容旧接口，不具备手机号或证件的旧档案只能在补录标识后做对应匹配。
 - 培训工号按全局序列递增，退回再审沿用。正式工号按组长递增，改代号保留序号并跳过历史占号。旧工号、旧绑定和历史结算不追改。
-- 新建招聘链接必须选择来源。Computrabajo 和 Facebook 不允许填写标签，Recomendado 必须填写组长名字作为标签（去除首尾空白后 1–100 字符）。既有链接的来源、标签及到期时间保持不变。
+- 新建招聘链接必须选择来源。Computrabajo 和 Facebook 不允许填写标签，Recomendado 必须填写组长名字作为标签（去除首尾空白后 1–100 字符）。既有链接的来源、标签及到期时间保持不变。候选人列表和详情在原可见范围内返回档案来源，空值回退邀请链接来源，推荐标签取链接 label。两项皆空时省略，培训、团队和组长视角不额外返回联系方式或证件。
 - 新链接默认有效 24 小时、限用 1 次，界面接受 1–48 整小时，接口 `ttl_minutes` 接受 1–2880 整分钟，`max_uses=0` 表示不限次数。按 UTC 分钟限流，每 IP 60 次、每令牌 20 次，GET 与 POST 共计。限流计数按固定哈希桶复用，碰撞时共用配额。生产入口须由可信代理覆盖 X-Real-IP，并对邀请路径关闭访问日志。
 - 招聘时间 Marca temporal 以服务端 created_at 为准，UTC 入库、委内瑞拉时间展示。新申请姓名由名和姓用一个空格拼接，不回填旧档案。供电多选以 JSON 数组字符串存储。
 - 资格提示仅统计四个问题中明确回答否的字段。旧数据缺失不视为否，提示不触发自动淘汰。手机号或证件号任一指纹命中有效黑名单的申请不建档、不进入招聘漏斗。
@@ -661,7 +661,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 ```
 
 - columns 可用字段另含 debtor_name、phone、identity、dpd、bucket、principal、total_due、currency、assigned_date、due_date、paid_date_ve。未显式设置的列按中英西别名推荐。可指定 sheet_name、header_row（从 1 开始），默认首张工作表、前 15 行找案件号表头。支持 UTF-8（含 BOM）、Latin-1 逗号或分号 CSV、只读 XLSX。限制 10 MiB、5 万数据行、256 列、XLSX 解压总计 64 MiB。空行及默认忽略的总计行不参与统计。身份证号只保留 staff.risk 同域 HMAC，电话仅留末 10 位数字。异常表只留行号、类型、必要的案件及催收员引用，不存原始行。
-- priority_scoring 保留两组非负整数权重字典 dpd_weights、amount_weights 与非负整数 no_touch_days_bonus、promise_overdue_bonus。只存储和校验，不发起派案。
+- priority_scoring 保留两组非负整数权重字典 dpd_weights、amount_weights 与非负整数 no_touch_days_bonus、promise_overdue_bonus。阶段 3B 只读评分，不发起派案。
 - bonus_tiers 的 metric 为 recovery_rate（基点）或 collected_amount（micros）。buckets 是账龄名到阶梯数组的映射。每阶 min、max 为闭区间，升序不重叠，rate_bps 为 0–10000，flat_bonus_micros 为非负整数。向 rules/validate 提交 spec 和 sample（bucket、collected_amount_micros，按回收率时加 recovery_rate_bps）仅试算单一命中阶梯。结果为实收微单位乘费率基点整除 10000 加固定微单位，未达档为零。不入账、不改变结算。
 
 ### 业务日、归属和幂等
@@ -671,3 +671,20 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - 工号优先（忽略大小写），其次团队成员用户名，显式 match_extension 才允许分机。分案日与仅有日期的回款按 VE 自然日匹配，绑定开始早于次日零点且结束晚于当日零点（或尚未结束）即有重叠。同一自然人多段绑定合并，多人或无匹配则待核。取次日零点前最近的组长审批。含明确时刻的回款（含 00:00）仍按 [started_at, ended_at) 精确匹配，取当时已生效的组长。新回款异常通过 detail 的 :date_only 标记保留日期精度，供手动补绑使用。保留原账号、自然人和组长快照。既有绑定表没有组长历史列，按业务时刻取最近的本团队审批目标组长，缺记录时用档案本团队组长。手动调组未留流水时无法保证复原旧组长。用户名、分机以本团队账号现有标识查找。回款关联付款日及以前最近的未作废同甲方案件，无催收员时继承分案归属。
 - 未匹配行保留并登记异常。以同团队工号人工补绑，缺案件的回款需先导入对应分案再补绑。异常 ID 复用对应业务行的 UUID，解决后记录操作者与时间。导入时统计为快照，总行数等于有效（含未匹配）、重复、错误之和，金额只汇总有效行。分案优先 total_due，缺失取 principal，回款取严格正数 paid_amount。
 - 提交按团队加锁，同团队、甲方、类型下已提交的相同文件 SHA256 拒绝再提交。批次与明细、异常同事务写入。作废要求原因，记录人和时间，仅将批次及其明细标为 voided，保留异常与版本，可重导。仍被有效回款引用的分案须先作废相应回款批次，防止悬空归属。
+
+## 阶段 3B · 催收优先级评分与业绩奖金试算
+
+沿用 cases v1 权限和既有数据。系统管理员必须指定团队，团队管理员须拥有本队 case_import 与 manage。所有查询限定该团队的一个甲方，金额沿用该甲方币种。日期按 America/Caracas 自然日，含首尾日。指定规则版本必须属于本团队、当前甲方或团队通用且类型相符，可试算未激活版本。未指定时按甲方激活版本、团队通用激活版本顺序选取。无规则返回 rule=null，得分或奖金为零。所有计算使用整数，超出 JS 安全整数的 JSON 值以十进制字符串传输。分析操作不改数据、不派案、不触发短信或外呼、不计费。
+
+### 优先级
+
+- GET `/api/cases/priority` 默认查含今天在内最近 30 个委案日。可筛选账龄、自然人和组长。默认仅看 active 且剩余应还大于零，only_open=0 包括未匹配与已结清，均排除作废。为保证全局排序，过滤委案日、归属、账龄和状态后最多取 5000 件，超限要求缩小范围，不截取部分数据冒充完整排序。
+- 应还取 total_due_micros，只有空值才取 principal_micros。已还为同团队、甲方、分案 ID 的全部 matched 回款，独立于委案日筛选。剩余为 max(应还 − 已还, 0)。1 货币单位为 1,000,000 micros。small 为剩余不足 100 单位，medium 为 100（含）至 500（不含），large 为 500 及以上。
+- 触达按当前团队管理员与所属账号、去非数字后的手机末 10 位匹配，无号码不互相匹配。取过去 90 天内最近一次非 failed 短信创建、通话发起（缺失用创建时间）或联系人创建时间。现有 contacts 没有编辑时间或逐条变更历史，无法把后续编辑当作有时间证据的触达。未触达天数取距最近触达的完整 24 小时数，无记录用 VE 今天与委案日的日差，均限制为 0–30。承诺独立判断，同队同尾号任一联系人 remark 为 Promesa de pago 且 next_follow_up_at 早于当前 UTC 即计一次，联系人创建时间不限。
+- 评分为 dpd_weights[账龄] + amount_weights[剩余金额档] + 未触达天数 × no_touch_days_bonus + 逾期承诺加分，缺档按零，逾期才加 promise_overdue_bonus。按总分、剩余、dpd 降序，最后按案件内部 ID 升序。先排序再分页，每页默认 50，上限 100。
+
+### 业绩与奖金
+
+- GET `/api/cases/performance` 默认本月首日至今天。委案取 assigned_date 范围内 active 的应还及件数。回款独立取 paid_date_ve 范围内 matched 的实收及笔数，即使对应委案在期外也计入。回款账龄取关联分案。按分案、回款各自保存的 staff_profile_id（默认，跨账号合并）或 lead_id 汇总。作废排除，未匹配行、缺少员工或所选归属的记录只计入 unmatched_count 与 unmatched_amount_micros（未归属委案应还与回款实收合计），不计入个人或组长合计。
+- 每个主体、每个账龄分别计算。回款率基点为实收 micros × 10000 整除委案 micros，分母为零取零。展示实际值，recovery_rate 阶梯匹配最高取 10000，collected_amount 按实际实收 micros 匹配。沿用 simulate 的闭区间阶梯，奖金为实收 micros × rate_bps 整除 10000 再加 flat_bonus_micros，无规则或未命中取零。主体奖金累加各账龄结果，总奖金累加各主体结果，汇总回款率按汇总金额重新计算。
+- GET `/api/cases/performance/export` 使用相同筛选与试算逻辑。UTF-8 BOM CSV 每个主体一行，buckets 为分账龄 JSON，文本前导公式字符加单引号转义。导出不含证件、手机号或原始导入行。

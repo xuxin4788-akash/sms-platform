@@ -5,7 +5,7 @@ import {state} from '../core/state.js';
 const esc = value => escapeHtml(String(value ?? '')).replaceAll('"','&quot;').replaceAll("'",'&#39;');
 const templates = {
     import_mapping:{columns:{external_case_id:['Caso','Case ID']},skip_summary_rows:true},
-    priority_scoring:{dpd_weights:{M0:1},amount_weights:{low:1},no_touch_days_bonus:0,promise_overdue_bonus:0},
+    priority_scoring:{dpd_weights:{M0:1},amount_weights:{small:1,medium:2,large:3},no_touch_days_bonus:0,promise_overdue_bonus:0},
     bonus_tiers:{metric:'recovery_rate',buckets:{M0:[{min:0,max:10000,rate_bps:200,flat_bonus_micros:0}]}}
 };
 const kinds = {import_mapping:'Mapa de columnas',priority_scoring:'Prioridad',bonus_tiers:'Comisiones',
@@ -20,7 +20,106 @@ const table = (heads,rows) => `<div class="case-scroll"><table><thead><tr>${head
 const badge = text => `<span class="badge" data-ui>${text}</span>`;
 const summary = b => table(['Filas','Válidas','Duplicadas','Inválidas','Sin vincular','Total (micros)'],
     [[b.total_rows,b.valid_rows,b.duplicate_rows,b.error_rows,b.unmatched_rows,esc(b.total_amount_micros)]]);
-const tabs = {clients:'Clientes',rules:'Reglas',upload:'Importar',history:'Lotes'};
+const tabs = {clients:'Clientes',rules:'Reglas',upload:'Importar',history:'Lotes',
+    priority:'Prioridad de cobro',performance:'Rendimiento y bonos'};
+
+// Format integers directly, including BIGINT strings outside Number's safe range.
+function fixed(value, digits) {
+    const raw=BigInt(value).toString().padStart(digits+1,'0');
+    const decimals=raw.slice(-digits).replace(/0+$/,'').padEnd(2,'0');
+    return raw.slice(0,-digits)+'.'+decimals;
+}
+const money=value=>fixed(value,6);
+const display=value=>esc(value||'—');
+const staffName=r=>display([r.staff_number,r.staff_name].filter(Boolean).join(' · '));
+
+function queueTable(data) {
+    const rows=data.items.map(r=>{
+        const b=r.score_breakdown;
+        return [`<strong>${esc(r.priority_score)}</strong>`,esc(r.external_case_id),display(r.debtor_name),
+            staffName(r),display(r.lead_name),display(r.bucket),esc(r.dpd),money(r.base_due_micros),
+            money(r.paid_micros),money(r.remaining_micros),esc(b.dpd_score),esc(b.amount_score),
+            r.no_touch_days+' / '+esc(b.no_touch_score),badge(r.promise_overdue?'Sí':'No')+' / '+esc(b.promise_overdue_score),
+            esc(r.assigned_date),display(r.due_date),display(r.phone_tail)];
+    });
+    return table(['Puntuación','Caso','Deudor','Gestor','Líder','Tramo','DPD','Importe adeudado','Cobrado','Restante',
+        'Puntos por tramo','Puntos por importe','Días sin contacto / puntos','Promesa vencida / puntos',
+        'Asignación','Vencimiento','Últimos 10 dígitos'],rows)+
+        `<nav>${data.page>1?button('Anterior','page',data.page-1):''}
+        <span>${data.page} / ${Math.max(1,Math.ceil(data.total/data.per_page))}</span> · <span>Total</span> ${data.total}
+        ${data.page*data.per_page<data.total?button('Siguiente','page',data.page+1):''}</nav>`;
+}
+
+function bonusTable(data,download) {
+    const lead=data.group_by==='lead', s=data.summary;
+    const metrics=r=>[r.assigned_count,money(r.assigned_amount_micros),r.collected_count,
+        money(r.collected_amount_micros),fixed(r.recovery_rate_bps,2)+'%',money(r.bonus_micros)];
+    const rows=data.items.flatMap(r=>{
+        const name=lead?display(r.lead_name):staffName(r);
+        return [[`<strong>${name}</strong>`,badge('Total'),...metrics(r)],
+            ...r.buckets.map(b=>[name,display(b.bucket),...metrics(b)])];
+    });
+    rows.push([badge('Total'),'—',...metrics(s)]);
+    return `<p><span>Sin vincular</span> ${s.unmatched_count} · <span>Importe sin vincular</span> ${money(s.unmatched_amount_micros)}</p>
+        <a href="${esc(download)}" download>Exportar CSV</a>`+
+        table([lead?'Líder':'Gestor','Tramo','Casos','Importe asignado','Pagos','Cobrado','Recuperación','Bono estimado'],rows);
+}
+
+async function analyticsView(view,tab,clients,rules,team,actions) {
+    const queue=tab==='priority';
+    const kind=queue?'priority_scoring':'bonus_tiers';
+    view.innerHTML=`<form>
+        <label>Cliente<select name="client_id" required>${options(clients)}</select></label>
+        <label>Desde<input name="date_from" type="date"></label>
+        <label>Hasta<input name="date_to" type="date"></label>
+        <label>Tramo<input name="bucket" maxlength="120"></label>
+        ${queue?`<label>Gestor<select name="staff_profile_id"><option value="">Todos</option></select></label>
+            <label>Solo pendientes<input type="checkbox" name="only_open" checked></label>`
+            :`<label>Agrupar por<select name="group_by"><option value="staff">Gestor</option><option value="lead">Líder</option></select></label>`}
+        <label>Regla<select name="rule_version_id"></select></label>
+        <button class="selected">Consultar</button></form><section aria-live="polite"></section>`;
+    const form=view.querySelector('form'), f=form.elements, results=view.querySelector('section');
+    function versions() {
+        const choices=rules.filter(r=>r.kind===kind&&(!r.client_id||r.client_id===f.client_id.value));
+        f.rule_version_id.innerHTML='<option value="">Regla activa</option>'+options(
+            choices.map(r=>({...r,name:r.name+' · v'+r.version})));
+    }
+    versions();
+    f.client_id.onchange=versions;
+    let revision=0;
+    form.oninput=()=>{revision++;results.replaceChildren();};
+    async function query(page) {
+        const current=revision;
+        const params=new URLSearchParams(new FormData(form));
+        params.set('team_id',team);
+        if(queue) {
+            params.set('only_open',f.only_open.checked?'1':'0');
+            params.set('page',page);
+        }
+        const data=await api('/api/cases/'+tab+'?'+params);
+        if(current!==revision) return;
+        for(const k of ['date_from','date_to']) {
+            f[k].value=data[k];
+            params.set(k,data[k]);
+        }
+        if(queue) {
+            const selected=f.staff_profile_id.value;
+            f.staff_profile_id.innerHTML='<option value="">Todos</option>'+options(
+                data.staff.map(r=>({id:r.id,name:[r.number,r.full_name].filter(Boolean).join(' · ')})));
+            f.staff_profile_id.value=selected;
+        }
+        if(data.rule) params.set('rule_version_id',data.rule.id);
+        const info=data.rule?`<span translate="no">${esc(data.rule.name)} · v${data.rule.version}</span>`:
+            '<span>'+(queue?'Configure una regla de prioridad':'Sin regla de bonos activa')+'</span>';
+        const currency=clients.find(c=>c.id===f.client_id.value).currency;
+        results.innerHTML=`<p>${info} · ${esc(currency)}</p>`+(data.items.length?'':'<p>Sin datos</p>')+
+            (queue?queueTable(data):bonusTable(data,'/api/cases/performance/export?'+params));
+    }
+    actions.save=()=>query(1);
+    actions.page=query;
+    if(clients.length) await query(1);
+    else results.textContent='Sin datos';
+}
 
 async function mount(host) {
     const teams = state.user.role==='admin' ? (await api('/api/teams')).teams : [state.user];
@@ -60,7 +159,9 @@ async function mount(host) {
             e.preventDefault();
             run(()=>actions.save(Object.fromEntries(new FormData(e.target))));
         };
-        if (tab==='clients') {
+        if (tab==='priority'||tab==='performance') {
+            await analyticsView(view,tab,clients,(await get('rules')).rules,team.value,actions);
+        } else if (tab==='clients') {
             view.innerHTML=`<form><label>Código<input name="code" required maxlength="120"></label>
                 <label>Cliente<input name="name" required maxlength="120"></label>
                 <label>País<input name="country" placeholder="MX" required pattern="[A-Za-z]{2}"></label>

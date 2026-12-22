@@ -188,7 +188,7 @@ def install(app,get_db,login_required,admin_required,permissions):
             return jsonify(history=[dict(r) for r in rows])
         cols = 'id,full_name,training_number,stage,revision,team_id,lead_id,created_at'
         if role in ('hr_recruiter','admin'):
-            cols+=',number,recruiter_id,source,notes,reject_reason,'+','.join(application.COLUMNS)
+            cols+=',number,recruiter_id,notes,reject_reason,'+','.join(application.COLUMNS)
         elif role=='trainer':
             cols+=',residence_state,power_backup,power_backup_other,'+','.join(application.QUESTIONS)
         else:
@@ -201,10 +201,14 @@ def install(app,get_db,login_required,admin_required,permissions):
                     result.pop(field)
             return result
 
-        sql = f'SELECT {cols} FROM staff_profiles WHERE ({where})'
+        selected = ','.join('p.'+c for c in cols.split(','))
+        sql = f"""SELECT {selected},COALESCE(NULLIF(p.source,''),l.source,'') AS source,
+                       COALESCE(l.label,'') AS referral_label
+                  FROM (SELECT {cols},source,invite_link_id FROM staff_profiles WHERE ({where})) p
+                  LEFT JOIN staff_invite_links l ON l.id=p.invite_link_id"""
         if not pid:
-            return jsonify(candidates=[present(r) for r in db.execute(sql+' ORDER BY created_at DESC',args).fetchall()])
-        row = db.execute(sql+' AND id=?',(*args,pid)).fetchone()
+            return jsonify(candidates=[present(r) for r in db.execute(sql+' ORDER BY p.created_at DESC',args).fetchall()])
+        row = db.execute(sql+' WHERE p.id=?',(*args,pid)).fetchone()
         if not row:
             raise StaffError(403)
         result = present(row)

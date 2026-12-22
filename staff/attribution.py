@@ -23,3 +23,15 @@ def history(db, team):
         (team,),
     ).fetchall()
     return profiles, bindings, reviews
+
+
+def case_staff(db, team):
+    """Only display fields for the selected team's confirmed staff."""
+    return {
+        r['id']: dict(r)
+        for r in db.execute(
+            """SELECT id,number,full_name FROM staff_profiles
+           WHERE team_id=? AND stage='confirmed'""",
+            (team,),
+        ).fetchall()
+    }

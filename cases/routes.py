@@ -6,12 +6,12 @@ from hashlib import sha256
 import re
 from uuid import uuid4
 
-from flask import g, jsonify, request
+from flask import Response, g, jsonify, request
 import business_policy
 from core.time_utils import VE_TZ
 from database.locks import lock_users
 from staff.risk import StaffError
-from . import imports, parser, rules
+from . import analytics, imports, parser, rules
 from .resolver import Resolver
 from .rules import label, require
 
@@ -181,6 +181,8 @@ def install(app, get_db, login_required):
                     return result
                 except PermissionError:
                     return jsonify(error='Acceso denegado / 无权访问'), 403
+                except analytics.QueueTooLarge:
+                    return jsonify(error='Más de 5000 casos. Reduzca el intervalo o filtre por tramo.'), 400
                 except Conflict:
                     return jsonify(error='Registro duplicado o en conflicto / 重复或存在关联记录'), 409
                 except StaffError:
@@ -196,6 +198,30 @@ def install(app, get_db, login_required):
             return fn
 
         return wrap
+
+    def report(db, team, calculate):
+        cid = one(db, team, 'case_clients', request.args['client_id'])['id']
+        return calculate(db, team, cid, request.args, datetime.utcnow())
+
+    @route('priority', ('GET',))
+    def case_priority(db, team, body):
+        return jsonify(analytics.portable(report(db, team, analytics.priority)))
+
+    @route('performance', ('GET',))
+    def case_performance(db, team, body):
+        return jsonify(analytics.portable(report(db, team, analytics.performance)))
+
+    @route('performance/export', ('GET',))
+    def case_performance_export(db, team, body):
+        data = analytics.csv_export(report(db, team, analytics.performance))
+        return Response(
+            data,
+            mimetype='text/csv',
+            headers={
+                'Content-Disposition': 'attachment; filename="performance.csv"',
+                'Cache-Control': 'no-store',
+            },
+        )
 
     @route('clients', ('GET', 'POST'))
     @route('clients/<cid>', ('PUT',))

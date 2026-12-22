@@ -314,6 +314,9 @@ class LanguageRegression(unittest.TestCase):
             expect(page.locator('#draft')).to_have_attribute('placeholder', '请输入消息…')
             expect(page.locator('#draft')).to_have_value('Guardar')
             expect(page.locator('#fixture td')).to_have_text('Guardar')
+            for text,zh in [('Prioridad de cobro','催收优先级'),('Rendimiento y bonos','业绩与奖金试算'),
+                            ('Promesa vencida / puntos','承诺逾期／得分')]:
+                self.assertEqual(page.evaluate('text=>window.panelText(text)',text),zh)
             page.evaluate("navigateTo('staff-onboarding')")
             page.click('[data-tab=links]')
             source = page.locator('[data-area] [name=source]')
