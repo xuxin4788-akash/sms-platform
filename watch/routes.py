@@ -1,6 +1,7 @@
 """Flask work endpoints, preserving names used by request guards."""
 from datetime import datetime
 from flask import g, jsonify, request
+from account_grants import is_group_lead
 from . import core
 from .core import LUNCH_MS, current, epoch, remember, shift
 from .events import audiences, inbox_allowed
@@ -55,9 +56,8 @@ def install(app, get_db, login, lock, permissions):
     def work_watch():
         user,db = g.user,get_db()
         uid = user['id']
-        if user['role']!='data_agent' or not inbox_allowed(
-                user, bool(db.execute("SELECT 1 FROM access_grants WHERE subject_id=? AND capability='group_lead' AND resource=''",
-                                      (uid,)).fetchone()), permissions(user)):
+        if user['role'] not in ('data_agent','trainer') or not inbox_allowed(
+                user, is_group_lead(db, uid), permissions(user)):
             return jsonify(error='Acceso denegado'),403
         team = user['team_creator_id']
         ids = [mid for (tid,mid),agents in audiences(db,uid).items() if tid==team and uid in agents]

@@ -30,6 +30,14 @@ def init_policy(db):
     db.commit()
 
 
+def is_group_lead(db, uid):
+    """A delegation is only valid in the account’s current team."""
+    return bool(db.execute(
+        """SELECT 1 FROM access_grants a JOIN users u ON u.id=a.subject_id AND u.team_creator_id=a.team_id
+           WHERE a.subject_id=? AND a.capability='group_lead' AND a.resource=''""",
+        (uid,)).fetchone())
+
+
 def grants(db, uid):
     return sorted([r['capability'], r['resource']] for r in db.execute(
         'SELECT capability, resource FROM access_grants WHERE subject_id=?', (uid,)).fetchall())

@@ -15,7 +15,7 @@ const moves={hr_review:['hr_approve'],training_review:['training_confirm','retur
     in_training:['training_pass','retrain'],lead_review:['lead_approve','return_to_training'],
     final_review:['final_confirm','final_return']};
 const tabs={queue:'Solicitudes',links:'Enlaces de postulación',entry:'Registro manual',summary:'Embudo de contratación',
-    history:'Mis revisiones',codes:'Códigos de líderes',blocks:'Lista de bloqueo',directory:'Personal y cuentas'};
+    history:'Mis revisiones',codes:'Códigos de líderes',blocks:'Lista de bloqueo',directory:'Personal y cuentas de trabajo'};
 const esc=v=>escapeHtml(String(v??'—'));
 const plain=v=>`<span translate="no">${esc(v)}</span>`;
 function linkTitle({source,label}){
@@ -139,11 +139,11 @@ function changePassword(root,button){
 export function mount(root){
     const viewer=state.user, admin=viewer.role==='admin', hr=viewer.role==='hr_recruiter', trainer=viewer.role==='trainer';
     const menu=admin?['queue','links','entry','summary','codes','blocks','directory']:
-        hr?['queue','links','entry','summary']:trainer?['queue','history']:
+        hr?['queue','links','entry','summary']:trainer?['queue','history',...(viewer.group_lead && viewer.permissions.includes('agent-report')?['directory']:[])]:
         viewer.role==='team_admin'?['queue','summary','directory']:['queue','directory'];
     root.innerHTML=`<div class="hire"><h1>Ingreso de personal</h1>
         ${hr?'<button data-password>Cambiar contraseña</button><span aria-live="polite"></span>':''}<div class="hire-actions">
-        ${menu.map(k=>`<button data-tab="${k}">${k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>
+        ${menu.map(k=>`<button data-tab="${k}">${trainer&&k==='directory'?'Personal y cuentas':k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>
         <p role="alert"></p><section data-area></section></div>`;
     const error=root.querySelector('[role=alert]');
     if(hr) root.querySelector('[data-password]').onclick=e=>changePassword(root,e.currentTarget);

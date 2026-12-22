@@ -2,7 +2,8 @@
 window.StaffUI = Object.freeze({
     button() {
         return '<button type="button" class="btn btn-secondary btn-sm" data-staff onclick="StaffUI.open()">' +
-            smsText('Personal y números de empleado','员工档案与工号') + '</button>';
+            (state.user.role==='trainer' ? smsText('Personal y cuentas','培训绑号') :
+                smsText('Personal y números de empleado','员工档案与工号')) + '</button>';
     },
     async open() {
         const viewer = state.user;

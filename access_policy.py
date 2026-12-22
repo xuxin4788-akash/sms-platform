@@ -22,12 +22,17 @@ REPORTS = {
 }
 
 
-AGENT_SCOPE = """ FROM access_grants a
+AGENT_SCOPE = f""" FROM access_grants a
             JOIN users d ON d.id=a.subject_id AND d.team_creator_id=a.team_id
             JOIN users t ON t.id=a.team_id
             JOIN users m ON m.team_creator_id=t.id AND CAST(m.id AS TEXT)=a.resource
-            WHERE d.id=? AND d.role='data_agent' AND d.is_active=1 AND d.deleted_at IS NULL
+            WHERE d.id=? AND d.role IN ('data_agent','trainer') AND d.is_active=1 AND d.deleted_at IS NULL
             AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
+            AND (d.role='data_agent' OR (
+                EXISTS (SELECT 1 FROM access_grants l WHERE l.subject_id=d.id AND l.team_id=t.id
+                        AND l.capability='group_lead' AND l.resource='')
+                AND (SELECT COUNT(*) FROM access_grants b WHERE b.subject_id=d.id AND b.team_id=t.id
+                    AND b.resource=a.resource AND b.capability IN {MEMBER_BUNDLE})={len(MEMBER_BUNDLE)}))
             AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
 
 
@@ -41,7 +46,7 @@ def other_leads(db, uid, team):
         JOIN users d ON d.id=l.subject_id AND d.team_creator_id=l.team_id
         JOIN users m ON m.team_creator_id=l.team_id AND CAST(m.id AS TEXT)=a.resource
         WHERE a.team_id=? AND a.subject_id<>? AND a.capability IN ('read_sms','read_voice','read_mail')
-          AND d.role='data_agent' AND d.deleted_at IS NULL
+          AND d.role IN ('data_agent','trainer') AND d.deleted_at IS NULL
           AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL
         ORDER BY a.resource,d.username""", (team, uid)).fetchall()}
 
@@ -104,7 +109,7 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, parse_time=None,
                 AND l.capability='group_lead' AND l.resource=''
             JOIN users d ON d.id=a.subject_id AND d.team_creator_id=a.team_id
             WHERE a.capability IN ('read_sms','read_voice','read_mail')
-              AND d.role='data_agent' AND d.is_active=1 AND d.deleted_at IS NULL
+              AND d.role IN ('data_agent','trainer') AND d.is_active=1 AND d.deleted_at IS NULL
             GROUP BY a.team_id,a.resource HAVING COUNT(DISTINCT d.id)=1
         )
         SELECT v.*,o.lead_name FROM visible v LEFT JOIN owners o
@@ -303,7 +308,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
         target = db.execute("""SELECT role,team_creator_id,username FROM users
             WHERE id=? AND is_active=1 AND deleted_at IS NULL""", (uid,)).fetchone()
         admin = g.user['role'] == 'admin'
-        if not target or target['role'] not in ('team_admin', 'data_agent'):
+        if not target or target['role'] not in ('team_admin', 'data_agent', 'trainer'):
             return jsonify(error='Cuenta no disponible'), 404
         leader = target['role'] == 'team_admin'
         team = uid if leader else target['team_creator_id']
@@ -312,6 +317,9 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
         if not team or not db.execute("""SELECT id FROM users WHERE id=? AND role='team_admin'
                 AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
             return jsonify(error='Equipo inactivo o ausente'), 409
+        trainer = target['role'] == 'trainer'
+        if trainer and not admin and not policy.training_access(db, team):
+            return jsonify(error='Acceso denegado'), 403
         if leader:
             options = COUNTRIES
             actions = {'delegate_voice': 'Telefonía', 'delegate_sms': 'SMS'}
@@ -352,6 +360,11 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 promote = body.get('group_lead', False)
                 if type(promote) is not bool:
                     return jsonify(error='Permiso no válido'), 400
+                if trainer:
+                    if (promote or not admin) and not policy.training_access(db, team):
+                        return jsonify(error='Acceso denegado'), 403
+                    if values and not promote and not was_lead:
+                        return jsonify(error='Se requiere autorización de líder'), 400
                 if promote and not all(policy.allowed(team_policy,k) for k in ('data','manage')):
                     return jsonify(error='El equipo requiere gestión y asignación de datos / 团队需有账户管理及数据分配权限'), 403
                 if was_lead and not admin and not policy.allowed(team_policy,'manage'):
@@ -413,7 +426,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
     def lead_password(mid):
         user = g.user
         team, uid = user['team_creator_id'], user['id']
-        if user['role'] != 'data_agent' or not team or 'agent-report' not in permissions(user):
+        if user['role'] not in ('data_agent','trainer') or not team or 'agent-report' not in permissions(user):
             return jsonify(error='Acceso denegado'), 403
         body = request.get_json(silent=True)
         if not isinstance(body, dict) or set(body) != {'password'}:
@@ -424,7 +437,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
         db = get_db()
         # Same lock order as assignment changes. Recheck the session after waiting.
         lock_users(db, uid, team, mid)
-        if mid not in lead_members(db, uid, team):
+        if 'agent-report' not in permissions(user):
             return jsonify(error='Acceso denegado'), 403
         actor = db.execute('SELECT session_token FROM users WHERE id=?', (uid,)).fetchone()
         if not actor or actor['session_token'] != user['session_token'] or mid not in lead_members(db,uid,team):
@@ -448,7 +461,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
     def agent_report():
         role = g.user['role']
         manager = role in ('admin','team_admin')
-        if (not manager and role != 'data_agent') or 'agent-report' not in permissions(g.user):
+        if (not manager and role not in ('data_agent','trainer')) or 'agent-report' not in permissions(g.user):
             return jsonify(error='Acceso denegado'), 403
         if manager and request.args.get('kind') != 'overview':
             return jsonify(error='Solo resumen'), 403

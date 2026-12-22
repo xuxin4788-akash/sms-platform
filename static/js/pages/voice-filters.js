@@ -6,7 +6,7 @@ function voiceAdminView() {
 }
 
 function voiceAccountView() {
-    return voiceAdminView() || state.user?.role === 'data_agent';
+    return voiceAdminView() || ['data_agent','trainer'].includes(state.user?.role);
 }
 
 function voiceReportUrl(route, st, params) {
@@ -15,7 +15,7 @@ function voiceReportUrl(route, st, params) {
         if (st.teamId) qs.set('team_id', st.teamId);
         if (st.accountId) qs.set('account_id', st.accountId);
     }
-    return (state.user?.role === 'data_agent' ? '/api/agent/voice/' : voiceAdminView() ? '/api/admin/voice/' : '/api/voice/') + route + '?' + qs.toString();
+    return (['data_agent','trainer'].includes(state.user?.role) ? '/api/agent/voice/' : voiceAdminView() ? '/api/admin/voice/' : '/api/voice/') + route + '?' + qs.toString();
 }
 
 function resetVoiceAccounts(st) {
@@ -33,7 +33,7 @@ function changeVoiceAccount(key, field, value) {
 }
 
 function voiceSourceNotice(data) {
-    if (state.user?.role === 'data_agent') return '<div class="alert alert-info">Solo agentes asignados · Infinity · ' +
+    if (['data_agent','trainer'].includes(state.user?.role)) return '<div class="alert alert-info">Solo agentes asignados · Infinity · ' +
         escapeHtml(data.through_ve || '') + ' VE · 仅显示已授权且通话时归属明确的话单 · ' +
         (state.user.permissions.includes('agent-report') ? '<a href="#/agent-report">Resumen de agentes</a>' : '') + '</div>';
     if (data.report_source === 'historical') return '<div class="alert alert-warning">归档开始前的 GetBill 数据，无历史绑定快照。</div>';

@@ -103,7 +103,7 @@ def install(app, deps, callbacks, extensions, infinity):
     @app.get('/api/agent/voice/<report>')
     @login_required
     def agent_voice(report):
-        if g.user['role'] != 'data_agent':
+        if g.user['role'] not in ('data_agent','trainer'):
             return jsonify(error='Acceso denegado'), 403
         if _is_group_lead(g.user['id']) and 'voice-cdr' not in _role_menu('group-lead'):
             return jsonify(error='Acceso denegado'), 403

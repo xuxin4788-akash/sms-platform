@@ -490,7 +490,7 @@ function showMainApp() {
         identity.after(btn);
     }
     var roleEl = document.getElementById('user-role');
-    roleEl.textContent = state.user.group_lead ? smsText('Líder de grupo','组长') : state.user.role_label || state.user.role;
+    roleEl.textContent = state.user.group_lead && state.user.role !== 'trainer' ? smsText('Líder de grupo','组长') : state.user.role_label || state.user.role;
     var roleBadgeClass = {
         'admin': 'badge badge-blue',
         'team_admin': 'badge badge-green',
@@ -650,7 +650,10 @@ function navigateTo(page) {
     const content = previous.cloneNode(false);
     previous.querySelectorAll('dialog.hire').forEach(d=>d.close());
     previous.replaceWith(content);
-    if(staffOnly(state.user?.role)){
+    const trainerPage = state.user?.role === 'trainer' && state.user.group_lead &&
+        ((page === 'agent-report' && state.user.permissions.includes(page)) ||
+         (page === 'voice-cdr' && state.user.agent_voice));
+    if(staffOnly(state.user?.role) && !trainerPage){
         page='staff-onboarding';
         if(location.hash!=='#/staff-onboarding') history.replaceState(null,'','#/staff-onboarding');
     }
@@ -664,7 +667,7 @@ function navigateTo(page) {
         }).catch(()=>renderAccessDenied(content));
         return;
     }
-    if (state.user && state.user.role === 'data_agent') {
+    if (state.user && ['data_agent','trainer'].includes(state.user.role)) {
         closeSidebar();
         if (!state.user.permissions.includes('agent-report')) {
             if (!state.user.agent_voice) return renderAccessDenied(content);
@@ -689,7 +692,7 @@ function navigateTo(page) {
             pageAction('cases','mount',[content],content);
             break;
         case 'agent-report':
-            if (state.user?.role === 'admin' || (['team_admin','data_agent'].includes(state.user?.role)
+            if (state.user?.role === 'admin' || (['team_admin','data_agent','trainer'].includes(state.user?.role)
                 && state.user.permissions.includes(page))) renderAgentReport(content);
             else renderAccessDenied(content);
             break;
@@ -1427,7 +1430,7 @@ function menuRestriction(role, id) {
 function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=false, blocked=[]) {
     document.querySelectorAll('.sidebar-nav [data-page]').forEach(el => {
         const id = el.dataset.page;
-        if (role==='data_agent') {
+        if (role==='data_agent' || role==='trainer') {
             const visible = id==='agent-report' ? perms.includes(id) : id==='voice-cdr' && agentVoice;
             el.style.display = visible ? 'flex' : 'none';
             if (visible) {

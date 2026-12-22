@@ -604,3 +604,132 @@ class TenantIsolation(base.PolicyTest):
         self.assertEqual(admin.put(owner,json=dict(is_active=True)).status_code,200)
         for client in (hb,tb):
             self.assertEqual(client.get('/api/auth/me').status_code,401)
+
+class TrainingRoster(base.PolicyTest):
+    def check_policy(self, a):
+        from staff import attribution
+        from staff.directory import leaders
+        from datetime import datetime
+        ids = {}
+        team = None
+        pid, rejected, formal = ('a'*32,'b'*32,'c'*32)
+        with a.app.app_context():
+            db = a.get_db()
+            for name, role in [('boss','team_admin'),('hr','hr_recruiter'),('teacher','trainer'),
+                               ('coach','trainer'),('lead','data_agent'),('agent','team_member'),
+                               ('outside','team_member'),('other','team_admin')]:
+                db.execute("INSERT INTO users(username,role,password_hash,team_creator_id,session_token) VALUES (?,?,'x',?,'fixture')",
+                           (name,role,None if role=='team_admin' else team))
+                ids[name] = db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
+                team = ids['boss']
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                       (team,team,'{"staff_onboarding":true}'))
+            db.execute("INSERT INTO voice_configs(name,country) VALUES('test','mx') ON CONFLICT(country) DO NOTHING")
+            db.execute("""UPDATE voice_configs SET provider='infin8linx',api_domain='test.invalid',
+                voice_appid='demo',voice_accesskey='demo',is_active=1 WHERE country='mx'""")
+            import infinity_archive
+            src = infinity_archive.source(a.get_voice_config("mx"))
+            db.execute("INSERT INTO infinity_progress VALUES (?,'mx',?,?)",(src,datetime(2000,1,1),datetime(2100,1,1)))
+            for i,key in enumerate((pid,rejected,formal)):
+                confirmed = key == formal
+                db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,enabled,created_by,
+                    created_at,stage,recruiter_id,training_number) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (key,'AA-1' if confirmed else None,'Persona',team if confirmed else None,int(confirmed),
+                     ids['hr'],datetime.utcnow(),'confirmed' if confirmed else 'in_training',ids['hr'],'TR-000'+str(i)))
+            db.commit()
+
+        def call(who,path,body=None,status=200):
+            client=a.app.test_client()
+            with client.session_transaction() as s:
+                s.update(user_id=ids[who],session_token='fixture')
+            method = 'GET' if body is None else 'PUT' if path.startswith(('/api/access/','/api/users/')) else 'POST'
+            res=client.open(path,method=method,json=body)
+            self.assertEqual(res.status_code,status,(path,who,res.status_code))
+            return res.json
+
+        def grant(name,member='agent',status=200,promote=True):
+            path='/api/access/'+str(ids[name])
+            snapshot=call('boss',path)
+            rights=[[k,str(ids[member])] for k in a.access_policy.MEMBER_BUNDLE] if member else []
+            call('boss',path,dict(previous=snapshot['rights'],team=team,rights=rights,group_lead=promote),status)
+
+        path='/api/access/'+str(ids['teacher'])
+        call('other',path,status=403)
+        call('teacher',S,status=403)
+        grant('teacher',promote=False,status=400)
+        grant('teacher')
+        grant('coach',status=409)
+        grant('lead',status=409)
+        grant('lead','outside')
+        self.assertEqual([u['username'] for u in call('boss','/api/users?role=group-lead')['users']],['lead'])
+        trainer = next(u for u in call('boss','/api/users?role=trainer')['users'] if u['id']==ids['teacher'])
+        self.assertEqual(trainer['role_label'],'Capacitación')
+        self.assertFalse(trainer['group_lead'])
+        rows = call('teacher','/api/agent/report?kind=overview')['rows']
+        self.assertEqual([(r['id'],r['lead_name'],r['can_reset']) for r in rows],[(ids['agent'],'teacher',True)])
+        for key in ('data','manage'):
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute('UPDATE business_access SET settings=? WHERE uid=?',
+                           (json.dumps({'staff_onboarding': True, key: False}), team))
+                db.commit()
+            call('boss',path,status=403)
+            call('teacher','/api/agent/report',status=403)
+            call('teacher',S,status=403)
+            self.assertEqual(call('teacher','/api/auth/me')['user']['permissions'],['staff-onboarding'])
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute('UPDATE business_access SET settings=? WHERE uid=?',('{"staff_onboarding":true}',team))
+            db.commit()
+        me=call('teacher','/api/auth/me')['user']
+        self.assertEqual(me['role'],'trainer')
+        self.assertTrue(all(me[k] for k in ('work_inbox','group_lead','agent_voice','staff_onboarding')))
+        self.assertEqual(me['sidebar'],['staff-onboarding','agent-report','voice-cdr'])
+        self.assertEqual({r['id'] for r in call('teacher','/api/agent/report')['options']},{ids['agent']})
+        for name,status in [('outside',403),('agent',200)]:
+            mid=ids[name]
+            for uri in (f'/api/agent/report?kind=read_sms&member={mid}',f'/api/agent/voice/cdr?country=mx&account_id={mid}',
+                        f'/api/work/watch?member={mid}'):
+                call('teacher',uri,status=status)
+                call('hr',uri,status=403)
+            call('teacher',f'/api/agent/members/{mid}/password',dict(password='changed123'),status)
+        with a.app.app_context():
+            self.assertEqual([r['id'] for r in leaders(a.get_db(),team)],[ids['lead']])
+        bind=dict(action='bind',profile=pid,account=ids['agent'],team=team)
+        def binding():
+            directory=call('teacher',S)
+            self.assertEqual({p['id'] for p in directory['profiles']},{pid,rejected})
+            return directory['profiles'][0]['bindings'][0]['id']
+        call('teacher',S,dict(bind,profile=formal),403)
+        call('teacher',S,dict(bind,account=ids['outside']),403)
+        call('teacher',S,bind)
+        release = dict(bind,action='release',binding=binding())
+        call('teacher',S,dict(release,profile=formal),403)
+        call('coach',S,release,403)
+        call('teacher',S,release)
+        call('teacher',S,bind)
+        grant('teacher',None)
+        call('teacher',S,bind,403)
+        grant('teacher')
+        call('teacher',S,bind)
+        grant('teacher',None,promote=False)
+        call('teacher',S,status=403)
+        grant('coach')
+        call('coach',S,bind)
+        call('boss','/api/users/'+str(ids['coach']),dict(is_active=0))
+        grant('teacher')
+        call('teacher',S,bind)
+        review=C+'/'+pid+'/review'
+        call('teacher',review,dict(revision=1,action='training_pass',team_id=team,lead_id=ids['lead']))
+        call('teacher',review,dict(revision=2,action='lead_approve'),403)
+        call('teacher',S,dict(bind,profile=rejected))
+        call('teacher',S,dict(bind,action='request',binding='d'*32),403)
+        call('teacher',C+'/'+rejected+'/review',dict(revision=1,action='reject',reason='test'))
+        with a.app.app_context():
+            db=a.get_db()
+            self.assertCountEqual([r['end_reason'] for r in db.execute('SELECT end_reason FROM staff_bindings').fetchall()],
+                ['trainer_release','lead_removed','lead_removed','lead_removed','training_pass','training_reject'])
+            db.execute("""UPDATE staff_profiles SET stage='confirmed',enabled=1,number='AA-2',
+                       confirmed_at=? WHERE id=?""",(datetime.utcnow(),pid))
+            self.assertFalse(attribution.case_bindings(db,team,datetime(2000,1,1),datetime(2100,1,1)))
+            self.assertFalse(attribution.history(db,team)[1])

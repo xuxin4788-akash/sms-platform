@@ -57,3 +57,17 @@ test('daily drill-down narrows to the selected snapshot owner', () => {
     assert.equal(ctx.state.voiceCdr.teamId, 'none');
     assert.equal(ctx.state.voiceCdr.country, 'mx');
 });
+
+test('trainer uses scoped agent endpoints for call details and recordings', async () => {
+    const read = file => fs.readFileSync(path.join(__dirname,'../static/js/pages/'+file+'.js'),'utf8');
+    const filters = read('voice-filters'), voice = read('voice');
+    const state = {user:{role:'trainer',group_lead:true,agent_voice:true}};
+    const ctx = vm.createContext({state,URLSearchParams,api:async url=>({url})});
+    vm.runInContext(filters.slice(filters.indexOf('function voiceAdminView('),filters.indexOf('export {')),ctx);
+    vm.runInContext(voice.slice(voice.indexOf('async function voiceCdrRecordingUrl('),
+        voice.indexOf('async function voiceCdrDownloadRecord(')),ctx);
+    assert.equal(ctx.voiceReportUrl('cdr',{teamId:2,accountId:7},{}),'/api/agent/voice/cdr?team_id=2&account_id=7');
+    assert.equal(await ctx.voiceCdrRecordingUrl('test','mx'),'/api/agent/voice/cdr-recording?country=mx&record=test');
+    state.user = {role:'hr_recruiter'};
+    assert.equal(ctx.voiceAccountView(),false);
+});

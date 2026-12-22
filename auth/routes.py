@@ -56,6 +56,10 @@ def install(app, deps):
                 return pwd
 
 
+    def training_lead(user):
+        return (user['role'] == 'trainer' and _is_group_lead(user['id'])
+                and business_policy.training_access(get_db(), user['team_creator_id']))
+
     def login_required(f):
         @wraps(f)
         def decorated(*args, **kwargs):
@@ -91,6 +95,8 @@ def install(app, deps):
             if user['role'] in STAFF_ROLES:
                 allowed = {'get_me','staff_candidates','staff_review','staff_attachment'}
                 allowed.update({'staff_links','staff_summary','change_password'} if user['role']=='hr_recruiter' else {'staff_targets'})
+                if request.endpoint not in allowed and training_lead(user):
+                    allowed.update({'agent_report','agent_voice','lead_password','work_watch','staff_directory'})
                 if request.endpoint not in allowed:
                     return jsonify(error='Acceso restringido'),403
             if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory','staff_candidates','staff_review','staff_attachment'):
@@ -163,7 +169,7 @@ def install(app, deps):
         uid = user.get('id')
         permissions = []
         if role in STAFF_ROLES:
-            return ['staff-onboarding']
+            return ['staff-onboarding'] + (_agent_pages(True) if training_lead(user) else [])
         if role == 'data_agent':
             return _agent_pages(_is_group_lead(uid))
         if role == 'admin':
@@ -386,21 +392,26 @@ def install(app, deps):
     @app.route('/api/auth/me', methods=['GET'])
     @login_required
     def get_me():
-        if g.user['role'] in STAFF_ROLES:
+        trainer = training_lead(g.user)
+        if g.user['role'] in STAFF_ROLES and not trainer:
             info = {k:g.user[k] for k in ('id','username','full_name','role')}
             return jsonify(user=dict(info, permissions=['staff-onboarding'], sidebar=['staff-onboarding'],
+                                     staff_onboarding=True, group_lead=False, work_inbox=False, agent_voice=False,
                                      permsConfigured=True, role_label='RR. HH.' if info['role']=='hr_recruiter' else 'Capacitación'))
-        if g.user['role'] == 'data_agent':
-            is_lead = _is_group_lead(g.user['id'])
+        if trainer or g.user['role'] == 'data_agent':
+            is_lead = trainer or _is_group_lead(g.user['id'])
             menu = _role_menu('group-lead' if is_lead else 'data_agent')
             pages = _agent_pages(is_lead)
+            voice = (not is_lead or 'voice-cdr' in menu) and bool(access_policy.voice_members(get_db(), g.user['id']))
+            if trainer:
+                pages = ['staff-onboarding', *pages]
+                menu = pages + (['voice-cdr'] if voice else [])
             return jsonify(user=dict(id=g.user['id'], username=g.user['username'],
-                                full_name=g.user['full_name'], role='data_agent',
+                                full_name=g.user['full_name'], role=g.user['role'],
                                 staff_onboarding=is_lead and business_policy.onboarding_enabled(get_db(),g.user['team_creator_id']),
                                 group_lead=is_lead, work_inbox=work_watch.inbox_allowed(g.user,is_lead,pages),
-                                role_label='Líder de grupo' if is_lead else 'Data Agent', permissions=pages, permsConfigured=True,
-                                agent_voice=(not is_lead or 'voice-cdr' in menu) and bool(
-                                    access_policy.voice_members(get_db(), g.user['id'])),
+                                role_label='Capacitación' if trainer else 'Líder de grupo' if is_lead else 'Data Agent', permissions=pages, permsConfigured=True,
+                                agent_voice=voice,
                                 sidebar=menu))
         db = get_db()
         # Permissions resolution: per-user overrides (assigned by an admin via the

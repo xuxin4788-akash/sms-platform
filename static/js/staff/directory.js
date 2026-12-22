@@ -4,15 +4,15 @@ import { smsText } from '../core/i18n.js';
 import { escapeHtml, formatDate } from '../core/format.js';
 
 export function openStaff() {
-    const viewer = state.user, lead = viewer.group_lead;
+    const viewer = state.user, lead = viewer.group_lead, training = viewer.role === 'trainer';
     const t = smsText, esc = escapeHtml;
     const box = document.createElement('dialog');
     box.style.cssText = 'width:min(960px,96vw);max-height:88vh;overflow:auto;border:1px solid #dce3ee;border-radius:16px;margin:auto;padding:22px;color:inherit';
     document.querySelector('#page-content').append(box);
     box.onclose = () => box.remove();
-    box.innerHTML = `<div class="flex-between"><h2>${t('Personal y cuentas de trabajo','员工档案与工作账户')}</h2>
+    box.innerHTML = `<div class="flex-between"><h2>${training?t('Personal y cuentas','培训绑号'):t('Personal y cuentas de trabajo','员工档案与工作账户')}</h2>
         <button class="btn btn-secondary btn-sm" data-close>${t('Cerrar','关闭')}</button></div>
-        <p class="text-secondary mb-3">${t('Hasta dos cuentas por persona. La solicitud no libera la cuenta hasta su aprobación. El acceso sigue con la cuenta de trabajo.',
+        <p class="text-secondary mb-3">${training?t('Hasta dos cuentas por persona. Desvinculación inmediata.','每人最多两个培训账户，解绑立即生效。'):t('Hasta dos cuentas por persona. La solicitud no libera la cuenta hasta su aprobación. El acceso sigue con la cuenta de trabajo.',
         '每人最多绑定两个工作账户。解绑经管理员批准后生效。仍使用工作账户登录。')}</p>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
         <select data-team class="form-control" style="width:auto"></select>
@@ -34,6 +34,7 @@ export function openStaff() {
             const next = await api('/api/staff'+(team.value?'?team='+team.value:''));
             if (!valid() || seq !== generation) return;
             data = next;
+            if (training) for (const p of data.profiles) p.number = p.training_number;
             team.innerHTML = options(data.teams);
             team.value = data.team;
             render();
@@ -84,7 +85,7 @@ export function openStaff() {
         const pending = p => p.bindings.some(b=>b.pending);
         const list = data.profiles.sort((a,b)=>Number(pending(b))-Number(pending(a)));
         const labels = {request:t('Solicitar baja del vínculo','申请解绑'), approve:t('Aprobar','批准解绑'),
-            reject:t('Rechazar','驳回'),release:t('Desvincular','管理员解绑')};
+            reject:t('Rechazar','驳回'),release:t('Desvincular',training?'解绑':'管理员解绑')};
         const btn = (key,label) => `<button type="button" class="btn btn-secondary btn-sm" data-action="${key}">${label}</button>`;
         body.innerHTML = `<div class="flex-between mb-3" style="margin-top:16px"><strong>${list.length} ${t('personas','名员工')} ·
             ${list.flatMap(p=>p.bindings).filter(b=>b.pending).length} ${t('pendientes','项待审批')}</strong>
@@ -105,7 +106,7 @@ export function openStaff() {
             row.dataset.search = [p.number,p.full_name,...p.bindings.map(b=>b.username)].join(' ').toLowerCase();
             const owner = data.leaders.find(l=>l.id===p.lead_id);
             row.innerHTML = `<td><strong>${esc(p.number)}</strong></td><td>${esc(p.full_name)}
-                ${p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${lead ?
+                ${training||p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${lead ?
                 (p.bindings.length>=2?'2 / 2':choices?`<select class="form-control"><option value="">${t('Elegir cuenta','选择账户')}</option>${choices}</select>${btn('bind',t('Vincular','绑定'))}`:t('Sin cuentas libres','无空闲账户')) :
                 esc(owner?.username || '—')+' '+btn('edit',t('Editar','编辑'))}</td><td></td>`;
             row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('files','Ver adjuntos'));
@@ -137,7 +138,7 @@ export function openStaff() {
             if (!p.bindings.length) row.cells[3].textContent='—';
             for (const b of p.bindings) {
                 const area = document.createElement('div');
-                const actions = lead ? (b.pending?[]:['request']) : (b.pending?['approve','reject']:['release']);
+                const actions = training ? ['release'] : lead ? (b.pending?[]:['request']) : (b.pending?['approve','reject']:['release']);
                 area.innerHTML = `<strong>${esc(b.username)}</strong> · ${esc(formatDate(b.started_at))}
                     ${b.pending?t('Pendiente','待审批')+' '+esc(b.requester):''}
                     ${actions.map(k=>btn(k,labels[k])).join(' ')}`;

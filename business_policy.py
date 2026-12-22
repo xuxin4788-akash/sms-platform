@@ -34,6 +34,12 @@ def onboarding_enabled(db, team):
     return bool(row and allowed(json.loads(row['settings']), 'staff_onboarding'))
 
 
+def training_access(db, team):
+    settings = load(db, team)
+    return (onboarding_enabled(db, team)
+            and all(allowed(settings, k) is True for k in ('data', 'manage')))
+
+
 def case_access(db, team):
     row = db.execute("""SELECT b.settings FROM users t JOIN business_access b
         ON b.uid=t.id AND b.team_id=t.id WHERE t.id=? AND t.role='team_admin'

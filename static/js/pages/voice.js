@@ -149,7 +149,7 @@ export function createPage({ loadingHtml, showToast, panelConfirm, refreshConfig
         var qs = new URLSearchParams();
         if (country) qs.set('country', country);
         qs.set('record', record);
-        var d = await api((state.user?.role === 'data_agent' ? '/api/agent/voice/' : '/api/voice/') + 'cdr-recording?' + qs.toString());
+        var d = await api((['data_agent','trainer'].includes(state.user?.role) ? '/api/agent/voice/' : '/api/voice/') + 'cdr-recording?' + qs.toString());
         return d.url || '';
     }
 

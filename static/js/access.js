@@ -5,7 +5,8 @@ async function showPermModal(uid, onSaved) {
         const d = await api(url);
         const {config: cfg, role, parent, team, extension} = d.previous;
         const leader = role === 'team_admin';
-        const analyst = role === 'data_agent';
+        const training = role === 'trainer';
+        const analyst = role === 'data_agent' || training;
         const self = uid === state.user.id;
         const data = analyst && d.active ? await api('/api/access/' + uid) : null;
         const flags = d.management;
@@ -145,12 +146,12 @@ async function showPermModal(uid, onSaved) {
                     '<span translate="no">'+escapeHtml(name)+'</span>' + (partial ? '<small>Acceso parcial anterior</small>' : '') + badge + '</label>';
             });
             const leadLock = disabled('data') || disabled('manage');
-            const leadOption = check('group_lead',smsText(
+            const leadOption = check('group_lead',training ? smsText('Capacitación · Supervisar y restablecer contraseñas','培训 · 监控并重置已分配账户密码') : smsText(
                 'Líder de grupo · Puede restablecer contraseñas de los miembros seleccionados',
-                '组长 · 可重置下方已分配员工的登录密码'),data.group_lead,leadLock);
-            const releaseNotice = data.group_lead ? '<p role="alert" data-release hidden>'+smsText(
+                '组长 · 可重置下方已分配员工的登录密码'),training || data.group_lead,training && !data.group_lead ? 'disabled' : leadLock);
+            const releaseNotice = data.group_lead ? '<p role="alert" data-release hidden>'+(training ? smsText('Se retirarán las cuentas y los vínculos de capacitación.','将撤销账户授权并解除培训绑号。') : smsText(
                 'Al guardar, la cuenta pasará a Data Agent sin miembros y se desvincularán sus cuentas de los empleados. Perderá el acceso a sus informes, exportaciones y restablecimiento de contraseñas.',
-                '保存后将转为普通 Data Agent，解除全部工作账户与员工工号的绑定，并撤销相关查看、导出和重置密码权限。如需只读访问，请另行分配。')+'</p>' : '';
+                '保存后将转为普通 Data Agent，解除全部工作账户与员工工号的绑定，并撤销相关查看、导出和重置密码权限。如需只读访问，请另行分配。'))+'</p>' : '';
             tab('Datos',leadOption+releaseNotice+'<div data-roster><p data-exclusive hidden>'+smsText(
                 'Cada cuenta solo puede tener un líder. Al retirarla y guardar, también se desvincula del empleado y se cierra la solicitud pendiente.',
                 '每个工作账户只能归属一个组长。取消勾选并保存会自动解绑对应员工工号，并关闭该账户的待审批申请。')+
@@ -364,8 +365,8 @@ function watchReport(host, key, result, reload, dirty = () => false) {
 
 async function renderAgentReport(container) {
     const viewer = state.user;
-    const analyst = viewer.role === 'data_agent';
-    const scopeLabel = viewer.group_lead ? 'Líder de grupo · Cuentas asignadas · Hora de Venezuela' : analyst ? 'Solo lectura · Hora de Venezuela · Solo cuentas asignadas' :
+    const analyst = ['data_agent','trainer'].includes(viewer.role);
+    const scopeLabel = viewer.role === 'trainer' ? smsText('Capacitación · Cuentas asignadas · Hora de Venezuela','培训 · 已分配账户 · 委内瑞拉时间') : viewer.group_lead ? 'Líder de grupo · Cuentas asignadas · Hora de Venezuela' : analyst ? 'Solo lectura · Hora de Venezuela · Solo cuentas asignadas' :
         viewer.role === 'admin' ? 'Hora de Venezuela · Todos los equipos activos' : 'Hora de Venezuela · Mi equipo';
     const active = () => form.isConnected && state.user === viewer;
     const esc = v => escapeHtml(String(v ?? '—'));

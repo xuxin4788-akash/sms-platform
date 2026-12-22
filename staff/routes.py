@@ -8,7 +8,7 @@ from flask import g, jsonify, request
 
 from . import risk
 from .bindings import release
-from .directory import directory, leaders, teams
+from .directory import TRAINING, directory, leaders, teams
 from access_policy import lead_members
 
 
@@ -29,7 +29,8 @@ def install(app, get_db, login_required, lock, permissions):
     def staff_directory():
         db, user = get_db(), g.user
         uid = user['id']
-        lead = uid if user['role']=='data_agent' else None
+        training = user['role']=='trainer'
+        lead = uid if training or user['role']=='data_agent' else None
         denied = jsonify(error='Acceso denegado / 无权操作'),403
         invalid = jsonify(error='Datos no válidos / 请检查填写内容'),400
         stale = jsonify(error='Actualice los datos / 记录已变更，请刷新'),409
@@ -40,7 +41,7 @@ def install(app, get_db, login_required, lock, permissions):
             team = request.args.get('team',str(options[0]['id']))
             if team not in {str(t['id']) for t in options}:
                 return denied
-            return jsonify(teams=options,team=int(team),**directory(db,int(team),lead))
+            return jsonify(teams=options,team=int(team),**directory(db,int(team),lead,training))
 
         data = request.get_json(silent=True)
         if not isinstance(data,dict) or not isinstance(data.get('action'),str):
@@ -49,7 +50,10 @@ def install(app, get_db, login_required, lock, permissions):
         extra = {'phone','identity'} & data.keys() if action=='create' else set()
         if action not in FIELDS or set(data)-extra != FIELDS[action] | {'team','action'}:
             return invalid
-        if bool(lead) != (action in ('bind','request')):
+        if training:
+            if action not in ('bind','release'):
+                return denied
+        elif bool(lead) != (action in ('bind','request')):
             return denied
         for key in ('account','team','revision','lead_id'):
             if key in data and not (key=='lead_id' and data[key] is None):
@@ -76,8 +80,9 @@ def install(app, get_db, login_required, lock, permissions):
         pid = data.get('profile')
         if pid:
             suffix = ' FOR UPDATE' if db.db_type=='postgres' else ''
-            profile = db.execute("SELECT * FROM staff_profiles WHERE id=? AND team_id=? AND stage='confirmed'"+suffix,(pid,team)).fetchone()
-            if not profile or (lead and (profile['lead_id'] != lead or not profile['enabled'])):
+            scope = TRAINING if training else "team_id=? AND stage='confirmed'"
+            profile = db.execute("SELECT * FROM staff_profiles WHERE id=? AND "+scope+suffix,(pid,team)).fetchone()
+            if not profile or (lead and not training and (profile['lead_id'] != lead or not profile['enabled'])):
                 return denied
         now = datetime.utcnow()
         if action in ('create','edit'):
@@ -113,7 +118,7 @@ def install(app, get_db, login_required, lock, permissions):
                         WHERE id=? AND revision=?""",(name.strip(),owner,int(data['enabled']),pid,data['revision'])).rowcount:
                     return stale
         elif action=='bind':
-            if not profile['enabled']:
+            if not training and not profile['enabled']:
                 return denied
             risk.check(db,*risk.hashes(db,profile))
             slots = {r['slot'] for r in db.execute(
@@ -126,10 +131,12 @@ def install(app, get_db, login_required, lock, permissions):
                 return stale
         else:
             bid = data['binding']
-            row = db.execute("""SELECT q.id,q.requested_by FROM staff_bindings b LEFT JOIN staff_requests q
+            row = db.execute("""SELECT b.bound_by,q.id,q.requested_by FROM staff_bindings b LEFT JOIN staff_requests q
                 ON q.binding_id=b.id AND q.decision IS NULL
                 WHERE b.id=? AND b.profile_id=? AND b.account_id=? AND b.ended_at IS NULL""",
                 (bid,pid,account)).fetchone()
+            if training and (not row or row['bound_by'] != uid):
+                return denied
             if not row or row['id'] != data.get('pending'):
                 return stale
             if action=='request':
@@ -141,6 +148,6 @@ def install(app, get_db, login_required, lock, permissions):
                 db.execute('UPDATE staff_requests SET decision=?,decided_by=?,decided_at=? WHERE id=?',
                            (action,uid,now,row['id']))
             if action in ('approve','release'):
-                release(db,account,uid,action,bid)
+                release(db,account,uid,'trainer_release' if training else action,bid)
         db.commit()
         return jsonify(ok=True)

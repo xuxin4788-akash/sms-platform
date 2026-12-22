@@ -104,6 +104,11 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 ## 入职 v2 后端接口
 
+- `auth/routes.py` 的 POST /api/auth/password 仅供人事本人验证旧密码后轮换密码和会话。批量重置由 users/batch.py 在预览和锁后按团队与角色复核。
+- `/api/access/<uid>` 为培训员分配完整成员授权，与正式组长共用互斥和 account_grants 撤权清理。auth、voice、watch 与 access_policy 按当前团队授权限定监控、录音、收件箱和改密。培训员仍使用 trainer 身份，不能代行正式组长二审。
+- `GET/POST /api/staff` 由 staff/directory.py 与 staff/routes.py 约束培训绑号，只允许 in_training 学员和本人获授权的账户，直接解绑无需审批。staff/workflow.py 在结业、淘汰时关闭培训绑定；staff/attribution.py 仅向 cases 提供正式归属，排除转正前绑定。
+
+
 公开页为 /apply/<token>，后台入口为 #/staff-onboarding。所有路径相对于 `/api/staff`。除免登录申请外，沿用同源会话和现有写入保护。时间字段以 UTC 存储，展示时按 America/Caracas 转换。
 
 | 路径 | 操作及边界 |

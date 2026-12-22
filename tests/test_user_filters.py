@@ -49,6 +49,7 @@ class UserFilters(unittest.TestCase):
             browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
             for username in ('admin', 'leader'):
                 page = browser.new_page()
+                page.route('https://**/*', lambda route: route.abort())
                 page.set_default_timeout(5000)
                 page.goto(f'http://127.0.0.1:{server.server_port}/', wait_until='domcontentloaded')
                 page.fill('#login-username', username)
@@ -248,6 +249,7 @@ class UserFilters(unittest.TestCase):
                     set_grants('{"manage":false,"create":false,"create_data":true,"export":false,"voice":false,"settlement":true}')
                 page.close()
             page = browser.new_page()
+            page.route('https://**/*', lambda route: route.abort())
             page.set_default_timeout(5000)
             page.goto(f'http://127.0.0.1:{server.server_port}/', wait_until='domcontentloaded')
             page.fill('#login-username', 'observer')

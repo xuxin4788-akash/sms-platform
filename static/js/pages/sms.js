@@ -884,9 +884,9 @@ export function createPage({
     }
 
     function renderQuickSendEmbed() {
-        if (['hr_recruiter','trainer'].includes(state.user.role)) return window.location.replace('/panel#/staff-onboarding');
+        if (state.user.role === 'hr_recruiter') return window.location.replace('/panel#/staff-onboarding');
         if (WorkWatch.required(state.user)) return;
-        if (state.user.role === 'data_agent') {
+        if (['data_agent','trainer'].includes(state.user.role)) {
             window.location.replace('/panel');
             return;
         }

@@ -7,6 +7,8 @@ INBOX_ROLE = 'data_agent'
 
 
 def inbox_allowed(user, is_lead, pages):
+    if user['role'] == 'trainer':
+        return is_lead and 'agent-report' in pages
     role = 'group_lead' if is_lead else 'data_agent'
     return user['role']=='data_agent' and 'agent-report' in pages and role==recipient_role()
 
@@ -24,23 +26,30 @@ def audiences(db, agent=None):
     args = (agent,) if agent is not None else ()
     if recipient_role() not in ('data_agent','group_lead'):
         return {}
+    marker = "EXISTS (SELECT 1 FROM access_grants l WHERE l.subject_id=d.id AND l.team_id=t.id AND l.capability='group_lead' AND l.resource='')"
     exclude = 'NOT' if recipient_role()=='data_agent' else ''
     rows = db.execute(f"""WITH bundled AS (
         SELECT a.subject_id,a.team_id,a.resource FROM access_grants a
         WHERE a.capability IN ({marks}) {where}
         GROUP BY a.subject_id,a.team_id,a.resource HAVING COUNT(DISTINCT a.capability)=?
     )
-    SELECT d.id AS agent,t.id AS team,m.id AS member FROM bundled b
+    SELECT d.role,d.id AS agent,t.id AS team,m.id AS member FROM bundled b
     JOIN users d ON d.id=b.subject_id AND d.team_creator_id=b.team_id
     JOIN users t ON t.id=b.team_id
     JOIN users m ON m.team_creator_id=t.id AND CAST(m.id AS TEXT)=b.resource
-    WHERE d.role='data_agent' AND d.is_active=1 AND d.deleted_at IS NULL
+    WHERE d.is_active=1 AND d.deleted_at IS NULL
       AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
       AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL
-      AND {exclude} EXISTS (SELECT 1 FROM access_grants l WHERE l.subject_id=d.id AND l.capability='group_lead' AND l.resource='')""",
+      AND ((d.role='data_agent' AND {exclude} {marker}) OR (d.role='trainer' AND {marker}))""",
         (*MEMBER_BUNDLE,*args,len(MEMBER_BUNDLE))).fetchall()
-    out = {}
+    out, training = {}, {}
     for r in rows:
+        if r['role'] == 'trainer':
+            import business_policy
+            if r['team'] not in training:
+                training[r['team']] = business_policy.training_access(db, r['team'])
+            if not training[r['team']]:
+                continue
         out.setdefault((r['team'],r['member']),set()).add(r['agent'])
     return out
 

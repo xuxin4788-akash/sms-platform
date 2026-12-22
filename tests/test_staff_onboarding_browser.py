@@ -39,6 +39,7 @@ class ReviewBrowser(unittest.TestCase):
             db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
                        (team,team,'{"staff_onboarding":true}'))
             db.execute("UPDATE users SET team_creator_id=? WHERE role IN ('hr_recruiter','trainer')",(team,))
+            db.execute("INSERT INTO users(username,password_hash,role,team_creator_id) VALUES ('practice','x','team_member',?)",(team,))
             db.commit()
         server=make_server('127.0.0.1',0,a.app,threaded=True,request_handler=Quiet)
         self.addCleanup(server.server_close)
@@ -64,7 +65,7 @@ class ReviewBrowser(unittest.TestCase):
                 p.fill('#login-password',password)
                 p.press('#login-password','Enter')
                 expect(p.locator('.hire h1')).to_have_text('Ingreso de personal')
-                expect(p.locator('.sidebar-nav a:visible')).to_have_count(1)
+                expect(p.locator('.sidebar-nav a:visible')).to_have_count(3 if role=='trainer' else 1)
                 expect(p.locator('#quick-sms-fab')).not_to_be_visible()
                 p.evaluate("location.hash='#/send'")
                 expect(p).to_have_url(re.compile(r'#/staff-onboarding$'),timeout=4000)
@@ -82,6 +83,14 @@ class ReviewBrowser(unittest.TestCase):
                 for role in ('hr_recruiter','trainer'):
                     expect(p.locator(f'#user-role-filter option[value={role}]')).to_have_count(int(enabled))
                 self.assertEqual(p.locator('#staff-home').is_visible(),enabled)
+                if enabled:
+                    p.locator('tr').filter(has=p.get_by_text('trainer',exact=True)).locator('[onclick^="showPermModal"]').click()
+                    expect(p.locator('#perm-panel [name=group_lead]')).to_be_checked()
+                    p.check('#perm-panel [name=member]')
+                    with p.expect_response(lambda r:r.request.method=='PUT' and '/api/access/' in r.url) as saved:
+                        p.click('#perm-panel [type=submit]')
+                    self.assertEqual(saved.value.status,200)
+                    expect(p.locator('#perm-panel')).not_to_be_visible()
                 p.click('button[onclick="showAddUserModal()"]')
                 expect(p.locator('#add-user-role')).to_be_visible()
                 for role in ('hr_recruiter','trainer'):
@@ -208,6 +217,21 @@ class ReviewBrowser(unittest.TestCase):
             expect(trainer.locator('[role=status]')).to_contain_text('TR-')
             trainer.click('[data-tab=history]')
             expect(trainer.locator('[data-area]')).to_contain_text('Asignar código')
+            trainer.on('dialog',lambda d:d.accept())
+            trainer.select_option('.topbar .language-picker','zh')
+            expect(trainer.locator('[data-tab=directory]')).to_have_text('培训绑号')
+            trainer.select_option('.topbar .language-picker','es')
+            trainer.click('[data-tab=directory]')
+            expect(trainer.locator('dialog tbody')).to_contain_text('TR-0001')
+            trainer.select_option('dialog tbody select',label='practice')
+            trainer.click('dialog [data-action=bind]')
+            trainer.click('dialog [data-action=release]')
+            expect(trainer.locator('dialog [data-action=bind]')).to_be_visible()
+            trainer.click('dialog [data-close]')
+            trainer.click('[data-page=agent-report]')
+            expect(trainer.locator('[data-staff]')).to_be_visible()
+            trainer.click('[data-page=voice-cdr]')
+            expect(trainer).to_have_url(re.compile(r'#/voice-cdr$'))
             # A closed team remains selectable only on its own existing staff accounts.
             with a.app.app_context():
                 db=a.get_db()

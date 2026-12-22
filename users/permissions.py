@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 import json
 import access_policy
+from account_grants import is_group_lead
 from flask import g, jsonify, request
 
 
@@ -97,9 +98,7 @@ def install(app, deps):
 
 
     def _is_group_lead(uid):
-        return bool(get_db().execute(
-            "SELECT 1 FROM access_grants WHERE subject_id=? AND capability='group_lead' AND resource=''",
-            (uid,)).fetchone())
+        return is_group_lead(get_db(), uid)
 
 
     def _agent_pages(is_lead=False):

@@ -60,7 +60,7 @@ const WorkWatch = (() => {
         const bar = document.querySelector('.topbar-right, .embed-head');
         const worker = user.role === 'team_member';
         if (worker && (!user.work_watch || user.watch_end<=user.server_ms)) return;
-        if (!bar || (!worker && !(user.role === 'data_agent' && user.work_inbox===true &&
+        if (!bar || (!worker && !(['data_agent','trainer'].includes(user.role) && user.work_inbox===true &&
             user.permissions.includes('agent-report')))) return;
         const t = smsText, btn = document.createElement('button'), box = document.createElement('dialog');
         const title = worker ? t('Mi turno','我的班次') : t('Avisos de actividad','行为提醒');

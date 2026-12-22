@@ -5,6 +5,7 @@ from uuid import uuid4
 import business_policy
 from database.locks import lock_users
 from . import application, risk
+from .bindings import close_bindings
 from .directory import leaders, teams
 from .risk import StaffError
 
@@ -141,6 +142,8 @@ def review(db,user,permissions,pid,data):
     uid,role = user['id'], user['role']
     revision = integer(data,'revision')
     action = text(data,'action',True,32)
+    if role == 'trainer' and action in MOVES['lead_review']:
+        raise StaffError(403)
     where,args = scope(db,user,permissions)
     if not db.execute(f'SELECT 1 FROM staff_profiles WHERE id=? AND {where}',(pid,*args)).fetchone():
         # A stale submission may already have left this reviewer's queue.
@@ -211,6 +214,11 @@ def review(db,user,permissions,pid,data):
         changes.update(reject_reason=note,rejected_at=now)
     elif target in ('hr_review','in_training') and stage in ('final_review','lead_review'):
         changes.update(team_id=None,lead_id=None)
+    if stage == 'in_training' and action in ('training_pass', 'reject'):
+        active = db.execute('SELECT id FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',
+                            (pid,)).fetchall()
+        close_bindings(db, [r['id'] for r in active], uid,
+                       'training_pass' if action == 'training_pass' else 'training_reject')
     sets = ','.join(k+'=?' for k in changes)
     if not db.execute(f'UPDATE staff_profiles SET {sets},revision=revision+1 WHERE id=? AND revision=?',
                       (*changes.values(),pid,revision)).rowcount:
