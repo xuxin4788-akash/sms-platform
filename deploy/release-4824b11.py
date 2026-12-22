@@ -17,9 +17,9 @@ import threading
 import time
 import types
 
-BASE = '80c1df88c9308ab3e6abee95f758b6645e56b4fc'
+BASE = '976971b1da14a1f0980b1175be6754b585329a93'
 TARGET = '4824b118d374cbade84e0def1e3d3983d1e92c27'
-OLD = 'sha256:48091a67e703f645b17a32da4ca58ac1ecb5684a138045573dbb39d87f44be96'
+OLD = 'sha256:c832ddbcd51b251342356e5cb1a3fe310f3bd9b2e46781cac133af60462570a4'
 ROOT = Path('/opt/sms-platform')
 BACKUP = ROOT.parent / 'sms-platform-backup'
 PREFIX = 'code-4824b11-'
@@ -59,15 +59,13 @@ def load():
     h.guard = policy
     h.check(h.git('rev-parse', TARGET + '^{commit}').strip() == TARGET.encode(), '目标提交不符')
     h.git('merge-base', '--is-ancestor', BASE, TARGET)
-    h.git('merge-base', '--is-ancestor', '976971b1da14a1f0980b1175be6754b585329a93', TARGET)
     t.code_only()  # All deploy/*.sql, Dockerfile, requirements, nginx, SES, no deleted files.
     h.git('diff', '--quiet', '--no-renames', '--diff-filter=D', BASE, TARGET)
     h.git('diff', '--quiet', BASE, TARGET, '--', '.dockerignore', 'deploy/*.Dockerfile')
     h.check(h.ref(BASE, 'deploy/staff-guard.py') == guard, '基线维护策略不同')
     h.static_files = h.git('diff', '--name-only', '-z', BASE, TARGET, '--', 'static/').decode().split('\0')[:-1]
     h.check(set(h.static_files) == {
-        'static/js/access.js', 'static/js/labels.js', 'static/js/pages/users.js',
-        'static/js/staff/directory.js', 'static/js/staff/workbench.js',
+        'static/js/access.js', 'static/js/labels.js',
     }, '目标静态清单不符')
 
 
