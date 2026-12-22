@@ -161,7 +161,7 @@ async function showPermModal(uid, onSaved) {
                 '</p><input class="form-control" type="search" placeholder="Buscar agente">' +
                 '<button type="button" class="btn btn-secondary btn-sm" data-all="1" '+disabled('data')+'>Seleccionar visibles</button> ' +
                 '<button type="button" class="btn btn-secondary btn-sm" data-all="0" '+disabled('data')+'>Deseleccionar visibles</button>' +
-                '<div class="perm-scroll">'+rows.join('')+'</div></div>',disabled('data') || (data.group_lead && leadLock) ? null : form => {
+                '<div class="perm-scroll">'+rows.join('')+'</div></div>',disabled('data') || ((training || data.group_lead) && leadLock) ? null : form => {
                     const release = data.group_lead && !form.elements.group_lead.checked;
                     const rights = release ? [] : [...form.querySelectorAll('[name=member]')].flatMap(box => {
                         if (box.indeterminate) return data.rights.filter(([k,id]) => id===box.value && bundle.includes(k));

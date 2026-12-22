@@ -1,5 +1,6 @@
 from auth.passwords import MAX_PASSWORD_LENGTH, hash_password
 from werkzeug.security import check_password_hash
+from staff import rate_limit
 from core.assets import panel_assets
 from flask import g
 from flask import jsonify
@@ -353,10 +354,14 @@ def install(app, deps):
         if (not isinstance(data, dict) or set(data) != {'current_password', 'new_password'}
                 or any(not isinstance(v, str) or not 1 <= len(v) <= MAX_PASSWORD_LENGTH
                        or re.search(r'[\x00\ud800-\udfff]', v) for v in data.values())
-                or len(data['new_password']) < 6 or data['current_password'] == data['new_password']):
+                or len(data['new_password']) < 6 or not data['new_password'].strip()
+                or data['current_password'] == data['new_password']):
             return jsonify(error='Solicitud inválida'), 400
         db = get_db()
         uid, team = g.user['id'], g.user['team_creator_id']
+        if not rate_limit.consume(db, str(uid), rate_limit.minute(), password=True):
+            return jsonify(error='Demasiados intentos'), 429, {'Cache-Control': 'no-store'}
+        new_hash = hash_password(data['new_password'])
         lock_users(db, uid, team)
         row = db.execute("""SELECT password_hash FROM users WHERE id=? AND role='hr_recruiter'
             AND team_creator_id=? AND is_active=1 AND deleted_at IS NULL AND session_token=?""",
@@ -367,7 +372,7 @@ def install(app, deps):
             return jsonify(error='Acceso restringido'), 403
         token = secrets.token_urlsafe(32)
         db.execute("UPDATE users SET password_hash=?, session_token=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                   (hash_password(data['new_password']), token, uid))
+                   (new_hash, token, uid))
         db.commit()
         session['session_token'] = token
         return jsonify(ok=True), 200, {'Cache-Control': 'no-store'}

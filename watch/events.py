@@ -8,7 +8,7 @@ INBOX_ROLE = 'data_agent'
 
 def inbox_allowed(user, is_lead, pages):
     if user['role'] == 'trainer':
-        return is_lead and 'agent-report' in pages
+        return is_lead and 'agent-report' in pages and recipient_role() in ('data_agent','group_lead')
     role = 'group_lead' if is_lead else 'data_agent'
     return user['role']=='data_agent' and 'agent-report' in pages and role==recipient_role()
 

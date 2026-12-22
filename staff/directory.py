@@ -42,7 +42,9 @@ def directory(db, team, lead, training=False):
     scope = access_policy.lead_members(db,lead,team) if lead else None
     if training:
         profiles = {r['id']:dict(r, bindings=[]) for r in db.execute(
-            'SELECT id,training_number,full_name FROM staff_profiles WHERE ' + TRAINING +
+            """SELECT id,training_number,full_name,
+                (SELECT COUNT(*) FROM staff_bindings b WHERE b.profile_id=staff_profiles.id
+                 AND b.ended_at IS NULL) AS slot_count FROM staff_profiles WHERE """ + TRAINING +
             ' ORDER BY training_number', (team,)).fetchall()}
         for r in db.execute('''SELECT b.id,b.profile_id,b.account_id,u.username,b.started_at
                 FROM staff_bindings b JOIN users u ON u.id=b.account_id

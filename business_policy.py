@@ -4,6 +4,7 @@ import sms_numbers
 import hashlib
 import json
 from flask import g, jsonify, request
+from staff.bindings import release_training
 from account_grants import COUNTRIES, audit, grants, replace
 
 MANAGEMENT = {
@@ -208,10 +209,13 @@ def guard(db, user):
 
 
 def save(db, uid, team, settings, previous):
+    had_training = uid == team and training_access(db, team)
     db.execute("""INSERT INTO business_access(uid,team_id,settings,voice_country)
         VALUES (?,?,?,?) ON CONFLICT(uid) DO UPDATE SET settings=excluded.settings,
         team_id=excluded.team_id,voice_country=excluded.voice_country""",
         (uid, team, json.dumps(settings), settings.get('voice_country')))
+    if had_training and not training_access(db, team):
+        release_training(db, team, g.user['id'])
     audit(db, g.user['id'], uid, team, previous, settings)
 
 

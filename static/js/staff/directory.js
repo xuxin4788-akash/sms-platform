@@ -107,7 +107,7 @@ export function openStaff() {
             const owner = data.leaders.find(l=>l.id===p.lead_id);
             row.innerHTML = `<td><strong>${esc(p.number)}</strong></td><td>${esc(p.full_name)}
                 ${training||p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${lead ?
-                (p.bindings.length>=2?'2 / 2':choices?`<select class="form-control"><option value="">${t('Elegir cuenta','选择账户')}</option>${choices}</select>${btn('bind',t('Vincular','绑定'))}`:t('Sin cuentas libres','无空闲账户')) :
+                ((p.slot_count ?? p.bindings.length) >= 2?'2 / 2':choices?`<select class="form-control"><option value="">${t('Elegir cuenta','选择账户')}</option>${choices}</select>${btn('bind',t('Vincular','绑定'))}`:t('Sin cuentas libres','无空闲账户')) :
                 esc(owner?.username || '—')+' '+btn('edit',t('Editar','编辑'))}</td><td></td>`;
             row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('files','Ver adjuntos'));
             row.querySelector('[data-action=files]').onclick=async()=>{

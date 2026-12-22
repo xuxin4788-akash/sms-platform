@@ -23,6 +23,16 @@ def close_bindings(db, ids, actor, reason):
                        WHERE id IN ({marks}) AND ended_at IS NULL""", (now,actor,reason,*batch))
 
 
+def release_training(db, team, actor):
+    """The policy writer holds the team lock. Trainees have no formal team yet."""
+    rows = db.execute("""SELECT b.id FROM staff_bindings b
+        JOIN users t ON t.id=b.bound_by
+        JOIN staff_profiles p ON p.id=b.profile_id
+        WHERE t.role='trainer' AND t.team_creator_id=? AND p.stage='in_training'
+          AND b.ended_at IS NULL ORDER BY b.id""", (team,)).fetchall()
+    close_bindings(db, [r['id'] for r in rows], actor, 'policy_disabled')
+
+
 def release_roster(db, uid, actor, removed=None):
     """Only the originating lead's active links, never a read-only analyst's scope."""
     rows = db.execute("""SELECT id,account_id FROM staff_bindings

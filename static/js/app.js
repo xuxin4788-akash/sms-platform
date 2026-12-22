@@ -520,6 +520,8 @@ function showMainApp() {
     document.getElementById('staff-home').style.display=canReview(state.user)?'flex':'none';
     for (const id of ['cases-home','account-stages-home']) document.getElementById(id).style.display=canImport(state.user)?'flex':'none';
     applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement, state.user.agent_voice, state.user.blocked_pages);
+    const requestedPage = location.hash.slice(2);
+    if (trainerCanNavigate(state.user, requestedPage)) return navigateTo(requestedPage);
     if(staffOnly(role)||location.hash==='#/staff-onboarding') return navigateTo('staff-onboarding');
     if (role === 'data_agent') {
         closeSidebar();
@@ -642,6 +644,12 @@ function canReview(user){
         (user.staff_onboarding && user.role==='team_admin' && user.permissions?.includes('users'))||
         (user.staff_onboarding && user.group_lead && user.permissions?.includes('agent-report')));
 }
+function trainerCanNavigate(user, page) {
+    return user?.role === 'trainer' && user.group_lead &&
+        ((page === 'agent-report' && user.permissions.includes(page)) ||
+         (page === 'voice-cdr' && user.agent_voice));
+}
+
 function navigateTo(page) {
     if (document.getElementById('shift-required')) return;
     usersPage?.cancelSearch();
@@ -650,10 +658,7 @@ function navigateTo(page) {
     const content = previous.cloneNode(false);
     previous.querySelectorAll('dialog.hire').forEach(d=>d.close());
     previous.replaceWith(content);
-    const trainerPage = state.user?.role === 'trainer' && state.user.group_lead &&
-        ((page === 'agent-report' && state.user.permissions.includes(page)) ||
-         (page === 'voice-cdr' && state.user.agent_voice));
-    if(staffOnly(state.user?.role) && !trainerPage){
+    if(staffOnly(state.user?.role) && !trainerCanNavigate(state.user, page)){
         page='staff-onboarding';
         if(location.hash!=='#/staff-onboarding') history.replaceState(null,'','#/staff-onboarding');
     }

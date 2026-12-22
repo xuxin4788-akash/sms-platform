@@ -152,6 +152,12 @@ def review(db,user,permissions,pid,data):
         raise StaffError(403)
     old = profile(db,pid)
     ids = [integer(data,k) for k in ('team_id','lead_id') if k in data]
+    closing = old['stage'] == 'in_training' and action in ('training_pass','reject')
+    if closing:
+        accounts = db.execute('SELECT account_id FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',
+                              (pid,)).fetchall()
+        locked_accounts = {r['account_id'] for r in accounts}
+        ids.extend(locked_accounts)
     actor_lock(db,user,old['team_id'],old['lead_id'],*ids)
     p = profile(db,pid,True)
     if p['revision']!=revision or old['revision']!=revision:
@@ -214,9 +220,12 @@ def review(db,user,permissions,pid,data):
         changes.update(reject_reason=note,rejected_at=now)
     elif target in ('hr_review','in_training') and stage in ('final_review','lead_review'):
         changes.update(team_id=None,lead_id=None)
-    if stage == 'in_training' and action in ('training_pass', 'reject'):
-        active = db.execute('SELECT id FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',
+    if closing:
+        active = db.execute('SELECT id,account_id FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',
                             (pid,)).fetchall()
+        # A bind can finish between the initial read and the profile lock.
+        if any(r['account_id'] not in locked_accounts for r in active):
+            raise StaffError(409)
         close_bindings(db, [r['id'] for r in active], uid,
                        'training_pass' if action == 'training_pass' else 'training_reject')
     sets = ','.join(k+'=?' for k in changes)

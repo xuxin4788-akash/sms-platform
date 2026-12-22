@@ -206,7 +206,26 @@ class StaffPasswords(base.PolicyTest):
         hr = client(names[0])
         for name in names[1:]+['boss']:
             self.assertEqual(client(name).post(own,json={}).status_code,403)
-        for old,new,status in [('wrong','valid123',403),('initial','short',400),('initial','initial',400),
+        from auth import routes
+        from staff import rate_limit
+        from unittest.mock import Mock
+        order = Mock()
+        with patch.object(rate_limit, 'minute', return_value=123), \
+                patch.object(routes, 'hash_password', wraps=routes.hash_password) as hash_new, \
+                patch.object(routes, 'lock_users', wraps=routes.lock_users) as lock:
+            order.attach_mock(hash_new,'hash')
+            order.attach_mock(lock,'lock')
+            for i in range(6):
+                res = hr.post(own,json=dict(current_password='wrong',new_password='secret123'),
+                              headers={'X-Real-IP':f'192.0.2.{i+1}'})
+                self.assertEqual(res.status_code,403 if i<5 else 429)
+            self.assertEqual([c[0] for c in order.mock_calls],['hash','lock']*5)
+        with a.app.test_request_context('/'):
+            db=a.get_db()
+            for n in range(31):
+                self.assertEqual(rate_limit.consume(db,str(n),124,password=True), n<30)
+            self.assertTrue(rate_limit.consume(db,'0',124))
+        for old,new,status in [('wrong','valid123',403),('initial','short',400),('initial','      ',400),('initial','initial',400),
                                ('initial',123456,400),('initial','a'*257,400),('initial','updated',200)]:
             res=hr.post(own,json=dict(current_password=old,new_password=new))
             self.assertEqual(res.status_code,status)

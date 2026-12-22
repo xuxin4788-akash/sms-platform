@@ -84,7 +84,18 @@ class ReviewBrowser(unittest.TestCase):
                     expect(p.locator(f'#user-role-filter option[value={role}]')).to_have_count(int(enabled))
                 self.assertEqual(p.locator('#staff-home').is_visible(),enabled)
                 if enabled:
-                    p.locator('tr').filter(has=p.get_by_text('trainer',exact=True)).locator('[onclick^="showPermModal"]').click()
+                    permissions = p.locator('tr').filter(has=p.get_by_text('trainer',exact=True)).locator('[onclick^="showPermModal"]')
+                    def locked_policy(route):
+                        response = route.fetch()
+                        policy = response.json()
+                        policy['previous']['parent']['manage'] = False
+                        route.fulfill(response=response,json=policy)
+                    p.route('**/api/users/*/policy',locked_policy,times=1)
+                    permissions.click()
+                    expect(p.locator('#perm-panel [name=group_lead]')).to_be_disabled()
+                    expect(p.locator('#perm-panel [type=submit]')).to_have_count(0)
+                    p.click('#perm-panel [onclick="hideModal()"]')
+                    permissions.click()
                     expect(p.locator('#perm-panel [name=group_lead]')).to_be_checked()
                     p.check('#perm-panel [name=member]')
                     with p.expect_response(lambda r:r.request.method=='PUT' and '/api/access/' in r.url) as saved:
@@ -223,6 +234,16 @@ class ReviewBrowser(unittest.TestCase):
             trainer.select_option('.topbar .language-picker','es')
             trainer.click('[data-tab=directory]')
             expect(trainer.locator('dialog tbody')).to_contain_text('TR-0001')
+            def full_slots(route):
+                response = route.fetch()
+                roster = response.json()
+                roster['profiles'][0]['slot_count'] = 2
+                route.fulfill(response=response,json=roster)
+            trainer.route('**/api/staff?team=*',full_slots,times=1)
+            trainer.click('dialog [data-refresh]')
+            expect(trainer.locator('dialog tbody')).to_contain_text('2 / 2')
+            expect(trainer.locator('dialog [data-action=bind]')).to_have_count(0)
+            trainer.click('dialog [data-refresh]')
             trainer.select_option('dialog tbody select',label='practice')
             trainer.click('dialog [data-action=bind]')
             trainer.click('dialog [data-action=release]')
@@ -230,7 +251,12 @@ class ReviewBrowser(unittest.TestCase):
             trainer.click('dialog [data-close]')
             trainer.click('[data-page=agent-report]')
             expect(trainer.locator('[data-staff]')).to_be_visible()
+            trainer.reload()
+            expect(trainer.locator('[data-staff]')).to_be_visible()
+            expect(trainer).to_have_url(re.compile(r'#/agent-report$'))
             trainer.click('[data-page=voice-cdr]')
+            trainer.reload()
+            expect(trainer.locator('[data-page=voice-cdr].active')).to_be_visible()
             expect(trainer).to_have_url(re.compile(r'#/voice-cdr$'))
             # A closed team remains selectable only on its own existing staff accounts.
             with a.app.app_context():

@@ -607,7 +607,9 @@ class TenantIsolation(base.PolicyTest):
 
 class TrainingRoster(base.PolicyTest):
     def check_policy(self, a):
-        from staff import attribution
+        from flask import g
+        import business_policy
+        from staff import attribution, workflow
         from staff.directory import leaders
         from datetime import datetime
         ids = {}
@@ -617,7 +619,7 @@ class TrainingRoster(base.PolicyTest):
             db = a.get_db()
             for name, role in [('boss','team_admin'),('hr','hr_recruiter'),('teacher','trainer'),
                                ('coach','trainer'),('lead','data_agent'),('agent','team_member'),
-                               ('outside','team_member'),('other','team_admin')]:
+                               ('outside','team_member'),('other','team_admin'),('second_agent','team_member')]:
                 db.execute("INSERT INTO users(username,role,password_hash,team_creator_id,session_token) VALUES (?,?,'x',?,'fixture')",
                            (name,role,None if role=='team_admin' else team))
                 ids[name] = db.execute('SELECT id FROM users WHERE username=?',(name,)).fetchone()['id']
@@ -700,6 +702,34 @@ class TrainingRoster(base.PolicyTest):
             directory=call('teacher',S)
             self.assertEqual({p['id'] for p in directory['profiles']},{pid,rejected})
             return directory['profiles'][0]['bindings'][0]['id']
+
+        with patch('work_watch.INBOX_ROLE', 'off'):
+            self.assertFalse(call('teacher','/api/auth/me')['user']['work_inbox'])
+            call('teacher','/api/work/watch',status=403)
+
+        grant('coach','second_agent')
+        for key in ('staff_onboarding','data','manage'):
+            call('teacher',S,bind)
+            call('coach',S,dict(bind,account=ids['second_agent']))
+            for who, name in [('teacher','agent'),('coach','second_agent')]:
+                person = call(who,S)['profiles'][0]
+                self.assertEqual(person['slot_count'],2)
+                self.assertEqual([b['account_id'] for b in person['bindings']],[ids[name]])
+            with a.app.app_context():
+                db=a.get_db()
+                g.user = {'id':team}
+                old = business_policy.load(db,team)
+                new = dict(old, **{key:False})
+                for commit in (False, True):
+                    business_policy.save(db,team,team,new,old)
+                    self.assertIsNone(db.execute('SELECT 1 FROM staff_bindings WHERE ended_at IS NULL').fetchone())
+                    if not commit:
+                        db.rollback()
+                        self.assertEqual(len(db.execute('SELECT id FROM staff_bindings WHERE ended_at IS NULL').fetchall()),2)
+                db.commit()
+                business_policy.save(db,team,team,old,new)
+                db.commit()
+            self.assertEqual(call('teacher',S)['profiles'][0]['slot_count'],0)
         call('teacher',S,dict(bind,profile=formal),403)
         call('teacher',S,dict(bind,account=ids['outside']),403)
         call('teacher',S,bind)
@@ -720,15 +750,28 @@ class TrainingRoster(base.PolicyTest):
         grant('teacher')
         call('teacher',S,bind)
         review=C+'/'+pid+'/review'
-        call('teacher',review,dict(revision=1,action='training_pass',team_id=team,lead_id=ids['lead']))
+        # Simulate a second slot being filled between the initial read and lock.
+        actor_lock = workflow.actor_lock
+        def add_second_slot(db, user, *targets):
+            db.execute('''INSERT INTO staff_bindings(id,profile_id,account_id,slot,bound_by,started_at)
+                          VALUES (?,?,?,2,?,?)''',
+                       ('f'*32,pid,ids['second_agent'],ids['teacher'],datetime.utcnow()))
+            actor_lock(db,user,*targets)
+        with patch.object(workflow,'actor_lock',side_effect=add_second_slot):
+            call('teacher',review,dict(revision=1,action='reject',reason='retry'),409)
+        with patch.object(workflow,'actor_lock',wraps=workflow.actor_lock) as locked:
+            call('teacher',review,dict(revision=1,action='training_pass',team_id=team,lead_id=ids['lead']))
+            self.assertIn(ids['agent'],locked.call_args.args[2:])
         call('teacher',review,dict(revision=2,action='lead_approve'),403)
         call('teacher',S,dict(bind,profile=rejected))
         call('teacher',S,dict(bind,action='request',binding='d'*32),403)
-        call('teacher',C+'/'+rejected+'/review',dict(revision=1,action='reject',reason='test'))
+        with patch.object(workflow,'actor_lock',wraps=workflow.actor_lock) as locked:
+            call('teacher',C+'/'+rejected+'/review',dict(revision=1,action='reject',reason='test'))
+            self.assertIn(ids['agent'],locked.call_args.args[2:])
         with a.app.app_context():
             db=a.get_db()
             self.assertCountEqual([r['end_reason'] for r in db.execute('SELECT end_reason FROM staff_bindings').fetchall()],
-                ['trainer_release','lead_removed','lead_removed','lead_removed','training_pass','training_reject'])
+                ['policy_disabled']*6 + ['trainer_release','lead_removed','lead_removed','lead_removed','training_pass','training_reject'])
             db.execute("""UPDATE staff_profiles SET stage='confirmed',enabled=1,number='AA-2',
                        confirmed_at=? WHERE id=?""",(datetime.utcnow(),pid))
             self.assertFalse(attribution.case_bindings(db,team,datetime(2000,1,1),datetime(2100,1,1)))
