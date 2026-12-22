@@ -853,7 +853,7 @@ export function createPage({
         if (!selected.length) { showToast('Selecciona al menos un usuario', 'error'); return; }
         showModal('Cambio Masivo de Contrasena',
             '<form data-batch data-ids="' + JSON.stringify(selected.map(u => u.id)) + '" onsubmit="handleBulkPassword(event)">' +
-                '<div class="form-group"><label>Usuarios seleccionados: ' + selected.length + '</label>' +
+                '<div class="form-group"><label><span>Usuarios seleccionados:</span> ' + selected.length + '</label>' +
                     '<div style="max-height:120px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px;font-size:13px;">' +
                     selected.map(function(u) { return escapeHtml(u.username); }).join('<br>') + '</div>' +
                 '</div>' +

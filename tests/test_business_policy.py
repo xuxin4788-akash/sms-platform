@@ -299,7 +299,8 @@ class BusinessPermissions(base.PolicyTest):
         self.assertEqual(leader.post('/api/users/bulk',json=dict(users=[{'username':'blocked'}],assign_extensions=True)).status_code,403)
         change(root,team,voice_countries=['mx'],sms_countries=['mx'])
         reset = '/api/users/bulk-password'
-        for denied in (unassigned, outsider, analyst):
+        self.assertEqual(leader.post(reset,json=dict(ids=[peer,analyst],preview=True)).status_code,200)
+        for denied in (unassigned, outsider):
             self.assertEqual(leader.post(reset,json=dict(ids=[peer,denied],preview=True)).status_code,403)
         token = leader.post(reset,json=dict(ids=[peer],preview=True)).json['confirmation']
         result = leader.post(reset,json=dict(ids=[peer],confirmation=token)).json

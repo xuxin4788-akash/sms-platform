@@ -401,6 +401,7 @@ with ExitStack() as stack:
             ('/api/ai/status', 'GET', 'ai_status'),
             ('/api/auth/login', 'POST', 'login'),
             ('/api/auth/logout', 'POST', 'logout'),
+            ('/api/auth/password', 'POST', 'change_password'),
             ('/api/auth/me', 'GET', 'get_me'),
             ('/api/config/daily-limit', 'GET', 'get_daily_limit'),
             ('/api/config/daily-limit', 'POST', 'set_daily_limit'),

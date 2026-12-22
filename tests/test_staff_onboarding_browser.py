@@ -57,11 +57,11 @@ class ReviewBrowser(unittest.TestCase):
                     URL.createObjectURL=b=>{const url=make(b);activeURLs.add(url);return url};
                     URL.revokeObjectURL=u=>{activeURLs.delete(u);release(u)};""")
                 return p
-            def login(role):
+            def login(role,password='sample123'):
                 p=page()
                 p.goto(host+'/login#/users')
                 p.fill('#login-username',role)
-                p.fill('#login-password','sample123')
+                p.fill('#login-password',password)
                 p.press('#login-password','Enter')
                 expect(p.locator('.hire h1')).to_have_text('Ingreso de personal')
                 expect(p.locator('.sidebar-nav a:visible')).to_have_count(1)
@@ -91,6 +91,15 @@ class ReviewBrowser(unittest.TestCase):
                         expect(p.locator('[name=assign_extension]')).to_be_disabled()
                 p.close()
             hr=login('hr_recruiter')
+            hr.click('[data-password]')
+            hr.fill('[name=current_password]','sample123')
+            hr.fill('[name=new_password]','replaced123')
+            hr.fill('[name=confirm]','replaced123')
+            hr.click('dialog .primary')
+            expect(hr.locator('[aria-live=polite]').filter(has_text='Contraseña actualizada')).to_be_visible()
+            expect(hr.locator('dialog')).to_have_count(0)
+            hr.close()
+            hr=login('hr_recruiter','replaced123')
             hr.click('[data-tab=links]')
             expect(hr.locator('[data-tab=blocks]')).to_have_count(0)
             area=hr.locator('[data-area]')

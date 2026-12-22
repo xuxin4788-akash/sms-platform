@@ -463,11 +463,20 @@ def install(app, deps, accounts):
           FROM users u LEFT JOIN users t ON t.id=u.team_creator_id
          WHERE u.id IN ({marks}) AND u.deleted_at IS NULL ORDER BY u.id""", ids).fetchall()]
 
+        def authorized(rows):
+            actor = g.user['id']
+            if len(rows) != len(ids) or any(r['id'] == actor or r['role'] == 'admin' for r in rows):
+                return False
+            if g.user['role'] == 'admin':
+                return True
+            roles = {'team_member', 'data_agent'}
+            if any(r['role'] in STAFF_ROLES for r in rows) and business_policy.onboarding_enabled(db, actor):
+                roles.update(STAFF_ROLES)
+            return g.user['role'] == 'team_admin' and all(
+                r['team_creator_id'] == actor and r['role'] in roles for r in rows)
+
         rows = selection()
-        if len(rows) != len(ids) or any(
-                r['id'] == g.user['id'] or r['role'] == 'admin' or
-                (g.user['role'] == 'team_admin' and
-                 (r['role'] != 'team_member' or r['team_creator_id'] != g.user['id'])) for r in rows):
+        if not authorized(rows):
             db.rollback()
             return jsonify(error='Selección no autorizada'), 403
 
@@ -492,8 +501,12 @@ def install(app, deps, accounts):
         if denial:
             return denial
         # Recheck the complete signed selection after hashing and any lock wait.
+        locked = selection()
+        if not authorized(locked):
+            db.rollback()
+            return jsonify(error='Selección no autorizada'), 403
         try:
-            valid = selection() == rows and secrets.compare_digest(
+            valid = locked == rows and secrets.compare_digest(
                 signer.loads(data['confirmation'], max_age=120), digest)
         except BadSignature:
             valid = False

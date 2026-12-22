@@ -107,15 +107,46 @@ async function review(root,p,refresh){
     }
 }
 
+function changePassword(root,button){
+    const dialog=document.createElement('dialog');
+    dialog.className='hire';
+    dialog.innerHTML=`<form>
+        <h2>Cambiar contraseña</h2>
+        <label>Contraseña actual<input name="current_password" type="password" required maxlength="256" autocomplete="current-password"></label>
+        <label>Nueva contraseña (6–256 caracteres)<input name="new_password" type="password" required minlength="6" maxlength="256" autocomplete="new-password"></label>
+        <label>Confirmar contraseña<input name="confirm" type="password" required minlength="6" maxlength="256" autocomplete="new-password"></label>
+        <p role="alert"></p><button type="button">Cancelar</button><button class="primary">Guardar</button></form>`;
+    root.append(dialog);
+    const form=dialog.querySelector('form'), alert=form.querySelector('[role=alert]');
+    dialog.onclose=()=>{form.reset();dialog.remove();};
+    form.querySelector('[type=button]').onclick=()=>dialog.close();
+    form.onsubmit=async event=>{
+        event.preventDefault();
+        const {current_password,new_password,confirm}=Object.fromEntries(new FormData(form));
+        if(new_password!==confirm){alert.textContent='Las contraseñas no coinciden';return;}
+        const save=form.querySelector('.primary');
+        save.disabled=true;
+        try{
+            await api('/api/auth/password',{method:'POST',body:{current_password,new_password}});
+            dialog.close();
+            button.nextElementSibling.textContent='Contraseña actualizada';
+        }catch{alert.textContent=failure;}
+        finally{save.disabled=false;}
+    };
+    dialog.showModal();
+}
+
 export function mount(root){
     const viewer=state.user, admin=viewer.role==='admin', hr=viewer.role==='hr_recruiter', trainer=viewer.role==='trainer';
     const menu=admin?['queue','links','entry','summary','codes','blocks','directory']:
         hr?['queue','links','entry','summary']:trainer?['queue','history']:
         viewer.role==='team_admin'?['queue','summary','directory']:['queue','directory'];
-    root.innerHTML=`<div class="hire"><h1>Ingreso de personal</h1><div class="hire-actions">
+    root.innerHTML=`<div class="hire"><h1>Ingreso de personal</h1>
+        ${hr?'<button data-password>Cambiar contraseña</button><span aria-live="polite"></span>':''}<div class="hire-actions">
         ${menu.map(k=>`<button data-tab="${k}">${k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>
         <p role="alert"></p><section data-area></section></div>`;
     const error=root.querySelector('[role=alert]');
+    if(hr) root.querySelector('[data-password]').onclick=e=>changePassword(root,e.currentTarget);
     let selected=hr?'hr_review':trainer?'training_review':admin?'':'lead_review';
     const valid=()=>root.isConnected&&viewer===state.user;
     async function open(tab,notice){

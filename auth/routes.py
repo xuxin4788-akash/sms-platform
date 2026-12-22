@@ -1,4 +1,5 @@
-from auth.passwords import MAX_PASSWORD_LENGTH
+from auth.passwords import MAX_PASSWORD_LENGTH, hash_password
+from werkzeug.security import check_password_hash
 from core.assets import panel_assets
 from flask import g
 from flask import jsonify
@@ -89,7 +90,7 @@ def install(app, deps):
             session['role'] = user['role']
             if user['role'] in STAFF_ROLES:
                 allowed = {'get_me','staff_candidates','staff_review','staff_attachment'}
-                allowed.update({'staff_links','staff_summary'} if user['role']=='hr_recruiter' else {'staff_targets'})
+                allowed.update({'staff_links','staff_summary','change_password'} if user['role']=='hr_recruiter' else {'staff_targets'})
                 if request.endpoint not in allowed:
                     return jsonify(error='Acceso restringido'),403
             if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory','staff_candidates','staff_review','staff_attachment'):
@@ -336,6 +337,34 @@ def install(app, deps):
                 'role_label': ROLE_LABELS.get(user['role'], user['role'])
             }
         })
+
+    @app.post('/api/auth/password')
+    @login_required
+    def change_password():
+        if g.user['role'] != 'hr_recruiter':
+            return jsonify(error='Acceso restringido'), 403
+        data = request.get_json(silent=True)
+        if (not isinstance(data, dict) or set(data) != {'current_password', 'new_password'}
+                or any(not isinstance(v, str) or not 1 <= len(v) <= MAX_PASSWORD_LENGTH
+                       or re.search(r'[\x00\ud800-\udfff]', v) for v in data.values())
+                or len(data['new_password']) < 6 or data['current_password'] == data['new_password']):
+            return jsonify(error='Solicitud inválida'), 400
+        db = get_db()
+        uid, team = g.user['id'], g.user['team_creator_id']
+        lock_users(db, uid, team)
+        row = db.execute("""SELECT password_hash FROM users WHERE id=? AND role='hr_recruiter'
+            AND team_creator_id=? AND is_active=1 AND deleted_at IS NULL AND session_token=?""",
+            (uid, team, session['session_token'])).fetchone()
+        if (not row or not business_policy.onboarding_enabled(db, team)
+                or not check_password_hash(row['password_hash'], data['current_password'])):
+            db.rollback()
+            return jsonify(error='Acceso restringido'), 403
+        token = secrets.token_urlsafe(32)
+        db.execute("UPDATE users SET password_hash=?, session_token=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                   (hash_password(data['new_password']), token, uid))
+        db.commit()
+        session['session_token'] = token
+        return jsonify(ok=True), 200, {'Cache-Control': 'no-store'}
 
     @app.route('/api/auth/logout', methods=['POST'])
     def logout():

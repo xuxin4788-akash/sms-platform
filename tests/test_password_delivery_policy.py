@@ -166,3 +166,68 @@ class Delivery(base.PolicyTest):
         self.assertEqual(c.post(reset,json=body).status_code,409)
         check('other','before')
         check('archived','before')
+
+
+class StaffPasswords(base.PolicyTest):
+    def check_policy(self, a):
+        with a.app.app_context():
+            db = a.get_db()
+            initial = a.hash_password('initial')
+            ids = {}
+            def add(name, role, owner=None):
+                db.execute("""INSERT INTO users(username,password_hash,role,team_creator_id,session_token)
+                    VALUES (?,?,?,?,'session')""", (name, initial, role, ids.get(owner)))
+                ids[name] = db.execute("SELECT id FROM users WHERE username=?", (name,)).fetchone()['id']
+            add('boss', 'team_admin')
+            add('other', 'team_admin')
+            add('outside', 'trainer', 'other')
+            names = ['hr_recruiter','trainer','data_agent','team_member']
+            for name in names:
+                add(name, name, 'boss')
+            db.commit()
+
+        def client(name):
+            c = a.app.test_client()
+            with c.session_transaction() as s:
+                s.update(user_id=ids[name],session_token='session')
+            return c
+
+        boss = client('boss')
+        path = '/api/users/bulk-password'
+        for name in ('hr_recruiter','trainer','boss','other'):
+            self.assertEqual(boss.post(path,json=dict(ids=[ids[name]],preview=True)).status_code,403)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute('INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)',
+                       (ids['boss'],ids['boss'],'{"staff_onboarding":true}'))
+            db.commit()
+        self.assertEqual(boss.post(path,json=dict(ids=[ids['outside']],preview=True)).status_code,403)
+        own = '/api/auth/password'
+        hr = client(names[0])
+        for name in names[1:]+['boss']:
+            self.assertEqual(client(name).post(own,json={}).status_code,403)
+        for old,new,status in [('wrong','valid123',403),('initial','short',400),('initial','initial',400),
+                               ('initial',123456,400),('initial','a'*257,400),('initial','updated',200)]:
+            res=hr.post(own,json=dict(current_password=old,new_password=new))
+            self.assertEqual(res.status_code,status)
+        self.assertTrue(res.cache_control.no_store)
+        self.assertEqual(hr.get('/api/auth/me').status_code,200)
+        self.assertEqual(client(names[0]).get('/api/auth/me').status_code,401)
+        for password,status in [('initial',401),('updated',200)]:
+            self.assertEqual(hr.post('/api/auth/login',json=dict(username=names[0],password=password)).status_code,status)
+        targets = [ids[n] for n in names]
+        preview = boss.post(path,json=dict(ids=targets,preview=True))
+        self.assertEqual(preview.status_code,200)
+        body=dict(ids=targets,confirmation=preview.json['confirmation'])
+        with patch('business_policy.onboarding_enabled',side_effect=[True,False]):
+            self.assertEqual(boss.post(path,json=body).status_code,403)
+        with patch.object(a.work_watch,'stop_many',wraps=a.work_watch.stop_many) as stop:
+            res=boss.post(path,json=body)
+            self.assertEqual(res.status_code,200)
+            self.assertEqual(stop.call_args.args[1],targets)
+        sheet=load_workbook(BytesIO(base64.b64decode(res.json['xlsx']))).active
+        self.assertEqual(sheet.max_row,5)
+        for _,name,_,password in list(sheet.values)[1:]:
+            old=hr if name==names[0] else client(name)
+            self.assertEqual(old.get('/api/auth/me').status_code,401)
+            self.assertEqual(old.post('/api/auth/login',json=dict(username=name,password=password)).status_code,200)
