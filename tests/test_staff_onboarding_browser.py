@@ -249,7 +249,25 @@ class ReviewBrowser(unittest.TestCase):
             trainer.click('dialog [data-action=release]')
             expect(trainer.locator('dialog [data-action=bind]')).to_be_visible()
             trainer.click('dialog [data-close]')
+            modules = []
+            trainer.on('request', lambda req: modules.append(req.url) if '/pages/voice.js' in req.url else None)
+            day = '2026-12-20'
+            trainer.route('**/api/agent/report?**', lambda route: route.fulfill(json=dict(
+                start=day,end=day,coverage=[],windows=dict(mx=dict(start=day,end=day)),
+                rows=[dict(id=42,name='QA',country='mx',calls=1,routes=['mx'])])))
+            trainer.route('**/api/agent/voice/cdr?**', lambda route: route.fulfill(json=dict(
+                total=1,records=[dict(grabacion='qa')])))
+            trainer.route('**/api/agent/voice/cdr-recording?**', lambda route: route.fulfill(status=403,json={}))
             trainer.click('[data-page=agent-report]')
+            trainer.click('[data-field=calls]')
+            trainer.wait_for_selector('[data-play]')
+            self.assertFalse(modules)
+            trainer.click('[data-play]')
+            expect(trainer.locator('#cdr-player[open] audio')).to_be_visible()
+            self.assertTrue(modules)
+            expect(trainer.locator('#cdr-player [role=status]')).to_contain_text(re.compile('No se pudo cargar|录音加载失败'))
+            trainer.click('#cdr-player header button')
+            trainer.click('.agent-overview dialog form button')
             expect(trainer.locator('[data-staff]')).to_be_visible()
             trainer.reload()
             expect(trainer.locator('[data-staff]')).to_be_visible()

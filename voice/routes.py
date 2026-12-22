@@ -9,6 +9,7 @@ import access_policy
 import work_watch
 import business_policy
 import infinity_archive
+from .recording import recording_response
 from types import SimpleNamespace
 
 
@@ -127,15 +128,13 @@ def install(app, deps, callbacks, extensions, infinity):
             WHERE source=? AND country=? AND call_key=? AND team_id=? AND binding='matched'
               AND TRIM(COALESCE(account_name,''))<>'' AND TRIM(COALESCE(team_name,''))<>''""",
                 (infinity_archive.source(cfg),cfg['country'],request.args.get('record',''),team)).fetchone()
-            if not row or not members.get(str(row['account_id']),{}).get('audio'):
+            if (not row or (member and member != str(row['account_id']))
+                    or not members.get(str(row['account_id']),{}).get('audio')):
                 return jsonify(error='Grabación no disponible'), 404
             record = json.loads(row['raw_json']).get('recordfilename')
             if not record or not _infinity_ready(cfg):
                 return jsonify(error='Grabación no disponible'), 404
-            url, err = infin8linx_get_record_url(cfg, record)
-            if err or not url:
-                return jsonify(error='Proveedor no disponible'), 502
-            return jsonify(url=url)
+            return recording_response(infin8linx_get_record_url, cfg, record)
         handler = {'cdr':voice_cdr_export,'extension-stats':voice_extension_stats,
                    'extension-summary':voice_extension_summary}.get(report)
         if not handler:
@@ -971,10 +970,8 @@ def install(app, deps, callbacks, extensions, infinity):
         cfg, err_resp, err_code = deps._voice_cdr_require_infinity(request.args.get('country'))
         if err_resp is not None:
             return err_resp, err_code
-        url, err = infin8linx_get_record_url(cfg, record)
-        if err:
-            return jsonify({'error': err}), 502
-        return jsonify({'url': url, 'record_file': record, 'country': cfg.get('country') or ''})
+        return recording_response(infin8linx_get_record_url, cfg, record,
+                                  record_file=record, country=cfg.get('country') or '')
 
 
     @app.route('/api/voice/query-status', methods=['POST'])

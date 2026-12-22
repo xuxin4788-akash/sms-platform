@@ -144,43 +144,75 @@ export function createPage({ loadingHtml, showToast, panelConfirm, refreshConfig
         }
     }
 
-    // CDR 明细页操作列：下载 / 播放录音（按 country + recordfilename 解析短时 URL）
-    async function voiceCdrRecordingUrl(record, country) {
-        var qs = new URLSearchParams();
+    function voiceCdrRecordingUrl(record, country, download = false) {
+        const qs = new URLSearchParams();
         if (country) qs.set('country', country);
         qs.set('record', record);
-        var d = await api((['data_agent','trainer'].includes(state.user?.role) ? '/api/agent/voice/' : '/api/voice/') + 'cdr-recording?' + qs.toString());
-        return d.url || '';
+        qs.set('stream', '1');
+        if (download) qs.set('download', '1');
+        const scoped = ['data_agent','trainer'].includes(state.user?.role);
+        return (scoped ? '/api/agent/voice/' : '/api/voice/') + 'cdr-recording?' + qs;
     }
 
-    async function voiceCdrDownloadRecord(record, country) {
-        var btn = document.activeElement;
+    async function voiceCdrDownloadRecord(record, country, button) {
+        if (button?.disabled) return;
+        const label = button?.textContent;
+        if (button) {
+            button.disabled = true;
+            button.textContent = smsText('Descargando…', '正在下载…');
+        }
         try {
-            var url = await voiceCdrRecordingUrl(record, country);
-            if (!url) { showToast('No hay enlace de grabacion', 'error'); return; }
-            var response = await fetch(url, { credentials: 'include' });
-            var blob = await response.blob();
-            var blobUrl = window.URL.createObjectURL(blob);
-            var a = document.createElement('a');
-            a.href = blobUrl;
-            a.download = 'grabacion_' + (record || 'llamada') + '.mp3';
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            window.URL.revokeObjectURL(blobUrl);
-        } catch (err) {
-            showToast(err.message, 'error');
+            const response = await fetch(voiceCdrRecordingUrl(record, country, true), {
+                credentials: 'same-origin', redirect: 'error'
+            });
+            if (!response.ok || !response.headers.get('Content-Type')?.startsWith('audio/')) throw Error();
+            const blob = await response.blob();
+            if (!blob.size) throw Error();
+            const link = document.createElement('a');
+            link.href = URL.createObjectURL(blob);
+            link.download = response.headers.get('Content-Disposition')?.match(/"(recording\.[a-z0-9]+)"/)?.[1] || 'recording.mp3';
+            document.body.append(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        } catch {
+            showToast(smsText('No se pudo descargar la grabación', '录音下载失败'), 'error');
+        } finally {
+            if (button) { button.disabled = false; button.textContent = label; }
         }
     }
 
-    async function voiceCdrPlayRecord(record, country) {
-        try {
-            var url = await voiceCdrRecordingUrl(record, country);
-            if (!url) { showToast('No hay enlace de grabacion', 'error'); return; }
-            window.open(url, '_blank');
-        } catch (err) {
-            showToast(err.message, 'error');
-        }
+    function voiceCdrPlayRecord(record, country) {
+        if (document.getElementById('cdr-player')) return;
+        const dialog = document.createElement('dialog');
+        dialog.id = 'cdr-player';
+        dialog.className = 'watch-dialog';
+        dialog.setAttribute('aria-labelledby', 'cdr-player-title');
+        dialog.innerHTML = `<header><strong id="cdr-player-title">Grabación de llamada</strong>
+            <button class="btn btn-secondary" type="button">Cerrar</button></header>
+            <p role="status">Cargando grabación…</p>
+            <audio controls autoplay preload="metadata" style="width:100%"></audio>
+            <footer><button class="btn btn-primary" type="button">Descargar</button></footer>`;
+        const audio = dialog.querySelector('audio');
+        const status = dialog.querySelector('p');
+        const download = dialog.querySelector('footer button');
+        download.onclick = () => voiceCdrDownloadRecord(record, country, download);
+        dialog.querySelector('header button').onclick = () => dialog.close();
+        audio.onloadedmetadata = () => { status.hidden = true; };
+        audio.onerror = () => {
+            status.hidden = false;
+            status.textContent = smsText('No se pudo cargar la grabación', '录音加载失败');
+        };
+        dialog.onclose = () => {
+            audio.onerror = audio.onloadedmetadata = null;
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+            dialog.remove();
+        };
+        document.body.append(dialog);
+        dialog.showModal();
+        audio.src = voiceCdrRecordingUrl(record, country);
     }
 
     // 复现 Infinity 呼叫记录表（截图③）：被叫 / 主叫 / 分机 / 方向 / 类型 / 时间 / 应答 / 结束 / 等待 / 通话时长 / 操作
@@ -289,7 +321,7 @@ export function createPage({ loadingHtml, showToast, panelConfirm, refreshConfig
                         var g = window.encodeURIComponent(r.grabacion).replace(/'/g, '%27');
                         var c = window.encodeURIComponent(data.country || state.voiceCdr.country || '').replace(/'/g, '%27');
                         ops = '<div style="display:flex;gap:6px;white-space:nowrap;">' +
-                            '<button class="btn btn-secondary btn-sm" title="下载录音" onclick="voiceCdrDownloadRecord(decodeURIComponent(\'' + g + '\'), decodeURIComponent(\'' + c + '\'))">下载</button>' +
+                            '<button class="btn btn-secondary btn-sm" title="下载录音" onclick="voiceCdrDownloadRecord(decodeURIComponent(\'' + g + '\'), decodeURIComponent(\'' + c + '\'), this)">下载</button>' +
                             '<button class="btn btn-primary btn-sm" title="播放录音" onclick="voiceCdrPlayRecord(decodeURIComponent(\'' + g + '\'), decodeURIComponent(\'' + c + '\'))">播放</button>' +
                             '</div>';
                     } else if (r.grabacion && !loggedIn) {
@@ -757,11 +789,12 @@ export function createPage({ loadingHtml, showToast, panelConfirm, refreshConfig
 
     return {
         renderVoiceCdr, renderVoiceCdrStats, renderVoiceMonitor, renderVoiceConfig, _voiceConfigCardHtml,
+        voiceCdrPlayRecord, voiceCdrDownloadRecord,
         handlers: {
             addVoiceConfigForCountry, changeVoiceAccount, normalizeCdrTime, renderVoiceCdr,
             renderVoiceCdrStats, renderVoiceMonitor, resetVoiceAccounts, resetVoiceReport,
-            saveVoiceConfig, setCdrToday, testVoiceConfig, voiceCdrDownloadRecord, voiceCdrExport,
-            voiceCdrPlayRecord, voiceCdrStatsDrillDown, voiceCdrStatsExport
+            saveVoiceConfig, setCdrToday, testVoiceConfig, voiceCdrExport,
+            voiceCdrStatsDrillDown, voiceCdrStatsExport
         }
     };
 }

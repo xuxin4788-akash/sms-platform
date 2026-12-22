@@ -1,4 +1,6 @@
 """Voice page isolation and operator timestamps on isolated SQLite accounts."""
+import io
+import wave
 import shutil
 import threading
 import unittest
@@ -37,8 +39,16 @@ class VoicePages(unittest.TestCase):
 
             page.route('https://**/*', lambda route: route.abort())
             local = '2026-12-20 00:15:00'
-            data = dict(country='mx', records=[dict(inicio=local)], total=1, rows=[])
+            data = dict(country='mx', records=[dict(inicio=local,grabacion="qa")], total=1, rows=[])
             page.route('**/api/admin/voice/**', lambda route: route.fulfill(json=data))
+            sample = io.BytesIO()
+            with wave.open(sample,'wb') as wav:
+                wav.setparams((1,2,8000,0,'NONE','NONE'))
+                wav.writeframes(bytes(16000))
+            def recording(route):
+                self.assertIn('stream=1', route.request.url)
+                route.fulfill(content_type='audio/wav',body=sample.getvalue())
+            page.route('**/api/voice/cdr-recording?**', recording)
             origin = f'http://127.0.0.1:{server.server_port}'
             page.goto(origin + '/', wait_until='domcontentloaded')
             page.fill('#login-username', 'admin')
@@ -68,4 +78,19 @@ class VoicePages(unittest.TestCase):
                     self.assertIn(local, page.locator('#page-content').inner_text())
                 self.assertEqual(errors, [], route)
             self.assertEqual((loads('extensions'), loads('voice'), loads('voice-filters')), (1, 1, 1))
+            play = '[onclick^=voiceCdrPlayRecord]'
+            page.click(play)
+            page.wait_for_function("document.querySelector('#cdr-player[open] audio')?.duration === 1")
+            audio = page.query_selector('#cdr-player audio')
+            with page.expect_download() as download:
+                page.click('#cdr-player footer button')
+            self.assertEqual(download.value.path().read_bytes(), sample.getvalue())
+            page.keyboard.press('Escape')
+            page.wait_for_selector('#cdr-player',state='detached')
+            self.assertTrue(audio.evaluate("a=>a.paused && !a.hasAttribute('src')"))
+            page.route('**/api/voice/cdr-recording?**', lambda route: route.fulfill(status=502,json={}))
+            page.click(play)
+            page.wait_for_selector('#cdr-player [role=status]:text-matches("No se pudo cargar|录音加载失败")')
+            self.assertEqual(page.context.pages, [page])
+            self.assertFalse(errors, errors)
             browser.close()

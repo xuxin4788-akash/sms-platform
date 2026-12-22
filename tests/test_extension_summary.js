@@ -64,10 +64,14 @@ test('trainer uses scoped agent endpoints for call details and recordings', asyn
     const state = {user:{role:'trainer',group_lead:true,agent_voice:true}};
     const ctx = vm.createContext({state,URLSearchParams,api:async url=>({url})});
     vm.runInContext(filters.slice(filters.indexOf('function voiceAdminView('),filters.indexOf('export {')),ctx);
-    vm.runInContext(voice.slice(voice.indexOf('async function voiceCdrRecordingUrl('),
+    vm.runInContext(voice.slice(voice.indexOf('function voiceCdrRecordingUrl('),
         voice.indexOf('async function voiceCdrDownloadRecord(')),ctx);
     assert.equal(ctx.voiceReportUrl('cdr',{teamId:2,accountId:7},{}),'/api/agent/voice/cdr?team_id=2&account_id=7');
-    assert.equal(await ctx.voiceCdrRecordingUrl('test','mx'),'/api/agent/voice/cdr-recording?country=mx&record=test');
+    assert.equal(await ctx.voiceCdrRecordingUrl('test','mx'),'/api/agent/voice/cdr-recording?country=mx&record=test&stream=1');
+    state.user = {role:'data_agent'};
+    assert.equal(ctx.voiceCdrRecordingUrl('a&b','mx',true),'/api/agent/voice/cdr-recording?country=mx&record=a%26b&stream=1&download=1');
+    state.user = {role:'admin'};
+    assert.equal(ctx.voiceCdrRecordingUrl('a','ar'),'/api/voice/cdr-recording?country=ar&record=a&stream=1');
     state.user = {role:'hr_recruiter'};
     assert.equal(ctx.voiceAccountView(),false);
 });

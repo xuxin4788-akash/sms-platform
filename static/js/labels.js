@@ -1,5 +1,9 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  "Grabación de llamada": "通话录音",
+  "Cargando grabación…": "正在加载录音…",
+  "No se pudo cargar la grabación": "录音加载失败",
+  "No se pudo descargar la grabación": "录音下载失败",
   "Etapa o tramo": "阶段或账龄",
   "Por tramo del caso": "按案件账龄",
   "Por etapa de cuenta": "按账户阶段",
@@ -542,6 +546,7 @@ window.panelLabels = {
   "Todos los estados": "全部状态",
   "Fecha desde": "开始日期",
   "Fecha hasta": "结束日期",
+  "Descargando…": "正在下载…",
   "Descargar": "下载",
   "Fecha": "日期",
   "Estado": "状态",

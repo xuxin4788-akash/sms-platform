@@ -1247,6 +1247,9 @@ async function pageAction(name, action, args, container, host) {
     }
 }
 
+function voiceCdrPlayRecord(...args) { return pageAction('voice', 'voiceCdrPlayRecord', args); }
+function voiceCdrDownloadRecord(...args) { return pageAction('voice', 'voiceCdrDownloadRecord', args); }
+
 function renderUserUsage(view, ...args) { return pageAction('reports', 'renderUserUsage', [view, ...args], view); }
 function renderMyAccount(view, ...args) { return pageAction('reports', 'renderMyAccount', [view, ...args], view); }
 function renderMyTeam(view, ...args) { return pageAction('reports', 'renderMyTeam', [view, ...args], view); }

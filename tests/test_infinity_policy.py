@@ -235,6 +235,9 @@ class ArchiveTest(base.PolicyTest):
                     self.assertEqual(records[0]['total'],1)
                 for param in ('account_id='+str(bob),'team_id=999','export=1'):
                     self.assertEqual(viewer.get(url+'&'+param).status_code,403)
+        with patch.object(a,'infin8linx_get_record_url') as resolve:
+            self.assertEqual(viewer.get(path+'cdr-recording?country=mx&stream=1&record='+got[1]['call_key']).status_code,404)
+            resolve.assert_not_called()
         with a.app.app_context():
             db = a.get_db()
             allow('read_audio')
@@ -247,6 +250,60 @@ class ArchiveTest(base.PolicyTest):
             self.assertEqual(viewer.get(recording+'audio-private').status_code,404)
             self.assertEqual(viewer.get(recording+key).json['url'],'safe')
             self.assertEqual(get.call_args.args[1],'audio-private')
+        from voice import recording as relay
+        endpoint = '/api/voice/cdr-recording?country=mx&record=audio-private'
+        scoped = recording + key + '&stream=1'
+        with patch.object(a, 'infin8linx_get_record_url') as resolve:
+            self.assertEqual(viewer.get(endpoint+'&stream=1').status_code, 403)
+            self.assertEqual(viewer.get(scoped+'&account_id='+str(bob)).status_code, 403)
+            self.assertEqual(viewer.get(scoped+'&team_id=999').status_code, 403)
+            self.assertEqual(viewer.get(recording+got[2]['call_key']+'&stream=1').status_code, 404)
+            resolve.assert_not_called()
+            for host in ('127.0.0.1', '169.254.169.254', '10.2.3.4', '168.63.129.16', '[::1]', '[::ffff:127.0.0.1]'):
+                resolve.return_value = ('http://'+host+'/secret', None)
+                with patch.object(relay.urllib3, 'HTTPConnectionPool') as pool:
+                    reply = client.get(endpoint+'&stream=1')
+                    self.assertEqual(reply.status_code, 502)
+                    self.assertNotIn(b'secret', reply.data)
+                    pool.assert_not_called()
+            resolve.return_value = ('https://cdn.invalid/file.wav?token=secret', None)
+            with patch.object(relay.socket, 'getaddrinfo', return_value=[
+                    (2,1,6,'',('8.8.8.8',443)), (2,1,6,'',('192.168.1.2',443))]), \
+                    patch.object(relay.urllib3, 'HTTPSConnectionPool') as denied:
+                self.assertEqual(viewer.get(scoped).status_code, 502)
+                denied.assert_not_called()
+            self.assertEqual(client.get(endpoint).json['url'], resolve.return_value[0])
+            with patch.object(relay.socket, 'getaddrinfo', return_value=[(2,1,6,'',('8.8.8.8',443))]), \
+                    patch.object(relay.urllib3, 'HTTPSConnectionPool') as pool:
+                upstream = pool.return_value.urlopen.return_value
+                upstream.headers = {'Content-Type':'application/octet-stream','Content-Length':'4',
+                                    'Content-Range':'bytes 2-5/10'}
+                upstream.status = 206
+                for browser, uri in [(client, endpoint+'&stream=1'), (viewer, scoped)]:
+                    upstream.stream.return_value = iter([b'ab', b'cd'])
+                    reply = browser.get(uri+'&download=1', headers={'Range':'bytes=2-5'})
+                    self.assertEqual(reply.status_code, 206, reply.data)
+                    self.assertEqual(reply.data, b'abcd')
+                    self.assertTrue(reply.cache_control.private and reply.cache_control.no_store)
+                    self.assertEqual(reply.headers['X-Content-Type-Options'], 'nosniff')
+                    self.assertEqual(reply.headers['Accept-Ranges'], 'bytes')
+                    self.assertEqual(reply.headers['Content-Range'], 'bytes 2-5/10')
+                    self.assertEqual(reply.content_length, 4)
+                    self.assertEqual(reply.mimetype, 'audio/wav')
+                    self.assertEqual(reply.headers['Content-Disposition'], 'attachment; filename="recording.wav"')
+                    self.assertEqual(pool.call_args.args[0], '8.8.8.8')
+                    sent = pool.return_value.urlopen.call_args.kwargs
+                    self.assertEqual(sent['headers']['Range'], 'bytes=2-5')
+                    self.assertFalse(sent['redirect'])
+                    upstream.close.assert_called()
+                for status, mime, size in [(302,'audio/mpeg',4),(200,'text/html',4),(200,'audio/wav',relay.LIMIT+1)]:
+                    upstream.status = status
+                    upstream.headers = {'Content-Type':mime,'Content-Length':str(size)}
+                    upstream.stream.return_value = iter([b'abcd'])
+                    self.assertEqual(viewer.get(scoped).status_code, 502)
+                upstream.headers = {'Content-Type':'audio/mpeg','Content-Length':'4'}
+                upstream.stream.return_value = iter([b'abcd'])
+                self.assertEqual(viewer.get(scoped).data, b'abcd')
         csv = viewer.get(path+'cdr'+qs+'&export=1')
         self.assertEqual(csv.mimetype,'text/csv')
         self.assertIn(b'alice',csv.data)

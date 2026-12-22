@@ -688,6 +688,19 @@ class TrainingRoster(base.PolicyTest):
         self.assertTrue(all(me[k] for k in ('work_inbox','group_lead','agent_voice','staff_onboarding')))
         self.assertEqual(me['sidebar'],['staff-onboarding','agent-report','voice-cdr'])
         self.assertEqual({r['id'] for r in call('teacher','/api/agent/report')['options']},{ids['agent']})
+        recording = '/api/agent/voice/cdr-recording?country=mx&record=test&stream=1'
+        call('teacher',recording+'&account_id='+str(ids['outside']),status=403)
+        call('teacher',recording+'&team_id=99999',status=403)
+        call('teacher',recording.replace('/agent/','/'),status=403)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("DELETE FROM access_grants WHERE subject_id=? AND capability='read_audio'",(ids['teacher'],))
+            db.commit()
+        call('teacher',recording,status=403)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("INSERT INTO access_grants VALUES (?,?,?,?)",(ids['teacher'],team,'read_audio',str(ids['agent'])))
+            db.commit()
         for name,status in [('outside',403),('agent',200)]:
             mid=ids[name]
             for uri in (f'/api/agent/report?kind=read_sms&member={mid}',f'/api/agent/voice/cdr?country=mx&account_id={mid}',

@@ -632,7 +632,11 @@ async function renderAgentReport(container) {
                     rows.map((r,i)=>'<tr>'+keys.map(k=>'<td>'+(k==='grabacion' && r[k] ?
                         '<button data-play="'+i+'">Reproducir</button>':esc(r[k] || (r[k]===0?0:'—')))+'</td>').join('')+'</tr>').join('')+
                     '</tbody></table></div>';
-                area.querySelectorAll('[data-play]').forEach(b=>b.onclick=()=>voiceCdrPlayRecord(rows[b.dataset.play].grabacion,cc));
+                area.querySelectorAll('[data-play]').forEach(b=>b.onclick=async()=>{
+                    b.disabled = true;
+                    try { await window.voiceCdrPlayRecord(rows[b.dataset.play].grabacion,cc); }
+                    finally { b.disabled = false; }
+                });
                 for (const offset of [-1,1]) {
                     if (offset<0 ? page===1 : page*(res.per_page||50)>=res.total) continue;
                     const b=document.createElement('button');
