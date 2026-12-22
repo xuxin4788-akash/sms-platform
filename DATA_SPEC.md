@@ -679,8 +679,8 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 ### 账户阶段
 
 - 团队字典 `case_stages` 按 sort_order、code 升序展示。code 在团队内忽略大小写唯一，建立后不可修改，按原大小写对应奖金 buckets。保留 SIN_ETAPA 表示未配置。停用不改变既有分配，禁止新分配。
-- `case_account_stages` 记录团队、账号、阶段、分配人、备注与 UTC 半开区间 [started_at, ended_at)。每个团队账号最多一条未关闭记录。仅可批量分配本队启用且未归档的 team_member。按用户 ID 顺序加锁，整批验证，重复分配跳过，换阶段先结束再新增，传 null 解除。生效日按 VE 零点换算，省略时取当前 UTC，不允许早于最新区间起点或已解除的结束时刻。未来生效的分配到时才计入当前人数。
-- `stage_source=account_stage` 为默认口径。委案按 assigned_date、回款按 paid_date_ve 各自计算 VE 日的 UTC 区间 [lo, hi)。按同队 account_id 匹配 started_at < hi 且 ended_at 为空或大于 lo 的非空区间。仅一个不同阶段时采用其 code。无账户、无匹配或同日跨不同阶段均记为 SIN_ETAPA。`case_bucket` 改用委案账龄，回款沿用关联分案账龄。bucket 参数按所选口径精确过滤。
+- `case_account_stages` 记录团队、账号、阶段、分配人、备注与 UTC 半开区间 [started_at, ended_at)。每个团队账号最多一条未关闭记录。仅可批量分配本队启用且未归档的 team_member。每批最多 500 个账号（去重前）。先查团队权限和账号归属，再按用户 ID 顺序加锁，锁内复核权限与账号状态，重复分配跳过，换阶段先结束再新增，传 null 解除。生效日按 VE 零点换算，省略时取当前 UTC，不允许早于最新区间起点或已解除的结束时刻。未来生效的分配到时才计入当前人数。
+- `stage_source=account_stage` 为默认口径。委案按 assigned_date、回款按 paid_date_ve 各自计算 VE 日的 UTC 区间 [lo, hi)。按同队 account_id 匹配 started_at < hi 且 ended_at 为空或大于 lo 的非空区间。仅一个不同阶段时采用其 code。无匹配或同日跨不同阶段均记为 SIN_ETAPA。回款缺账号时，仅当回款与关联委案的员工档案 ID 相同且非空，才继承委案账号，仍按回款日判定阶段。委案或回款仍缺账号时，按档案查本团队与业务日重叠的历史绑定，对每个账号分别判定当天阶段。单账号或多个账号结果一致时采用该结果。缺档案、无绑定、阶段不一致或部分账号未配置均归 SIN_ETAPA。以上回退仅用于只读试算，不回写原始归属。`case_bucket` 改用委案账龄，回款沿用关联分案账龄。bucket 参数按所选口径精确过滤。
 
 ### 业绩与奖金
 

@@ -1,5 +1,30 @@
 """Narrow read interface for case attribution, including expired bindings."""
 
+from collections import defaultdict
+from datetime import datetime
+
+
+def case_bindings(db, team, start, end):
+    """Read team binding intervals once per report, including historical accounts."""
+    rows = db.execute(
+        """SELECT b.profile_id,b.account_id,b.started_at,b.ended_at
+           FROM staff_bindings b JOIN staff_profiles p ON p.id=b.profile_id
+           JOIN users u ON u.id=b.account_id AND u.team_creator_id=p.team_id
+           WHERE p.team_id=? AND u.role='team_member' AND b.started_at<?
+           AND (b.ended_at IS NULL OR (b.ended_at>? AND b.ended_at>b.started_at))""",
+        (team, end, start),
+    ).fetchall()
+    bindings = defaultdict(list)
+    for row in rows:
+        bindings[row['profile_id']].append(
+            (
+                datetime.fromisoformat(str(row['started_at'])),
+                datetime.fromisoformat(str(row['ended_at'])) if row['ended_at'] else None,
+                row['account_id'],
+            )
+        )
+    return bindings
+
 
 def history(db, team):
     profiles = db.execute(

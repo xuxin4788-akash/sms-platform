@@ -143,6 +143,8 @@ def install(app, get_db, login_required):
                 try:
                     if role not in ('admin', 'team_admin'):
                         raise PermissionError
+                    if role == 'team_admin' and not business_policy.case_access(db, uid):
+                        raise PermissionError
                     body = request.get_json() if request.is_json and request.content_length else request.form
                     require(hasattr(body, 'get'))
                     raw = body.get('team_id', request.args.get('team_id', uid if role == 'team_admin' else 0))
@@ -154,7 +156,9 @@ def install(app, get_db, login_required):
                     if role == 'team_admin' and team != uid:
                         raise PermissionError
                     if write:
-                        related = stages.account_ids(body) if path == 'account-stages/assign' else ()
+                        related = (
+                            stages.checked_accounts(db, team, body) if path == 'account-stages/assign' else ()
+                        )
                         lock_users(db, uid, team, *related)
                         if not db.execute(
                             """SELECT 1 FROM users WHERE id=? AND role=? AND is_active=1
@@ -162,7 +166,7 @@ def install(app, get_db, login_required):
                             (uid, role, g.user['session_token']),
                         ).fetchone():
                             raise PermissionError
-                    if role == 'team_admin' and not business_policy.case_access(db, team):
+                    if write and role == 'team_admin' and not business_policy.case_access(db, team):
                         raise PermissionError
                     team_sql = "SELECT id FROM users WHERE id=? AND role='team_admin'"
                     if write:

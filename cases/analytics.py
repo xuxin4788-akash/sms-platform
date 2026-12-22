@@ -78,14 +78,19 @@ def performance(db, team, cid, args, now):
         """SELECT staff_profile_id,lead_id,bucket,status AS state,account_id,assigned_date AS day,
         coalesce(total_due_micros,principal_micros,0) AS amount,'assigned' AS metric
         FROM case_assignments WHERE team_id=? AND client_id=? AND assigned_date BETWEEN ? AND ? AND status<>'voided'
-        UNION ALL SELECT r.staff_profile_id,r.lead_id,a.bucket,r.match_status,r.account_id,r.paid_date_ve,r.paid_amount_micros,'collected'
+        UNION ALL SELECT r.staff_profile_id,r.lead_id,a.bucket,r.match_status,
+        CASE WHEN r.account_id IS NULL AND r.staff_profile_id IS NOT NULL
+             AND r.staff_profile_id=a.staff_profile_id THEN a.account_id ELSE r.account_id END,
+        r.paid_date_ve,r.paid_amount_micros,'collected'
         FROM case_repayments r LEFT JOIN case_assignments a ON a.team_id=r.team_id AND a.client_id=r.client_id
         AND a.id=r.assignment_id WHERE r.team_id=? AND r.client_id=? AND r.paid_date_ve BETWEEN ? AND ?
         AND r.match_status<>'voided'""",
         params + params,
     )
     for row in iter(rows.fetchone, None):
-        bucket = match(row['account_id'], row['day']) if match else (row['bucket'] or '')
+        bucket = (
+            match(row['account_id'], row['day'], row['staff_profile_id']) if match else (row['bucket'] or '')
+        )
         if args.get('bucket') and args['bucket'] != bucket:
             continue
         pid = row['staff_profile_id']

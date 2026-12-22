@@ -402,6 +402,10 @@ class Analytics(base.PolicyTest):
             self.assertEqual(res.status_code, status, (path, who, res.status_code, res.json))
             return res.json if res.is_json else res.data
 
+        with patch('cases.routes.lock_users') as locks:
+            for body in ({}, {'account_ids': []}, {'account_ids': 'bad'}):
+                req('account-stages/assign', body, status=403)
+            locks.assert_not_called()
         req('stages', status=403)
         req('priority', status=404)
         with a.app.app_context():
@@ -451,8 +455,11 @@ class Analytics(base.PolicyTest):
             outside = db.execute("SELECT id FROM users WHERE username='outside'").fetchone()['id']
             db.execute("UPDATE users SET is_active=0 WHERE id=?", (u2,))
             db.commit()
-        for invalid in (u2, ids['lead'], ids['hr'], ids['trainer'], team, outside):
-            assign([u1, invalid], first, '2024-01-01', 403)
+        with patch('cases.routes.lock_users') as locks:
+            assign([u1] * 501, first, '2024-01-01', 400)
+            for invalid in (u2, ids['lead'], ids['hr'], ids['trainer'], team, outside):
+                assign([u1, invalid], first, '2024-01-01', 403)
+            locks.assert_not_called()
         assign([u1], foreign, '2024-01-01', 403)
         assign([u1], first, '2024-02-30', 400)
         self.assertEqual(req(history)['history'], [])
@@ -613,6 +620,61 @@ class Analytics(base.PolicyTest):
             )
             db.commit()
         self.assertEqual(req('performance' + calendar + '&bucket=SIN_ETAPA')['summary']['assigned_count'], 3)
+
+        # In February u1 stays in S1. u2 differs, agrees, then expires at VE midnight.
+        late = req('stages', dict(code='M1', name='Late'), status=201)['id']
+        assign([u2], late, '2024-02-01')
+        assign([u2], second, '2024-02-02')
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_bindings SET ended_at='2024-02-03 04:00:00' WHERE id='u2'")
+            db.execute(
+                """INSERT INTO staff_profiles(id,number,full_name,team_id,lead_id,enabled,created_by,created_at)
+                   VALUES ('q','N456','Luis',?,?,1,?,'2023-01-01')""",
+                (team, ids['lead'], team),
+            )
+            db.commit()
+        upload(
+            'assignment',
+            'Caso,Agente,Fecha asignacion,principal,Tramo\n'
+            'G,u1,2024-02-01,100,M0\nH,N123,2024-02-01,20,M0\n'
+            'I,N123,2024-02-02,30,M0\nJ,N123,2024-02-03,40,M0',
+        )
+        upload(
+            'repayment',
+            'Caso,Agente,Fecha,Pago,Referencia\nG,N123,2024-02-01,50,T6\nG,N456,2024-02-01,10,T7',
+        )
+
+        def feb(day):
+            date = f'2024-02-0{day}'
+            result = req(f'performance?client_id={cid}&date_from={date}&date_to={date}')
+            return {(r['staff_profile_id'], b['bucket']): b for r in result['items'] for b in r['buckets']}
+
+        rows = feb(1)
+        stage = rows['p', 'S1']
+        self.assertEqual(
+            (
+                stage['assigned_amount_micros'],
+                stage['collected_amount_micros'],
+                stage['recovery_rate_bps'],
+                stage['bonus_micros'],
+            ),
+            (100000000, 50000000, 5000, 1000000),
+        )
+        self.assertEqual(rows['p', 'SIN_ETAPA']['assigned_amount_micros'], 20000000)
+        self.assertEqual(rows['q', 'SIN_ETAPA']['collected_amount_micros'], 10000000)
+        self.assertEqual(feb(2)['p', 'S1']['assigned_amount_micros'], 30000000)
+        self.assertEqual(feb(3)['p', 'S1']['assigned_amount_micros'], 40000000)
+        with a.app.app_context():
+            self.assertEqual(
+                a.get_db()
+                .execute(
+                    "SELECT count(*) AS n FROM case_repayments WHERE client_id=? AND paid_date_ve='2024-02-01' AND account_id IS NULL",
+                    (cid,),
+                )
+                .fetchone()['n'],
+                2,
+            )
 
 
 class Cleaning(unittest.TestCase):

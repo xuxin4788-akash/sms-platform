@@ -6,7 +6,7 @@ import re
 from uuid import uuid4
 
 from core.time_utils import ve_day_utc_bounds
-from staff.attribution import active_accounts
+from staff.attribution import active_accounts, case_bindings
 from .imports import insert
 from .rules import label, require
 
@@ -113,8 +113,24 @@ def history(db, team, account):
 
 def account_ids(body):
     ids = body['account_ids']
-    require(isinstance(ids, list) and ids and all(type(i) is int and 0 < i < 2**31 for i in ids))
+    require(
+        isinstance(ids, list) and 1 <= len(ids) <= 500 and all(type(i) is int and 0 < i < 2**31 for i in ids)
+    )
     return sorted(set(ids))
+
+
+def checked_accounts(db, team, body):
+    """Reject unrelated lock targets before taking any user locks."""
+    ids = account_ids(body)
+    marks = ','.join('?' for _ in ids)
+    row = db.execute(
+        f"""SELECT count(*) AS n FROM users WHERE team_creator_id=? AND role='team_member'
+            AND is_active=1 AND deleted_at IS NULL AND id IN ({marks})""",
+        (team, *ids),
+    ).fetchone()
+    if row['n'] != len(ids):
+        raise PermissionError
+    return ids
 
 
 def assign(db, team, actor, body):
@@ -207,17 +223,31 @@ def matcher(db, team, lo, hi):
             )
         )
     bounds = {}
+    bindings = None
     memo = {}
 
-    def match(account, day):
-        if account is None:
+    def match(account, day, profile=None):
+        nonlocal bindings
+        if account is None and not profile:
             return UNASSIGNED
+        key = (day, account, profile if account is None else None)
+        if key in memo:
+            return memo[key]
         if day not in bounds:
             bounds[day] = tuple(map(datetime.fromisoformat, ve_day_utc_bounds(day, day)))
-        if (account, day) not in memo:
-            left, right = bounds[day]
+        left, right = bounds[day]
+        if account is not None:
             codes = {code for a, b, code in spans[account] if a < right and (not b or b > left)}
-            memo[account, day] = next(iter(codes)) if len(codes) == 1 else UNASSIGNED
-        return memo[account, day]
+        else:
+            if bindings is None:
+                bindings = case_bindings(db, team, start, end)
+            # Keep unconfigured accounts in the vote, even alongside a known stage.
+            codes = {
+                match(uid, day)
+                for a, b, uid in bindings.get(profile, ())
+                if a < right and (not b or b > left)
+            }
+        memo[key] = next(iter(codes)) if len(codes) == 1 else UNASSIGNED
+        return memo[key]
 
     return match
