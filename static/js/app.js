@@ -346,27 +346,44 @@ function clearBatch() {
 
 window.addEventListener('pagehide', clearBatch);
 
+const modalOverlay = document.getElementById('modal-overlay');
+let overlayPressed = false;
+
+// A drag between the dialog and backdrop can target their common ancestor on click.
+modalOverlay.addEventListener('pointerdown', event => {
+    overlayPressed = event.target === modalOverlay;
+}, true);
+modalOverlay.addEventListener('pointerup', event => {
+    if (event.target !== modalOverlay) overlayPressed = false;
+}, true);
+modalOverlay.addEventListener('pointercancel', () => { overlayPressed = false; }, true);
+
 function showModal(title, bodyHtml) {
+    overlayPressed = false;
     clearBatch();
     document.getElementById('modal-title').textContent = title;
     document.getElementById('modal-body').innerHTML = bodyHtml;
-    document.getElementById('modal-overlay').style.display = 'flex';
+    modalOverlay.style.display = 'flex';
 }
 
 function hideModal() {
+    overlayPressed = false;
     const entry = document.getElementById('quick-entry');
     if (entry?.dataset.saving === 'true') return;
     entry?.remove();
     clearExtensionPanel();
     if (document.querySelector('#modal-body form[data-batch] [data-busy]')) return;
     clearBatch();
-    document.getElementById('modal-overlay').style.display = 'none';
+    modalOverlay.style.display = 'none';
 }
 
 function closeModal(event) {
-    // Safe both as an overlay click handler (event passed) and as a plain
-    // programmatic close (no args, e.g. after a successful form save).
-    if (!event || event.target === document.getElementById('modal-overlay')) hideModal();
+    if (!event) return hideModal();
+    const startedOnOverlay = overlayPressed;
+    overlayPressed = false;
+    if (startedOnOverlay && event.target === modalOverlay && !document.querySelector('#modal-body form')) {
+        hideModal();
+    }
 }
 
 // ============================================================
