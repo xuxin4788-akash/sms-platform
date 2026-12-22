@@ -14,6 +14,11 @@ class StaffError(Exception):
         self.status, self.message = status, message
 
 
+class BlockedApplicant(StaffError):
+    def __init__(self):
+        super().__init__(409,'No es posible procesar esta solicitud / 当前无法受理此申请')
+
+
 def fingerprint(kind, value):
     if not isinstance(value, str) or len(value)>64:
         raise StaffError()
@@ -62,4 +67,4 @@ def check(db, phone, identity):
     risk_lock(db)
     if db.execute("""SELECT 1 FROM staff_blacklist WHERE lifted_at IS NULL
                       AND (phone_hash=? OR identity_hash=?) LIMIT 1""",(phone,identity)).fetchone():
-        raise StaffError(409,'No es posible procesar esta solicitud / 当前无法受理此申请')
+        raise BlockedApplicant()

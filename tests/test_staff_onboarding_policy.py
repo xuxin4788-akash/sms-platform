@@ -62,7 +62,7 @@ class Onboarding(base.PolicyTest):
                 return list(pool.map(fn,range(2)))
 
         def link(**opts):
-            r = call('hr',L,opts,201)
+            r = call('hr',L,dict(source='Facebook',**opts),201)
             return r['id'],S+'/apply/'+r['token']
 
         def step(who,pid,rev,action,status=200,**kw):
@@ -126,6 +126,27 @@ class Onboarding(base.PolicyTest):
             db.commit()
         call('root',B,dict(profile_id=legacy,reason='from archive'),201)
         call('root',C,applicant(identity='TESTLEGACY',recruiter_id=ids['hr']),409)
+        for invalid in ({},dict(source='facebook'),dict(source='Facebook '),dict(source=['Facebook']),
+                        dict(source='Recomendado'),dict(source='Recomendado',label='   '),
+                        dict(source='Recomendado',label='x'*101),dict(source='Facebook',ttl_minutes=0),
+                        dict(source='Facebook',ttl_minutes=2881)):
+            call('hr',L,invalid,400)
+        for source in ('Computrabajo','Facebook'):
+            call('hr',L,dict(source=source,label='Leader'),400)
+            call('hr',L,dict(source=source,label=''),201)
+        call('hr',L,dict(source='Recomendado',label='  Ana  ',ttl_minutes=2880),201)
+        with a.app.app_context():
+            db = a.get_db()
+            rows = db.execute('SELECT source,label,created_at,expires_at FROM staff_invite_links').fetchall()
+            from datetime import datetime
+            def minutes(row):
+                return (datetime.fromisoformat(str(row['expires_at']))-
+                        datetime.fromisoformat(str(row['created_at']))).total_seconds()/60
+            self.assertCountEqual([(r['source'],r['label'],minutes(r)) for r in rows],
+                                  [('Computrabajo','',1440),('Facebook','',1440),('Recomendado','Ana',2880)])
+            db.execute("UPDATE staff_invite_links SET source='Legacy' WHERE source='Recomendado'")
+            db.commit()
+        self.assertIn(('Legacy','Ana'),[(r['source'],r['label']) for r in call('hr',L)['links']])
         key,url = link()
         self.assertEqual(call(None,url),{'ok':True})
         self.assertNotIn('token',call('hr',L)['links'][0])
@@ -317,7 +338,7 @@ class Onboarding(base.PolicyTest):
 
         # Distinct invitations, same identity, different phones and no direct cross-owner access.
         _,first_url = link()
-        other_url = S+'/apply/'+call('hr2',L,{},201)['token']
+        other_url = S+'/apply/'+call('hr2',L,dict(source='Computrabajo'),201)['token']
         urls = [first_url,other_url]
         self.assertEqual(race(lambda i:call(None,urls[i],applicant('555888111'+str(i),
             identity='V-98765432'),None)),[201,201])
@@ -480,7 +501,7 @@ class TenantIsolation(base.PolicyTest):
         self.assertEqual(ta.get(S+'/targets?team_id='+str(ids['beta'])).status_code,403)
 
         def link(client):
-            return S+'/apply/'+client.post(L,json=dict(max_uses=0)).json['token']
+            return S+'/apply/'+client.post(L,json=dict(source='Facebook',max_uses=0)).json['token']
         def apply(url,status=201):
             response = public.post(url,data=multipart(candidate()))
             self.assertEqual(response.status_code,status)
@@ -519,7 +540,10 @@ class TenantIsolation(base.PolicyTest):
         admin.post(B,json=dict(identity=candidate()['identity'],reason='private blacklist'))
         for url,client in ((url1,hr),(url2,hb)):
             self.assertNotIn('private',str(apply(url,400)))
-            self.assertEqual(client.post(C,data=multipart(candidate())).status_code,409)
+            manual = client.post(C,data=multipart(candidate()))
+            self.assertEqual(manual.status_code,400)
+            self.assertEqual(manual.json,{'error':'No es posible procesar esta solicitud / 当前无法受理此申请'})
+            self.assertEqual(client.post(B,json={}).status_code,403)
             self.assertEqual(client.get(B).status_code,403)
         review(tb,second,2,'training_confirm',409)
         from staff import workflow

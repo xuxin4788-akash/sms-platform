@@ -146,12 +146,20 @@ def install(app,get_db,login_required,admin_required,permissions):
             db.commit()
             return jsonify(ok=True)
         owner = scoped_owner(db,user,data)
+        source = data.get('source')
+        label = data.get('label','')
+        if source not in ('Computrabajo','Facebook','Recomendado') or not isinstance(label,str):
+            raise StaffError()
+        if source=='Recomendado':
+            label = application.required(label.strip(),100)
+        elif label:
+            raise StaffError()
         token,key = secrets.token_urlsafe(24),uuid4().hex
-        expires = now+timedelta(minutes=integer(data,'ttl_minutes',1,525600) if 'ttl_minutes' in data else 10080)
+        expires = now+timedelta(minutes=integer(data,'ttl_minutes',1,2880) if 'ttl_minutes' in data else 1440)
         db.execute("""INSERT INTO staff_invite_links
             (id,token_hash,recruiter_id,label,source,max_uses,expires_at,created_at) VALUES (?,?,?,?,?,?,?,?)""",
-            (key,hashlib.sha256(token.encode()).hexdigest(),owner,text(data,'label',size=100),
-             text(data,'source',size=100),integer(data,'max_uses',0) if 'max_uses' in data else 1,expires,now))
+            (key,hashlib.sha256(token.encode()).hexdigest(),owner,label,source,
+             integer(data,'max_uses',0) if 'max_uses' in data else 1,expires,now))
         db.commit()
         return jsonify(id=key,token=token),201
 
@@ -165,7 +173,12 @@ def install(app,get_db,login_required,admin_required,permissions):
             owner = scoped_owner(db,user,data)
             if data.keys()-(application.INPUTS | {'recruiter_id','source','notes'}):
                 raise StaffError()
-            key = attachments.submit(db,data,owner,user['id'],lambda:scoped_owner(db,user,data))
+            try:
+                key = attachments.submit(db,data,owner,user['id'],lambda:scoped_owner(db,user,data))
+            except risk.BlockedApplicant as exc:
+                if user['role']=='hr_recruiter':
+                    raise StaffError(400,exc.message) from None
+                raise
             return jsonify(id=key,revision=1),201
         where,args = flow.scope(db,user,permissions)
         role = user['role']

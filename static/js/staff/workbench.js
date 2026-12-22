@@ -18,6 +18,10 @@ const tabs={queue:'Solicitudes',links:'Enlaces de postulación',entry:'Registro 
     history:'Mis revisiones',codes:'Códigos de líderes',blocks:'Lista de bloqueo',directory:'Personal y cuentas'};
 const esc=v=>escapeHtml(String(v??'—'));
 const plain=v=>`<span translate="no">${esc(v)}</span>`;
+function linkTitle({source,label}){
+    const origin=source==='Recomendado'?'<span>Recomendado</span>':plain(source);
+    return [source && origin,label && plain(label)].filter(Boolean).join(' · ')||'—';
+}
 const stamp=v=>v?formatDate(v):'—';
 const request=(path,body)=>api('/api/staff/'+path,body?{method:'POST',body}:{});
 const options=rows=>'<option value="">—</option>'+rows.map(r=>`<option value="${r.id}" translate="no">${esc(r.username)}</option>`).join('');
@@ -179,14 +183,32 @@ export function mount(root){
             if(tab==='links'){
                 const {links}=await request('links');
                 area.innerHTML=`<form class="hire-actions">${admin?'<label>ID de reclutador<input type="number" min="1" name="recruiter_id" required></label>':''}
-                    <label>Etiqueta<input name="label" maxlength="100"></label><label>Origen<input name="source" maxlength="100"></label>
+                    <label>Origen<select name="source" required>
+                        <option value="">—</option>
+                        <option value="Computrabajo" translate="no">Computrabajo</option>
+                        <option value="Facebook" translate="no">Facebook</option>
+                        <option value="Recomendado">Recomendado</option>
+                    </select></label>
+                    <label>Etiqueta<input name="label" maxlength="100" pattern=".*\\S.*" disabled></label>
                     <label>Usos máximos<input name="max_uses" type="number" min="0" value="1" required></label>
-                    <label>Minutos de validez<input name="ttl_minutes" type="number" min="1" max="525600" value="10080" required></label>
+                    <label>Horas de validez<input name="hours" type="number" min="1" max="48" value="24" required></label>
                     <button class="primary">Crear enlace</button></form><p data-link></p>
-                    ${links.map(l=>`<p>${plain(l.label||l.source)} · ID ${l.recruiter_id} · ${l.used_count}/${l.max_uses||'∞'} · ${stamp(l.expires_at)}
+                    ${links.map(l=>`<p>${linkTitle(l)} · ID ${l.recruiter_id} · ${l.used_count}/${l.max_uses||'∞'} · ${stamp(l.expires_at)}
                     ${l.revoked_at?'<span>Revocado</span>':`<button data-revoke="${l.id}">Revocar</button>`}</p>`).join('')}`;
+                const {source,label}=get('form').elements;
+                source.onchange=()=>{
+                    const referred=source.value==='Recomendado';
+                    label.disabled=!referred;
+                    label.required=referred;
+                    label.placeholder=referred?'Nombre del líder':'';
+                    if(!referred) label.value='';
+                };
+                source.onchange();
                 handle('form',async d=>{
-                    for(const k of ['max_uses','ttl_minutes','recruiter_id']) if(k in d) d[k]=Number(d[k]);
+                    d.ttl_minutes=Number(d.hours)*60;
+                    delete d.hours;
+                    if(d.source==='Recomendado') d.label=d.label.trim();
+                    for(const k of ['max_uses','recruiter_id']) if(k in d) d[k]=Number(d[k]);
                     const link=await request('links',d);
                     get('[data-link]').innerHTML='<label>Copia el enlace ahora. Solo se muestra una vez.<input readonly></label><button data-revoke>Revocar</button>';
                     const input=get('[readonly]');

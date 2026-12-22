@@ -104,7 +104,7 @@ class AttachmentPolicy(base.PolicyTest):
                 a.access_policy.replace(db,ids['boss'],ids[name],ids['boss'],[a.access_policy.LEAD])
             db.commit()
         admin=clients['rootstaff']
-        url=S+'apply/'+clients['hr'].post(S+'links',json={}).json['token']
+        url=S+'apply/'+clients['hr'].post(S+'links',json={'source':'Facebook'}).json['token']
         def post(**overrides):
             return admin.post(url,data={**multipart(candidate()),**overrides})
         self.assertEqual(post().status_code,503)
@@ -124,7 +124,10 @@ class AttachmentPolicy(base.PolicyTest):
             self.assertEqual(clients['hr'].get(S+'links').json['links'][0]['used_count'],0)
             denied=admin.post(S+'blacklist',json={'reason':'stop','identity':candidate()['identity']}).json
             with patch('staff.attachments.normalize') as normalize:
-                self.assertEqual(post().status_code,400)
+                public=post()
+                manual=clients['hr'].post(S+'candidates',data=multipart(candidate()))
+                self.assertEqual((public.status_code,manual.status_code),(400,400))
+                self.assertEqual(public.json,manual.json)
                 normalize.assert_not_called()
             admin.post(S+'blacklist',json=dict(lift=denied['id'],lift_reason='test'))
             self.assertEqual(post().status_code,201)

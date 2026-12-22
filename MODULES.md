@@ -108,9 +108,9 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 | 路径 | 操作及边界 |
 |---|---|
-| `/links` | GET 查看归属链接。POST 接收 label、source、max_uses、ttl_minutes，管理员代建时指定 recruiter_id。返回一次性可见的 token，作废时 POST 传 revoke 对应链接 ID。 |
+| `/links` | GET 查看归属链接。POST 创建时 source 必填。Computrabajo、Facebook 的 label 必须为空或省略，Recomendado 的 label 为组长名字（去首尾空白后 1–100 字符）。ttl_minutes 默认 1440，允许 1–2880，max_uses 默认 1。管理员代建时指定 recruiter_id。返回一次性可见的 token，作废时 POST 传 revoke 对应链接 ID。 |
 | `/apply/<token>` | GET 仅验证是否可用。POST 使用 multipart/form-data，留空 website。业务字段可平铺（power_backup 同名多值）或放在 application JSON 字符串中，另附三项文件。拒绝响应隐藏命中原因。 |
-| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。管理员、人事及培训员在各自可见的详情中可查看同手机号或证件指纹的其他申请摘要，包含在途申请和淘汰原因，不返回关联档案的个人资料。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，使用同一表单，另可提供 source、notes。管理员须指定 recruiter_id。 |
+| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。管理员、人事及培训员在各自可见的详情中可查看同手机号或证件指纹的其他申请摘要，包含在途申请和淘汰原因，不返回关联档案的个人资料。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，使用同一表单，另可提供 source、notes。管理员须指定 recruiter_id。人事代录命中黑名单与公开申请相同，返回 400 通用拒绝。 |
 | `/candidates/<id>/review` | POST 包含 action、revision。退回或淘汰填写 reason，培训达标提交 team_id 与 lead_id，终审退回可选 to_stage。冲突后重查待办，禁止自动重放。 |
 | `/targets` | GET 返回活跃团队，带 team_id 时返回该队活跃组长。 |
 | `/lead-codes` | 管理员 GET 查询，POST 提交 lead_id 与 code。 |

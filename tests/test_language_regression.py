@@ -314,6 +314,23 @@ class LanguageRegression(unittest.TestCase):
             expect(page.locator('#draft')).to_have_attribute('placeholder', '请输入消息…')
             expect(page.locator('#draft')).to_have_value('Guardar')
             expect(page.locator('#fixture td')).to_have_text('Guardar')
+            page.evaluate("navigateTo('staff-onboarding')")
+            page.click('[data-tab=links]')
+            source = page.locator('[data-area] [name=source]')
+            source.select_option('Recomendado')
+            for lang, origin, title, hint, hours in [('zh','来源','推荐','请输入组长名字','有效小时数'),
+                                                      ('es','Origen','Recomendado','Nombre del líder','Horas de validez')]:
+                picker.select_option(lang)
+                expect(source.locator('..')).to_contain_text(origin)
+                expect(source.locator('option:checked')).to_have_text(title)
+                expect(source).to_have_value('Recomendado')
+                for brand in ('Computrabajo','Facebook'):
+                    option = source.locator(f'option[value={brand}]')
+                    expect(option).to_have_text(brand)
+                    expect(option).to_have_attribute('translate','no')
+                expect(page.locator('[data-area] [name=label]')).to_have_attribute('placeholder',hint)
+                expect(page.locator('[data-area] [name=hours]')).to_have_value('24')
+                expect(page.locator('[data-area]')).to_contain_text(hours)
             self.assertEqual(errors, [])
             self.assertEqual(writes, [])
             browser.close()
