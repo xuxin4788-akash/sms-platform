@@ -219,16 +219,22 @@ def install(app, deps):
                     (owner,)
                 ).fetchall() if owner else []
         teams = []
+        training = set()
         enabled = set()
         if current['role']=='admin':
             import json
-            enabled = {b['uid'] for b in db.execute("SELECT uid,settings FROM business_access WHERE uid=team_id").fetchall()
-                       if business_policy.allowed(json.loads(b['settings']),'staff_onboarding')}
+            for b in db.execute("SELECT uid,settings FROM business_access WHERE uid=team_id").fetchall():
+                settings = json.loads(b['settings'])
+                if business_policy.allowed(settings,'staff_onboarding'):
+                    enabled.add(b['uid'])
+                    if all(business_policy.allowed(settings,k) is True for k in ('data','manage')):
+                        training.add(b['uid'])
         for r in rows:
             if not r:
                 continue
             label = (r['full_name'] or '').strip() or r['username']
-            teams.append({'id': r['id'], 'username': r['username'], 'label': label, 'staff_onboarding': r['id'] in enabled})
+            teams.append({'id': r['id'], 'username': r['username'], 'label': label, 'staff_onboarding': r['id'] in enabled,
+                          'training_access': r['id'] in training})
         return jsonify({'teams': teams})
 
 

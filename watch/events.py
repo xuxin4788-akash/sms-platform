@@ -29,9 +29,13 @@ def audiences(db, agent=None):
     marker = "EXISTS (SELECT 1 FROM access_grants l WHERE l.subject_id=d.id AND l.team_id=t.id AND l.capability='group_lead' AND l.resource='')"
     exclude = 'NOT' if recipient_role()=='data_agent' else ''
     rows = db.execute(f"""WITH bundled AS (
-        SELECT a.subject_id,a.team_id,a.resource FROM access_grants a
+        SELECT a.subject_id,a.team_id,a.resource,0 AS training FROM access_grants a
         WHERE a.capability IN ({marks}) {where}
         GROUP BY a.subject_id,a.team_id,a.resource HAVING COUNT(DISTINCT a.capability)=?
+        UNION ALL
+        SELECT a.subject_id,a.team_id,p.resource,1 FROM access_grants a
+        JOIN access_grants p ON p.subject_id=a.team_id AND p.team_id=a.team_id
+        WHERE a.capability='group_lead' AND a.resource='' AND p.capability='training_account' {where}
     )
     SELECT d.role,d.id AS agent,t.id AS team,m.id AS member FROM bundled b
     JOIN users d ON d.id=b.subject_id AND d.team_creator_id=b.team_id
@@ -40,8 +44,8 @@ def audiences(db, agent=None):
     WHERE d.is_active=1 AND d.deleted_at IS NULL
       AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
       AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL
-      AND ((d.role='data_agent' AND {exclude} {marker}) OR (d.role='trainer' AND {marker}))""",
-        (*MEMBER_BUNDLE,*args,len(MEMBER_BUNDLE))).fetchall()
+      AND ((d.role='data_agent' AND b.training=0 AND {exclude} {marker}) OR (d.role='trainer' AND b.training=1 AND {marker}))""",
+        (*MEMBER_BUNDLE,*args,len(MEMBER_BUNDLE),*args)).fetchall()
     out, training = {}, {}
     for r in rows:
         if r['role'] == 'trainer':

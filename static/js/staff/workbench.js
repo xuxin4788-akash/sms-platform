@@ -146,6 +146,7 @@ export function mount(root){
         ${menu.map(k=>`<button data-tab="${k}">${trainer&&k==='directory'?'Personal y cuentas':k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>
         <p role="alert"></p><section data-area></section></div>`;
     const error=root.querySelector('[role=alert]');
+    window.trainingPoolEntry(root.querySelector('[data-tab]'));
     if(hr) root.querySelector('[data-password]').onclick=e=>changePassword(root,e.currentTarget);
     let selected=hr?'hr_review':trainer?'training_review':admin?'':'lead_review';
     const valid=()=>root.isConnected&&viewer===state.user;

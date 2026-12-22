@@ -87,7 +87,8 @@ export function openStaff() {
         const labels = {request:t('Solicitar baja del vínculo','申请解绑'), approve:t('Aprobar','批准解绑'),
             reject:t('Rechazar','驳回'),release:t('Desvincular',training?'解绑':'管理员解绑')};
         const btn = (key,label) => `<button type="button" class="btn btn-secondary btn-sm" data-action="${key}">${label}</button>`;
-        body.innerHTML = `<div class="flex-between mb-3" style="margin-top:16px"><strong>${list.length} ${t('personas','名员工')} ·
+        body.innerHTML = `${training && !data.pool_size ? '<p>Solicite al administrador que agregue cuentas de capacitación.</p>' : ''}
+            <div class="flex-between mb-3"  style="margin-top:16px"><strong>${list.length} ${t('personas','名员工')} ·
             ${list.flatMap(p=>p.bindings).filter(b=>b.pending).length} ${t('pendientes','项待审批')}</strong>
             ${lead?'':btn('new',t('Alta de empleado','新增员工'))}</div>
             ${lead?'':`<form class="card mb-3" style="padding:14px" hidden>
@@ -140,6 +141,7 @@ export function openStaff() {
                 const area = document.createElement('div');
                 const actions = training ? ['release'] : lead ? (b.pending?[]:['request']) : (b.pending?['approve','reject']:['release']);
                 area.innerHTML = `<strong>${esc(b.username)}</strong> · ${esc(formatDate(b.started_at))}
+                    ${training?'<span>Vinculada por</span> <span translate="no">'+esc(b.binder)+'</span>':''}
                     ${b.pending?t('Pendiente','待审批')+' '+esc(b.requester):''}
                     ${actions.map(k=>btn(k,labels[k])).join(' ')}`;
                 row.cells[3].append(area);

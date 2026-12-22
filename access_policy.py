@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from flask import Response, g, jsonify, request
 
 # Preserve the public entry points used by existing integrations and maintenance tools.
-from account_grants import COUNTRIES, LEAD, MEMBER_BUNDLE, audit, grants, init_policy, replace, revoke
+from account_grants import pool_ids, COUNTRIES, LEAD, MEMBER_BUNDLE, audit, grants, init_policy, replace, revoke
 
 
 DETAIL_FIELDS = {
@@ -22,23 +22,40 @@ REPORTS = {
 }
 
 
-AGENT_SCOPE = f""" FROM access_grants a
+LIVE_SCOPE = """ AND d.is_active=1 AND d.deleted_at IS NULL
+            AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
+            AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
+
+AGENT_SCOPE = """ FROM access_grants a
             JOIN users d ON d.id=a.subject_id AND d.team_creator_id=a.team_id
             JOIN users t ON t.id=a.team_id
             JOIN users m ON m.team_creator_id=t.id AND CAST(m.id AS TEXT)=a.resource
-            WHERE d.id=? AND d.role IN ('data_agent','trainer') AND d.is_active=1 AND d.deleted_at IS NULL
-            AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL
-            AND (d.role='data_agent' OR (
-                EXISTS (SELECT 1 FROM access_grants l WHERE l.subject_id=d.id AND l.team_id=t.id
-                        AND l.capability='group_lead' AND l.resource='')
-                AND (SELECT COUNT(*) FROM access_grants b WHERE b.subject_id=d.id AND b.team_id=t.id
-                    AND b.resource=a.resource AND b.capability IN {MEMBER_BUNDLE})={len(MEMBER_BUNDLE)}))
-            AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL"""
+            WHERE d.id=? AND d.role='data_agent'""" + LIVE_SCOPE
 
 
-def other_leads(db, uid, team):
+def agent_scope(db, uid):
+    """Derive trainer grants from the live pool, never from legacy personal rows."""
+    import business_policy as policy
+    row = db.execute("SELECT team_creator_id FROM users WHERE id=? AND role='trainer'", (uid,)).fetchone()
+    if not row or not policy.training_access(db, row['team_creator_id']):
+        return AGENT_SCOPE
+    caps = MEMBER_BUNDLE
+    if policy.allowed(policy.load(db,row['team_creator_id']),'export') is True:
+        caps += ('read_export',)
+    actions = ' UNION ALL '.join("SELECT '"+cap+"' AS capability" for cap in caps)
+    return f""" FROM users d JOIN users t ON t.id=d.team_creator_id
+        JOIN access_grants l ON l.subject_id=d.id AND l.team_id=t.id AND l.capability='group_lead' AND l.resource=''
+        JOIN access_grants p ON p.subject_id=t.id AND p.team_id=t.id AND p.capability='training_account'
+        JOIN users m ON m.team_creator_id=t.id AND CAST(m.id AS TEXT)=p.resource
+        CROSS JOIN ({actions}) a WHERE d.id=? AND d.role='trainer'
+        AND (a.capability<>'read_export' OR EXISTS (
+            SELECT 1 FROM access_grants x WHERE x.subject_id=d.id AND x.team_id=t.id
+            AND x.capability='read_export' AND x.resource=''))""" + LIVE_SCOPE
+
+
+def other_leads(db, uid, team, include_pool=True):
     """Find existing assignments, excluding ordinary Data Agents and this editor's target."""
-    return {row['resource']: row['username'] for row in db.execute("""
+    owners = {row['resource']: row['username'] for row in db.execute("""
         SELECT DISTINCT a.resource, d.username
         FROM access_grants a
         JOIN access_grants l ON l.subject_id=a.subject_id AND l.team_id=a.team_id
@@ -46,9 +63,12 @@ def other_leads(db, uid, team):
         JOIN users d ON d.id=l.subject_id AND d.team_creator_id=l.team_id
         JOIN users m ON m.team_creator_id=l.team_id AND CAST(m.id AS TEXT)=a.resource
         WHERE a.team_id=? AND a.subject_id<>? AND a.capability IN ('read_sms','read_voice','read_mail')
-          AND d.role IN ('data_agent','trainer') AND d.deleted_at IS NULL
+          AND d.role='data_agent' AND d.deleted_at IS NULL
           AND m.role='team_member' AND m.is_active=1 AND m.deleted_at IS NULL
         ORDER BY a.resource,d.username""", (team, uid)).fetchall()}
+    if include_pool:
+        owners.update({str(mid): 'Capacitación' for mid in pool_ids(db,team)})
+    return owners
 
 
 def lead_members(db, uid, team):
@@ -58,7 +78,7 @@ def lead_members(db, uid, team):
     if not all(policy.allowed(settings, k) for k in ('data','manage')):
         return set()
     placeholders = ','.join('?' for _ in MEMBER_BUNDLE)
-    rows = db.execute("SELECT m.id" + AGENT_SCOPE + f"""
+    rows = db.execute("SELECT m.id" + agent_scope(db,uid) + f"""
         AND t.id=? AND EXISTS (SELECT 1 FROM access_grants x
             WHERE x.subject_id=d.id AND x.team_id=t.id AND x.capability='group_lead' AND x.resource='')
         AND a.capability IN ({placeholders})
@@ -69,11 +89,10 @@ def lead_members(db, uid, team):
 def voice_members(db, uid):
     """Live per-member voice grants, including independent audio/export capabilities."""
     rows = db.execute("""SELECT m.id,m.username,t.id AS team_id,t.username AS team,
-        EXISTS (SELECT 1 FROM access_grants x WHERE x.subject_id=d.id AND x.team_id=t.id
-                AND x.resource=a.resource AND x.capability='read_audio') AS audio,
-        EXISTS (SELECT 1 FROM access_grants x WHERE x.subject_id=d.id AND x.team_id=t.id
-                AND x.resource=a.resource AND x.capability='read_export') AS csv"""
-        + AGENT_SCOPE + " AND a.capability='read_voice'", (uid,)).fetchall()
+        MAX(CASE WHEN a.capability='read_audio' THEN 1 ELSE 0 END) AS audio,
+        MAX(CASE WHEN a.capability='read_export' THEN 1 ELSE 0 END) AS csv"""
+        + agent_scope(db,uid) + """ GROUP BY m.id,m.username,t.id,t.username
+        HAVING MAX(CASE WHEN a.capability='read_voice' THEN 1 ELSE 0 END)=1""",(uid,)).fetchall()
     return {str(r['id']):dict(r) for r in rows}
 
 
@@ -91,12 +110,13 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, parse_time=None,
     import infinity_archive as archive
     from collections import defaultdict
 
-    scope, params = AGENT_SCOPE, (uid,)
     if manager:
         scope, params = MANAGER_SCOPE, ()
         if team is not None:
             scope += ' AND t.id=?'
             params = (team,)
+    else:
+        scope, params = agent_scope(db,uid), (uid,)
     people = {}
     rights = defaultdict(set)
     grants_sql = "SELECT m.id,m.username,m.country,t.username AS team,t.id AS team_id,a.capability" + scope
@@ -109,10 +129,12 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, parse_time=None,
                 AND l.capability='group_lead' AND l.resource=''
             JOIN users d ON d.id=a.subject_id AND d.team_creator_id=a.team_id
             WHERE a.capability IN ('read_sms','read_voice','read_mail')
-              AND d.role IN ('data_agent','trainer') AND d.is_active=1 AND d.deleted_at IS NULL
+              AND d.role='data_agent' AND d.is_active=1 AND d.deleted_at IS NULL
             GROUP BY a.team_id,a.resource HAVING COUNT(DISTINCT d.id)=1
         )
-        SELECT v.*,o.lead_name FROM visible v LEFT JOIN owners o
+        SELECT v.*,CASE WHEN EXISTS (SELECT 1 FROM access_grants p WHERE p.team_id=v.team_id
+            AND p.subject_id=v.team_id AND p.capability='training_account' AND p.resource=CAST(v.id AS TEXT))
+            THEN 'Capacitación' ELSE o.lead_name END AS lead_name FROM visible v LEFT JOIN owners o
           ON o.team_id=v.team_id AND o.resource=CAST(v.id AS TEXT)"""
     for grant in db.execute(grants_sql, params).fetchall():
         mid = grant['id']
@@ -300,6 +322,9 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
 
 def install(app, get_db, manager_required, login_required, lock, bounds, local_time, voice_config, get_record, routes, permissions, hash_password, parse_time):
     import business_policy as policy
+    import training_pool
+    training_pool.install(app, get_db, manager_required, login_required, permissions, local_time, other_leads, lead_members)
+
     @app.route('/api/access/<int:uid>', methods=['GET', 'PUT'])
     @manager_required
     def access_settings(uid):
@@ -320,7 +345,9 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
         trainer = target['role'] == 'trainer'
         if trainer and not admin and not policy.training_access(db, team):
             return jsonify(error='Acceso denegado'), 403
-        if leader:
+        if trainer:
+            actions, options = {}, {}
+        elif leader:
             options = COUNTRIES
             actions = {'delegate_voice': 'Telefonía', 'delegate_sms': 'SMS'}
         else:
@@ -331,13 +358,15 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 AND deleted_at IS NULL ORDER BY username""", (team,)).fetchall()}
         if write:
             body = request.get_json(silent=True)
-            values = body.get('rights') if isinstance(body, dict) else None
+            values = body.get('rights', [] if trainer else None) if isinstance(body, dict) else None
             if not isinstance(values, list) or any(
                 not isinstance(p, list) or len(p) != 2 or not all(isinstance(x, str) for x in p)
                 or p[0] not in actions or p[1] not in options for p in values):
                 return jsonify(error='Permisos o destino no válidos'), 400
             members = [] if leader else [int(mid) for _, mid in values]
             lock_users(db, g.user['id'], uid, team, *members)
+            if not training_pool.active_actor(db):
+                return jsonify(error='Acceso denegado'),403
             fresh = db.execute('''SELECT role,team_creator_id FROM users
                 WHERE id=? AND is_active=1 AND deleted_at IS NULL''', (uid,)).fetchone()
             if not fresh or any(fresh[k] != target[k] for k in ('role', 'team_creator_id')):
@@ -363,8 +392,17 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 if trainer:
                     if (promote or not admin) and not policy.training_access(db, team):
                         return jsonify(error='Acceso denegado'), 403
-                    if values and not promote and not was_lead:
-                        return jsonify(error='Se requiere autorización de líder'), 400
+                    export = body.get('read_export', False)
+                    if type(export) is not bool or type(body.get('group_lead')) is not bool:
+                        return jsonify(error='Permiso no válido'),400
+                    if promote and export and policy.allowed(team_policy,'export') is not True:
+                        return jsonify(error='Exportación no autorizada'),403
+                    flags = [LEAD] if promote else []
+                    if promote and export:
+                        flags.append(['read_export',''])
+                    replace(db,g.user['id'],uid,team,flags)
+                    db.commit()
+                    return jsonify(ok=True)
                 if promote and not all(policy.allowed(team_policy,k) for k in ('data','manage')):
                     return jsonify(error='El equipo requiere gestión y asignación de datos / 团队需有账户管理及数据分配权限'), 403
                 if was_lead and not admin and not policy.allowed(team_policy,'manage'):
@@ -410,14 +448,16 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             db.commit()
             return jsonify(ok=True)
         history = db.execute("""SELECT actor_id,created_at,previous,current_grants FROM access_history
-            WHERE subject_id=? AND team_id=? ORDER BY id DESC LIMIT 10""", (uid, team)).fetchall()
+            WHERE subject_id=? AND team_id=? AND current_grants NOT LIKE '%"training_accounts"%'
+            ORDER BY id DESC LIMIT 10""", (uid, team)).fetchall()
         # Explicit allowlist so future report types are never granted implicitly.
         bundle = [] if leader else list(MEMBER_BUNDLE)
         if not leader and policy.allowed(policy.load(db,team),'export'):
             bundle.append('read_export')
         current = grants(db, uid)
         return jsonify(team=team, leader=leader, options=options, actions=actions, rights=current,
-                       other_leads={} if leader else other_leads(db, uid, team),
+                       read_export=trainer and ['read_export',''] in current,
+                       other_leads={} if leader or trainer else other_leads(db, uid, team),
                        bundle=bundle, group_lead=not leader and LEAD in current,
                        history=[dict(dict(r), created_at=local_time(r['created_at'])) for r in history])
 
@@ -452,7 +492,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
 
     @app.after_request
     def private_access_response(response):
-        if request.endpoint in ('lead_password', 'agent_report', 'agent_voice', 'access_settings','account_policy'):
+        if request.endpoint in ('training_accounts','trainer_passwords','lead_password', 'agent_report', 'agent_voice', 'access_settings','account_policy'):
             response.headers['Cache-Control'] = 'private, no-store'
         return response
 
@@ -467,12 +507,15 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             return jsonify(error='Solo resumen'), 403
         db = get_db()
         # Re-check both ends of every grant, even after a transfer or suspension.
-        scope = AGENT_SCOPE
         uid = g.user['id']
+        scope = agent_scope(db,uid) if not manager else None
         today = (datetime.now(timezone.utc) - timedelta(hours=4)).date().isoformat()
         team = (None if role == 'admin' else uid if manager else g.user['team_creator_id'])
         can_export = role == 'admin' or policy.allowed(policy.load(db,team),'export')
         rights = [] if manager else grants(db,uid)
+        if role == 'trainer':
+            rights = [[r['capability'],str(r['id'])] for r in db.execute(
+                "SELECT m.id,a.capability" + scope + " AND a.capability IN ('read_audio','read_export')",(uid,)).fetchall()]
         if not request.args:
             rows = db.execute('SELECT m.id,m.username,a.capability' + scope +
                               ' ORDER BY m.username,a.capability', (uid,)).fetchall()

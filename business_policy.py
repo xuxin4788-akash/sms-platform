@@ -581,7 +581,8 @@ def install(api, archive_report):
         pages = [p['id'] for p in api.AVAILABLE_PAGES if p['id'] not in api.ADMIN_ONLY_PAGES
                  and (p['id'] != 'agent-report' or user['role'] == 'team_admin')]
         history = db.execute('''SELECT actor_id,created_at,previous,current_grants FROM access_history
-            WHERE subject_id=? AND team_id=? ORDER BY id DESC LIMIT 10''',(uid,team)).fetchall()
+            WHERE subject_id=? AND team_id=? AND current_grants NOT LIKE '%"training_accounts"%'
+            ORDER BY id DESC LIMIT 10''',(uid,team)).fetchall()
         count = db.execute('''SELECT COUNT(*) n FROM users WHERE team_creator_id=? AND role='team_member'
             AND is_active=1 AND deleted_at IS NULL''',(team,)).fetchone()['n'] if leader else 0
         selected = api.get_team_sms_config(uid) if user['role']=='team_member' else None

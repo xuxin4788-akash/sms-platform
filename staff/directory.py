@@ -46,9 +46,9 @@ def directory(db, team, lead, training=False):
                 (SELECT COUNT(*) FROM staff_bindings b WHERE b.profile_id=staff_profiles.id
                  AND b.ended_at IS NULL) AS slot_count FROM staff_profiles WHERE """ + TRAINING +
             ' ORDER BY training_number', (team,)).fetchall()}
-        for r in db.execute('''SELECT b.id,b.profile_id,b.account_id,u.username,b.started_at
+        for r in db.execute('''SELECT b.id,b.profile_id,b.account_id,u.username,b.started_at,b.bound_by,a.username AS binder
                 FROM staff_bindings b JOIN users u ON u.id=b.account_id
-                WHERE b.bound_by=? AND b.ended_at IS NULL ORDER BY b.started_at''',(lead,)).fetchall():
+                JOIN users a ON a.id=b.bound_by WHERE u.team_creator_id=? AND b.ended_at IS NULL ORDER BY b.started_at''',(team,)).fetchall():
             if r['profile_id'] in profiles and r['account_id'] in scope:
                 profiles[r['profile_id']]['bindings'].append(dict(r,started_at=str(r['started_at'])))
     else:
@@ -71,4 +71,4 @@ def directory(db, team, lead, training=False):
             WHERE u.team_creator_id=? AND u.is_active=1 AND u.deleted_at IS NULL AND u.role='team_member'
             AND NOT EXISTS (SELECT 1 FROM staff_bindings b WHERE b.account_id=u.id AND b.ended_at IS NULL)
             ORDER BY u.username""",(team,)).fetchall() if r['id'] in scope]
-    return dict(profiles=list(profiles.values()), accounts=free, leaders=[] if lead else leaders(db,team))
+    return dict(pool_size=len(scope) if training else None, profiles=list(profiles.values()), accounts=free, leaders=[] if lead else leaders(db,team))

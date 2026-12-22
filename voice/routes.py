@@ -174,7 +174,7 @@ def install(app, deps, callbacks, extensions, infinity):
                 members = getattr(g,'agent_members',None)
                 if members is not None:
                     sql += """ AND binding='matched' AND team_id=? AND TRIM(COALESCE(account_name,''))<>''
-                       AND TRIM(COALESCE(team_name,''))<>'' AND account_id IN (SELECT m.id """ + access_policy.AGENT_SCOPE + " AND a.capability='read_voice')"
+                       AND TRIM(COALESCE(team_name,''))<>'' AND account_id IN (SELECT m.id """ + access_policy.agent_scope(db,g.user['id']) + " AND a.capability='read_voice')"
                     args.extend([g.user['team_creator_id'],g.user['id']])
                 if ext:
                     sql += ' AND extension=?'

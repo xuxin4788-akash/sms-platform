@@ -132,6 +132,14 @@ async function showPermModal(uid, onSaved) {
                     }
                     return Object.keys(changes).length ? putPolicy(changes) : true;
                 });
+        } else if (training && data) {
+            const lock = disabled('data') || disabled('manage');
+            const allowExport = data.bundle.includes('read_export');
+            tab('Datos',check('group_lead','Gestionar todas las cuentas de capacitación del equipo (líder)',data.group_lead,lock) +
+                check('read_export','Permitir exportación si el equipo la autoriza',allowExport && data.read_export,lock || (allowExport?'':'disabled')) +
+                '<p>Configure la lista en Cuentas de capacitación.</p>',lock ? null : form =>
+                    api('/api/access/'+uid,{method:'PUT',body:{team,previous:data.rights,
+                        group_lead:form.elements.group_lead.checked,read_export:form.elements.read_export.checked}}));
         } else if (data) {
             if (data.team !== team || data.leader) throw new Error('El equipo cambió. Abra Permisos de nuevo.');
             const bundle = data.bundle;
@@ -146,10 +154,10 @@ async function showPermModal(uid, onSaved) {
                     '<span translate="no">'+escapeHtml(name)+'</span>' + (partial ? '<small>Acceso parcial anterior</small>' : '') + badge + '</label>';
             });
             const leadLock = disabled('data') || disabled('manage');
-            const leadOption = check('group_lead',training ? smsText('Capacitación · Supervisar y restablecer contraseñas','培训 · 监控并重置已分配账户密码') : smsText(
+            const leadOption = check('group_lead',smsText(
                 'Líder de grupo · Puede restablecer contraseñas de los miembros seleccionados',
-                '组长 · 可重置下方已分配员工的登录密码'),training || data.group_lead,training && !data.group_lead ? 'disabled' : leadLock);
-            const releaseNotice = data.group_lead ? '<p role="alert" data-release hidden>'+(training ? smsText('Se retirarán las cuentas y los vínculos de capacitación.','将撤销账户授权并解除培训绑号。') : smsText(
+                '组长 · 可重置下方已分配员工的登录密码'),data.group_lead,leadLock);
+            const releaseNotice = data.group_lead ? '<p role="alert" data-release hidden>'+(smsText(
                 'Al guardar, la cuenta pasará a Data Agent sin miembros y se desvincularán sus cuentas de los empleados. Perderá el acceso a sus informes, exportaciones y restablecimiento de contraseñas.',
                 '保存后将转为普通 Data Agent，解除全部工作账户与员工工号的绑定，并撤销相关查看、导出和重置密码权限。如需只读访问，请另行分配。'))+'</p>' : '';
             tab('Datos',leadOption+releaseNotice+'<div data-roster><p data-exclusive hidden>'+smsText(
@@ -161,7 +169,7 @@ async function showPermModal(uid, onSaved) {
                 '</p><input class="form-control" type="search" placeholder="Buscar agente">' +
                 '<button type="button" class="btn btn-secondary btn-sm" data-all="1" '+disabled('data')+'>Seleccionar visibles</button> ' +
                 '<button type="button" class="btn btn-secondary btn-sm" data-all="0" '+disabled('data')+'>Deseleccionar visibles</button>' +
-                '<div class="perm-scroll">'+rows.join('')+'</div></div>',disabled('data') || ((training || data.group_lead) && leadLock) ? null : form => {
+                '<div class="perm-scroll">'+rows.join('')+'</div></div>',disabled('data') || (data.group_lead && leadLock) ? null : form => {
                     const release = data.group_lead && !form.elements.group_lead.checked;
                     const rights = release ? [] : [...form.querySelectorAll('[name=member]')].flatMap(box => {
                         if (box.indeterminate) return data.rights.filter(([k,id]) => id===box.value && bundle.includes(k));
@@ -184,7 +192,10 @@ async function showPermModal(uid, onSaved) {
                 (item.save ? '<button type="submit" class="btn btn-primary">'+(item.title==='签到监控'?'保存签到监控':'Guardar '+item.title)+'</button>' : '') + '</div></form>';
             const form = area.querySelector('form');
             function syncExtras() {
-                if (analyst && item.title === 'Datos') {
+                if (training && item.title === 'Datos') {
+                    form.elements.read_export.disabled = !form.elements.group_lead.checked ||
+                        form.elements.group_lead.disabled || !data.bundle.includes('read_export');
+                } else if (analyst && item.title === 'Datos') {
                     const exclusive = form.elements.group_lead.checked;
                     const notice = form.querySelector('[data-release]');
                     if (notice) {
@@ -398,6 +409,7 @@ async function renderAgentReport(container) {
     container.innerHTML = `<div class="agent-overview">
         <h1>Resumen de agentes</h1><p>${scopeLabel}</p>
         ${viewer.group_lead && window.StaffUI ? StaffUI.button() : ""}
+        ${viewer.role==='trainer'?'<button class="btn btn-secondary" data-training-passwords>Cambiar contraseñas</button>':''}
         <form class="card"><label>Desde<input type="date" name="start" required></label>
         <label>Hasta<input type="date" name="end" required></label>
         ${viewer.role === 'admin' ? '<label>Equipo<select name="team"><option value="">Todos</option></select></label>' : ''}
@@ -416,6 +428,8 @@ async function renderAgentReport(container) {
     const output = container.querySelector('section'), modal = container.querySelector('dialog');
     const picker = form.querySelector('details'), excel = form.querySelector('[data-export]');
     let data, visible=[], sequence=0, sort='name', sign=1;
+    const bulk = container.querySelector('[data-training-passwords]');
+    if (bulk) bulk.onclick = () => trainingPasswords(container,data?.rows.filter(r=>r.can_reset) || []);
     const hidden = new Set(), hiddenColumns = new Set();
     const columnPicker = form.querySelector('[data-columns] div');
     const storageKey = viewer.id == null ? null : `agent-overview-hidden-cols:v1:${viewer.id}`;
@@ -870,5 +884,138 @@ function bulkStaffControls(output, rows, reload) {
             if (bar.isConnected) await reload();
         } catch (err) { showToast(err.message,'error'); }
         finally { sync(); }
+    };
+}
+
+// Both management pages share the same editor and snapshot semantics.
+async function trainingPoolEntry(anchor) {
+    const user = state.user;
+    if (!anchor || anchor.parentElement.querySelector('[data-training-pool]')) return;
+    if (user.role !== 'admin' && !(user.role==='team_admin' && user.training_access && user.permissions.includes('users'))) return;
+    const button = document.createElement('button');
+    button.className = 'btn btn-secondary btn-sm';
+    button.dataset.trainingPool = '';
+    button.hidden = true;
+    anchor.before(button);
+    try {
+        const teams = user.role==='admin' ? (await api('/api/teams')).teams.filter(t=>t.training_access) : [user];
+        if (!teams.length || user!==state.user || !button.isConnected) return;
+        button.textContent = window.panelText('Cuentas de capacitación');
+        button.hidden = false;
+        button.onclick = () => trainingAccounts(teams);
+    } catch (err) { showToast(err.message,'error'); }
+}
+
+function trainingDialog(parent, title) {
+    const box = document.createElement('dialog');
+    box.className = 'hire';
+    box.style.width = 'min(580px,95vw)';
+    box.innerHTML = `<div class="flex-between"><h2>${title}</h2>
+        <button type="button" class="btn btn-secondary" data-close>Cerrar</button></div>
+        <p role="alert"></p><form></form>`;
+    parent.append(box);
+    const close = box.querySelector('[data-close]');
+    close.onclick = () => box.close();
+    box.oncancel = e => { if (close.disabled) e.preventDefault(); };
+    box.onclose = () => box.remove();
+    box.showModal();
+    return {box, close, form:box.querySelector('form'), error:box.querySelector('[role=alert]')};
+}
+
+function trainingList(form, rows, selected=[], occupied={}) {
+    form.insertAdjacentHTML('afterbegin',`<input class="form-control" type="search" placeholder="Buscar agente">
+        <div class="perm-scroll">${rows.map(r=>`<label class="perm-line">
+        <input type="checkbox" name="account" value="${r.id}" ${selected.includes(r.id)?'checked':''}
+        ${occupied[r.id]?'disabled':''}><span translate="no">${escapeHtml(r.username || r.name)}</span>
+        ${occupied[r.id]?'<small translate="no"> · '+escapeHtml(occupied[r.id])+'</small>':''}</label>`).join('')}</div>`);
+    form.querySelector('[type=search]').oninput = e => {
+        const q = e.target.value.trim().toLowerCase();
+        form.querySelectorAll('label.perm-line').forEach(row => {
+            row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
+        });
+    };
+    return () => Array.from(form.querySelectorAll('[name=account]:checked'),b=>Number(b.value));
+}
+
+function trainingAccounts(teams) {
+    const {box,close,form,error} = trainingDialog(document.querySelector('#page-content'),'Cuentas de capacitación');
+    const select = document.createElement('select');
+    select.className = 'form-control';
+    teams.forEach(t=>select.add(new Option(t.label||t.username,t.id)));
+    form.before(select);
+    const path = '/api/training-accounts';
+    async function load() {
+        select.disabled = true;
+        form.replaceChildren();
+        error.textContent = '';
+        try {
+            const team = Number(select.value);
+            const snapshot = await api(path+'?team='+team);
+            form.innerHTML = '<button class="btn btn-primary" type="submit">Guardar</button>';
+            const selected = trainingList(form,snapshot.members,snapshot.account_ids,snapshot.other_leads);
+            form.onsubmit = async e => {
+                e.preventDefault();
+                if (close.disabled) return;
+                const account_ids = selected();
+                if (snapshot.account_ids.some(i=>!account_ids.includes(i)) &&
+                    !panelConfirm('Se desvincularán las cuentas retiradas de los alumnos en capacitación. ¿Continuar?')) return;
+                select.disabled = close.disabled = true;
+                try {
+                    await api(path,{method:'PUT',body:{team,account_ids,previous:snapshot.previous}});
+                    showToast(window.panelText('Guardado'),'success');
+                    await load();
+                } catch (err) { error.textContent = err.message; }
+                finally { select.disabled = close.disabled = false; }
+            };
+        } catch (err) { error.textContent = err.message; }
+        finally { select.disabled = false; }
+    }
+    select.onchange = load;
+    load();
+}
+
+function trainingPasswords(parent, rows) {
+    if (!rows.length) return showToast(window.panelText('No hay miembros asignados.'),'error');
+    const {box,close,form,error} = trainingDialog(parent,'Cambiar contraseñas');
+    form.innerHTML = `<label><input type="checkbox" name="random" checked> Generar contraseñas aleatorias</label>
+        <label>Nueva contraseña<input class="form-control" type="password" autocomplete="new-password"
+            name="password" required minlength="6" maxlength="128" disabled></label>
+        <button type="submit" class="btn btn-primary">Cambiar contraseñas</button>`;
+    const selected = trainingList(form,rows);
+    const {random,password} = form.elements;
+    random.onchange = () => { password.disabled = random.checked; password.value = ''; };
+    form.onsubmit = async e => {
+        e.preventDefault();
+        if (close.disabled) return;
+        const user_ids = selected();
+        if (!user_ids.length || user_ids.length>500) {
+            error.textContent = window.panelText('Seleccione entre 1 y 500 cuentas.');
+            return;
+        }
+        if (!panelConfirm('Se cerrarán las sesiones de las cuentas seleccionadas. ¿Continuar?')) return;
+        const body = {user_ids,random:random.checked};
+        if (!body.random) body.password = password.value;
+        close.disabled = true;
+        error.textContent = '';
+        try {
+            const result = await api('/api/agent/members/passwords',{method:'POST',body});
+            form.replaceChildren();
+            form.onsubmit = null;
+            error.textContent = window.panelText('Contraseñas actualizadas');
+            if (result.results.length) {
+                form.innerHTML = '<p>Copie las contraseñas ahora. No se mostrarán al cerrar.</p>' +
+                    '<textarea class="form-control" translate="no" readonly rows="8"></textarea>' +
+                    '<button class="btn btn-secondary" type="button">Copiar</button>';
+                const output = form.querySelector('textarea');
+                const names = new Map(rows.map(r=>[r.id,r.name]));
+                output.value = result.results.map(r=>names.get(r.id)+'\t'+r.password).join('\n');
+                form.querySelector('button').onclick = async () => {
+                    output.select();
+                    try { await navigator.clipboard.writeText(output.value); }
+                    catch { error.textContent = window.panelText('Copie el texto seleccionado.'); }
+                };
+            }
+        } catch (err) { error.textContent = err.message; }
+        finally { close.disabled = false; }
     };
 }

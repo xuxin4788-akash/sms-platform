@@ -97,7 +97,7 @@ def install(app, deps):
                 allowed = {'get_me','staff_candidates','staff_review','staff_attachment'}
                 allowed.update({'staff_links','staff_summary','change_password'} if user['role']=='hr_recruiter' else {'staff_targets'})
                 if request.endpoint not in allowed and training_lead(user):
-                    allowed.update({'agent_report','agent_voice','lead_password','work_watch','staff_directory'})
+                    allowed.update({'agent_report','agent_voice','trainer_passwords','lead_password','work_watch','staff_directory'})
                 if request.endpoint not in allowed:
                     return jsonify(error='Acceso restringido'),403
             if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory','staff_candidates','staff_review','staff_attachment'):
@@ -549,6 +549,7 @@ def install(app, deps):
                 'role_label': ROLE_LABELS.get(g.user['role'], g.user['role']),
                 'permissions': [p for p in permissions if p not in RETIRED_PAGE_IDS],
                 'permsConfigured': perms_configured,
+                'training_access': role=='team_admin' and business_policy.training_access(db,g.user['id']),
                 'staff_onboarding': role=='team_admin' and business_policy.onboarding_enabled(db,g.user['id']),
                 'case_import': role=='team_admin' and business_policy.case_access(db,g.user['id']),
                 'work_watch': g.watch_enabled,

@@ -28,8 +28,10 @@ def release_training(db, team, actor):
     rows = db.execute("""SELECT b.id FROM staff_bindings b
         JOIN users t ON t.id=b.bound_by
         JOIN staff_profiles p ON p.id=b.profile_id
-        WHERE t.role='trainer' AND t.team_creator_id=? AND p.stage='in_training'
-          AND b.ended_at IS NULL ORDER BY b.id""", (team,)).fetchall()
+        WHERE ((t.role='trainer' AND t.team_creator_id=?) OR EXISTS (
+            SELECT 1 FROM access_grants a WHERE a.subject_id=? AND a.team_id=a.subject_id
+              AND a.capability='training_account' AND a.resource=CAST(b.account_id AS TEXT)))
+          AND p.stage='in_training' AND b.ended_at IS NULL ORDER BY b.id""", (team,team)).fetchall()
     close_bindings(db, [r['id'] for r in rows], actor, 'policy_disabled')
 
 
@@ -48,3 +50,13 @@ def forget_lead(db, uid):
 def remove_lead(db, uid, actor):
     release_roster(db, uid, actor)
     forget_lead(db, uid)
+
+
+def training_bindings(db, team):
+    """Map live accounts to bindings; never make a formal or foreign binding available."""
+    rows = db.execute("""SELECT b.id,b.account_id,p.stage,r.team_creator_id AS origin
+        FROM staff_bindings b JOIN users u ON u.id=b.account_id
+        JOIN staff_profiles p ON p.id=b.profile_id LEFT JOIN users r ON r.id=p.recruiter_id
+        WHERE u.team_creator_id=? AND b.ended_at IS NULL""", (team,)).fetchall()
+    return {r['account_id']: r['id'] if r['stage']=='in_training' and r['origin']==team else None
+            for r in rows}

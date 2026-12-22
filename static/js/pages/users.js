@@ -111,6 +111,7 @@ export function createPage({
                     if (!container.querySelector('[data-staff]')) btn.insertAdjacentHTML('beforebegin', StaffUI.button());
                     container.querySelector('[data-staff]').hidden = actions.manage === false;
                 }
+                window.trainingPoolEntry(btn);
                 btn.style.display = actions.manage === false || actions.voice === false ? 'none' : '';
                 btn.textContent = smsText('Asignar extensiones pendientes','一键补分配分机');
                 btn.onclick = () => refillPhones(container);

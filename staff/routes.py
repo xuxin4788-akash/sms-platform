@@ -135,7 +135,7 @@ def install(app, get_db, login_required, lock, permissions):
                 ON q.binding_id=b.id AND q.decision IS NULL
                 WHERE b.id=? AND b.profile_id=? AND b.account_id=? AND b.ended_at IS NULL""",
                 (bid,pid,account)).fetchone()
-            if training and (not row or row['bound_by'] != uid):
+            if training and not row:
                 return denied
             if not row or row['id'] != data.get('pending'):
                 return stale
