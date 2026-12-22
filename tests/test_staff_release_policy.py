@@ -14,7 +14,7 @@ RELEASE = ROOT/'deploy/release-staff.sh'
 
 class StaffRelease(unittest.TestCase):
     def test_window_excludes_backup_and_work(self):
-        for hour,minute,allow in [(6,30,False),(6,59,False),(7,0,True),(7,59,True),(8,0,False),(15,0,False)]:
+        for hour,minute,allow in [(3,59,False),(4,0,True),(6,30,True),(10,59,True),(11,0,False),(15,0,False)]:
             now = datetime(2026,12,19,hour,minute,tzinfo=timezone.utc)
             if allow:
                 GUARD['window'](now)

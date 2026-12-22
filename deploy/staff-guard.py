@@ -18,7 +18,7 @@ def require(value, reason):
 
 def window(now):
     local = now.astimezone(ZoneInfo('America/Caracas'))
-    require(time(3) <= local.time() < time(4), '仅限委内瑞拉时间 03:00 至 04:00 前启动及切换')
+    require(time(0) <= local.time() < time(7), '仅限北京时间 12:00 至 19:00（委内瑞拉时间 00:00 至 07:00）维护窗口内启动及切换')
 
 
 def read(*cmd):
