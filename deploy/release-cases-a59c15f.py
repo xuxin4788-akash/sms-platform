@@ -19,7 +19,9 @@ import time
 import types
 from zoneinfo import ZoneInfo
 
-BASE = 'c82b2c600b622eeeef393d0b2ce028b2859da243'
+# Production advanced through release tooling only. Its app image is still the
+# verified c82b2c6 build. Restore the exact checkout and image independently.
+BASE = 'f19e0e5c4a177794c43732fce43fa12d4a46a9c4'
 TARGET = 'a59c15f31e84acc943d080afa01485e48a2e374b'
 OLD = 'sha256:544453447338e9a16242ee53130fda7764f5deb749484c3123d659a47f289db7'
 ROOT = Path('/opt/sms-platform')
@@ -243,7 +245,7 @@ def rehearsal(out, script, checks):
 
 def tags():
     suffix = t.D.name.removeprefix(PREFIX)
-    return 'sms-local:cases-a59c15f-' + suffix, 'sms-local:rollback-c82b2c6-' + suffix
+    return 'sms-local:cases-a59c15f-' + suffix, f'sms-local:rollback-{BASE[:7]}-{suffix}'
 
 
 def manifest():

@@ -14,6 +14,8 @@ from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'deploy/release-cases-a59c15f.py'
+BASE = 'f19e0e5c4a177794c43732fce43fa12d4a46a9c4'
+IMAGE_SOURCE = 'c82b2c600b622eeeef393d0b2ce028b2859da243'
 TARGET = 'a59c15f31e84acc943d080afa01485e48a2e374b'
 
 
@@ -22,7 +24,7 @@ class CasesCutover(unittest.TestCase):
         self.m = m = types.ModuleType('release')
         exec(compile(SCRIPT.read_bytes(), str(SCRIPT), 'exec'), vars(m))
         self.assertEqual(m.TARGET, TARGET)
-        self.assertEqual(m.BASE, 'c82b2c600b622eeeef393d0b2ce028b2859da243')
+        self.assertEqual(m.BASE, BASE)
         if not shutil.which('git') or not (ROOT / '.git').exists():
             self.skipTest('requires release git history')
         previous = os.getcwd()
@@ -32,6 +34,17 @@ class CasesCutover(unittest.TestCase):
         self.h, self.t = m.h, m.t
         self.h.print = Mock()
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_production_checkout_and_image_are_pinned_separately(self):
+        h, t = self.h, self.t
+        self.assertEqual((h.BASE, t.B), (BASE, BASE))
+        self.assertEqual(t.OLD, 'sha256:544453447338e9a16242ee53130fda7764f5deb749484c3123d659a47f289db7')
+        t.D = self.tmp / (self.m.PREFIX + 'abcd1234')
+        self.assertEqual(self.m.tags()[1], 'sms-local:rollback-f19e0e5-abcd1234')
+        h.git('diff', '--quiet', IMAGE_SOURCE, BASE, '--', '.', ':!deploy', ':!tests')
+        for head in (IMAGE_SOURCE, TARGET):
+            with patch.object(h, 'git', side_effect=[b'main', head.encode()]):
+                self.assertRaisesRegex(RuntimeError, '生产基线错误', h.clean)
 
     def test_pins_and_target_manifest(self):
         data = self.m.manifest()
@@ -60,6 +73,8 @@ class CasesCutover(unittest.TestCase):
         def save(**fields):
             h.atomic(m.RECEIPT, json.dumps({**valid, **fields}).encode())
 
+        save(base=IMAGE_SOURCE)
+        self.assertRaises(RuntimeError, m.evidence, cfg, b'mx')
         save(target=m.BASE)
         self.assertRaises(RuntimeError, m.evidence, cfg, b'mx')
         save()
@@ -219,7 +234,9 @@ class CasesCutover(unittest.TestCase):
             self.assertRaisesRegex(
                 RuntimeError, 'failed logs', m.switch, self.tmp, (0, 0), {}, b'mx', b'safe', t.WebTiming()
             )
-        self.assertEqual(head, m.BASE)
+        self.assertEqual(head, BASE)
+        h.git.assert_any_call('reset', '--keep', BASE)
+        h.verify.assert_called_with(BASE, (0, 0))
         self.assertEqual(h.start_web.call_args_list, [call(t.NEW), call(m.OLD)])
         self.assertEqual(sum(bool(c.kwargs.get('write')) for c in h.sql.call_args_list), 1)
         data = (self.tmp / 'errors.json').read_text()
