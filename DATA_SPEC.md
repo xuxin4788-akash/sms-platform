@@ -640,8 +640,8 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 ### 安装和访问
 
-- 先有 staff v2。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在事务内新增六张表，在 `module_migrations` 登记 cases v1。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
-- `#/case-imports` 与 `/api/cases/*` 共用授权。系统管理员必须选择团队，可跨团队逐一管理。团队管理员仅能操作自己的团队，要求账号启用未归档、`business_access` 归属一致、`case_import === true` 且具备 manage（沿用现有缺省授权）。仅系统管理员能在团队 Permisos 开关，沿用 access_history 审计。关闭后保留所有批次与版本。普通员工、组长、招聘和培训无权访问。
+- 先有 staff v2。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在事务内新增八张表，在 `module_migrations` 登记 cases v1。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
+- `#/case-imports`、`#/account-stages` 与 `/api/cases/*` 共用授权。系统管理员必须选择团队，可跨团队逐一管理。团队管理员仅能操作自己的团队，要求账号启用未归档、`business_access` 归属一致、`case_import === true` 且具备 manage（沿用现有缺省授权）。仅系统管理员能在团队 Permisos 开关，沿用 access_history 审计。关闭后保留所有批次与版本。普通员工、组长、招聘和培训无权访问。
 - 所有查询按团队隔离，甲方代码在团队内唯一。甲方停用后拒绝新导入，保留历史。币种和国家在创建时确定，避免旧金额更换口径。导入不写入通讯录、员工档案、发送流水或计费表，也不触发发送。
 
 ### 规则版本
@@ -661,7 +661,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 ```
 
 - columns 可用字段另含 debtor_name、phone、identity、dpd、bucket、principal、total_due、currency、assigned_date、due_date、paid_date_ve。未显式设置的列按中英西别名推荐。可指定 sheet_name、header_row（从 1 开始），默认首张工作表、前 15 行找案件号表头。支持 UTF-8（含 BOM）、Latin-1 逗号或分号 CSV、只读 XLSX。限制 10 MiB、5 万数据行、256 列、XLSX 解压总计 64 MiB。空行及默认忽略的总计行不参与统计。身份证号只保留 staff.risk 同域 HMAC，电话仅留末 10 位数字。异常表只留行号、类型、必要的案件及催收员引用，不存原始行。
-- priority_scoring 保留两组非负整数权重字典 dpd_weights、amount_weights 与非负整数 no_touch_days_bonus、promise_overdue_bonus。阶段 3B 只读评分，不发起派案。
+- priority_scoring 保留两组非负整数权重字典 dpd_weights、amount_weights 与非负整数 no_touch_days_bonus、promise_overdue_bonus。仅保存和校验规则，暂缓评分接口与优先级列表。
 - bonus_tiers 的 metric 为 recovery_rate（基点）或 collected_amount（micros）。buckets 是账龄名到阶梯数组的映射。每阶 min、max 为闭区间，升序不重叠，rate_bps 为 0–10000，flat_bonus_micros 为非负整数。向 rules/validate 提交 spec 和 sample（bucket、collected_amount_micros，按回收率时加 recovery_rate_bps）仅试算单一命中阶梯。结果为实收微单位乘费率基点整除 10000 加固定微单位，未达档为零。不入账、不改变结算。
 
 ### 业务日、归属和幂等
@@ -672,19 +672,18 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - 未匹配行保留并登记异常。以同团队工号人工补绑，缺案件的回款需先导入对应分案再补绑。异常 ID 复用对应业务行的 UUID，解决后记录操作者与时间。导入时统计为快照，总行数等于有效（含未匹配）、重复、错误之和，金额只汇总有效行。分案优先 total_due，缺失取 principal，回款取严格正数 paid_amount。
 - 提交按团队加锁，同团队、甲方、类型下已提交的相同文件 SHA256 拒绝再提交。批次与明细、异常同事务写入。作废要求原因，记录人和时间，仅将批次及其明细标为 voided，保留异常与版本，可重导。仍被有效回款引用的分案须先作废相应回款批次，防止悬空归属。
 
-## 阶段 3B · 催收优先级评分与业绩奖金试算
+## 阶段 3B · 账户阶段与业绩奖金试算
 
-沿用 cases v1 权限和既有数据。系统管理员必须指定团队，团队管理员须拥有本队 case_import 与 manage。所有查询限定该团队的一个甲方，金额沿用该甲方币种。日期按 America/Caracas 自然日，含首尾日。指定规则版本必须属于本团队、当前甲方或团队通用且类型相符，可试算未激活版本。未指定时按甲方激活版本、团队通用激活版本顺序选取。无规则返回 rule=null，得分或奖金为零。所有计算使用整数，超出 JS 安全整数的 JSON 值以十进制字符串传输。分析操作不改数据、不派案、不触发短信或外呼、不计费。
+沿用 cases v1 权限和既有数据。系统管理员必须指定团队，团队管理员须拥有本队 case_import 与 manage。所有查询限定该团队的一个甲方，金额沿用该甲方币种。日期按 America/Caracas 自然日，含首尾日。指定规则版本必须属于本团队、当前甲方或团队通用且类型相符，可试算未激活版本。未指定时按甲方激活版本、团队通用激活版本顺序选取。无规则返回 rule=null，奖金为零。所有计算使用整数，超出 JS 安全整数的 JSON 值以十进制字符串传输。分析操作不改数据、不派案、不触发短信或外呼、不计费。
 
-### 优先级
+### 账户阶段
 
-- GET `/api/cases/priority` 默认查含今天在内最近 30 个委案日。可筛选账龄、自然人和组长。默认仅看 active 且剩余应还大于零，only_open=0 包括未匹配与已结清，均排除作废。为保证全局排序，过滤委案日、归属、账龄和状态后最多取 5000 件，超限要求缩小范围，不截取部分数据冒充完整排序。
-- 应还取 total_due_micros，只有空值才取 principal_micros。已还为同团队、甲方、分案 ID 的全部 matched 回款，独立于委案日筛选。剩余为 max(应还 − 已还, 0)。1 货币单位为 1,000,000 micros。small 为剩余不足 100 单位，medium 为 100（含）至 500（不含），large 为 500 及以上。
-- 触达按当前团队管理员与所属账号、去非数字后的手机末 10 位匹配，无号码不互相匹配。取过去 90 天内最近一次非 failed 短信创建、通话发起（缺失用创建时间）或联系人创建时间。现有 contacts 没有编辑时间或逐条变更历史，无法把后续编辑当作有时间证据的触达。未触达天数取距最近触达的完整 24 小时数，无记录用 VE 今天与委案日的日差，均限制为 0–30。承诺独立判断，同队同尾号任一联系人 remark 为 Promesa de pago 且 next_follow_up_at 早于当前 UTC 即计一次，联系人创建时间不限。
-- 评分为 dpd_weights[账龄] + amount_weights[剩余金额档] + 未触达天数 × no_touch_days_bonus + 逾期承诺加分，缺档按零，逾期才加 promise_overdue_bonus。按总分、剩余、dpd 降序，最后按案件内部 ID 升序。先排序再分页，每页默认 50，上限 100。
+- 团队字典 `case_stages` 按 sort_order、code 升序展示。code 在团队内忽略大小写唯一，建立后不可修改，按原大小写对应奖金 buckets。保留 SIN_ETAPA 表示未配置。停用不改变既有分配，禁止新分配。
+- `case_account_stages` 记录团队、账号、阶段、分配人、备注与 UTC 半开区间 [started_at, ended_at)。每个团队账号最多一条未关闭记录。仅可批量分配本队启用且未归档的 team_member。按用户 ID 顺序加锁，整批验证，重复分配跳过，换阶段先结束再新增，传 null 解除。生效日按 VE 零点换算，省略时取当前 UTC，不允许早于最新区间起点或已解除的结束时刻。未来生效的分配到时才计入当前人数。
+- `stage_source=account_stage` 为默认口径。委案按 assigned_date、回款按 paid_date_ve 各自计算 VE 日的 UTC 区间 [lo, hi)。按同队 account_id 匹配 started_at < hi 且 ended_at 为空或大于 lo 的非空区间。仅一个不同阶段时采用其 code。无账户、无匹配或同日跨不同阶段均记为 SIN_ETAPA。`case_bucket` 改用委案账龄，回款沿用关联分案账龄。bucket 参数按所选口径精确过滤。
 
 ### 业绩与奖金
 
 - GET `/api/cases/performance` 默认本月首日至今天。委案取 assigned_date 范围内 active 的应还及件数。回款独立取 paid_date_ve 范围内 matched 的实收及笔数，即使对应委案在期外也计入。回款账龄取关联分案。按分案、回款各自保存的 staff_profile_id（默认，跨账号合并）或 lead_id 汇总。作废排除，未匹配行、缺少员工或所选归属的记录只计入 unmatched_count 与 unmatched_amount_micros（未归属委案应还与回款实收合计），不计入个人或组长合计。
-- 每个主体、每个账龄分别计算。回款率基点为实收 micros × 10000 整除委案 micros，分母为零取零。展示实际值，recovery_rate 阶梯匹配最高取 10000，collected_amount 按实际实收 micros 匹配。沿用 simulate 的闭区间阶梯，奖金为实收 micros × rate_bps 整除 10000 再加 flat_bonus_micros，无规则或未命中取零。主体奖金累加各账龄结果，总奖金累加各主体结果，汇总回款率按汇总金额重新计算。
-- GET `/api/cases/performance/export` 使用相同筛选与试算逻辑。UTF-8 BOM CSV 每个主体一行，buckets 为分账龄 JSON，文本前导公式字符加单引号转义。导出不含证件、手机号或原始导入行。
+- 每个主体、每个阶段或账龄分别计算。回款率基点为实收 micros × 10000 整除委案 micros，分母为零取零。展示实际值，recovery_rate 阶梯匹配最高取 10000，collected_amount 按实际实收 micros 匹配。沿用 simulate 的闭区间阶梯，奖金为实收 micros × rate_bps 整除 10000 再加 flat_bonus_micros，无规则或未命中取零。主体奖金累加各阶段或账龄结果，总奖金累加各主体结果，汇总回款率按汇总金额重新计算。
+- GET `/api/cases/performance/export` 使用相同筛选与试算逻辑。UTF-8 BOM CSV 每个主体一行，buckets 为分阶段或分账龄 JSON，文本前导公式字符加单引号转义。导出不含证件、手机号或原始导入行。

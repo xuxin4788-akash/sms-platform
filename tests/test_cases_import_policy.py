@@ -24,6 +24,11 @@ class Cases(base.PolicyTest):
                 schema.init(db, runtime=True)
             if db.db_type == 'postgres':
                 db.execute(schema.contract())
+                for table in ('case_stages', 'case_account_stages'):
+                    db.execute(f'GRANT DELETE ON {table} TO sms_runtime')
+                    with self.assertRaisesRegex(Exception, 'Invalid cases permissions'):
+                        db.execute(schema.contract())
+                    db.rollback()
                 db.execute('GRANT DELETE ON case_import_batches TO sms_runtime')
                 with self.assertRaisesRegex(Exception, 'Invalid cases permissions'):
                     db.execute(schema.contract())
@@ -384,7 +389,7 @@ class Analytics(base.PolicyTest):
                 )
             db.commit()
 
-        def req(path, body=None, who='boss', status=200):
+        def req(path, body=None, who='boss', status=200, method='POST'):
             c = a.app.test_client()
             with c.session_transaction() as sess:
                 sess.update(user_id=ids[who], session_token='fixture')
@@ -392,12 +397,13 @@ class Analytics(base.PolicyTest):
             res = (
                 c.get(url)
                 if body is None
-                else c.post(url, data=body) if 'file' in body else c.post(url, json=body)
+                else c.post(url, data=body) if 'file' in body else c.open(url, method=method, json=body)
             )
             self.assertEqual(res.status_code, status, (path, who, res.status_code, res.json))
             return res.json if res.is_json else res.data
 
-        req('priority', status=403)
+        req('stages', status=403)
+        req('priority', status=404)
         with a.app.app_context():
             db = a.get_db()
             for uid in (team, ids['other']):
@@ -409,12 +415,84 @@ class Analytics(base.PolicyTest):
             db.commit()
         cid = req('clients', dict(code='C', name='C', country='mx', currency='MXN'), status=201)['id']
         query = f'?client_id={cid}&date_from=2024-01-01&date_to=2024-01-31'
-        for path in ('priority', 'performance', 'performance/export'):
+        for path in ('performance', 'performance/export'):
             for role in ('u1', 'lead', 'trainer', 'hr', 'other'):
                 req(path + query, who=role, status=403)
             req(path + query, who='admin', status=400)
             req(path + query + f'&team_id={team}', who='admin')
-        req('priority' + query + '&per_page=101', status=400)
+        for role in ('u1', 'lead', 'trainer', 'hr'):
+            req('stages', who=role, status=403)
+            req('account-stages', who=role, status=403)
+        req('stages', who='admin', status=400)
+        req('stages', dict(code='x!', name='A'), status=400)
+        req('stages', dict(code='SIN_ETAPA', name='A'), status=400)
+        first = req('stages', dict(code='D0', name='Day', sort_order=10), status=201)['id']
+        second = req('stages', dict(code='S1', name='Late'), status=201)['id']
+        foreign = req('stages', dict(code='D0', name='Other'), who='other', status=201)['id']
+        req('stages', dict(code='d0', name='Conflict'), status=409)
+        req('stages/' + first, dict(code='Other'), method='PUT', status=400)
+        req('stages/' + first, dict(name='New name'), method='PUT')
+        u1, u2 = ids['u1'], ids['u2']
+        path = 'account-stages/assign'
+        history = f'account-stages/{u1}/history'
+        req(history, who='other', status=403)
+
+        def assign(accounts, sid, day, status=200):
+            return req(
+                path, dict(account_ids=accounts, stage_id=sid, effective_date=day, note='Test'), status=status
+            )
+
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute(
+                "INSERT INTO users(username,role,team_creator_id,password_hash) VALUES ('outside','team_member',?,'x')",
+                (ids['other'],),
+            )
+            outside = db.execute("SELECT id FROM users WHERE username='outside'").fetchone()['id']
+            db.execute("UPDATE users SET is_active=0 WHERE id=?", (u2,))
+            db.commit()
+        for invalid in (u2, ids['lead'], ids['hr'], ids['trainer'], team, outside):
+            assign([u1, invalid], first, '2024-01-01', 403)
+        assign([u1], foreign, '2024-01-01', 403)
+        assign([u1], first, '2024-02-30', 400)
+        self.assertEqual(req(history)['history'], [])
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE users SET is_active=1 WHERE id=?", (u2,))
+            db.commit()
+        self.assertEqual(assign([u1, u2], first, '2024-01-01')['changed'], 2)
+        self.assertEqual(assign([u1, u2], first, '2024-01-02')['changed'], 0)
+        self.assertEqual([r['account_count'] for r in req('stages')['stages']], [0, 2])
+        account = req('account-stages?q=u1&stage_id=' + first)['accounts'][0]
+        self.assertEqual(
+            (account['staff_number'], account['lead_id'], account['stage_code']), ('N123', ids['lead'], 'D0')
+        )
+        with a.app.app_context():
+            db = a.get_db()
+            with self.assertRaises(Exception) as duplicate:
+                db.execute(
+                    """INSERT INTO case_account_stages(id,team_id,account_id,stage_id,started_at,assigned_by,created_at)
+                         SELECT 'duplicate',team_id,account_id,stage_id,started_at,assigned_by,created_at
+                         FROM case_account_stages WHERE account_id=?""",
+                    (u1,),
+                )
+            self.assertIn('unique', str(duplicate.exception).lower())
+            db.rollback()
+        assign([u1], second, '2024-01-15')
+        assign([u1, u2], None, '2024-01-14', 409)
+        rows = req(history)['history']
+        self.assertEqual([r['code'] for r in rows], ['S1', 'D0'])
+        self.assertEqual(rows[1]['ended_at'], '2024-01-15 04:00:00')
+        self.assertEqual(rows[0]['started_at'], rows[1]['ended_at'])
+        req('stages/' + first, dict(is_active=False), method='PUT')
+        assign([u1], first, '2024-01-16', 403)
+        assign([u2], None, '2024-01-16')
+        assign([u2], second, '2024-01-15', 409)
+        self.assertEqual(
+            [r['account_id'] for r in req('account-stages?stage_id=SIN_ETAPA')['accounts']], [u2]
+        )
+        req('performance' + query + '&stage_source=bad', status=400)
+
         req('performance' + query + '&group_by=agent', status=400)
 
         def upload(kind, data):
@@ -435,78 +513,29 @@ class Analytics(base.PolicyTest):
             'repayment',
             'Caso,Fecha,Pago,Referencia\nA,2024-01-12,100,T1\nB,2024-01-12,200,T2\nC,2024-01-12,10,T3',
         )
-        q = req('priority' + query)
-        self.assertIsNone(q['rule'])
-        self.assertEqual(q['total'], 1)
-        self.assertEqual(q['items'][0]['priority_score'], 0)
-        self.assertEqual(req('priority' + query + '&only_open=0')['total'], 3)
-        with a.app.app_context():
-            db = a.get_db()
-            db.execute(
-                """INSERT INTO contacts(name,phone,remark,created_at,next_follow_up_at,created_by)
-                VALUES ('p','+52 5512345678','Promesa de pago','2023-12-01','2024-01-01',?)""",
-                (team,),
-            )
-            for uid, status in [(team, 'failed'), (ids['other'], 'sent')]:
-                db.execute(
-                    "INSERT INTO sms_records(created_by,phone,content,status) VALUES (?,'5512345678','x',?)",
-                    (uid, status),
-                )
-            db.execute(
-                """INSERT INTO voice_records(created_by,phone,script,initiated_at)
-                          VALUES (?,'5512345679','x',?)""",
-                (ids['u1'], datetime.utcnow() - timedelta(days=2)),
-            )
-            db.commit()
 
         def activate(kind, spec, client=None):
             rid = req('rules', dict(kind=kind, name='Test', spec=spec, client_id=client), status=201)['id']
             req('rules/' + rid + '/activate', {})
             return rid
 
-        weights = dict(
-            dpd_weights={'M0': 7},
-            amount_weights={'medium': 9},
-            no_touch_days_bonus=2,
-            promise_overdue_bonus=11,
-        )
-        general = activate('priority_scoring', weights)
-        row = req('priority' + query)['items'][0]
-        self.assertEqual(
-            (row['remaining_micros'], row['priority_score'], row['staff_number']), (450000000, 87, 'N123')
-        )
-        self.assertEqual(
-            row['score_breakdown'],
-            dict(dpd_score=7, amount_score=9, no_touch_score=60, promise_overdue_score=11),
-        )
-        self.assertNotIn('identity_hash', row)
-        self.assertEqual(
-            req('priority' + query + '&only_open=0&staff_profile_id=p&bucket=M1')['items'][0][
-                'no_touch_days'
-            ],
-            2,
-        )
-        specific = activate('priority_scoring', dict(weights, promise_overdue_bonus=0), cid)
-        self.assertEqual(req('priority' + query)['rule']['id'], specific)
-        self.assertEqual(
-            req('priority' + query + '&rule_version_id=' + general)['items'][0]['priority_score'], 87
-        )
-        paged = 'priority'+query+'&only_open=0&per_page=1'
-        self.assertEqual(req(paged+'&page=2')['items'][0]['external_case_id'], 'C')
-        self.assertEqual(req(paged+'&page=3')['items'][0]['external_case_id'], 'B')
-        self.assertEqual(req(paged+'&lead_id='+str(ids['lead']))['total'],2)
-        with patch('cases.analytics.CASE_LIMIT',1):
-            req(paged,status=400)
-        req('performance' + query + '&rule_version_id=' + general, status=403)
+        calendar = query
+        query += '&stage_source=case_bucket'
         self.assertEqual(req('performance' + query)['summary']['bonus_micros'], 0)
         tier = dict(min=1800, max=2000, rate_bps=100, flat_bonus_micros=2)
         rid = activate(
             'bonus_tiers',
             dict(metric='recovery_rate', buckets={'M0': [tier], 'M1': [dict(tier, min=10000, max=10000)]}),
         )
-        payments_only = req('performance'+query.replace('2024-01-01','2024-01-12'))['summary']
-        self.assertEqual((payments_only['assigned_count'],payments_only['collected_count'],
-                          payments_only['recovery_rate_bps']),(0,2,0))
+        payments_only = req('performance' + query.replace('2024-01-01', '2024-01-12'))['summary']
+        self.assertEqual(
+            (
+                payments_only['assigned_count'],
+                payments_only['collected_count'],
+                payments_only['recovery_rate_bps'],
+            ),
+            (0, 2, 0),
+        )
         report = req('performance' + query)
         self.assertEqual(len(report['items']), 1)
         self.assertEqual(
@@ -534,6 +563,56 @@ class Analytics(base.PolicyTest):
         self.assertTrue(raw.startswith(b'\xef\xbb\xbf'))
         exported = list(csv.DictReader(raw.decode('utf-8-sig').splitlines()))
         self.assertEqual((exported[0]['staff_name'], exported[0]['bonus_micros']), ("'=Ana", '3000004'))
+
+        upload(
+            'assignment',
+            'Caso,Agente,Fecha asignacion,principal,Tramo\nD,u1,2024-01-15,300,M0\nE,u2,2024-01-20,90,M0\nF,N123,2024-01-20,10,M0',
+        )
+        upload('repayment', 'Caso,Fecha,Pago,Referencia\nA,2024-01-18,50,T4\nD,2024-01-16,100,T5')
+        stage_rule = activate(
+            'bonus_tiers',
+            dict(
+                metric='collected_amount',
+                buckets={
+                    'D0': [dict(tier, min=0, max=500000000, rate_bps=100, flat_bonus_micros=0)],
+                    'S1': [dict(tier, min=0, max=500000000, rate_bps=200, flat_bonus_micros=0)],
+                },
+            ),
+            cid,
+        )
+        report = req('performance' + calendar)
+        self.assertEqual(report['stage_source'], 'account_stage')
+        self.assertEqual(report['rule']['id'], stage_rule)
+        parts = report['items'][0]['buckets']
+        self.assertEqual(
+            [
+                (r['bucket'], r['assigned_amount_micros'], r['collected_amount_micros'], r['bonus_micros'])
+                for r in parts
+            ],
+            [
+                ('D0', 750000000, 300000000, 3000000),
+                ('S1', 300000000, 150000000, 3000000),
+                ('SIN_ETAPA', 100000000, 0, 0),
+            ],
+        )
+        self.assertEqual(report['summary']['bonus_micros'], 6000000)
+        self.assertEqual(
+            req('performance' + calendar + '&bucket=S1&group_by=lead')['summary']['collected_count'], 2
+        )
+        raw = req('performance/export' + calendar)
+        self.assertIn('SIN_ETAPA', raw.decode('utf-8-sig'))
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute(
+                "UPDATE case_account_stages SET ended_at='2024-01-15 10:00:00' WHERE account_id=? AND stage_id=?",
+                (u1, first),
+            )
+            db.execute(
+                "UPDATE case_account_stages SET started_at='2024-01-15 10:00:00' WHERE account_id=? AND stage_id=?",
+                (u1, second),
+            )
+            db.commit()
+        self.assertEqual(req('performance' + calendar + '&bucket=SIN_ETAPA')['summary']['assigned_count'], 3)
 
 
 class Cleaning(unittest.TestCase):

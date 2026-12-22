@@ -11,7 +11,7 @@ import business_policy
 from core.time_utils import VE_TZ
 from database.locks import lock_users
 from staff.risk import StaffError
-from . import analytics, imports, parser, rules
+from . import analytics, imports, parser, rules, stages
 from .resolver import Resolver
 from .rules import label, require
 
@@ -154,7 +154,8 @@ def install(app, get_db, login_required):
                     if role == 'team_admin' and team != uid:
                         raise PermissionError
                     if write:
-                        lock_users(db, uid, team)
+                        related = stages.account_ids(body) if path == 'account-stages/assign' else ()
+                        lock_users(db, uid, team, *related)
                         if not db.execute(
                             """SELECT 1 FROM users WHERE id=? AND role=? AND is_active=1
                                 AND deleted_at IS NULL AND session_token=?""",
@@ -181,9 +182,7 @@ def install(app, get_db, login_required):
                     return result
                 except PermissionError:
                     return jsonify(error='Acceso denegado / 无权访问'), 403
-                except analytics.QueueTooLarge:
-                    return jsonify(error='Más de 5000 casos. Reduzca el intervalo o filtre por tramo.'), 400
-                except Conflict:
+                except (Conflict, stages.Conflict):
                     return jsonify(error='Registro duplicado o en conflicto / 重复或存在关联记录'), 409
                 except StaffError:
                     return jsonify(error='Identidad no disponible / 证件处理不可用'), 503
@@ -199,21 +198,39 @@ def install(app, get_db, login_required):
 
         return wrap
 
-    def report(db, team, calculate):
+    def report(db, team):
         cid = one(db, team, 'case_clients', request.args['client_id'])['id']
-        return calculate(db, team, cid, request.args, datetime.utcnow())
+        return analytics.performance(db, team, cid, request.args, datetime.utcnow())
 
-    @route('priority', ('GET',))
-    def case_priority(db, team, body):
-        return jsonify(analytics.portable(report(db, team, analytics.priority)))
+    @route('stages', ('GET', 'POST'))
+    @route('stages/<sid>', ('PUT',))
+    def case_stages(db, team, body, sid=None):
+        if request.method in ('GET', 'HEAD'):
+            return jsonify(stages=stages.dictionary(db, team))
+        old = one(db, team, 'case_stages', sid) if sid else {}
+        key = stages.save(db, team, g.user['id'], body, old)
+        return jsonify(one(db, team, 'case_stages', key)), 200 if sid else 201
+
+    @route('account-stages', ('GET',))
+    def case_accounts(db, team, body):
+        return jsonify(accounts=stages.accounts(db, team, request.args))
+
+    @route('account-stages/<int:account_id>/history', ('GET',))
+    def case_stage_history(db, team, body, account_id):
+        require(0 < account_id < 2**31)
+        return jsonify(history=stages.history(db, team, account_id))
+
+    @route('account-stages/assign')
+    def case_stage_assign(db, team, body):
+        return jsonify(stages.assign(db, team, g.user['id'], body))
 
     @route('performance', ('GET',))
     def case_performance(db, team, body):
-        return jsonify(analytics.portable(report(db, team, analytics.performance)))
+        return jsonify(analytics.portable(report(db, team)))
 
     @route('performance/export', ('GET',))
     def case_performance_export(db, team, body):
-        data = analytics.csv_export(report(db, team, analytics.performance))
+        data = analytics.csv_export(report(db, team))
         return Response(
             data,
             mimetype='text/csv',

@@ -4,6 +4,24 @@ SET LOCAL TIME ZONE 'UTC';
 SET LOCAL lock_timeout='5s';
 SELECT pg_advisory_xact_lock(hashtext('sms_platform_init_db'));
 -- BEGIN CASES
+CREATE TABLE IF NOT EXISTS case_stages (
+ id TEXT PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES users(id),
+ code TEXT NOT NULL, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0,
+ is_active BOOLEAN NOT NULL DEFAULT TRUE, created_by INTEGER NOT NULL REFERENCES users(id),
+ created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL,
+ UNIQUE(team_id,code), UNIQUE(team_id,id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS case_stage_code_ci ON case_stages(team_id,lower(code));
+CREATE TABLE IF NOT EXISTS case_account_stages (
+ id TEXT PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES users(id),
+ account_id INTEGER NOT NULL REFERENCES users(id), stage_id TEXT NOT NULL,
+ started_at TIMESTAMP NOT NULL, ended_at TIMESTAMP, assigned_by INTEGER NOT NULL REFERENCES users(id),
+ note TEXT DEFAULT '', created_at TIMESTAMP NOT NULL,
+ CHECK(ended_at IS NULL OR ended_at>=started_at),
+ FOREIGN KEY(team_id,stage_id) REFERENCES case_stages(team_id,id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS case_live_account_stage ON case_account_stages(team_id,account_id) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS case_account_stage_hist ON case_account_stages(team_id,account_id,started_at);
 CREATE TABLE IF NOT EXISTS case_clients (
  id TEXT PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES users(id),
  code TEXT NOT NULL, name TEXT NOT NULL, country TEXT NOT NULL, currency TEXT NOT NULL,
@@ -86,8 +104,8 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER case_rule_frozen BEFORE UPDATE OF id,team_id,client_id,version,kind,name,spec_json,created_by,created_at
  ON case_rule_versions FOR EACH ROW EXECUTE FUNCTION case_rule_immutable();
-REVOKE ALL ON case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues FROM PUBLIC,sms_runtime;
-GRANT SELECT,INSERT,UPDATE ON case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues TO sms_runtime;
+REVOKE ALL ON case_stages,case_account_stages,case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues FROM PUBLIC,sms_runtime;
+GRANT SELECT,INSERT,UPDATE ON case_stages,case_account_stages,case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues TO sms_runtime;
 -- BEGIN CONTRACT
 DO $$
 DECLARE t text; idx text;
@@ -96,16 +114,26 @@ BEGIN
      AND tgname='case_rule_frozen' AND tgenabled IN ('O','A')) THEN
    RAISE EXCEPTION 'Missing immutable rule trigger';
  END IF;
- FOREACH idx IN ARRAY ARRAY['case_general_version','case_live_rule','case_live_file','case_live_assignment','case_live_payment'] LOOP
+ FOREACH idx IN ARRAY ARRAY['case_live_account_stage','case_general_version','case_live_rule','case_live_file','case_live_assignment','case_live_payment'] LOOP
    IF NOT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid=to_regclass(idx)
      AND indisunique AND indisvalid AND indisready AND indpred IS NOT NULL) THEN
      RAISE EXCEPTION 'Invalid cases unique index %',idx;
    END IF;
  END LOOP;
+ IF NOT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid=to_regclass('case_account_stage_hist')
+     AND indrelid='case_account_stages'::regclass AND indisvalid AND indisready AND indpred IS NULL)
+    OR NOT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid=to_regclass('case_stage_code_ci')
+     AND indrelid='case_stages'::regclass AND indisvalid AND indisready AND indisunique)
+    OR NOT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid=to_regclass('case_live_account_stage')
+     AND indrelid='case_account_stages'::regclass AND pg_get_expr(indpred,indrelid)='(ended_at IS NULL)'
+     AND pg_get_indexdef(indexrelid,1,true)='team_id' AND pg_get_indexdef(indexrelid,2,true)='account_id'
+     AND indnkeyatts=2) THEN
+    RAISE EXCEPTION 'Invalid account stage indexes';
+ END IF;
  IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 1 THEN
    RAISE EXCEPTION 'Invalid cases version';
  END IF;
- FOREACH t IN ARRAY ARRAY['case_clients','case_rule_versions','case_import_batches','case_assignments','case_repayments','case_import_issues'] LOOP
+ FOREACH t IN ARRAY ARRAY['case_stages','case_account_stages','case_clients','case_rule_versions','case_import_batches','case_assignments','case_repayments','case_import_issues'] LOOP
   IF NOT has_table_privilege('sms_runtime',t,'SELECT') OR NOT has_table_privilege('sms_runtime',t,'INSERT')
      OR NOT has_table_privilege('sms_runtime',t,'UPDATE')
      OR has_table_privilege('sms_runtime',t,'DELETE,TRUNCATE,TRIGGER,REFERENCES')

@@ -6,7 +6,11 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy/install-cases.sql'
 
 
 def contract():
-    return SCRIPT.read_text().split('-- BEGIN CONTRACT')[1].split('-- END CONTRACT')[0]
+    sql = SCRIPT.read_text().split('-- BEGIN CONTRACT')[1].split('-- END CONTRACT')[0]
+    for name in ('case_stages', 'case_account_stages', 'case_live_account_stage', 'case_account_stage_hist'):
+        if f"'{name}'" not in sql:
+            raise RuntimeError(f'Missing cases contract entry: {name}')
+    return sql
 
 
 def init(db, *, runtime=False):
