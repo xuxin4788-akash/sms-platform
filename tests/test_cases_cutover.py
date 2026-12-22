@@ -86,14 +86,13 @@ class CasesCutover(unittest.TestCase):
 
     def test_window_and_flags(self):
         m = self.m
-        self.h.ref = Mock(return_value=self.h.ref(TARGET, "deploy/staff-guard.py"))
         args = m.parse_args(['--release'])
         self.assertFalse(args.allow_any_time or args.allow_active_staff)
         for option in ('--allow-any-time', '--allow-active-staff'):
             for mode in ('--prepare', '--check-evidence'):
                 with patch('sys.stderr'):
                     self.assertRaises(SystemExit, m.parse_args, [mode, option])
-        for hour, minute in ((3, 59), (11, 0), (23, 59)):
+        for hour, minute in ((3, 59), (11, 0), (16, 59), (18, 0), (23, 59)):
             now = datetime(2026, 12, 22, hour, minute, tzinfo=timezone.utc)
             self.assertRaises(SystemExit, m.set_window, False, now)
             m.set_window(True, now)
@@ -101,6 +100,19 @@ class CasesCutover(unittest.TestCase):
         for hour, minute in ((4, 0), (10, 59)):
             m.set_window(False, datetime(2026, 12, 22, hour, minute, tzinfo=timezone.utc))
             self.assertEqual(self.h.END - self.h.START, 7 * 3600)
+
+    def test_lunch_uses_reviewed_guard_and_preserves_reserves(self):
+        h = self.h
+        self.assertEqual(h.sha((ROOT / 'deploy/staff-guard.py').read_bytes()), self.m.GUARD_PIN)
+        for day in (22, 23):
+            start = datetime(2026, 12, day, 17, tzinfo=timezone.utc)
+            self.m.set_window(False, start.replace(minute=59, second=59))
+            self.assertEqual((h.START, h.END), (start.timestamp(), start.timestamp() + 3600))
+            for reserve in (1500, 900, 600, 0):
+                with patch.object(h.time, 'time', return_value=h.END - reserve - 1):
+                    h.window(reserve)
+                with patch.object(h.time, 'time', return_value=h.END - reserve):
+                    self.assertRaises(RuntimeError, h.window, reserve)
 
     def test_queue_never_waived(self):
         self.h.snapshot = Mock()

@@ -1,7 +1,7 @@
 """Cases v1. Run outside the production checkout with python3 -IBu."""
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -17,7 +17,6 @@ import tempfile
 import threading
 import time
 import types
-from zoneinfo import ZoneInfo
 
 # Production advanced through release tooling only. Its app image is still the
 # verified c82b2c6 build. Restore the exact checkout and image independently.
@@ -30,6 +29,10 @@ PREFIX = 'cases-a59c15f-'
 RECEIPT = BACKUP / 'cases-a59c15f.json'
 QA = 'sms-local:staff-browser-qa'
 TENANT_PIN = '4016c520d7ee5aba364c9b0f3898ac76d6ac970ed465d087a79d568c6b9290a5'
+# The verified application commit predates the lunch window. Fetch the
+# reviewed guard by immutable blob, independently of the app and receipt.
+GUARD_BLOB = '68e8a2d5fd277ab7108488518e13f317a3e2cbe4'
+GUARD_PIN = 'b44baeccd6ed10dd00dfa60d27ed6754f8fc91d4e1e1872d0575434c2a7326a7'
 t = types.ModuleType('tenant')
 h = None
 
@@ -54,6 +57,11 @@ def load():
     h.TARGET = t.T = TARGET
     t.OLD = OLD
     h.START, h.END = 0, int(time.time()) + 7200
+    guard = h.git('cat-file', 'blob', GUARD_BLOB)
+    h.check(h.sha(guard) == GUARD_PIN, '维护窗口脚本摘要异常')
+    policy = {'__name__': 'guard'}
+    exec(compile(guard, 'staff-guard', 'exec'), policy)
+    h.maintenance_window = policy['window']
     h.check(h.git('rev-parse', TARGET + '^{commit}').strip() == TARGET.encode(), '目标提交不符')
     h.git('merge-base', '--is-ancestor', BASE, TARGET)
     h.git(
@@ -77,11 +85,7 @@ def set_window(any_time, now):
     if any_time:
         h.START, h.END = 0, int(now.timestamp()) + 7200
         return
-    guard = {'__name__': 'guard'}
-    exec(compile(h.ref(TARGET, 'deploy/staff-guard.py'), 'staff-guard', 'exec'), guard)
-    guard['window'](now)
-    midnight = now.astimezone(ZoneInfo('America/Caracas')).replace(hour=0, minute=0, second=0, microsecond=0)
-    h.START, h.END = int(midnight.timestamp()), int((midnight + timedelta(hours=7)).timestamp())
+    h.START, h.END = h.maintenance_window(now)
 
 
 def keep_backup(out):

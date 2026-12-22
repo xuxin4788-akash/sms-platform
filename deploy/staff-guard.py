@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 from zoneinfo import ZoneInfo
-from datetime import datetime, time
+from datetime import datetime
 
 
 def require(value, reason):
@@ -18,7 +18,11 @@ def require(value, reason):
 
 def window(now):
     local = now.astimezone(ZoneInfo('America/Caracas'))
-    require(time(0) <= local.time() < time(7), '仅限北京时间 12:00 至 19:00（委内瑞拉时间 00:00 至 07:00）维护窗口内启动及切换')
+    for start, end in ((0, 7), (13, 14)):
+        if start <= local.hour < end:
+            return tuple(int(local.replace(hour=hour, minute=0, second=0, microsecond=0).timestamp())
+                         for hour in (start, end))
+    raise SystemExit('仅限委内瑞拉时间 00:00–07:00 或 13:00–14:00 维护窗口内启动及切换')
 
 
 def read(*cmd):
