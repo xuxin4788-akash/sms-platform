@@ -30,7 +30,7 @@ class ModuleBoundaries(unittest.TestCase):
                 paths.extend(package.parent.rglob('*.py'))
         modules = {'.'.join(p.relative_to(ROOT).with_suffix('').parts).removesuffix('.__init__'):p
                    for p in paths}
-        self.assertTrue({'settings','settings.api','settings.routes','settings.limits','settings.prices',
+        self.assertTrue({'cases','cases.routes','settings','settings.api','settings.routes','settings.limits','settings.prices',
                          'database.legacy_schema','database.runtime','auth.api','auth.routes','auth.scope',
                          'reports.pricing','reports.cache','contacts.normalization',
                          'core','core.time_utils','core.http_utils','core.errors','cli',
@@ -91,7 +91,7 @@ with ExitStack() as stack:
         pass
     else:
         stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
-    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms','settings','staff'):
+    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms','settings','staff','cases'):
         package = importlib.import_module(name)
         for item in pkgutil.walk_packages(package.__path__, name+'.'):
             importlib.import_module(item.name)

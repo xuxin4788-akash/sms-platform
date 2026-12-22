@@ -37,6 +37,7 @@ from mailer import api as mailer_api
 from voice import api as voice_api
 from sms import api as sms_api
 from staff import api as staff_api
+from cases import routes as case_routes
 from staff import schema as staff_schema
 import work_watch
 from users import api as users_api
@@ -697,6 +698,7 @@ _publish_names(_reports, """
 """)
 
 staff_api.install(app, get_db, login_required, admin_required, lock_user_row, _resolve_user_permissions)
+case_routes.install(app, get_db, login_required)
 work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
 business_policy.install(SimpleNamespace(
     app=app, get_db=get_db, admin_required=admin_required, manager_required=manager_required,

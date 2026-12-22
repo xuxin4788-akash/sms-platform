@@ -1,0 +1,391 @@
+"""Team-scoped imports. All mutations serialize on the same team as policy edits."""
+
+from datetime import datetime, timezone
+from functools import wraps
+from hashlib import sha256
+import re
+from uuid import uuid4
+
+from flask import g, jsonify, request
+import business_policy
+from core.time_utils import VE_TZ
+from database.locks import lock_users
+from staff.risk import StaffError
+from . import imports, parser, rules
+from .resolver import Resolver
+from .rules import label, require
+
+
+def safe_numbers(row):
+    # JSON.parse must not round a BIGINT to the nearest JS Number.
+    return {
+        k: str(v) if k.endswith('_micros') and v is not None and v > 2**53 - 1 else v for k, v in row.items()
+    }
+
+
+class Conflict(Exception):
+    pass
+
+
+def one(db, team, table, uid):
+    row = db.execute(f'SELECT * FROM {table} WHERE team_id=? AND id=?', (team, label(uid))).fetchone()
+    if not row:
+        raise PermissionError
+    return dict(row)
+
+
+def new_rule(db, team, client, kind, name, spec):
+    version = db.execute(
+        """SELECT coalesce(max(version),0)+1 AS v FROM case_rule_versions
+        WHERE team_id=? AND coalesce(client_id,'')=? AND kind=?""",
+        (team, client or '', kind),
+    ).fetchone()['v']
+    row = dict(
+        id=uuid4().hex,
+        team_id=team,
+        client_id=client,
+        kind=kind,
+        name=label(name),
+        version=version,
+        spec_json=rules.encode(spec),
+        created_by=g.user['id'],
+        created_at=datetime.utcnow(),
+        is_active=False,
+    )
+    imports.insert(db, 'case_rule_versions', [row])
+    return row
+
+
+def file_import(db, team, body, commit):
+    client = one(db, team, 'case_clients', body['client_id'])
+    kind = body['kind']
+    require(client['is_active'] and kind in ('assignment', 'repayment'))
+    file = request.files['file']
+    filename = label(file.filename.replace('\\', '/').split('/')[-1])
+    data = file.read(parser.LIMIT + 1)
+    digest = sha256(data).hexdigest()
+    cid = client['id']
+    if commit and (
+        body.get('file_sha256', digest) != digest
+        or db.execute(
+            """SELECT id FROM case_import_batches
+        WHERE team_id=? AND client_id=? AND kind=? AND file_sha256=? AND status='committed'""",
+            (team, cid, kind, digest),
+        ).fetchone()
+    ):
+        raise Conflict
+    rid = body.get('rule_version_id')
+    override = body.get('override', body.get('mapping', body.get('override_mapping')))
+    if rid:
+        require(override is None)
+        version = one(db, team, 'case_rule_versions', rid)
+        if version['kind'] != 'import_mapping' or version['client_id'] not in (cid, None):
+            raise PermissionError
+        spec = version['spec_json']
+    elif override is None:
+        active = db.execute(
+            """SELECT id,spec_json FROM case_rule_versions WHERE team_id=?
+            AND (client_id=? OR client_id IS NULL) AND kind='import_mapping' AND is_active=1
+            ORDER BY client_id IS NULL LIMIT 1""",
+            (team, cid),
+        ).fetchone()
+        rid, spec = (active['id'], active['spec_json']) if active else (None, {})
+    else:
+        spec = override
+    spec = rules.validate('import_mapping', spec)
+    now = datetime.utcnow()
+    day = body.get('business_date') or now.replace(tzinfo=timezone.utc).astimezone(VE_TZ).date().isoformat()
+    require(parser.stamp(day)[1] == day)
+    batch = dict(
+        id=uuid4().hex,
+        team_id=team,
+        client_id=cid,
+        kind=kind,
+        filename=filename,
+        file_sha256=digest,
+        business_date=day,
+        created_at=now,
+        created_by=g.user['id'],
+        status='committed',
+    )
+    mapping, preview, rows, issues = imports.plan(db, batch, data, spec, client['currency'])
+    counts = {k: v for k, v in batch.items() if k.endswith(('_rows', '_micros'))}
+    if not commit:
+        return jsonify(
+            **safe_numbers(counts),
+            preview=[safe_numbers(r) for r in preview],
+            mapping=mapping,
+            rule_version_id=rid,
+            file_sha256=digest,
+            business_date=day,
+        )
+    if not rid:
+        rid = new_rule(db, team, cid, 'import_mapping', filename, mapping)['id']
+    batch['rule_version_id'] = rid
+    imports.insert(db, 'case_import_batches', [batch])
+    imports.insert(db, 'case_assignments' if kind == 'assignment' else 'case_repayments', rows)
+    imports.insert(db, 'case_import_issues', issues)
+    return jsonify(safe_numbers(batch)), 201
+
+
+def install(app, get_db, login_required):
+    def route(path, methods=('POST',), readonly=False):
+        def wrap(fn):
+            @app.route(
+                "/api/cases/" + path, methods=methods, endpoint=fn.__name__ + ("_item" if "<" in path else "")
+            )
+            @login_required
+            @wraps(fn)
+            def handler(**kwargs):
+                db = get_db()
+                uid, role = g.user['id'], g.user['role']
+                write = not readonly and request.method in ('POST', 'PUT')
+                try:
+                    if role not in ('admin', 'team_admin'):
+                        raise PermissionError
+                    body = request.get_json() if request.is_json and request.content_length else request.form
+                    require(hasattr(body, 'get'))
+                    raw = body.get('team_id', request.args.get('team_id', uid if role == 'team_admin' else 0))
+                    require(type(raw) in (str, int) and re.fullmatch('[0-9]{1,10}', str(raw)))
+                    team = int(raw)
+                    if any(t != str(team) for t in request.args.getlist('team_id')):
+                        raise PermissionError
+                    require(0 < team <= 2147483647)
+                    if role == 'team_admin' and team != uid:
+                        raise PermissionError
+                    if write:
+                        lock_users(db, uid, team)
+                        if not db.execute(
+                            """SELECT 1 FROM users WHERE id=? AND role=? AND is_active=1
+                                AND deleted_at IS NULL AND session_token=?""",
+                            (uid, role, g.user['session_token']),
+                        ).fetchone():
+                            raise PermissionError
+                    if role == 'team_admin' and not business_policy.case_access(db, team):
+                        raise PermissionError
+                    if not db.execute(
+                        "SELECT id FROM users WHERE id=? AND role='team_admin'", (team,)
+                    ).fetchone():
+                        raise PermissionError
+                    if (
+                        db.execute(
+                            "SELECT max(version) AS v FROM module_migrations WHERE module='cases'"
+                        ).fetchone()['v']
+                        != 1
+                    ):
+                        return jsonify(error='Módulo no instalado / 模块尚未安装'), 503
+                    result = fn(db, team, body, **kwargs)
+                    if write:
+                        db.commit()
+                    return result
+                except PermissionError:
+                    return jsonify(error='Acceso denegado / 无权访问'), 403
+                except Conflict:
+                    return jsonify(error='Registro duplicado o en conflicto / 重复或存在关联记录'), 409
+                except StaffError:
+                    return jsonify(error='Identidad no disponible / 证件处理不可用'), 503
+                except (ValueError, TypeError, KeyError, OverflowError, RecursionError, StopIteration):
+                    return (
+                        jsonify(error='Revise los campos, el archivo y la regla / 请检查输入、文件及规则'),
+                        400,
+                    )
+                finally:
+                    db.rollback()
+
+            return fn
+
+        return wrap
+
+    @route('clients', ('GET', 'POST'))
+    @route('clients/<cid>', ('PUT',))
+    def case_clients(db, team, body, cid=None):
+        if request.method in ('GET', 'HEAD'):
+            return jsonify(
+                clients=[
+                    dict(r)
+                    for r in db.execute(
+                        'SELECT * FROM case_clients WHERE team_id=? ORDER BY code', (team,)
+                    ).fetchall()
+                ]
+            )
+        old = one(db, team, 'case_clients', cid) if cid else {}
+        values = {k: label(body.get(k, old.get(k))) for k in ('code', 'name', 'country', 'currency')}
+        values['currency'] = values['currency'].upper()
+        require(
+            re.fullmatch('[A-Za-z]{2}', values['country']) and re.fullmatch('[A-Z]{3}', values['currency'])
+        )
+        active = body.get('is_active', bool(old.get('is_active', True)))
+        require(type(active) is bool)
+        if db.execute(
+            "SELECT id FROM case_clients WHERE team_id=? AND code=? AND id<>?",
+            (team, values['code'], cid or ''),
+        ).fetchone():
+            raise Conflict
+        now = datetime.utcnow()
+        if cid:
+            if values['currency'] != old['currency'] or values['country'] != old['country']:
+                raise Conflict
+            db.execute(
+                'UPDATE case_clients SET code=?, name=?, is_active=?, updated_at=? WHERE team_id=? AND id=?',
+                (values['code'], values['name'], active, now, team, cid),
+            )
+        else:
+            cid = uuid4().hex
+            imports.insert(
+                db,
+                'case_clients',
+                [
+                    dict(
+                        values,
+                        id=cid,
+                        team_id=team,
+                        created_at=now,
+                        updated_at=now,
+                        created_by=g.user['id'],
+                        is_active=active,
+                    )
+                ],
+            )
+        return jsonify(one(db, team, 'case_clients', cid)), 200 if old else 201
+
+    @route('rules', ('GET', 'POST'))
+    def case_rules(db, team, body):
+        if request.method in ('GET', 'HEAD'):
+            return jsonify(
+                rules=[
+                    dict(r)
+                    for r in db.execute(
+                        'SELECT * FROM case_rule_versions WHERE team_id=? ORDER BY created_at DESC', (team,)
+                    ).fetchall()
+                ]
+            )
+        cid = body.get('client_id') or None
+        if cid:
+            one(db, team, 'case_clients', cid)
+        spec = rules.validate(body['kind'], body.get('spec', body.get('spec_json')))
+        return jsonify(new_rule(db, team, cid, body['kind'], body['name'], spec)), 201
+
+    @route('rules/validate', readonly=True)
+    def case_validate(db, team, body):
+        spec = rules.validate(body['kind'], body.get('spec', body.get('spec_json')))
+        result = dict(valid=True)
+        if 'sample' in body:
+            require(body['kind'] == 'bonus_tiers')
+            result['bonus_micros'] = rules.simulate(spec, body['sample'])
+        return jsonify(safe_numbers(result))
+
+    @route('rules/<rid>/activate')
+    def case_activate(db, team, body, rid):
+        row = one(db, team, 'case_rule_versions', rid)
+        db.execute(
+            """UPDATE case_rule_versions SET is_active=0 WHERE team_id=?
+            AND coalesce(client_id,'')=? AND kind=?""",
+            (team, row['client_id'] or '', row['kind']),
+        )
+        db.execute('UPDATE case_rule_versions SET is_active=1 WHERE team_id=? AND id=?', (team, rid))
+        return jsonify(ok=True)
+
+    @route('imports/preview', readonly=True)
+    def case_preview(db, team, body):
+        return file_import(db, team, body, False)
+
+    @route('imports/commit')
+    def case_commit(db, team, body):
+        return file_import(db, team, body, True)
+
+    @route('imports', ('GET',))
+    @route('imports/<bid>', ('GET',))
+    def case_batches(db, team, body, bid=None):
+        if not bid:
+            return jsonify(
+                batches=[
+                    safe_numbers(dict(r))
+                    for r in db.execute(
+                        'SELECT * FROM case_import_batches WHERE team_id=? ORDER BY created_at DESC', (team,)
+                    ).fetchall()
+                ]
+            )
+        batch = one(db, team, 'case_import_batches', bid)
+        issues = db.execute(
+            'SELECT * FROM case_import_issues WHERE team_id=? AND batch_id=? ORDER BY row_num', (team, bid)
+        ).fetchall()
+        return jsonify(batch=safe_numbers(batch), issues=[dict(i) for i in issues])
+
+    @route('imports/<bid>/void')
+    def case_void(db, team, body, bid):
+        batch = one(db, team, 'case_import_batches', bid)
+        reason = label(body['void_reason'])
+        if batch['status'] != 'committed':
+            raise Conflict
+        now = datetime.utcnow()
+        if batch['kind'] == 'assignment':
+            if db.execute(
+                """SELECT 1 FROM case_repayments r JOIN case_assignments a ON a.id=r.assignment_id
+                WHERE a.team_id=? AND a.batch_id=? AND r.match_status<>'voided' LIMIT 1""",
+                (team, bid),
+            ).fetchone():
+                raise Conflict
+            db.execute(
+                "UPDATE case_assignments SET status='voided',updated_at=? WHERE team_id=? AND batch_id=?",
+                (now, team, bid),
+            )
+        else:
+            db.execute(
+                "UPDATE case_repayments SET match_status='voided' WHERE team_id=? AND batch_id=?", (team, bid)
+            )
+        db.execute(
+            """UPDATE case_import_batches SET status='voided',voided_at=?,voided_by=?,void_reason=?
+            WHERE team_id=? AND id=?""",
+            (now, g.user['id'], reason, team, bid),
+        )
+        return jsonify(ok=True)
+
+    @route('issues/<iid>/resolve')
+    def case_resolve(db, team, body, iid):
+        issue = one(db, team, 'case_import_issues', iid)
+        batch = one(db, team, 'case_import_batches', issue['batch_id'])
+        if (
+            issue['resolved_at']
+            or not issue['issue_code'].startswith('unmatched_')
+            or batch['status'] != 'committed'
+        ):
+            raise Conflict
+        now = datetime.utcnow()
+        payment = batch['kind'] == 'repayment'
+        row = one(db, team, 'case_repayments' if payment else 'case_assignments', iid)
+        at = (
+            datetime.fromisoformat(str(row['paid_at_utc']))
+            if payment
+            else parser.stamp(row['assigned_date'])[0]
+        )
+        owner = Resolver(db, team).resolve(label(body.get('staff_number')), at, number_only=True)
+        if not owner:
+            raise PermissionError
+        args = (owner['staff_profile_id'], owner['lead_id'], team, iid)
+        if payment:
+            aid = row['assignment_id']
+            if not aid:
+                source = db.execute(
+                    """SELECT id FROM case_assignments WHERE team_id=? AND client_id=? AND
+                    external_case_id=? AND assigned_date<=? AND status<>'voided' ORDER BY assigned_date DESC LIMIT 1""",
+                    (team, row['client_id'], row['external_case_id'], row['paid_date_ve']),
+                ).fetchone()
+                if not source:
+                    raise Conflict
+                aid = source['id']
+            db.execute(
+                """UPDATE case_repayments SET match_status='matched',assignment_id=?,account_id=NULL,
+                staff_profile_id=?,lead_id=? WHERE team_id=? AND id=?""",
+                (aid, *args),
+            )
+        else:
+            db.execute(
+                """UPDATE case_assignments SET status='active',updated_at=?,account_id=NULL,
+                staff_profile_id=?,lead_id=? WHERE team_id=? AND id=?""",
+                (now, *args),
+            )
+        db.execute(
+            "UPDATE case_import_issues SET resolved_at=?,resolved_by=? WHERE team_id=? AND id=?",
+            (now, g.user['id'], team, iid),
+        )
+        return jsonify(ok=True)

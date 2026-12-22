@@ -1,0 +1,119 @@
+-- Run with psql -X -v ON_ERROR_STOP=1 as owner, after staff v2.
+BEGIN;
+SET LOCAL TIME ZONE 'UTC';
+SET LOCAL lock_timeout='5s';
+SELECT pg_advisory_xact_lock(hashtext('sms_platform_init_db'));
+-- BEGIN CASES
+CREATE TABLE IF NOT EXISTS case_clients (
+ id TEXT PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES users(id),
+ code TEXT NOT NULL, name TEXT NOT NULL, country TEXT NOT NULL, currency TEXT NOT NULL,
+ is_active BOOLEAN NOT NULL DEFAULT TRUE, created_by INTEGER NOT NULL REFERENCES users(id),
+ created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL,
+ UNIQUE(team_id,code), UNIQUE(team_id,id)
+);
+CREATE TABLE IF NOT EXISTS case_rule_versions (
+ id TEXT PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES users(id), client_id TEXT,
+ kind TEXT NOT NULL CHECK(kind IN ('import_mapping','priority_scoring','bonus_tiers')),
+ version INTEGER NOT NULL CHECK(version>0), name TEXT NOT NULL, spec_json TEXT NOT NULL,
+ is_active BOOLEAN NOT NULL DEFAULT FALSE, created_by INTEGER NOT NULL REFERENCES users(id),
+ created_at TIMESTAMP NOT NULL, UNIQUE(team_id,client_id,kind,version), UNIQUE(team_id,id),
+ FOREIGN KEY(team_id,client_id) REFERENCES case_clients(team_id,id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS case_general_version ON case_rule_versions(team_id,kind,version) WHERE client_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS case_live_rule ON case_rule_versions(team_id,coalesce(client_id,''),kind) WHERE is_active;
+CREATE TABLE IF NOT EXISTS case_import_batches (
+ id TEXT PRIMARY KEY, team_id INTEGER NOT NULL, client_id TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('assignment','repayment')), rule_version_id TEXT NOT NULL,
+ filename TEXT NOT NULL, file_sha256 TEXT NOT NULL, business_date TEXT NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('committed','voided')),
+ total_rows INTEGER NOT NULL, valid_rows INTEGER NOT NULL, duplicate_rows INTEGER NOT NULL,
+ error_rows INTEGER NOT NULL, unmatched_rows INTEGER NOT NULL, total_amount_micros BIGINT NOT NULL,
+ created_by INTEGER NOT NULL REFERENCES users(id), created_at TIMESTAMP NOT NULL,
+ voided_by INTEGER REFERENCES users(id), voided_at TIMESTAMP, void_reason TEXT,
+ FOREIGN KEY(team_id,client_id) REFERENCES case_clients(team_id,id),
+ FOREIGN KEY(team_id,rule_version_id) REFERENCES case_rule_versions(team_id,id),
+ UNIQUE(team_id,id), UNIQUE(team_id,client_id,id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS case_live_file ON case_import_batches(team_id,client_id,kind,file_sha256) WHERE status='committed';
+CREATE INDEX IF NOT EXISTS case_history ON case_import_batches(team_id,created_at);
+CREATE TABLE IF NOT EXISTS case_assignments (
+ id TEXT PRIMARY KEY, team_id INTEGER NOT NULL, client_id TEXT NOT NULL, batch_id TEXT NOT NULL,
+ external_case_id TEXT NOT NULL, debtor_name TEXT, phone_tail TEXT, identity_hash TEXT,
+ dpd INTEGER, bucket TEXT, principal_micros BIGINT, total_due_micros BIGINT,
+ currency TEXT NOT NULL, assigned_date TEXT NOT NULL, due_date TEXT, raw_agent_ref TEXT,
+ staff_profile_id TEXT REFERENCES staff_profiles(id), lead_id INTEGER, account_id INTEGER,
+ status TEXT NOT NULL CHECK(status IN ('active','unmatched','voided')),
+ created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL,
+ FOREIGN KEY(team_id,client_id,batch_id) REFERENCES case_import_batches(team_id,client_id,id),
+ UNIQUE(team_id,client_id,id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS case_live_assignment ON case_assignments(team_id,client_id,external_case_id,assigned_date) WHERE status<>'voided';
+CREATE INDEX IF NOT EXISTS case_assignment_batch ON case_assignments(batch_id);
+CREATE INDEX IF NOT EXISTS case_assignment_staff ON case_assignments(team_id,staff_profile_id,assigned_date);
+CREATE INDEX IF NOT EXISTS case_assignment_lead ON case_assignments(team_id,lead_id,assigned_date);
+CREATE INDEX IF NOT EXISTS case_assignment_day ON case_assignments(team_id,client_id,assigned_date);
+CREATE INDEX IF NOT EXISTS case_assignment_phone ON case_assignments(team_id,phone_tail);
+CREATE TABLE IF NOT EXISTS case_repayments (
+ id TEXT PRIMARY KEY, team_id INTEGER NOT NULL, client_id TEXT NOT NULL, batch_id TEXT NOT NULL,
+ assignment_id TEXT, external_case_id TEXT NOT NULL, external_tx_id TEXT, dedup_key TEXT NOT NULL,
+ paid_amount_micros BIGINT NOT NULL CHECK(paid_amount_micros>0), currency TEXT NOT NULL,
+ paid_at_utc TIMESTAMP NOT NULL, paid_date_ve TEXT NOT NULL, raw_agent_ref TEXT,
+ staff_profile_id TEXT REFERENCES staff_profiles(id), lead_id INTEGER, account_id INTEGER,
+ match_status TEXT NOT NULL CHECK(match_status IN ('matched','unmatched_case','unmatched_staff','voided')),
+ created_at TIMESTAMP NOT NULL,
+ FOREIGN KEY(team_id,client_id,batch_id) REFERENCES case_import_batches(team_id,client_id,id),
+ FOREIGN KEY(team_id,client_id,assignment_id) REFERENCES case_assignments(team_id,client_id,id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS case_live_payment ON case_repayments(team_id,client_id,dedup_key) WHERE match_status<>'voided';
+CREATE INDEX IF NOT EXISTS case_payment_batch ON case_repayments(batch_id);
+CREATE INDEX IF NOT EXISTS case_payment_assignment ON case_repayments(assignment_id);
+CREATE INDEX IF NOT EXISTS case_payment_day ON case_repayments(team_id,client_id,paid_date_ve);
+CREATE INDEX IF NOT EXISTS case_payment_staff ON case_repayments(team_id,staff_profile_id,paid_date_ve);
+CREATE INDEX IF NOT EXISTS case_payment_lead ON case_repayments(team_id,lead_id,paid_date_ve);
+CREATE TABLE IF NOT EXISTS case_import_issues (
+ id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, team_id INTEGER NOT NULL, row_num INTEGER NOT NULL,
+ issue_code TEXT NOT NULL, external_case_id TEXT, raw_agent_ref TEXT, detail TEXT,
+ resolved_at TIMESTAMP, resolved_by INTEGER REFERENCES users(id),
+ FOREIGN KEY(team_id,batch_id) REFERENCES case_import_batches(team_id,id)
+);
+CREATE INDEX IF NOT EXISTS case_issues_batch ON case_import_issues(team_id,batch_id,row_num);
+INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',1,CURRENT_TIMESTAMP)
+ ON CONFLICT(module,version) DO NOTHING;
+-- END CASES
+CREATE OR REPLACE FUNCTION case_rule_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ RAISE EXCEPTION 'Append a new rule version';
+END $$;
+CREATE OR REPLACE TRIGGER case_rule_frozen BEFORE UPDATE OF id,team_id,client_id,version,kind,name,spec_json,created_by,created_at
+ ON case_rule_versions FOR EACH ROW EXECUTE FUNCTION case_rule_immutable();
+REVOKE ALL ON case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues FROM PUBLIC,sms_runtime;
+GRANT SELECT,INSERT,UPDATE ON case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues TO sms_runtime;
+-- BEGIN CONTRACT
+DO $$
+DECLARE t text; idx text;
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='case_rule_versions'::regclass
+     AND tgname='case_rule_frozen' AND tgenabled IN ('O','A')) THEN
+   RAISE EXCEPTION 'Missing immutable rule trigger';
+ END IF;
+ FOREACH idx IN ARRAY ARRAY['case_general_version','case_live_rule','case_live_file','case_live_assignment','case_live_payment'] LOOP
+   IF NOT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid=to_regclass(idx)
+     AND indisunique AND indisvalid AND indisready AND indpred IS NOT NULL) THEN
+     RAISE EXCEPTION 'Invalid cases unique index %',idx;
+   END IF;
+ END LOOP;
+ IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 1 THEN
+   RAISE EXCEPTION 'Invalid cases version';
+ END IF;
+ FOREACH t IN ARRAY ARRAY['case_clients','case_rule_versions','case_import_batches','case_assignments','case_repayments','case_import_issues'] LOOP
+  IF NOT has_table_privilege('sms_runtime',t,'SELECT') OR NOT has_table_privilege('sms_runtime',t,'INSERT')
+     OR NOT has_table_privilege('sms_runtime',t,'UPDATE')
+     OR has_table_privilege('sms_runtime',t,'DELETE,TRUNCATE,TRIGGER,REFERENCES')
+     OR has_table_privilege('sms_runtime',t,'SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION,UPDATE WITH GRANT OPTION')
+     OR has_any_column_privilege('sms_runtime',t,'REFERENCES,INSERT WITH GRANT OPTION,UPDATE WITH GRANT OPTION,SELECT WITH GRANT OPTION') THEN
+    RAISE EXCEPTION 'Invalid cases permissions on %',t;
+  END IF;
+ END LOOP;
+END $$;
+-- END CONTRACT
+COMMIT;

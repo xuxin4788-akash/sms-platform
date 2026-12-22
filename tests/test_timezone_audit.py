@@ -22,7 +22,7 @@ _SRC = open(APP_PATH, encoding='utf-8').read()
 for module in ('core/time_utils.py', 'core/http_utils.py', 'core/errors.py', 'cli.py',
                'users/routes.py', 'users/permissions.py', 'users/batch.py',
                *(path for package in ('contacts', 'reports', 'mailer', 'voice', 'sms',
-                                      'auth', 'database', 'settings', 'staff')
+                                      'auth', 'database', 'settings', 'staff', 'cases')
                  for path in sorted(Path(APP_PATH).parent.glob(package+'/*.py')))):
     with open(os.path.join(os.path.dirname(APP_PATH), module), encoding='utf-8') as source:
         _SRC += '\n' + source.read()

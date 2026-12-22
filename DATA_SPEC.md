@@ -634,3 +634,39 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 ### 招聘附件留存
 
 以 UTC 的 rejected_at 为起点，满 60 × 24 小时且仍为 rejected 才进入附件清理范围。独立 worker 按委内瑞拉日调度，删除 OSS 对象后标记 deleted_at，在 staff_review_log 追加 attachment_cleanup 系统操作，不计为人工审核或招聘转化。保留档案摘要、审批流水、证件号和电话的匹配指纹、黑名单。附件预览记入 staff_document_log。此规则不改变历史统计或计费。
+
+## 阶段 3A · 甲方分案与回款（cases v1）
+
+### 安装和访问
+
+- 先有 staff v2。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在事务内新增六张表，在 `module_migrations` 登记 cases v1。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
+- `#/case-imports` 与 `/api/cases/*` 共用授权。系统管理员必须选择团队，可跨团队逐一管理。团队管理员仅能操作自己的团队，要求账号启用未归档、`business_access` 归属一致、`case_import === true` 且具备 manage（沿用现有缺省授权）。仅系统管理员能在团队 Permisos 开关，沿用 access_history 审计。关闭后保留所有批次与版本。普通员工、组长、招聘和培训无权访问。
+- 所有查询按团队隔离，甲方代码在团队内唯一。甲方停用后拒绝新导入，保留历史。币种和国家在创建时确定，避免旧金额更换口径。导入不写入通讯录、员工档案、发送流水或计费表，也不触发发送。
+
+### 规则版本
+
+- 规则在团队、可选甲方、类型内递增版本，团队通用规则的 client_id 为空。新增版本默认未激活，激活仅切换同一范围和类型的版本。历史批次保留原版本 ID，禁止原地编辑规则。JSON 限 32 KiB、容器深度 6，拒绝未知字段，无表达式执行。
+- 上传指定 rule_version_id，或传临时 override（完整映射 JSON），二者互斥。都未指定则按甲方已激活、团队已激活、自动识别顺序查找。未引用已有版本时，提交在同一事务内保存实际映射为未激活版本。预览只返回推荐映射、前 20 行摘要及全表统计，不保存文件、不建版本。提交重新解析相同文件并计算统计，页面回传预览 SHA256、业务日期及规则 ID 或已识别映射。
+- import_mapping 示例（金额列按货币单位填写）
+
+```json
+{
+  "columns": {"external_case_id":["Caso","Contrato"], "raw_agent_ref":"Agente", "paid_amount":"Pago", "paid_at":"Fecha", "external_tx_id":"Referencia"},
+  "skip_summary_rows":true, "decimal_sep":",", "date_formats":["%d/%m/%Y","%m/%d/%Y"],
+  "default_currency":"MXN", "match_extension":false,
+  "bucket_ranges":[{"name":"M0","min_dpd":0,"max_dpd":30}],
+  "repayment_dedup_fields":["external_tx_id"]
+}
+```
+
+- columns 可用字段另含 debtor_name、phone、identity、dpd、bucket、principal、total_due、currency、assigned_date、due_date、paid_date_ve。未显式设置的列按中英西别名推荐。可指定 sheet_name、header_row（从 1 开始），默认首张工作表、前 15 行找案件号表头。支持 UTF-8（含 BOM）、Latin-1 逗号或分号 CSV、只读 XLSX。限制 10 MiB、5 万数据行、256 列、XLSX 解压总计 64 MiB。空行及默认忽略的总计行不参与统计。身份证号只保留 staff.risk 同域 HMAC，电话仅留末 10 位数字。异常表只留行号、类型、必要的案件及催收员引用，不存原始行。
+- priority_scoring 保留两组非负整数权重字典 dpd_weights、amount_weights 与非负整数 no_touch_days_bonus、promise_overdue_bonus。只存储和校验，不发起派案。
+- bonus_tiers 的 metric 为 recovery_rate（基点）或 collected_amount（micros）。buckets 是账龄名到阶梯数组的映射。每阶 min、max 为闭区间，升序不重叠，rate_bps 为 0–10000，flat_bonus_micros 为非负整数。向 rules/validate 提交 spec 和 sample（bucket、collected_amount_micros，按回收率时加 recovery_rate_bps）仅试算单一命中阶梯。结果为实收微单位乘费率基点整除 10000 加固定微单位，未达档为零。不入账、不改变结算。
+
+### 业务日、归属和幂等
+
+- 业务日按 America/Caracas。无时区的日期和时间按当地时间解释，带偏移的 ISO 时间先转换，时间戳落库为 naive UTC。支持 Excel 序列日期，默认日/月/年优先于月/日/年。分案缺日期使用批次业务日，缺批次日期取 VE 当天。回款必须有付款日期。金额用 Decimal 解析，1 单位等于 1,000,000 micros，超过 6 位小数、越界或币种不符拒绝该行。两种分隔符同现时最右符号为小数点，单一分隔符有歧义时显式配置 decimal_sep。
+- 分案以团队、甲方、外部案件号、分案日去重。回款按同团队同甲方内的 dedup_key 去重，默认有交易号用 external_tx_id，否则用 external_case_id、paid_date_ve、paid_amount_micros 的规范 JSON 计算 SHA256。可显式固定其中一组，指定交易号时空值报错。同日同金额多笔回款应固定使用交易号，累计表各期保持同一去重规则。仅有效分案、未作废回款参与去重。
+- 工号优先（忽略大小写），其次团队成员用户名，显式 match_extension 才允许分机。用分案日 VE 零点或回款实际时刻在 [started_at, ended_at) 内查绑定，空档或多解不猜测。保留原账号、自然人和组长快照。既有绑定表没有组长历史列，按业务时刻取最近的本团队审批目标组长，缺记录时用档案本团队组长。手动调组未留流水时无法保证复原旧组长。用户名、分机以本团队账号现有标识查找。回款关联付款日及以前最近的未作废同甲方案件，无催收员时继承分案归属。
+- 未匹配行保留并登记异常。以同团队工号人工补绑，缺案件的回款需先导入对应分案再补绑。异常 ID 复用对应业务行的 UUID，解决后记录操作者与时间。导入时统计为快照，总行数等于有效（含未匹配）、重复、错误之和，金额只汇总有效行。分案优先 total_due，缺失取 principal，回款取严格正数 paid_amount。
+- 提交按团队加锁，同团队、甲方、类型下已提交的相同文件 SHA256 拒绝再提交。批次与明细、异常同事务写入。作废要求原因，记录人和时间，仅将批次及其明细标为 voided，保留异常与版本，可重导。仍被有效回款引用的分案须先作废相应回款批次，防止悬空归属。

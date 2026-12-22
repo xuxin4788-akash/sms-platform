@@ -505,6 +505,7 @@ def install(app, deps):
                 'permissions': [p for p in permissions if p not in RETIRED_PAGE_IDS],
                 'permsConfigured': perms_configured,
                 'staff_onboarding': role=='team_admin' and business_policy.onboarding_enabled(db,g.user['id']),
+                'case_import': role=='team_admin' and business_policy.case_access(db,g.user['id']),
                 'work_watch': g.watch_enabled,
                 'server_ms': g.watch_now,
                 'watch_end': g.watch_end if g.watch_enabled else None,

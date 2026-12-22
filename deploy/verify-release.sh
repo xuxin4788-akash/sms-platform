@@ -12,7 +12,7 @@ db=$(docker compose ps -q db)
 [[ $(docker inspect -f '{{.State.Health.Status}}' "$db") == healthy ]] || fail "数据库未就绪"
 [[ -z $(docker port "$db") ]] || fail "数据库存在对外端口"
 # Enumerate package files from the release, so missing local files also fail verification.
-modules=$(git ls-tree -r --name-only "$head" -- 'core/' 'watch/' 'users/' 'contacts/' 'auth/' 'settings/' 'reports/' 'mailer/' 'voice/' 'sms/' 'staff/' 'database/' 'static/js/staff/' 'deploy/install-staff.sql')
+modules=$(git ls-tree -r --name-only "$head" -- 'core/' 'watch/' 'users/' 'contacts/' 'auth/' 'settings/' 'reports/' 'mailer/' 'voice/' 'sms/' 'cases/' 'deploy/install-cases.sql' 'staff/' 'database/' 'static/js/staff/' 'deploy/install-staff.sql')
 mapfile -t module_files <<< "$modules"
 frontend=$(git ls-tree -r --name-only "$head" -- 'static/js/core/' 'static/js/pages/')
 mapfile -t frontend_files <<< "$frontend"
@@ -65,6 +65,9 @@ with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as conn:
         role, privileged = cur.fetchone()
         from staff.schema import contract
         cur.execute(contract())
+        from cases.schema import contract as cases_contract
+        cur.execute(cases_contract())
+        print("分案与回款 v1 权限、规则冻结及去重索引检查通过")
         print("员工档案 v2 版本、字段、权限及唯一约束通过")
         import extension_keys
         extension_keys.cipher()

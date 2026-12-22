@@ -23,6 +23,9 @@ try:
     print("无效索引数",query("SELECT count(*) FROM pg_index i JOIN pg_class t ON t.oid=i.indrelid WHERE t.relnamespace='public'::regnamespace AND NOT i.indisvalid")[0][0])
     from staff.schema import contract
     c.execute(contract())
+    from cases.schema import contract as cases_contract
+    c.execute(cases_contract())
+    print("分案与回款 v1 权限、规则冻结及去重索引检查通过")
     print("档案 v2 全部字段、权限及索引契约通过")
     specs={
       'staff_profiles':'id number full_name team_id lead_id enabled revision created_by created_at',

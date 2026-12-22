@@ -34,8 +34,16 @@ def onboarding_enabled(db, team):
     return bool(row and allowed(json.loads(row['settings']), 'staff_onboarding'))
 
 
+def case_access(db, team):
+    row = db.execute("""SELECT b.settings FROM users t JOIN business_access b
+        ON b.uid=t.id AND b.team_id=t.id WHERE t.id=? AND t.role='team_admin'
+        AND t.is_active=1 AND t.deleted_at IS NULL""", (team,)).fetchone()
+    settings = json.loads(row['settings']) if row else {}
+    return allowed(settings,'case_import') and allowed(settings,'manage') is True
+
+
 def allowed(settings, key):
-    if key == 'staff_onboarding':
+    if key in ('staff_onboarding','case_import'):
         return settings.get(key) is True
     if key == 'settlement':
         return settings.get('settlement') is True and settings.get('cost', True) is True
@@ -441,7 +449,7 @@ def install(api, archive_report):
             if not db.execute("""SELECT id FROM users WHERE id=? AND role='team_admin'
                     AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
                 return jsonify(error='Equipo inactivo'), 409
-            flags = (set(MANAGEMENT) | {'work_watch','staff_onboarding'}) if leader else {'sms','mail','voice'}
+            flags = (set(MANAGEMENT) | {'work_watch','staff_onboarding','case_import'}) if leader else {'sms','mail','voice'}
             nums = {'manager_channel_id','sms_cap','mail_cap', *('sms_cap_' + cc for cc in COUNTRIES)} if leader else {'mail_limit','extension','channel_id'}
             extra = {'sms_countries','voice_countries'} if leader else {'sms_country','voice_country'}
             if set(patch) - flags - nums - extra:

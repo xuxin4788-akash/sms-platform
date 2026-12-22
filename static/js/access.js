@@ -75,6 +75,10 @@ async function showPermModal(uid, onSaved) {
                         '\n' + newlyFree.map(cc => window.panelText(d.countries[cc])).join(', '))) return false;
                     return putPolicy(changes, newlyFree);
                 });
+            if (d.root) tab(smsText('Importación de cartera','导入与规则'),
+                check('case_import',smsText('Importar cartera y gestionar reglas','导入分案回款并管理规则'),
+                    cfg.case_import === true, d.active ? '' : 'disabled'),
+                d.active ? form => putPolicy({case_import:form.elements.case_import.checked}) : null);
             if (d.root) tab(smsText('Ingreso de personal','员工入职'),
                 check('staff_onboarding',smsText('Habilitar contratación y capacitación','开启招聘与培训'),
                     cfg.staff_onboarding === true, d.active ? '' : 'disabled'),
