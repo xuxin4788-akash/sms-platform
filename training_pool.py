@@ -30,6 +30,60 @@ def active_actor(db):
         return dict(row)
 
 
+def allowed(db, team, actor, permissions):
+    return bool(actor and (actor['role'] == 'admin' or (
+        actor['role'] == 'team_admin' and actor['id'] == team and 'users' in permissions(actor)
+    )) and business_policy.training_access(db, team))
+
+
+def occupancy(db, team, other_leads):
+    occupied = other_leads(db, team, team, include_pool=False)
+    live = bindings.training_bindings(db, team)
+    for mid, bid in live.items():
+        if bid is None:
+            occupied.setdefault(str(mid), 'Cuenta vinculada')
+    return occupied, live
+
+
+def snapshot(db, team, other_leads):
+    ids = grants.pool_ids(db, team)
+    occupied, live = occupancy(db, team, other_leads)
+    return dict(pool_members=members(db, team), pool_ids=ids,
+                pool_bound_ids=[mid for mid in ids if live.get(mid)], other_leads=occupied)
+
+
+def validate_selection(db, team, ids, previous):
+    if not valid_ids(ids) or not valid_ids(previous):
+        return jsonify(error='Selección inválida'), 400
+    if not set(ids) <= {r['id'] for r in members(db, team)}:
+        return jsonify(error='Acceso denegado'), 403
+
+
+def save_locked(db, team, actor, permissions, other_leads, before, previous, ids):
+    """Caller locks actor, team, old and new accounts together and owns the commit."""
+    if not allowed(db, team, actor, permissions):
+        return jsonify(error='Acceso denegado'), 403
+    if before != sorted(previous) or before != grants.pool_ids(db, team):
+        return jsonify(error='Los permisos cambiaron. Actualice la página.'), 409
+    error = validate_selection(db, team, ids, previous)
+    if error:
+        return error
+    occupied, live = occupancy(db, team, other_leads)
+    conflicts = sorted(i for i in ids if str(i) in occupied)
+    if conflicts:
+        return jsonify(error='Hay cuentas asignadas. Actualice la página.', conflicts=conflicts), 409
+    uid = actor['id']
+    removed = sorted(set(before)-set(ids))
+    bindings.close_bindings(db,[live[i] for i in removed if live.get(i)],uid,'pool_removed')
+    for mid in removed:
+        db.execute("""DELETE FROM access_grants WHERE subject_id=? AND team_id=?
+            AND capability='training_account' AND resource=?""",(team,team,str(mid)))
+    for mid in sorted(set(ids)-set(before)):
+        db.execute("""INSERT INTO access_grants(subject_id,team_id,capability,resource)
+            VALUES (?,?,'training_account',?)""",(team,team,str(mid)))
+    grants.audit_pool(db,uid,team,before,sorted(ids))
+
+
 def install(app, get_db, manager_required, login_required, permissions, local_time, other_leads, lead_members):
     @app.route('/api/training-accounts', methods=['GET','PUT'])
     @manager_required
@@ -48,50 +102,26 @@ def install(app, get_db, manager_required, login_required, permissions, local_ti
         if type(team) is not int or not 0 < team < 2**31:
             return jsonify(error='Seleccione un equipo'),400
 
-        def allowed(actor):
-            return actor and (actor['role']=='admin' or 'users' in permissions(actor)) and business_policy.training_access(db,team)
-
-        if not allowed(g.user):
+        if not allowed(db, team, g.user, permissions):
             return jsonify(error='Acceso denegado'),403
-        before = grants.pool_ids(db,team)
-        if write:
-            ids = body.get('account_ids')
-            if not valid_ids(ids) or not valid_ids(body.get('previous')):
-                return jsonify(error='Selección inválida'),400
-            if not set(ids) <= {r['id'] for r in members(db,team)}:
-                return jsonify(error='Acceso denegado'),403
-            lock_users(db,uid,team,*before,*ids)
-            if not allowed(active_actor(db)):
-                return jsonify(error='Acceso denegado'),403
-            if before!=sorted(body['previous']) or before!=grants.pool_ids(db,team):
-                return jsonify(error='Los permisos cambiaron. Actualice la página.'),409
-        accounts = members(db,team)
-        occupied = other_leads(db,uid,team,include_pool=False)
-        live = bindings.training_bindings(db,team)
-        for mid,bid in live.items():
-            if bid is None:
-                occupied.setdefault(str(mid),'Cuenta vinculada')
         if not write:
+            pool = snapshot(db, team, other_leads)
             history = db.execute("""SELECT actor_id,created_at,previous,current_grants FROM access_history
                 WHERE subject_id=? AND team_id=? AND current_grants LIKE '%"training_accounts"%'
                 ORDER BY id DESC LIMIT 10""",(team,team)).fetchall()
-            return jsonify(team=team,members=accounts,account_ids=before,previous=before,
-                           bound_ids=[mid for mid,bid in live.items() if bid],other_leads=occupied,
+            return jsonify(team=team, members=pool['pool_members'], account_ids=pool['pool_ids'],
+                           previous=pool['pool_ids'], bound_ids=pool['pool_bound_ids'],
+                           other_leads=pool['other_leads'],
                            history=[dict(h,created_at=local_time(h['created_at'])) for h in history])
-        if not set(ids) <= {r['id'] for r in accounts}:
-            return jsonify(error='Acceso denegado'),403
-        conflicts = sorted(i for i in ids if str(i) in occupied)
-        if conflicts:
-            return jsonify(error='Hay cuentas asignadas. Actualice la página.',conflicts=conflicts),409
-        removed = sorted(set(before)-set(ids))
-        bindings.close_bindings(db,[live[i] for i in removed if live.get(i)],uid,'pool_removed')
-        for mid in removed:
-            db.execute("""DELETE FROM access_grants WHERE subject_id=? AND team_id=?
-                AND capability='training_account' AND resource=?""",(team,team,str(mid)))
-        for mid in sorted(set(ids)-set(before)):
-            db.execute("""INSERT INTO access_grants(subject_id,team_id,capability,resource)
-                VALUES (?,?,'training_account',?)""",(team,team,str(mid)))
-        grants.audit_pool(db,uid,team,before,sorted(ids))
+        ids, previous = body.get('account_ids'), body.get('previous')
+        error = validate_selection(db, team, ids, previous)
+        if error:
+            return error
+        before = grants.pool_ids(db, team)
+        lock_users(db, uid, team, *before, *ids)
+        error = save_locked(db, team, active_actor(db), permissions, other_leads, before, previous, ids)
+        if error:
+            return error
         db.commit()
         return jsonify(ok=True)
 

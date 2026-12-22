@@ -133,13 +133,15 @@ async function showPermModal(uid, onSaved) {
                     return Object.keys(changes).length ? putPolicy(changes) : true;
                 });
         } else if (training && data) {
+            if (data.team !== team || data.leader) throw new Error('El equipo cambió. Abra Permisos de nuevo.');
             const lock = disabled('data') || disabled('manage');
             const allowExport = data.bundle.includes('read_export');
             tab('Datos',check('group_lead','Gestionar todas las cuentas de capacitación del equipo (líder)',data.group_lead,lock) +
                 check('read_export','Permitir exportación si el equipo la autoriza',allowExport && data.read_export,lock || (allowExport?'':'disabled')) +
-                '<p>Configure la lista en Cuentas de capacitación.</p>',lock ? null : form =>
-                    api('/api/access/'+uid,{method:'PUT',body:{team,previous:data.rights,
-                        group_lead:form.elements.group_lead.checked,read_export:form.elements.read_export.checked}}));
+                '<h4>Cuentas de capacitación del equipo</h4>' +
+                '<p>Esta lista se comparte entre todos los capacitadores del equipo. Guardar aquí actualiza las cuentas de capacitación para todo el equipo.</p>' +
+                `<fieldset data-pool ${lock || !data.pool_enabled ? 'disabled style="opacity:.6"' : ''}></fieldset>`,
+                lock ? null : form => saveTrainerPermissions(uid, data, form));
         } else if (data) {
             if (data.team !== team || data.leader) throw new Error('El equipo cambió. Abra Permisos de nuevo.');
             const bundle = data.bundle;
@@ -191,6 +193,8 @@ async function showPermModal(uid, onSaved) {
             area.innerHTML = '<form>'+item.html+'<div class="modal-footer"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cerrar</button>' +
                 (item.save ? '<button type="submit" class="btn btn-primary">'+(item.title==='签到监控'?'保存签到监控':'Guardar '+item.title)+'</button>' : '') + '</div></form>';
             const form = area.querySelector('form');
+            const pool = form.querySelector('[data-pool]');
+            if (pool) trainingList(pool, data.pool_members, data.pool_ids, data.other_leads);
             function syncExtras() {
                 if (training && item.title === 'Datos') {
                     form.elements.read_export.disabled = !form.elements.group_lead.checked ||
@@ -251,6 +255,7 @@ async function showPermModal(uid, onSaved) {
             form.oninput = e => {
                 if (['checkbox','number'].includes(e.target.type)) refresh();
                 if (e.target.type === 'search') {
+                    if (pool) return; // trainingList already filtered the shared account list.
                     const term = e.target.value.trim().toLowerCase();
                     for (const box of form.querySelectorAll('[name=member]')) {
                         const label = box.parentElement;
@@ -934,7 +939,27 @@ function trainingList(form, rows, selected=[], occupied={}) {
             row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
         });
     };
-    return () => Array.from(form.querySelectorAll('[name=account]:checked'),b=>Number(b.value));
+    return () => selectedAccounts(form);
+}
+
+function selectedAccounts(form) {
+    return Array.from(form.querySelectorAll('[name=account]:checked'), b => Number(b.value));
+}
+
+function confirmPoolRemoval(previous, ids) {
+    return previous.every(i => ids.includes(i)) ||
+        panelConfirm('Se desvincularán las cuentas retiradas de los alumnos en capacitación. ¿Continuar?');
+}
+
+function saveTrainerPermissions(uid, data, form) {
+    const body = {team:data.team, previous:data.rights, group_lead:form.elements.group_lead.checked,
+        read_export:form.elements.read_export.checked};
+    if (data.pool_enabled) {
+        body.pool_previous = data.pool_ids;
+        body.account_ids = selectedAccounts(form);
+        if (!confirmPoolRemoval(body.pool_previous, body.account_ids)) return false;
+    }
+    return api('/api/access/'+uid, {method:'PUT', body});
 }
 
 function trainingAccounts(teams) {
@@ -957,8 +982,7 @@ function trainingAccounts(teams) {
                 e.preventDefault();
                 if (close.disabled) return;
                 const account_ids = selected();
-                if (snapshot.account_ids.some(i=>!account_ids.includes(i)) &&
-                    !panelConfirm('Se desvincularán las cuentas retiradas de los alumnos en capacitación. ¿Continuar?')) return;
+                if (!confirmPoolRemoval(snapshot.account_ids, account_ids)) return;
                 select.disabled = close.disabled = true;
                 try {
                     await api(path,{method:'PUT',body:{team,account_ids,previous:snapshot.previous}});

@@ -45,3 +45,29 @@ test('pool selection escapes names, disables occupied accounts and retains filte
     search.oninput({target:{value:'unrelated'}});
     assert.deepEqual([...ids()],[2]);
 });
+
+test('trainer permissions submit one atomic edit and cancel removals before PUT', async () => {
+    const ctx = editor({});
+    const form = {
+        elements:{group_lead:{checked:false},read_export:{checked:false}},
+        querySelectorAll:selector => {
+            assert.equal(selector,'[name=account]:checked');
+            return [{value:'3'}];
+        }
+    };
+    const data = {team:1,rights:[],pool_enabled:true,pool_ids:[2,3]};
+    const calls = [];
+    ctx.api = (url,options) => calls.push(JSON.parse(JSON.stringify({url,...options})));
+    ctx.panelConfirm = () => false;
+    assert.equal(ctx.saveTrainerPermissions(4,data,form),false);
+    assert.equal(calls.length,0);
+    ctx.panelConfirm = () => true;
+    await ctx.saveTrainerPermissions(4,data,form);
+    const personal = {team:1,previous:[],group_lead:false,read_export:false};
+    assert.deepEqual(calls,[{url:'/api/access/4',method:'PUT',
+        body:{...personal,pool_previous:[2,3],account_ids:[3]}}]);
+    data.pool_enabled = false;
+    ctx.panelConfirm = () => assert.fail('read-only pool');
+    await ctx.saveTrainerPermissions(4,data,form);
+    assert.deepEqual(calls[1].body,personal);
+});

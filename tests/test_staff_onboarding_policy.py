@@ -670,6 +670,61 @@ class TrainingRoster(base.PolicyTest):
         call('other',pool+'?team='+str(team),status=403)
         call('teacher',pool,status=403)
         assign([ids['third']],403)
+        coach_path='/api/access/'+str(ids['coach'])
+        initial=dict(team=team,previous=[],group_lead=True,account_ids=[second,first],pool_previous=[])
+        for uri in (path,pool):
+            call('teacher',uri,status=403)
+            call('teacher',uri,initial,403)
+        for missing in ('pool_previous','account_ids'):
+            call('boss',path,{k:v for k,v in initial.items() if k!=missing},400)
+        call('boss',path,dict(initial,account_ids=[ids['third']]),403)
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE users SET permissions='[]' WHERE id=?",(team,))
+            db.commit()
+        self.assertFalse(call('boss',path)['pool_enabled'])
+        call('boss',path,initial,403)
+        call('boss',pool,status=403)
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE users SET permissions=? WHERE id=?",(json.dumps(['users']),team))
+            db.commit()
+        with patch('training_pool.active_actor',return_value=None):
+            call('boss',path,initial,409)
+        call('root_pool',path,initial)
+        self.assertTrue(call('boss',path)['group_lead'])
+        call('teacher',S,dict(action='bind',profile=pid,account=first,team=team))
+        shared=call('boss',pool)
+        coach=call('boss',coach_path)
+        self.assertTrue(coach['pool_enabled'])
+        self.assertEqual(coach['pool_ids'],[first,second])
+        self.assertEqual(coach['pool_bound_ids'],[first])
+        for key,other in [('pool_ids','account_ids'),('pool_bound_ids','bound_ids'),
+                          ('pool_members','members'),('other_leads','other_leads')]:
+            self.assertEqual(coach[key],shared[other])
+        call('boss',coach_path,initial,409)
+        removal=dict(initial,group_lead=False,pool_previous=[second,first],account_ids=[second])
+        # A failure after the pool write must roll back its audit and live binding too.
+        with patch('access_policy.replace',side_effect=RuntimeError('abort edit')) as failed, patch.object(a.app.logger,'error'):
+            try:
+                call('boss',coach_path,removal,500)
+            except RuntimeError as err:
+                self.assertEqual(str(err),'abort edit')
+            failed.assert_called_once()
+        self.assertEqual(call('boss',pool),shared)
+        call('boss',coach_path,removal)
+        self.assertEqual(call('boss',pool)['account_ids'],[second])
+        self.assertEqual(call('boss',coach_path)['history'],[])
+        with a.app.app_context():
+            row=a.get_db().execute('SELECT ended_at,end_reason FROM staff_bindings WHERE account_id=?',(first,)).fetchone()
+            self.assertIsNotNone(row['ended_at'])
+            self.assertEqual(row['end_reason'],'pool_removed')
+        grant('lead','outside')
+        conflict=dict(initial,account_ids=[ids['outside']],pool_previous=[second])
+        self.assertEqual(call('boss',coach_path,conflict,409)['conflicts'],[ids['outside']])
+        self.assertFalse(call('boss',coach_path)['group_lead'])
+        self.assertEqual(call('boss',pool)['account_ids'],[second])
+        grant('lead',None,promote=False)
         assign([first])
         assign([],409,[])
         # Old trainer grants must not leak a personal roster or block formal assignment.
@@ -715,6 +770,14 @@ class TrainingRoster(base.PolicyTest):
                            (json.dumps({'staff_onboarding': True, key: False}), team))
                 db.commit()
             call('boss',path,status=403)
+            snap=call('root_pool',path)
+            self.assertFalse(snap['pool_enabled'])
+            demote=dict(team=team,previous=snap['rights'],group_lead=False)
+            call('root_pool',path,dict(demote,account_ids=[],pool_previous=[first]),403)
+            call('boss',path,demote,403)
+            if key=='manage':
+                call('root_pool',path,demote)
+                self.assertFalse(call('root_pool',path)['group_lead'])
             call('teacher','/api/agent/report',status=403)
             call('teacher',S,status=403)
             self.assertEqual(call('teacher','/api/auth/me')['user']['permissions'],['staff-onboarding'])
@@ -722,6 +785,7 @@ class TrainingRoster(base.PolicyTest):
             db = a.get_db()
             db.execute('UPDATE business_access SET settings=? WHERE uid=?',('{"staff_onboarding":true}',team))
             db.commit()
+        grant('teacher')
         me=call('teacher','/api/auth/me')['user']
         self.assertEqual(me['role'],'trainer')
         self.assertTrue(all(me[k] for k in ('work_inbox','group_lead','agent_voice','staff_onboarding')))
@@ -879,7 +943,7 @@ class TrainingRoster(base.PolicyTest):
         with a.app.app_context():
             db=a.get_db()
             self.assertCountEqual([r['end_reason'] for r in db.execute('SELECT end_reason FROM staff_bindings').fetchall()],
-                ['policy_disabled']*6 + ['trainer_release','pool_removed','training_pass','training_reject'])
+                ['policy_disabled']*6 + ['pool_removed','trainer_release','pool_removed','training_pass','training_reject'])
             db.execute("""UPDATE staff_profiles SET stage='confirmed',enabled=1,number='AA-2',
                        confirmed_at=? WHERE id=?""",(datetime.utcnow(),pid))
             self.assertFalse(attribution.case_bindings(db,team,datetime(2000,1,1),datetime(2100,1,1)))

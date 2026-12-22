@@ -40,6 +40,10 @@ class ReviewBrowser(unittest.TestCase):
                        (team,team,'{"staff_onboarding":true}'))
             db.execute("UPDATE users SET team_creator_id=? WHERE role IN ('hr_recruiter','trainer')",(team,))
             db.execute("INSERT INTO users(username,password_hash,role,team_creator_id) VALUES ('practice','x','team_member',?)",(team,))
+            db.execute("INSERT INTO users(username,password_hash,role,team_creator_id) VALUES ('coach',?,'trainer',?)",
+                       (a.hash_password('sample123'),team))
+            db.execute("UPDATE users SET password_hash=? WHERE role='admin'",(a.hash_password('sample123'),))
+            root=db.execute("SELECT username FROM users WHERE role='admin'").fetchone()['username']
             db.commit()
         server=make_server('127.0.0.1',0,a.app,threaded=True,request_handler=Quiet)
         self.addCleanup(server.server_close)
@@ -95,20 +99,69 @@ class ReviewBrowser(unittest.TestCase):
                     expect(p.locator('#perm-panel [name=group_lead]')).to_be_disabled()
                     expect(p.locator('#perm-panel [type=submit]')).to_have_count(0)
                     p.click('#perm-panel [onclick="hideModal()"]')
-                    permissions.click()
-                    expect(p.locator('#perm-panel [name=member]')).to_have_count(0)
+                    expect(p.locator('#perm-panel')).not_to_be_visible()
+                    owner_page=p
+                    p=page()
+                    p.goto(host+'/login#/users')
+                    p.fill('#login-username',root)
+                    p.fill('#login-password','sample123')
+                    p.press('#login-password','Enter')
+                    expect(p.locator('.sidebar-nav')).to_be_visible()
+                    p.evaluate("navigateTo('users')")
+                    def open_permissions(name):
+                        p.locator('tr').filter(has=p.get_by_text(name,exact=True)).locator('[onclick^="showPermModal"]').click()
+                    open_permissions('trainer')
+                    account=p.locator('#perm-panel [name=account]')
+                    search=p.locator('#perm-panel [type=search]')
+                    search.fill('missing')
+                    expect(account).not_to_be_visible()
+                    self.assertIsNone(p.locator('#perm-panel form').get_attribute('data-dirty'))
+                    search.fill('practice')
+                    account.check()
                     p.check('#perm-panel [name=group_lead]')
                     with p.expect_response(lambda r:r.request.method=='PUT' and '/api/access/' in r.url) as saved:
                         p.click('#perm-panel [type=submit]')
                     self.assertEqual(saved.value.status,200)
                     expect(p.locator('#perm-panel')).not_to_be_visible()
+                    open_permissions('coach')
+                    expect(account).to_be_checked()
+                    expect(p.locator('#perm-panel [name=group_lead]')).not_to_be_checked()
+                    p.click('#perm-panel [onclick="hideModal()"]')
                     p.click('[data-training-pool]')
+                    expect(p.locator('dialog [name=account]')).to_be_checked()
+                    p.click('dialog [data-close]')
+                    open_permissions('coach')
+                    account.uncheck()
+                    prompts=[]
+                    def confirm(dialog):
+                        prompts.append(dialog.message)
+                        if len(prompts)==1:
+                            dialog.dismiss()
+                        else:
+                            dialog.accept()
+                    p.on('dialog',confirm)
+                    p.click('#perm-panel [type=submit]')
+                    expect(account).to_be_visible()
+                    with p.expect_response(lambda r:r.request.method=='PUT' and '/api/access/' in r.url) as removed:
+                        p.click('#perm-panel [type=submit]')
+                    self.assertEqual(removed.value.status,200)
+                    self.assertEqual(len(prompts),2)
+                    self.assertIn('Se desvincularán',prompts[0])
+                    expect(p.locator('#perm-panel')).not_to_be_visible()
+                    p.click('[data-training-pool]')
+                    expect(p.locator('dialog [name=account]')).not_to_be_checked()
                     p.check('dialog [name=account]')
                     with p.expect_response(lambda r:r.request.method=='PUT' and '/api/training-accounts' in r.url) as saved:
                         p.click('dialog [type=submit]')
                     self.assertEqual(saved.value.status,200)
                     expect(p.locator('dialog [name=account]')).to_be_checked()
                     p.click('dialog [data-close]')
+                    p.close()
+                    p=owner_page
+                    permissions.click()
+                    expect(p.locator('#perm-panel [name=account]')).to_be_checked()
+                    expect(p.locator('#perm-panel [name=group_lead]')).to_be_checked()
+                    p.click('#perm-panel [onclick="hideModal()"]')
                 p.click('button[onclick="showAddUserModal()"]')
                 expect(p.locator('#add-user-role')).to_be_visible()
                 for role in ('hr_recruiter','trainer'):
@@ -256,8 +309,6 @@ class ReviewBrowser(unittest.TestCase):
             expect(trainer.locator('dialog [data-action=release]')).to_be_visible()
             with a.app.app_context():
                 db=a.get_db()
-                db.execute("INSERT INTO users(username,password_hash,role,team_creator_id) VALUES ('coach',?,'trainer',?)",
-                           (a.hash_password('sample123'),team))
                 db.execute("INSERT INTO access_grants SELECT id,?,'group_lead','' FROM users WHERE username='coach'",(team,))
                 db.commit()
             coach=login('coach')
@@ -307,8 +358,6 @@ class ReviewBrowser(unittest.TestCase):
             # A closed team remains selectable only on its own existing staff accounts.
             with a.app.app_context():
                 db=a.get_db()
-                db.execute("UPDATE users SET password_hash=? WHERE role='admin'",(a.hash_password('sample123'),))
-                root=db.execute("SELECT username FROM users WHERE role='admin'").fetchone()['username']
                 db.execute("UPDATE business_access SET settings='{}' WHERE uid=?",(team,))
                 db.commit()
             p=page()
@@ -318,6 +367,9 @@ class ReviewBrowser(unittest.TestCase):
             p.press('#login-password','Enter')
             expect(p.locator('.sidebar-nav')).to_be_visible()
             p.evaluate("navigateTo('users')")
+            p.locator('tr').filter(has=p.get_by_text('trainer',exact=True)).locator('[onclick^="showPermModal"]').click()
+            expect(p.locator('#perm-panel [name=account]')).to_be_disabled()
+            p.click('#perm-panel [onclick="hideModal()"]')
             for name in ('hr_recruiter','trainer'):
                 if name=='trainer':
                     with a.app.app_context():

@@ -364,8 +364,23 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                 or p[0] not in actions or p[1] not in options for p in values):
                 return jsonify(error='Permisos o destino no válidos'), 400
             members = [] if leader else [int(mid) for _, mid in values]
+            edit_pool = 'account_ids' in body or 'pool_previous' in body
+            if edit_pool:
+                if not trainer or not {'account_ids', 'pool_previous'} <= body.keys():
+                    return jsonify(error='Selección inválida'), 400
+                if not training_pool.allowed(db, team, g.user, permissions):
+                    return jsonify(error='Acceso denegado'), 403
+                ids, previous = body['account_ids'], body['pool_previous']
+                error = training_pool.validate_selection(db, team, ids, previous)
+                if error:
+                    return error
+                before = pool_ids(db, team)
+                members = before + ids
             lock_users(db, g.user['id'], uid, team, *members)
-            if not training_pool.active_actor(db):
+            actor = training_pool.active_actor(db)
+            if not actor:
+                if edit_pool:
+                    return jsonify(error='Los permisos cambiaron. Actualice la página.'), 409
                 return jsonify(error='Acceso denegado'),403
             fresh = db.execute('''SELECT role,team_creator_id FROM users
                 WHERE id=? AND is_active=1 AND deleted_at IS NULL''', (uid,)).fetchone()
@@ -400,6 +415,11 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                     flags = [LEAD] if promote else []
                     if promote and export:
                         flags.append(['read_export',''])
+                    if edit_pool:
+                        error = training_pool.save_locked(db, team, actor, permissions, other_leads,
+                                                          before, previous, ids)
+                        if error:
+                            return error
                     replace(db,g.user['id'],uid,team,flags)
                     db.commit()
                     return jsonify(ok=True)
@@ -455,9 +475,15 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
         if not leader and policy.allowed(policy.load(db,team),'export'):
             bundle.append('read_export')
         current = grants(db, uid)
+        extra = {}
+        if trainer:
+            extra = training_pool.snapshot(db, team, other_leads)
+            extra['pool_enabled'] = training_pool.allowed(db, team, g.user, permissions)
+        else:
+            extra['other_leads'] = {} if leader else other_leads(db, uid, team)
         return jsonify(team=team, leader=leader, options=options, actions=actions, rights=current,
                        read_export=trainer and ['read_export',''] in current,
-                       other_leads={} if leader or trainer else other_leads(db, uid, team),
+                       **extra,
                        bundle=bundle, group_lead=not leader and LEAD in current,
                        history=[dict(dict(r), created_at=local_time(r['created_at'])) for r in history])
 
