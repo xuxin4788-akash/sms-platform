@@ -13,6 +13,7 @@ from staff.risk import fingerprint
 from .rules import DATES, MAX, label, require
 
 LIMIT = 10 * 1024**2
+SERIAL = re.compile(r'[0-9]{1,7}(?:\.[0-9]{1,14})?')
 ALIASES = {
     'external_case_id': 'case id|case|loan id|contrato|id caso|caso|credito|expediente|案件编号|案件号|合同号',
     'debtor_name': 'name|debtor|nombre|cliente|deudor|姓名|债务人',
@@ -47,6 +48,8 @@ def money(raw, sep=None):
     require(0 < len(value) <= 40 and re.fullmatch(r'[0-9.,]+', value))
     if '.' in value and ',' in value:
         sep = '.' if value.rfind('.') > value.rfind(',') else ','
+    if sep is None and re.fullmatch(r'[1-9][0-9]{0,2}[.,][0-9]{3}', value):
+        raise ValueError('Ambiguous amount: configure import_mapping.decimal_sep')
     if not sep:
         sep = ',' if ',' in value else '.'
         if value.count(sep) > 1:
@@ -65,8 +68,10 @@ def money(raw, sep=None):
 
 def stamp(raw, formats=DATES):
     value = text(raw)
-    if re.fullmatch(r'[0-9]{1,7}(?:\.[0-9]{1,14})?', value):
-        date = datetime(1899, 12, 30) + timedelta(microseconds=int(Decimal(value) * 86400000000))
+    if SERIAL.fullmatch(value):
+        serial = Decimal(value)
+        require(20000 <= serial <= 80000)
+        date = datetime(1899, 12, 30) + timedelta(microseconds=int(serial * 86400000000))
     else:
         try:
             date = datetime.fromisoformat(value.replace('Z', '+00:00'))
@@ -125,6 +130,7 @@ def _stream(data, filename, spec):
 def excel_rows(sheet, book):
     # Keep the original XML decimal lexeme instead of openpyxl's binary number
     # conversion. The parser is local to this stream, including in threaded WSGI.
+    from openpyxl.styles.numbers import BUILTIN_FORMATS, is_datetime
     from openpyxl.worksheet._reader import WorkSheetParser, VALUE_TAG
 
     class ExactNumber(str):
@@ -132,14 +138,29 @@ def excel_rows(sheet, book):
 
     class ExactSheet(WorkSheetParser):
         def parse_cell(self, element):
-            numeric = element.get('t', 'n') == 'n' and int(element.get('s', 0)) not in self.date_formats
+            style = int(element.get('s', 0))
+            is_number = element.get('t', 'n') == 'n'
+            numeric = is_number and style not in self.date_formats
             if numeric:
                 element.set('t', 'str')
             cell = super().parse_cell(element)
+            if is_number and style in self.date_formats and cell['value'] is not None:
+                # openpyxl turns date-only cells into datetimes at midnight.
+                serial = Decimal(element.findtext(VALUE_TAG))
+                if not 20000 <= serial <= 80000:
+                    cell['value'] = '#INVALID_DATE'
+                elif isinstance(cell['value'], datetime) and serial == serial.to_integral_value():
+                    fmt = book._cell_styles[style].numFmtId
+                    pattern = BUILTIN_FORMATS.get(fmt, '') if fmt < 164 else book._number_formats[fmt - 164]
+                    if is_datetime(pattern) == 'date':
+                        cell['value'] = cell['value'].date()
             if numeric and cell['value'] is not None:
                 raw = element.findtext(VALUE_TAG)
                 if re.fullmatch(r'-?[0-9]{1,32}(?:\.[0-9]{1,32})?(?:[eE][+-]?[0-9]{1,2})?', raw):
-                    cell['value'] = ExactNumber(format(Decimal(raw), 'f'))
+                    d = Decimal(raw)
+                    cell['value'] = ExactNumber(
+                        format(d.to_integral_value() if d == d.to_integral_value() else d, 'f')
+                    )
                 else:
                     raise ValueError('Invalid number')
             return cell
@@ -231,13 +252,18 @@ def clean(row, kind, spec, day, currency):
         return stamp(values[key], spec.get('date_formats', DATES))
 
     if kind == 'repayment':
-        utc, paid = date('paid_at' if 'paid_at' in values else 'paid_date_ve')
+        field = 'paid_at' if 'paid_at' in values else 'paid_date_ve'
+        utc, paid = date(field)
+        raw = values[field]
+        # An explicit 00:00 is still an instant. Never infer precision from UTC midnight.
+        date_only = Decimal(raw) % 1 == 0 if SERIAL.fullmatch(raw) else not re.search(r'[:Tt ]', raw)
         paid_amount = amount('paid_amount')
         require(paid_amount > 0)
         return dict(
             out,
             external_tx_id=values.get('external_tx_id', ''),
             paid_amount_micros=paid_amount,
+            _date_only=date_only,
             paid_at_utc=utc,
             paid_date_ve=paid,
         )

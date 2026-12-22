@@ -163,9 +163,10 @@ def install(app, get_db, login_required):
                             raise PermissionError
                     if role == 'team_admin' and not business_policy.case_access(db, team):
                         raise PermissionError
-                    if not db.execute(
-                        "SELECT id FROM users WHERE id=? AND role='team_admin'", (team,)
-                    ).fetchone():
+                    team_sql = "SELECT id FROM users WHERE id=? AND role='team_admin'"
+                    if write:
+                        team_sql += " AND is_active=1 AND deleted_at IS NULL"
+                    if not db.execute(team_sql, (team,)).fetchone():
                         raise PermissionError
                     if (
                         db.execute(
@@ -353,11 +354,12 @@ def install(app, get_db, login_required):
         now = datetime.utcnow()
         payment = batch['kind'] == 'repayment'
         row = one(db, team, 'case_repayments' if payment else 'case_assignments', iid)
-        at = (
-            datetime.fromisoformat(str(row['paid_at_utc']))
-            if payment
-            else parser.stamp(row['assigned_date'])[0]
-        )
+        if not payment:
+            at = row['assigned_date']
+        elif (issue['detail'] or '').endswith(':date_only'):
+            at = row['paid_date_ve']
+        else:
+            at = datetime.fromisoformat(str(row['paid_at_utc']))
         owner = Resolver(db, team).resolve(label(body.get('staff_number')), at, number_only=True)
         if not owner:
             raise PermissionError

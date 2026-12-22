@@ -28,6 +28,61 @@ class SmsBrowser(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.server = server
 
+    def test_role_form_and_quick_sms_backdrops(self):
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+            page = browser.new_page()
+            page.set_default_timeout(7000)
+            page.route('https://**/*', lambda route: route.abort())
+            page.goto(f'http://127.0.0.1:{self.server.server_port}/login')
+            page.fill('#login-username', 'admin')
+            page.fill('#login-password', 'sample123')
+            page.press('#login-password', 'Enter')
+            page.click('[data-page="role-permissions"]')
+            overlay = page.locator('#modal-overlay')
+            role = page.locator('#modal-body input[name=role]')
+
+            def drag_out(field, backdrop):
+                rect = field.bounding_box()
+                y = rect['y'] + rect['height'] / 2
+                self.assertEqual(page.evaluate('y => document.elementFromPoint(8, y).id', y), backdrop)
+                page.mouse.move(rect['x'] + 90, y)
+                page.mouse.down()
+                page.mouse.move(8, y, steps=10)
+                page.mouse.up()
+
+            page.click('#role-create')
+            role.fill('modal_test')
+            drag_out(role, 'modal-overlay')
+            self.assertTrue(overlay.is_visible())
+            page.mouse.click(8, 100)
+            self.assertTrue(overlay.is_visible())
+            self.assertEqual(role.input_value(), 'modal_test')
+            overlay.get_by_text('Cancelar', exact=True).click()
+            overlay.wait_for(state='hidden')
+            page.click('#role-create')
+            overlay.locator('.modal-close').click()
+            overlay.wait_for(state='hidden')
+            page.click('#role-create')
+            role.fill('modal_test')
+            page.fill('#modal-body input[name=label]', 'Modal Test')
+            with page.expect_response(lambda r: r.url.endswith('/api/role-permissions')
+                                      and r.request.method == 'POST') as created:
+                overlay.locator('button[type=submit]').click()
+            self.assertTrue(created.value.ok)
+            overlay.wait_for(state='hidden')
+            page.locator('.role-switch').get_by_text('Modal Test', exact=True).wait_for()
+
+            page.evaluate('openQuickSms()')
+            sms = page.locator('#quick-sms-content')
+            sms.fill('draft text')
+            drag_out(sms, 'quick-sms-overlay')
+            self.assertTrue(sms.is_visible())
+            self.assertEqual(sms.input_value(), 'draft text')
+            page.mouse.click(8, 100)
+            sms.wait_for(state='hidden')
+            browser.close()
+
     def test_review(self):
         server = self.server
         with sync_playwright() as pw:

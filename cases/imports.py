@@ -66,7 +66,7 @@ def existing(db, team, client, kind, rows):
     return assignments, seen
 
 
-def issue(batch, num, code, row=None):
+def issue(batch, num, code, row=None, date_only=False):
     return dict(
         id=row['id'] if row else uuid4().hex,
         team_id=batch['team_id'],
@@ -75,7 +75,8 @@ def issue(batch, num, code, row=None):
         issue_code=code,
         external_case_id=row['external_case_id'] if row else None,
         raw_agent_ref=row['raw_agent_ref'] if row else None,
-        detail=code,
+        # Preserve payment precision for later manual resolution without a schema change.
+        detail=code + ':date_only' if date_only else code,
     )
 
 
@@ -121,7 +122,12 @@ def plan(db, batch, data, spec, currency):
             duplicates += 1
         else:
             seen.add(key)
-            at = row['paid_at_utc'] if payment else parser.stamp(row['assigned_date'])[0]
+            date_only = row.pop('_date_only', False)
+            at = (
+                row['assigned_date']
+                if not payment
+                else (row['paid_date_ve'] if date_only else row['paid_at_utc'])
+            )
             owner = resolver.resolve(row['raw_agent_ref'], at, spec.get('match_extension'))
             row.update(
                 id=uuid4().hex,
@@ -147,7 +153,7 @@ def plan(db, batch, data, spec, currency):
                 )
             row.update(owner or OWNER)
             if result.startswith('unmatched'):
-                issues.append(issue(batch, num, result, row))
+                issues.append(issue(batch, num, result, row, date_only))
             good.append(row)
         if num in preview_nums:
             sample = {

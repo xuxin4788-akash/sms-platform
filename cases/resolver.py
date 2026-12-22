@@ -1,5 +1,6 @@
 from collections import defaultdict
 from datetime import datetime
+from core.time_utils import ve_day_utc_bounds
 from staff.attribution import history
 
 
@@ -33,15 +34,26 @@ class Resolver:
             self.ext[key(b['extnumber'])].append(link)
 
     def resolve(self, ref, at, extension=False, number_only=False):
+        """A VE date string denotes a whole day, a naive UTC datetime an instant."""
+        by_day = isinstance(at, str)
+        if by_day:
+            lo, hi = map(datetime.fromisoformat, ve_day_utc_bounds(at, at))
         ref = key(ref)
         if not ref:
             return None
         matches = [(p, None) for p in self.numbers.get(ref, ())]
         if not matches and not number_only:
             links = self.names.get(ref, self.ext.get(ref, ()) if extension else ())
-            matches = [(p, u) for start, end, p, u in links if start <= at < end]
+            accounts = defaultdict(set)
+            for start, end, pid, uid in links:
+                overlaps = start < hi and end > lo if by_day else start <= at < end
+                if overlaps:
+                    accounts[pid].add(uid)
+            matches = [(pid, next(iter(ids)) if len(ids) == 1 else None) for pid, ids in accounts.items()]
         if len(matches) != 1:
             return None
         pid, uid = matches[0]
-        lead = next((l for t, l in reversed(self.reviews[pid]) if t <= at), self.leads[pid])
+        lead = next(
+            (l for t, l in reversed(self.reviews[pid]) if (t < hi if by_day else t <= at)), self.leads[pid]
+        )
         return dict(staff_profile_id=pid, account_id=uid, lead_id=lead)

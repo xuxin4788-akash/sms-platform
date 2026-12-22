@@ -347,19 +347,33 @@ function clearBatch() {
 window.addEventListener('pagehide', clearBatch);
 
 const modalOverlay = document.getElementById('modal-overlay');
-let overlayPressed = false;
 
-// A drag between the dialog and backdrop can target their common ancestor on click.
-modalOverlay.addEventListener('pointerdown', event => {
-    overlayPressed = event.target === modalOverlay;
-}, true);
-modalOverlay.addEventListener('pointerup', event => {
-    if (event.target !== modalOverlay) overlayPressed = false;
-}, true);
-modalOverlay.addEventListener('pointercancel', () => { overlayPressed = false; }, true);
+// Browsers can send a drag's click to the common ancestor of its two endpoints.
+function trackBackdrop(overlay, close) {
+    let pressed = false;
+    const reset = () => { pressed = false; };
+    overlay.addEventListener('pointerdown', event => {
+        pressed = event.target === overlay;
+    }, true);
+    overlay.addEventListener('pointerup', event => {
+        if (event.target !== overlay) reset();
+    }, true);
+    overlay.addEventListener('pointercancel', reset, true);
+    overlay.addEventListener('click', close);
+    return {
+        reset,
+        consume(event) {
+            const valid = pressed && event.target === overlay;
+            reset();
+            return valid;
+        }
+    };
+}
+
+const modalBackdrop = trackBackdrop(modalOverlay, closeModal);
 
 function showModal(title, bodyHtml) {
-    overlayPressed = false;
+    modalBackdrop.reset();
     clearBatch();
     document.getElementById('modal-title').textContent = title;
     document.getElementById('modal-body').innerHTML = bodyHtml;
@@ -367,7 +381,7 @@ function showModal(title, bodyHtml) {
 }
 
 function hideModal() {
-    overlayPressed = false;
+    modalBackdrop.reset();
     const entry = document.getElementById('quick-entry');
     if (entry?.dataset.saving === 'true') return;
     entry?.remove();
@@ -379,9 +393,7 @@ function hideModal() {
 
 function closeModal(event) {
     if (!event) return hideModal();
-    const startedOnOverlay = overlayPressed;
-    overlayPressed = false;
-    if (startedOnOverlay && event.target === modalOverlay && !document.querySelector('#modal-body form')) {
+    if (modalBackdrop.consume(event) && !document.querySelector('#modal-body form')) {
         hideModal();
     }
 }
@@ -1162,6 +1174,7 @@ function pageDependencies(name) {
         validRecordsSelection
     };
     if (name === 'sms') return {
+        trackBackdrop,
         applyQuotaUI, hideModal, loadingHtml, panelConfirm, refreshConfigPage, refreshMyQuota,
         showModal, showToast, variableChips, WorkWatch
     };

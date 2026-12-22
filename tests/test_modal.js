@@ -22,7 +22,7 @@ function modal(html) {
     function gesture(start, end) {
         listeners.pointerdown({target: start});
         listeners.pointerup({target: end});
-        ctx.closeModal({target: overlay});
+        listeners.click({target: overlay});
     }
     return {ctx, overlay, body, listeners, gesture};
 }

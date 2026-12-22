@@ -4,7 +4,7 @@ import { escapeHtml, formatDate, todayLocalStr } from '../core/format.js';
 import { smsText } from '../core/i18n.js';
 
 export function createPage({
-    applyQuotaUI, hideModal, loadingHtml, panelConfirm, refreshConfigPage, refreshMyQuota, showModal,
+    trackBackdrop, applyQuotaUI, hideModal, loadingHtml, panelConfirm, refreshConfigPage, refreshMyQuota, showModal,
     showToast, variableChips, WorkWatch
 }) {
     // Idempotency key for SMS sends: survives UI retries so a repeated submit never
@@ -945,14 +945,17 @@ export function createPage({
     let qsRecipients = [];
     let qsContacts = [];
 
+    const quickOverlay = document.getElementById('quick-sms-overlay');
+    const quickBackdrop = quickOverlay && trackBackdrop(quickOverlay, closeQuickSms);
+
     function openQuickSms(prefillPhone) {
+        if (!quickOverlay) return;
+        quickBackdrop.reset();
         qsRecipients = [];
         qsIds.clear();
         qsContacts = [];
         if (prefillPhone) qsRecipients.push(prefillPhone);
-        const overlay = document.getElementById('quick-sms-overlay');
-        if (!overlay) return;
-        overlay.style.display = 'flex';
+        quickOverlay.style.display = 'flex';
         renderQsRecipients();
         renderQsContactList();
         updateQuickSmsCount();
@@ -965,9 +968,9 @@ export function createPage({
     }
 
     function closeQuickSms(ev) {
-        if (ev && ev.target && ev.target.closest('.quick-sms-sheet')) return;
-        const overlay = document.getElementById('quick-sms-overlay');
-        if (overlay) overlay.style.display = 'none';
+        if (!quickOverlay || (ev && !quickBackdrop.consume(ev))) return;
+        quickBackdrop.reset();
+        quickOverlay.style.display = 'none';
         document.getElementById('quick-sms-contact-list').style.display = 'none';
         document.getElementById('quick-sms-content').value = '';
         qsRecipients = [];
