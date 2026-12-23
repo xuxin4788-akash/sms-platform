@@ -34,6 +34,11 @@ ROOT = Path('/opt/sms-platform')
 BACKUP = ROOT.parent / 'sms-platform-backup'
 PREFIX = 'payroll-276de21-'
 RECEIPT = BACKUP / 'payroll-276de21.json'
+# Only this completed preparation from 0812c3f may cross the CLI revision.
+PREVIOUS_SCRIPT = '5c421e9b521392f832e7ee0044fc85c249eb684ea05320bc711a52c30c16bcdb'
+PREVIOUS_DIRECTORY = 'payroll-276de21-dl4a7h5_'
+PREVIOUS_IMAGE = 'sha256:9d6ddbd640c042dadb36165056e08853ee362295a6da35c8b83f3320a9234a5f'
+PREVIOUS_ROLLBACK = 'sha256:8f064dff20365231f7c9e9a2087504871d4edb57c09e72a6349745823e10ad90'
 QA = 'sms-local:staff-browser-qa'
 TENANT_PIN = '4016c520d7ee5aba364c9b0f3898ac76d6ac970ed465d087a79d568c6b9290a5'
 GUARD_PIN = 'b44baeccd6ed10dd00dfa60d27ed6754f8fc91d4e1e1872d0575434c2a7326a7'
@@ -451,7 +456,16 @@ def evidence(config, mx):
         and saved.get('rollback') == OLD,
         '阶段 0 版本不符',
     )
-    h.check(saved == receipt(config, mx), '证据或受保护文件变化')
+    # Recompute all fields, including test/backup checks and image verification.
+    # Never rewrite the signed-off receipt or trust its script field generically.
+    expected = receipt(config, mx)
+    if saved.get('script') == PREVIOUS_SCRIPT:
+        h.check(
+            t.D.name == PREVIOUS_DIRECTORY and t.NEW == PREVIOUS_IMAGE and OLD == PREVIOUS_ROLLBACK,
+            '旧版预检证据与已复核批次不符',
+        )
+        expected['script'] = PREVIOUS_SCRIPT
+    h.check(saved == expected, '证据或受保护文件变化')
     h.print('EVIDENCE_OK=1', TARGET, t.NEW, t.D)
 
 
@@ -1192,12 +1206,23 @@ def switch(out, baseline, original, mx, online, timing):
         raise
 
 
+def execution_policy(args, now):
+    h.print('豁免固定窗口', args.allow_any_time, '豁免员工在线', args.allow_active_staff)
+    if args.allow_any_time:
+        # Keep a bounded execution deadline and all remaining-time checks.
+        h.START, h.END = 0, int(now.timestamp()) + 7200
+    else:
+        h.START, h.END = h.maintenance_window(now)
+    h.window(1500)
+    # guarded_snapshot still checks pending/scheduled SMS and mail on every call.
+    t.require_quiet = not args.allow_active_staff
+
+
 def execute(args, timing):
     if args.execute:
         h.check(os.environ.get('TMUX') and sys.stdin.isatty(), '请在 tmux 内手动执行')
         h.run('tmux', 'display-message', '-p', '#{session_id}')
-        h.START, h.END = h.maintenance_window(datetime.now(timezone.utc))
-        h.window(1500)
+        execution_policy(args, datetime.now(timezone.utc))
     if not args.check_evidence:
         t.deployment_locks()
     workspace()
@@ -1211,7 +1236,6 @@ def execute(args, timing):
     evidence(original, mx)
     if args.check_evidence:
         return
-    t.require_quiet = True
     h.window(1500)
     gate(900)
     contracts(live, False)
@@ -1234,7 +1258,12 @@ def parse_args(argv):
     mode = parser.add_mutually_exclusive_group(required=True)
     for option in ('--prepare', '--check-evidence', '--execute'):
         mode.add_argument(option, action='store_true')
-    return parser.parse_args(argv)
+    parser.add_argument('--allow-any-time', action='store_true', help='仅本次豁免固定维护窗口')
+    parser.add_argument('--allow-active-staff', action='store_true', help='仅本次豁免员工会话和心跳')
+    args = parser.parse_args(argv)
+    if not args.execute and (args.allow_any_time or args.allow_active_staff):
+        parser.error('豁免参数仅适用于 --execute')
+    return args
 
 
 def cli(argv):

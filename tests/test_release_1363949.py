@@ -35,8 +35,11 @@ class PayrollRelease(unittest.TestCase):
             ['--prepare', '--execute'],
             ['--release'],
             ['--exec'],
-            ['--execute', '--allow-any-time'],
-            ['--execute', '--allow-active-staff'],
+            ['--prepare', '--allow-any-time'],
+            ['--prepare', '--allow-active-staff'],
+            ['--check-evidence', '--allow-any-time'],
+            ['--check-evidence', '--allow-active-staff'],
+            ['--execute', '--allow-any'],
         ):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 m.parse_args(args)
@@ -292,3 +295,75 @@ class PayrollRelease(unittest.TestCase):
             for tail in (['ValueError', 'ok'], [expected, 'ERROR'], [expected, 'skipped'], [expected]):
                 with self.assertRaises(RuntimeError):
                     m.require_engine_case([line, *tail], mod, engine)
+
+    def test_execution_policy_is_explicit_and_bounded(self):
+        m = self.m
+        now = m.datetime(2026, 12, 23, 20, tzinfo=m.timezone.utc)  # 16:00 Caracas
+        with patch.object(m.time, 'time', return_value=now.timestamp()) as clock:
+            for flags in ([], ['--allow-active-staff']):
+                with self.assertRaises(SystemExit):
+                    m.execution_policy(m.parse_args(['--execute', *flags]), now)
+            m.execution_policy(m.parse_args(['--execute', '--allow-any-time']), now)
+            self.assertTrue(m.t.require_quiet)
+            args = m.parse_args(['--execute', '--allow-any-time', '--allow-active-staff'])
+            m.execution_policy(args, now)
+            m.h.print.assert_called_with('豁免固定窗口', True, '豁免员工在线', True)
+            self.assertFalse(m.t.require_quiet)
+            clock.return_value += 7200 - 300
+            with self.assertRaises(RuntimeError):
+                m.h.window(300)
+            morning = now.replace(hour=5)
+            clock.return_value = morning.timestamp()
+            m.execution_policy(m.parse_args(['--execute']), morning)
+            self.assertTrue(m.t.require_quiet)
+            self.assertEqual(m.h.END, morning.replace(hour=11).timestamp())
+            clock.return_value = m.h.END - 1500
+            with self.assertRaises(RuntimeError):
+                m.execution_policy(m.parse_args(['--execute', '--allow-active-staff']), morning)
+
+    def test_double_override_keeps_queues_and_mail(self):
+        m = self.m
+        args = m.parse_args(['--execute', '--allow-any-time', '--allow-active-staff'])
+        m.execution_policy(args, m.datetime.now(m.timezone.utc))
+        m.h.snapshot = Mock(return_value=b'paused')
+        for counts in (b'9|3|1|0', b'9|3|0|1', b'bad'):
+            m.h.sql = Mock(return_value=counts)
+            with self.assertRaisesRegex(RuntimeError, '短信队列'):
+                m.t.guarded_snapshot()
+        m.h.sql.return_value = b'9|3|0|0'
+        self.assertEqual(m.t.guarded_snapshot(), b'paused')
+        m.h.snapshot.assert_called_once_with(False)
+        m.h.snapshot.side_effect = RuntimeError('mail')
+        with self.assertRaisesRegex(RuntimeError, 'mail'):
+            m.t.guarded_snapshot()
+        with patch.dict(os.environ, {'TMUX': ''}), self.assertRaisesRegex(RuntimeError, 'tmux'):
+            m.execute(args, Mock())
+
+    def test_only_reviewed_previous_receipt_can_be_reused(self):
+        m = self.m
+        m.OLD = m.PREVIOUS_ROLLBACK
+        m.RECEIPT = self.out / 'receipt.json'
+        saved = dict(script=m.PREVIOUS_SCRIPT, target=m.TARGET, base=m.BASE, EVIDENCE_OK=1,
+                     directory=m.PREVIOUS_DIRECTORY, image=m.PREVIOUS_IMAGE, rollback=m.OLD,
+                     files={'tests.log': 'checked'}, protected={'ses': 'checked'})
+        for directory in (saved['directory'], m.PREFIX + '12345678'):
+            (self.out / directory).mkdir(mode=0o700)
+        m.receipt = Mock(side_effect=lambda *_: dict(saved, script='current', directory=m.t.D.name,
+                                                     image=m.t.NEW, rollback=m.OLD))
+
+        def check(**changes):
+            m.h.atomic(m.RECEIPT, json.dumps({**saved, **changes}).encode())
+            before = m.RECEIPT.read_bytes()
+            m.evidence({}, b'mx')
+            self.assertEqual(m.RECEIPT.read_bytes(), before)
+
+        check()
+        m.receipt.assert_called_once()
+        check(script='current')
+        for change in (dict(script='unknown'), dict(files={}), dict(protected={}), dict(EVIDENCE_OK=0),
+                       dict(image=OLD), dict(directory=m.PREFIX + '12345678')):
+            with self.assertRaises(RuntimeError):
+                check(**change)
+        m.OLD = OLD
+        with self.assertRaises(RuntimeError):
+            check(rollback=OLD)
