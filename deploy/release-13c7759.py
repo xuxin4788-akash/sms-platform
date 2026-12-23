@@ -266,6 +266,20 @@ def require_engine_case(lines, mod, engine):
     t.require_case(lines, mod, engine)
 
 
+def validate_passwords(passwords):
+    # unittest writes to stderr. Buffered stdout can flush the two benchmark
+    # lines after OK when Docker combines the streams into passwords.log.
+    timing = r'500 reset total [0-9]+\.[0-9]{3}s, lock request through response [0-9]+\.[0-9]{3}s'
+    summary = r'(?m)^Ran 4 tests in [0-9]+\.[0-9]+s\n\nOK(?:\n' + timing + r'){0,2}\n?\Z'
+    h.check(re.findall(r'(?m)^Ran (\d+) tests ', passwords) == ['4']
+            and re.search(summary, passwords) and ' ... skipped' not in passwords,
+            '改密回归失败')
+    for cls in ('Delivery', 'StaffPasswords'):
+        for engine in ('postgres', 'sqlite'):
+            case = f'(test_password_delivery_policy.{cls}.test_{engine}) ...'
+            h.check(passwords.count(case) == 1, '缺少或重复改密专项 ' + case)
+
+
 def validate_logs(logs, browser, passwords):
     lines = logs.rstrip().splitlines()
     h.check(
@@ -326,12 +340,7 @@ def validate_logs(logs, browser, passwords):
     )
     for mod in ('test_module_boundaries', 'test_timezone_audit'):
         h.check('(' + mod + '.' in logs, '缺少 ' + mod)
-    # Password tests deliberately inject errors. Require unittest success, not silent application logs.
-    h.check(re.findall(r'(?m)^Ran (\d+) tests ', passwords) == ['4']
-            and passwords.rstrip().endswith('\nOK'), '改密回归失败')
-    for cls in ('Delivery', 'StaffPasswords'):
-        for engine in ('postgres', 'sqlite'):
-            h.check(f'(test_password_delivery_policy.{cls}.test_{engine})' in passwords, '缺少改密专项')
+    validate_passwords(passwords)
     h.check(browser.rstrip().endswith('\nOK') and re.findall(r'(?m)^Ran (\d+) tests ', browser) == ['18']
             and ' ... skipped ' not in browser, 'Chromium')
     for mod in (
@@ -552,7 +561,7 @@ def prepare():
             'TEST_POSTGRES_URL=postgresql://postgres@127.0.0.1:5432/postgres',
             t.NEW,
             'python',
-            '-B',
+            '-Bu',
             '-m',
             'unittest',
             '-v',

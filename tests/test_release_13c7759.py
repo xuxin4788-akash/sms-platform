@@ -271,3 +271,19 @@ class CodeRelease(unittest.TestCase):
                 m.h.window(1500)
         with patch.object(m.time,'time',return_value=499):
             m.h.window(1500)
+
+    def test_password_summary_with_buffered_benchmark(self):
+        cases = ''.join(f'test_{engine} (test_password_delivery_policy.{cls}.test_{engine}) ... ok\n'
+                        for cls in ('Delivery', 'StaffPasswords') for engine in ('postgres', 'sqlite'))
+        timing = '500 reset total 122.010s, lock request through response 0.125s\n'
+        summary = 'Ran 4 tests in 285.407s\n\nOK\n'
+        for n in range(3):
+            self.m.validate_passwords(cases + timing*(2-n) + summary + timing*n)
+        for bad in (summary.replace('4 tests','3 tests'), summary.replace('OK','FAILED (errors=1)'),
+                    summary.replace('OK','OK (skipped=1)'), summary+summary, summary+'unexpected\n',
+                    summary+timing*3, summary+timing+'FAILED\n'):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                self.m.validate_passwords(cases+bad)
+        for bad in (cases+cases, cases.split('\n',1)[1], cases.replace(' ... ok',' ... skipped')):
+            with self.assertRaises(RuntimeError):
+                self.m.validate_passwords(bad+summary)
