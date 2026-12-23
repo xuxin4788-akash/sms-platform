@@ -31,5 +31,5 @@ def multipart(data):
 
 def candidate():
     return dict(first_names='Alicia',last_names='Ríos',identity='V99112233',age=27,
-                contact_phone='5550001112',email='applicant@example.org',residence_state='Lara',
+                contact_phone='+584140001112',email='applicant@example.org',residence_state='Lara',
                 power_backup=['Mini UPS'],avail_9_to_6=1,has_android=1,has_computer=0,has_stable_internet=1)

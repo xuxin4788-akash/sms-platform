@@ -61,3 +61,9 @@ dialog.sheet-import form:not([hidden]) {display:grid;gap:1rem;margin-block:1rem}
 dialog.sheet-import form[hidden] {display:none}
 dialog.sheet-import [role=status],dialog.sheet-import [role=alert] {white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto}
 dialog.sheet-import [role=alert] {color:#b42318}
+
+.hire .staff-warning {
+    display:block; width:fit-content; padding:.35rem .65rem; margin:.3rem 0;
+    background:#fff1f2; color:#991b1b; border-left:4px solid #dc2626;
+    border-radius:.3rem; white-space:normal; overflow-wrap:anywhere;
+}

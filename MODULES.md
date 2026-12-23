@@ -120,7 +120,7 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 |---|---|
 | `/links` | GET 查看归属链接。POST 创建时 source 必填。Computrabajo、Facebook 的 label 必须为空或省略，Recomendado 的 label 为组长名字（去首尾空白后 1–100 字符）。ttl_minutes 默认 1440，允许 1–2880，max_uses 默认 1。管理员代建时指定 recruiter_id。返回一次性可见的 token，作废时 POST 传 revoke 对应链接 ID。 |
 | `/apply/<token>` | GET 仅验证是否可用。POST 使用 multipart/form-data，留空 website。业务字段可平铺（power_backup 同名多值）或放在 application JSON 字符串中，另附三项文件。拒绝响应隐藏命中原因。 |
-| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。管理员、人事及培训员在各自可见的详情中可查看同手机号或证件指纹的其他申请摘要，包含在途申请和淘汰原因，不返回关联档案的个人资料。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，使用同一表单，另可提供 source、notes。管理员须指定 recruiter_id。人事代录命中黑名单与公开申请相同，返回 400 通用拒绝。 |
+| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。管理员、人事及培训员在各自可见的详情中可查看同手机号或证件指纹的其他申请摘要，包含在途申请和淘汰原因，不返回关联档案的个人资料。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，使用同一表单，另可提供 source、notes。管理员须指定 recruiter_id。人事后台代录命中黑名单仍返回 400 通用拒绝。公开申请命中名单仍返回正常的 201。 |
 | `/candidates/<id>/review` | POST 包含 action、revision。退回或淘汰填写 reason，培训达标自动交本队，团队管理员提交 lead_approve 与 lead_id 直接入职。冲突后重查待办，禁止自动重放。 |
 | `/targets` | GET 返回活跃团队，带 team_id 时返回该队活跃组长。 |
 | `/lead-codes` | 管理员 GET 查询，POST 提交 lead_id、country、code 和 next_seq。 |
@@ -132,7 +132,9 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 - 公开申请和人事代录均要求 `first_names`、`last_names`、`email`、`age`（整数 18–80）、`contact_phone`、`identity`、`residence_state`。手机号兼容旧键 `phone`，不得同时提交两种键名。按链接或手工录入的 country 选择 staff/application.py 的 STATES 或 PROVINCES。服务端生成 full_name 和 UTC created_at。
 - `avail_9_to_6`、`has_stable_internet`、`has_android`、`has_computer` 必须分别提交整数 0 或 1。审核列表和详情的 `qualification_flags` 返回回答 0 的键名。旧档案空值不触发告警。
 - `power_backup` 提交不重复的 JSON 数组，允许 Mini UPS、Powerbank、Estación de Energía、Planta Eléctrica、Ninguno。Otro 填入 `power_backup_other`，仅选 Otro 时数组传 []。Ninguno 必须单选且其他说明为空。
-- 手机与证件号分别计算 HMAC，任一命中有效黑名单即拒绝。提交失败不消耗邀请次数，仍计入防滥用限流。证件号使用独立证件密钥 AES-GCM 加密，绑定档案 ID 和 identity 字段。申请接口不回传原文、密文或指纹。
+- staff.risk 统一校验 VE 手机并存为 +58 加十位号码，查询同时兼容本地十位和前导 0 的指纹。BO 保持原规则。老员工模板导入先清理证件中的空格、点号与连字符。
+- 公开申请、老员工导入和首登补齐命中有效名单时记录 blacklist_hit。仅系统管理员和授权团队管理员在各自可见的花名册、审批列表和详情获得 blacklist_alert，包含 fields 和最新脱敏 reason，未命中为 null。导入结果 blacklist_alerts 附行号和档案 ID。申请人和员工个人端不返回警报。审批通过与新绑号仍要核查并解除限制。
+- 手机与证件号分别计算 HMAC。提交失败不消耗邀请次数，仍计入防滥用限流。证件号使用独立证件密钥 AES-GCM 加密，绑定档案 ID 和 identity 字段。申请接口不回传原文、密文或指纹。
 - 安装脚本兼容 v1 和早期 v2。运行账户只检查契约，缺字段须由维护账户执行迁移。
 
 ### 1B-2 私有附件与审核工作台

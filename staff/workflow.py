@@ -94,9 +94,20 @@ def log(db,p,previous,action,actor,note=None,issued=None):
          issued,datetime.utcnow()))
 
 
+def log_hits(db,p,actor,hits):
+    warning = risk.alert(hits)
+    if warning:
+        # A risk observation is not a new lead assignment.
+        log(db,dict(id=p['id'],stage=p['stage']),p['stage'],'blacklist_hit',actor,
+            ','.join(warning['fields'])+' · '+warning['reason'])
+    return warning
+
+
 def create(db,data,recruiter,actor,link=None,*,pid):
     fields = application.validate(data)
-    risk.check(db,fields['phone_hash'],fields['identity_hash'])
+    hits = risk.inspect_hits(db,fields['country'],fields['contact_phone'],fields['phone_hash'],fields['identity_hash'])
+    if hits and not link:
+        raise risk.BlockedApplicant()
     now = datetime.utcnow()
     fields.update(id=pid,stage='hr_review',enabled=0,recruiter_id=recruiter,
                   invite_link_id=link['id'] if link else None,
@@ -107,6 +118,7 @@ def create(db,data,recruiter,actor,link=None,*,pid):
     db.execute(f'INSERT INTO staff_profiles ({columns}) VALUES ({marks})',tuple(fields.values()))
     application.save_identity(db,pid,data['identity'],actor)
     log(db,dict(id=pid,stage='hr_review'),None,'apply' if link else 'create',actor)
+    log_hits(db,fields,actor,hits)
     return pid
 
 
@@ -205,14 +217,15 @@ def review(db,user,permissions,pid,data):
     if data.keys()-fields:
         raise StaffError()
     if action!='reject':
-        risk.check(db,*risk.hashes(db,p))
+        risk.check_profile(db,p)
     now,issued = datetime.utcnow(),None
     changes = dict(stage=target,updated_at=now)
     if action=='edit':
         changes.update(application.validate(data,p))
         if 'notes' in data:
             changes['notes'] = text(data,'notes')
-        risk.check(db,changes.get('phone_hash',p['phone_hash']),changes.get('identity_hash',p['identity_hash']))
+        risk.check(db,changes.get('phone_hash',p['phone_hash']),changes.get('identity_hash',p['identity_hash']),
+                   p['country'],changes.get('contact_phone',p['contact_phone']))
     elif action=='training_confirm' and not p['training_number']:
         issued = issue(db)
         changes.update(training_number=issued,training_issued_at=now)

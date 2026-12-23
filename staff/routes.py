@@ -101,9 +101,11 @@ def install(app, get_db, login_required, lock, permissions):
                     return invalid
                 if 'identity' in extra and (not isinstance(data['identity'],str) or not re.fullmatch('[A-Za-z0-9]{4,48}',data['identity'])):
                     return invalid
+                if 'phone' in extra:
+                    data['phone'] = risk.normalize_phone('ve',data['phone'])
                 phone = risk.fingerprint('phone',data['phone']) if 'phone' in extra else None
                 identity = risk.fingerprint('identity',data['identity']) if 'identity' in extra else None
-                risk.check(db, phone, identity)
+                risk.check(db,phone,identity,'ve',data.get('phone'))
                 from .workflow import number_lock
                 # Manual historical entries can be higher than the configured counter.
                 # Keep the same order as issue(): counter before the number lock.
@@ -136,7 +138,7 @@ def install(app, get_db, login_required, lock, permissions):
                 if type(data['enabled']) != bool:
                     return invalid
                 if data['enabled']:
-                    risk.check(db, *risk.hashes(db, profile))
+                    risk.check_profile(db,profile)
                 if (owner != profile['lead_id'] or not data['enabled']) and db.execute(
                         'SELECT 1 FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',(pid,)).fetchone():
                     return jsonify(error='Desvincule primero / 请先解除工作账户绑定'),409
@@ -146,7 +148,7 @@ def install(app, get_db, login_required, lock, permissions):
         elif action=='bind':
             if not training and not profile['enabled']:
                 return denied
-            risk.check(db,*risk.hashes(db,profile))
+            risk.check_profile(db,profile)
             slots = {r['slot'] for r in db.execute(
                 'SELECT slot FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',(pid,)).fetchall()}
             if len(slots)>=2:

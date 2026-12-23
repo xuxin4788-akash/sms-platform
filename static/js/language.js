@@ -4,6 +4,10 @@
     'use strict';
     const labels = window.panelLabels;
     Object.assign(labels, {
+        'Revise la coincidencia antes de aprobar o vincular cuentas.':'审批或绑定账户前请先核查命中记录。',
+        'Alerta de lista negra':'黑名单警报',
+        'Documento de identidad':'身份证件',
+        'Celular VE no válido. Use 412, 414, 416, 422, 424 o 426 y siete dígitos no todos iguales.':'委内手机号须以 412、414、416、422、424 或 426 开头，后七位数字不能全相同。',
         'Completa tu ficha personal al iniciar sesión por primera vez':'首次登录请补齐个人资料',
         'Selecciona un método de respaldo eléctrico.':'请选择备用供电方式。',
         'Copiar':'复制','Duplicar':'复制此块','Bono TL: 10% del bono del empleado':'组长奖金：员工奖金的 10%',

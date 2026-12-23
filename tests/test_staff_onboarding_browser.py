@@ -380,7 +380,21 @@ class ReviewBrowser(unittest.TestCase):
                 tab.press('#login-password','Enter')
                 return tab
 
+            from staff import risk
+            def block(key,phone):
+                with a.app.app_context():
+                    db=a.get_db()
+                    db.execute('''INSERT INTO staff_blacklist(id,phone_hash,reason,created_by,created_at)
+                        VALUES (?,?,'Control QA',?,CURRENT_TIMESTAMP)''',(key,risk.fingerprint('phone',phone),team))
+                    db.commit()
+            block('candidate',candidate()['contact_phone'])
             admin=sign(root,'staff-onboarding')
+            expect(admin.locator('.hire-list .staff-warning')).to_contain_text('Control QA')
+            expect(admin.locator('[data-area] > .staff-warning')).to_contain_text('(1)')
+            with a.app.app_context():
+                db=a.get_db()
+                db.execute("UPDATE staff_blacklist SET lifted_at=CURRENT_TIMESTAMP,lifted_by=?,lift_reason='QA' WHERE id='candidate'",(team,))
+                db.commit()
             admin.click('[data-tab=codes]')
             expect(admin.locator('[data-area] [name=team]')).to_have_value(str(team))
             admin.select_option('[name=lead_id]',str(leader))
@@ -519,6 +533,7 @@ class ReviewBrowser(unittest.TestCase):
             with manager.expect_download() as template:
                 modal.locator('[data-template]').click()
             wb=load_workbook(BytesIO(template.value.path().read_bytes()))
+            block('legacy','04241234567')
             wb.active.append(['Legacy','Bolivia','formal','BAD','','554445555'])
             def send_legacy():
                 data=BytesIO()
@@ -528,11 +543,18 @@ class ReviewBrowser(unittest.TestCase):
             send_legacy()
             expect(modal.locator('[role=alert]')).to_contain_text('Fila 2')
             wb.active['D2']='BB'
-            wb.active.append(['Ven','Venezuela','formal','VE','','554445556','VE99887','old@example.org'])
+            wb.active.append(['Ven','Venezuela','formal','VE','','424-1234567','VE.99-887','old@example.org'])
             send_legacy()
-            expect(modal.locator('[role=status]')).to_contain_text('BB-002')
+            expect(modal.locator('section[role=status]')).to_contain_text('BB-002')
+            expect(modal.locator('div .staff-warning').last).to_contain_text('Control QA')
             modal.locator('[data-close]').click()
             expect(manager.locator('[data-results]')).to_contain_text('Legacy')
+            expect(manager.locator('[data-warnings]')).to_contain_text('(1)')
+            expect(manager.locator('[data-results] .staff-warning')).to_contain_text('Control QA')
+            with a.app.app_context():
+                db=a.get_db()
+                db.execute("UPDATE staff_blacklist SET lifted_at=CURRENT_TIMESTAMP,lifted_by=?,lift_reason='QA' WHERE id='legacy'",(team,))
+                db.commit()
             legacy=sign('BB-002','my-profile','123456')
             expect(legacy.locator('.hire [name=current_password]')).to_be_visible()
             def complete(tab,region):

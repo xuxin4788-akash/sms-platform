@@ -67,7 +67,13 @@ export function applicationForm(form,send,admin=false) {
         if(!boxes.some(b=>b.checked)||(other.checked&&!text.value.trim())){
             error.textContent='Indica el respaldo eléctrico o selecciona Ninguno.'; return;
         }
-        const phone=form.elements.contact_phone.value.replace(/[ ().-]/g,'');
+        const ve=(form.dataset.country||form.elements.country.value)==='ve';
+        const raw=form.elements.contact_phone.value;
+        const phone=(ve?raw.normalize('NFKC'):raw).replace(/[ ().-]/g,'');
+        if(ve&&!/^\+?(?:00)?(?:58)?0?4(?:12|14|16|22|24|26)(?!(\d)\1{6}$)\d{7}$/.test(phone)){
+            error.textContent='Celular VE no válido. Use 412, 414, 416, 422, 424 o 426 y siete dígitos no todos iguales.';
+            return;
+        }
         if(!/^\+?[0-9]{7,15}$/.test(phone)||!(/^[A-Za-z0-9]{4,48}$/).test(form.elements.identity.value)){
             error.textContent='Revisa el teléfono y la cédula.'; return;
         }

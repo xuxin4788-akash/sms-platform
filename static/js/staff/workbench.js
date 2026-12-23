@@ -32,6 +32,16 @@ const flags=p=>p.qualification_flags.map(k=>`<span class="flag">${names[k]}</spa
 const eventList=events=>events.map(r=>`<p>${stamp(r.occurred_at)} · <span>${actions[r.action]||esc(r.action)}</span> ${plain(r.note||r.issued_number||'')}</p>`).join('');
 const failure='No se pudo completar la operación. Actualiza y revisa los datos.';
 
+export function warningBar(count){
+    return count?`<strong class="staff-warning" role="status"><span>Alerta de lista negra</span> (${count}) · <span>Revise la coincidencia antes de aprobar o vincular cuentas.</span></strong>`:'';
+}
+
+export function warning(hit){
+    if(!hit)return '';
+    const fields=hit.fields.map(k=>k==='phone'?'<span>Teléfono</span>':'<span>Documento de identidad</span>');
+    return `<strong class="staff-warning"><span>Alerta de lista negra</span> · ${fields.join(' / ')} · <span translate="no">${esc(hit.reason)}</span></strong>`;
+}
+
 async function review(root,p,refresh){
     const dialog=document.createElement('dialog');
     dialog.className='hire';
@@ -46,7 +56,7 @@ async function review(root,p,refresh){
     dialog.innerHTML=`<div class="hire-row"><h2>${plain(p.full_name)}</h2>
         <select data-review-lang aria-label="Idioma / 语言" translate="no"><option value="es">Español</option><option value="zh">中文</option></select>
         <button data-close>Cerrar</button></div>
-        <div class="steps">${Object.keys(moves).filter(k=>k!=='final_review'||p.stage===k).map(k=>`<span aria-current="${p.stage===k}">${stages[k]}</span>`).join('')}</div>
+        ${warning(p.blacklist_alert)}<div class="steps">${Object.keys(moves).filter(k=>k!=='final_review'||p.stage===k).map(k=>`<span aria-current="${p.stage===k}">${stages[k]}</span>`).join('')}</div>
         <div class="split"><section><strong>${stages[p.stage]}</strong> · ${stamp(p.created_at)}
         ${channel(p)} · ${p.country==='bo'?'Bolivia':'Venezuela'}${activity(p)}<p>${plain(p.number||p.training_number)}</p>${flags(p)}
         ${p.history?.length?`<h3>Otras postulaciones</h3>${p.history.map(h=>`<p>${stamp(h.created_at)} · <b>${stages[h.stage]}</b> ${plain(h.reject_reason||'')}</p>`).join('')}`:''}
@@ -236,7 +246,7 @@ export function mount(root){
             if(tab==='queue'){
                 const {candidates}=await request('candidates');
                 const available=Object.keys(stages).filter(k=>admin||hr||(trainer?['training_review','in_training'].includes(k):['hr_review','lead_review','final_review'].includes(k)));
-                area.innerHTML=`<div class="hire-row"><select data-stage><option value="">Todas las etapas</option>
+                area.innerHTML=`${warningBar(candidates.filter(p=>p.blacklist_alert).length)}<div class="hire-row"><select data-stage><option value="">Todas las etapas</option>
                     ${available.map(k=>`<option value="${k}">${stages[k]}</option>`).join('')}</select>
                     <button data-refresh>Actualizar</button></div><div class="hire-list"></div>`;
                 const stage=get('[data-stage]');
@@ -246,7 +256,7 @@ export function mount(root){
                     selected=stage.value;
                     const rows=candidates.filter(p=>!selected||p.stage===selected);
                     get('.hire-list').innerHTML=rows.map(p=>`<button class="person" data-person="${p.id}">
-                        <strong>${plain(p.full_name)}</strong>${channel(p)}<span>${stages[p.stage]}</span>
+                        <strong>${plain(p.full_name)}</strong>${warning(p.blacklist_alert)}${channel(p)}<span>${stages[p.stage]}</span>
                         ${plain(p.training_number||'')}<small>${stamp(p.created_at)}</small>${flags(p)}</button>`).join('')||'Sin solicitudes';
                     handle('[data-person]',async d=>{
                         const p=await request('candidates/'+d.person);

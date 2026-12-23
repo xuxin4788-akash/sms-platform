@@ -109,9 +109,9 @@ def install(app, get_db, admin_required, lock):
                     decrypt(fields[0])
                 if 'identity' in changes:
                     from . import risk
-                    risk.check(db,*risk.hashes(db,person))
+                    risk.check_profile(db,person)
                     digest = risk.fingerprint('identity',number)
-                    risk.check(db,person['phone_hash'],digest)
+                    risk.check(db,person['phone_hash'],digest,person['country'],person['contact_phone'])
                     if not db.execute('''UPDATE staff_profiles SET identity_hash=?,revision=revision+1,
                         updated_at=? WHERE id=? AND revision=?''',
                         (digest,datetime.utcnow(),profile,person['revision'])).rowcount:

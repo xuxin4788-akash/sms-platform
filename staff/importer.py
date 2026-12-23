@@ -66,7 +66,8 @@ def template(db, team):
             'Complete los campos con * (hasta 500 empleados). Los demás son opcionales. Use formato de texto.',
             'Elija el código que corresponde al líder y al país según Catálogos.',
             'Use un número como A-005 o déjelo vacío para asignar el siguiente después de los números históricos.',
-            'Documento: 4 a 48 letras o dígitos sin espacios. Binance ID: 1 a 32 dígitos. Notas: hasta 500 caracteres.',
+            'Venezuela: celular de 10 dígitos (412, 414, 416, 422, 424 o 426). Ejemplo: 0424-1234567.',
+            'Documento: 4 a 48 letras o dígitos. Se eliminan espacios, puntos y guiones. Binance ID: 1 a 32 dígitos. Notas: hasta 500 caracteres.',
             'Se crea una cuenta personal con contraseña inicial 123456. Es obligatorio cambiarla al iniciar sesión.',
         ],
         501,
@@ -90,7 +91,7 @@ def parse(db, team, upload):
             bad(key, 'Use formato de texto y vuelva a pegar / 请设为文本格式后重新粘贴')
         name, country, lead, code, number, phone, identity, email, payout, notes = values.values()
         name, country, lead, code, number = (v.strip() for v in (name, country, lead, code, number))
-        phone, email = phone.strip(), email.strip()
+        email = email.strip()
         cc = next((k for k, v in COUNTRIES.items() if country.lower() in (k, v.lower())), None)
         lid = leads.get(lead)
         code, number = code.upper(), number.upper()
@@ -114,7 +115,14 @@ def parse(db, team, upload):
             ):
                 bad('number', 'Número no válido o repetido / 工号无效或重复')
             numbers.add(number)
-        if not phone or not phone.isprintable() or len(phone) > 64:
+        if cc == 've':
+            try:
+                phone = risk.normalize_phone(cc, phone)
+            except risk.InvalidMobile as exc:
+                bad('contact_phone', exc.message)
+        else:
+            phone = phone.strip()
+        if cc != 've' and (not phone or not phone.isprintable() or len(phone) > 64):
             bad('contact_phone')
         if len(notes) > 500 or not notes.isprintable():
             bad('notes')
@@ -127,6 +135,7 @@ def parse(db, team, upload):
             bad('payout_account')
         ih = None
         if identity:
+            identity = re.sub(r'[ .-]', '', identity)
             if not re.fullmatch('[A-Za-z0-9]{4,48}', identity):
                 bad('identity')
             else:
@@ -160,13 +169,7 @@ def parse(db, team, upload):
 
 def reserve(db, people):
     errors = []
-    for p in people:
-        try:
-            risk.check(db, p['ph'], p['ih'])
-        except risk.BlockedApplicant as exc:
-            errors.append(problem(p['row'], 'profile', exc.message))
-    if errors:
-        raise InvalidSheet(errors, 409)
+    risk.risk_lock(db)
     for p in people:
         number = p['number']
         if not number:
@@ -212,7 +215,7 @@ def import_people(db, team, uid, upload, recheck):
         raise InvalidSheet(stale, 409)
     reserve(db, people)
     now = datetime.utcnow()
-    items = []
+    items, alerts = [], []
     for p, password in zip(people, passwords, strict=True):
         pid = uuid4().hex
         db.execute(
@@ -257,7 +260,11 @@ def import_people(db, team, uid, upload, recheck):
         except risk.StaffError as exc:
             raise InvalidSheet([problem(p['row'], 'number', exc.message)], 409) from exc
         workflow.log(db, profile, 'confirmed', 'legacy_import', uid, issued=p['number'])
+        hits = risk.matches(db, risk.phone_hashes(p['country'], p['phone'], p['ph']), p['ih'])
+        warning = workflow.log_hits(db, profile, uid, hits)
+        if warning:
+            alerts.append(dict(row=p['row'], id=pid, **warning))
         items.append(
             dict(id=pid, **{k: p[k] for k in ('row', 'number', 'full_name', 'country', 'lead_name')})
         )
-    return dict(ok=True, imported_count=len(items), items=items)
+    return dict(ok=True, imported_count=len(items), items=items, blacklist_alerts=alerts)

@@ -68,7 +68,8 @@ def submit(db,data,owner,actor,revalidate,link=None):
     if link:
         data = dict(data, country=link['country'])
     parsed = application.validate(data)
-    risk.check(db,parsed['phone_hash'],parsed['identity_hash'])
+    if not link:
+        risk.check(db,parsed['phone_hash'],parsed['identity_hash'],parsed['country'],parsed['contact_phone'])
     workflow.text(data,'notes')
     workflow.text(data,'source',size=100)
     db.rollback()  # No user, risk or invitation locks during image decoding or remote I/O.

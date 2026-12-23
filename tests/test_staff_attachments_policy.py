@@ -124,13 +124,14 @@ class AttachmentPolicy(base.PolicyTest):
             self.assertEqual(clients['hr'].get(S+'links').json['links'][0]['used_count'],0)
             denied=admin.post(S+'blacklist',json={'reason':'stop','identity':candidate()['identity']}).json
             with patch('staff.attachments.normalize') as normalize:
-                public=post()
                 manual=clients['hr'].post(S+'candidates',data=multipart(candidate()))
-                self.assertEqual((public.status_code,manual.status_code),(400,400))
-                self.assertEqual(public.json,manual.json)
+                self.assertEqual(manual.status_code,400)
                 normalize.assert_not_called()
+            public=post()
+            self.assertEqual(public.status_code,201)
+            self.assertNotIn(b'blacklist',public.data)
+            self.assertEqual(admin.get(S+'candidates').json['candidates'][0]['blacklist_alert']['fields'],['identity'])
             admin.post(S+'blacklist',json=dict(lift=denied['id'],lift_reason='test'))
-            self.assertEqual(post().status_code,201)
             self.assertEqual(len(store.objects),3)
             self.assertFalse(any(b'%PDF' in b or b'JFIF' in b for b in store.objects.values()))
         pid=admin.get(S+'candidates').json['candidates'][0]['id']

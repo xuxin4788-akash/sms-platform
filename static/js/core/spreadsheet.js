@@ -15,7 +15,7 @@ export async function downloadSheet(url,name) {
     setTimeout(()=>URL.revokeObjectURL(a.href),30000);
 }
 
-export function importDialog(root,{title,fields,template,url,summary,refresh}) {
+export function importDialog(root,{title,fields,template,url,summary,refresh,notice}) {
     const dialog=document.createElement('dialog');
     dialog.className='hire sheet-import';
     dialog.innerHTML=`<h2>${title}</h2>
@@ -49,6 +49,7 @@ export function importDialog(root,{title,fields,template,url,summary,refresh}) {
             const result=await api(url,{method:'POST',body:new FormData(form)});
             form.hidden=true;
             dialog.querySelector('[role=status]').textContent=summary(result);
+            notice?.(error,result);
             await refresh();
         }catch(err){
             error.textContent=err.message;

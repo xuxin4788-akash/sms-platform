@@ -1,4 +1,4 @@
-import {canEditCodes,codeEditor} from './workbench.js';
+import {canEditCodes,codeEditor,warning,warningBar} from './workbench.js';
 import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {api} from '../core/api.js';
 import {state,language} from '../core/state.js';
@@ -214,7 +214,7 @@ async function detail(root,id,leads,refresh){
     if(!root.isConnected)return;
     const active=p.binding_history.filter(b=>!b.ended_at);
     const d=popup(root,`<section><h2>${plain(p.number)} · ${plain(p.full_name)} · ${countries[p.country]}</h2>
-        ${activity(p)}
+        ${warning(p.blacklist_alert)}${activity(p)}
         <button data-files>Ver adjuntos</button> ${state.user.role==='admin'?'<button data-documents>Documentos</button>':''}
         ${p.requests.map(reviewCard).join('')}
         ${editor(p,leads)}</section><section><h2>Acceso personal</h2>
@@ -258,7 +258,7 @@ function table(profiles,lead){
         ...lead?[]:['Binance ID','Acceso personal','Solicitudes','Acciones']];
     return `<div class="roster-scroll"><table><thead><tr>${columns.map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>
         ${profiles.map(p=>`<tr data-person="${esc(p.id)}">
-            <td>${plain(p.number)}</td><td>${plain(p.full_name)}</td><td>${countries[p.country]}</td>
+            <td>${plain(p.number)}</td><td>${plain(p.full_name)}${lead?'':warning(p.blacklist_alert)}</td><td>${countries[p.country]}</td>
             ${lead?'':`<td>${plain(p.lead_name)}</td>`}
             <td>${plain(p.contact_phone)} ${lead&&p.contact_phone?'<button data-copy>Copiar teléfono</button>':''}</td>
             <td>${p.enabled?'En plantilla':'Baja'}</td>
@@ -281,7 +281,7 @@ export async function mount(container,page){
         <button type="button" data-tab="queue"><span>Solicitudes de cambio</span> <b data-badge>0</b></button>
         ${canEditCodes(state.user)?'<button type="button" data-lead-codes disabled>Códigos de líderes</button>':''}
         <button type="button" data-work>Cuentas de trabajo</button>`}</div>
-        <div data-summary></div>
+        <div data-warnings></div><div data-summary></div>
         <div data-filters class="hire-actions">
         ${select('status','Estado',{all:'Todos',active:'En plantilla',resigned:'Baja'},'active')}
         ${lead?'':select('country','País',{all:'Todos',...countries})+
@@ -304,6 +304,7 @@ export async function mount(container,page){
     function summary(data){
         const {team_summary:counts}=data;
         form.querySelector('[data-badge]').textContent=counts.pending;
+        form.querySelector('[data-warnings]').innerHTML=warningBar(data.summary.blacklist_count);
         const bar=form.querySelector('[data-summary]');
         bar.innerHTML=Object.entries(counters).map(([k,label])=>`<button type="button" data-count="${k}"><span>${label}</span><b>${counts[k]}</b></button>`).join('');
         bar.querySelectorAll('button').forEach(b=>b.onclick=()=>{
@@ -361,6 +362,10 @@ export async function mount(container,page){
                         <p>2. Complete y suba la plantilla con hasta 500 empleados.</p>`,
                     template:()=>downloadSheet(staff+'roster/import-template?team_id='+data.team_id,'plantilla_empleados.xlsx'),
                     url:staff+'roster/import?team_id='+data.team_id,
+                    notice:(box,r)=>{
+                        box.innerHTML=warningBar(r.blacklist_alerts.length)+r.blacklist_alerts.map(hit=>
+                            `<div><span>Fila</span> ${Number(hit.row)} ${warning(hit)}</div>`).join('');
+                    },
                     summary:r=>[t('Empleados importados')+' · '+r.imported_count,
                         t('Contraseña inicial 123456. Cambio obligatorio al iniciar sesión.'),
                         ...r.items.map(p=>p.number+' · '+p.full_name)].join('\n'),

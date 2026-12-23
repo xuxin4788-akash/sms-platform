@@ -1,3 +1,4 @@
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 import test_access_policy as base
 
@@ -123,3 +124,17 @@ class Staff(base.PolicyTest):
                                      (accounts[0],)).fetchall()
             self.assertEqual([r['end_reason'] for r in rows],['approve','account_change'])
             self.assertLessEqual(rows[0]['ended_at'],rows[1]['started_at'])
+
+
+class MobileValidation(unittest.TestCase):
+    def test_country_formats(self):
+        from staff.risk import normalize_phone, InvalidMobile
+        for raw, prefix in [('0424-1234567','424'),('4241234567','424'),('4221234567','422'),
+                            ('+58 (0)412 123.4567','412'),('0058 4141234567','414'),
+                            ('０４１６１２３４５６７','416'),('+584261234567','426')]:
+            self.assertEqual(normalize_phone('ve',raw),'+58'+prefix+'1234567')
+        for raw in ('4240000000','+584149999999','4111234567','0424/1234567','424123456',
+                    '42412345678','0424+1234567','4241a34567','4241234567\t'):
+            with self.assertRaises(InvalidMobile):
+                normalize_phone('ve',raw)
+        self.assertEqual(normalize_phone('bo','554444444'),'554444444')

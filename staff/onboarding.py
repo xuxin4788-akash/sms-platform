@@ -107,6 +107,8 @@ def install(app,get_db,login_required,admin_required,permissions):
             return public(db,token)
         except StaffError as exc:
             db.rollback()
+            if isinstance(exc,risk.InvalidMobile):
+                return jsonify(error=exc.message),400
             if exc.status==503:
                 return jsonify(error='Servicio no disponible'),503
             return jsonify(error='No es posible procesar esta solicitud / 当前无法受理此申请'),(429 if exc.status==429 else 400)
@@ -180,8 +182,20 @@ def install(app,get_db,login_required,admin_required,permissions):
         else:
             cols+=','+','.join(application.QUESTIONS)
 
-        def present(row):
+        manager = role in ('admin','team_admin')
+        if manager:
+            cols += ',phone_hash,identity_hash'
+            if role=='team_admin':
+                cols += ',contact_phone'
+
+        def present(row,alerts):
             result = application.present(row)
+            if manager:
+                result.pop('phone_hash')
+                result.pop('identity_hash')
+                if role=='team_admin':
+                    result.pop('contact_phone')
+                result['blacklist_alert'] = alerts.get(row['id'])
             if role not in ('admin','hr_recruiter','trainer'):
                 for field in application.QUESTIONS:
                     result.pop(field)
@@ -193,11 +207,13 @@ def install(app,get_db,login_required,admin_required,permissions):
                   FROM (SELECT {cols},source,invite_link_id FROM staff_profiles WHERE ({where})) p
                   LEFT JOIN staff_invite_links l ON l.id=p.invite_link_id"""
         if not pid:
-            return jsonify(candidates=[present(r) for r in db.execute(sql+' ORDER BY p.created_at DESC',args).fetchall()])
+            rows = db.execute(sql+' ORDER BY p.created_at DESC',args).fetchall()
+            alerts = risk.alerts(db,rows) if manager else {}
+            return jsonify(candidates=[present(r,alerts) for r in rows])
         row = db.execute(sql+' WHERE p.id=?',(*args,pid)).fetchone()
         if not row:
             raise StaffError(403)
-        result = present(row)
+        result = present(row,risk.alerts(db,[row]) if manager else {})
         person = flow.profile(db,pid)
         if role in ('admin','team_admin','trainer'):
             result.update(portal.history(db,person))
@@ -210,9 +226,11 @@ def install(app,get_db,login_required,admin_required,permissions):
                                            if k not in ('email','contact_phone')})
             result.update(answers)
         result['events'] = [dict(r) for r in db.execute("""SELECT action,occurred_at FROM staff_review_log
-            WHERE profile_id=? AND (from_stage IS NULL OR from_stage<>'confirmed') ORDER BY occurred_at""",(pid,)).fetchall()]
+            WHERE profile_id=? AND action<>'blacklist_hit' AND (from_stage IS NULL OR from_stage<>'confirmed') ORDER BY occurred_at""",(pid,)).fetchall()]
         if role in ('admin','hr_recruiter','trainer'):
-            condition,params = '',(pid,)
+            phones = risk.phone_hashes(person['country'],person['contact_phone'],person['phone_hash'])
+            marks = ','.join('?' for _ in phones) or 'NULL'
+            condition,params = '',(pid,person['phone_hash'],*phones)
             if role!='admin':
                 condition = """WHERE h.stage NOT IN ('lead_review','final_review')
                     AND (h.team_id=? OR EXISTS (SELECT 1 FROM users r
@@ -220,7 +238,8 @@ def install(app,get_db,login_required,admin_required,permissions):
                 params += (user['team_creator_id'],)*2
             result['history'] = [dict(r) for r in db.execute(f"""SELECT h.stage,h.created_at,h.rejected_at,h.confirmed_at,h.reject_reason
                 FROM staff_profiles h JOIN staff_profiles p ON p.id=? AND h.id<>p.id
-                  AND (h.phone_hash=p.phone_hash OR h.identity_hash=p.identity_hash)
+                  AND (h.phone_hash=? OR (h.country='ve' AND h.phone_hash IN ({marks}))
+                       OR h.identity_hash=p.identity_hash)
                 {condition} ORDER BY h.created_at DESC,h.id DESC""",params).fetchall()]
         if role=='admin':
             result['reviews'] = [dict(r) for r in db.execute(
@@ -340,10 +359,14 @@ def install(app,get_db,login_required,admin_required,permissions):
             name = text(data,'full_name',size=100)
         if not phone and not identity:
             raise StaffError()
+        phones = risk.phone_hashes(person['country'] if pid else 've',
+                                   person['contact_phone'] if pid else data.get('phone'),phone)
+        marks = ','.join('?' for _ in phones) or 'NULL'
+        affected_sql = f'''SELECT portal_user_id FROM staff_profiles WHERE portal_user_id IS NOT NULL
+            AND (phone_hash=? OR (country='ve' AND phone_hash IN ({marks})) OR identity_hash=? OR id=?)'''
+        params = (phone,*phones,identity,pid)
         def affected():
-            return {r['portal_user_id'] for r in db.execute("""SELECT portal_user_id FROM staff_profiles
-                WHERE portal_user_id IS NOT NULL AND (phone_hash=? OR identity_hash=? OR id=?)""",
-                (phone,identity,pid)).fetchall()}
+            return {r['portal_user_id'] for r in db.execute(affected_sql,params).fetchall()}
         # Never wait for portal users while holding the exclusive risk lock.
         locked = affected()
         flow.actor_lock(db,g.user,*locked)
@@ -358,8 +381,8 @@ def install(app,get_db,login_required,admin_required,permissions):
             VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
             (key,phone,identity,name,pid,text(data,'reason',True),uid,now)).rowcount:
             raise StaffError(409)
-        db.execute("""UPDATE users SET is_active=0, session_token=NULL WHERE role='staff_member' AND id IN
-            (SELECT portal_user_id FROM staff_profiles WHERE phone_hash=? OR identity_hash=? OR id=?)""",(phone,identity,pid))
+        db.execute(f"""UPDATE users SET is_active=0, session_token=NULL WHERE role='staff_member'
+            AND id IN ({affected_sql})""",params)
         db.commit()
         return jsonify(id=key),201
 

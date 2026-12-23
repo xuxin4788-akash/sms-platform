@@ -79,7 +79,7 @@ def safe_changes(db,p,data):
     phone,identity = risk.hashes(db,p)
     if 'contact_phone' in changes:
         phone = risk.fingerprint('phone',changes['contact_phone'])
-    risk.check(db,phone,identity)
+    risk.check(db,phone,identity,p['country'],changes.get('contact_phone',p['contact_phone']))
     return changes
 
 
@@ -140,14 +140,14 @@ def completion(db,p,data):
         changes = {}
     if values:
         changes.update(validate(p,values))
-    phone,known = risk.hashes(db,p)
+    _,known = risk.hashes(db,p)
     digest = known
     if identity is not None:
         digest = application.validate({'identity':identity},p)['identity_hash']
         if known and known!=digest:
             raise risk.BlockedApplicant()
         changes['identity_hash'] = digest
-    risk.check(db,phone,digest)
+    risk.risk_lock(db)
     if db.execute('SELECT 1 FROM staff_blacklist WHERE source_profile_id=? AND lifted_at IS NULL',
                   (p['id'],)).fetchone():
         raise risk.BlockedApplicant()
@@ -356,7 +356,10 @@ def install(app,get_db,login_required,permissions):
             if 'identity' in data and not db.execute(
                     "SELECT 1 FROM staff_documents WHERE profile_id=? AND field='identity'",(p['id'],)).fetchone():
                 application.save_identity(db,p['id'],data['identity'],g.user['id'])
+            hits = risk.inspect_hits(db,fresh['country'],fresh['contact_phone'],fresh['phone_hash'],
+                                     changes.get('identity_hash') or risk.hashes(db,fresh)[1])
             modify(db,fresh,changes)
+            workflow.log_hits(db,fresh,g.user['id'],hits)
             workflow.log(db,fresh,fresh['stage'],'profile_first_complete',g.user['id'],'')
 
         attachments.upload(db,p['id'],g.user['id'],persist)
@@ -522,9 +525,12 @@ def install(app,get_db,login_required,permissions):
         page = max(1,min(1000000,request.args.get('page',1,type=int)))
         size = max(1,min(100,request.args.get('page_size',30,type=int)))
         rows = db.execute(columns+sql+' ORDER BY p.number LIMIT ? OFFSET ?',(*args,size,(page-1)*size)).fetchall()
+        profiles = db.execute('SELECT p.id,p.country,p.contact_phone,p.phone_hash,p.identity_hash'+sql,args).fetchall()
+        alerts = risk.alerts(db,profiles)
+        summary['blacklist_count'] = sum(bool(a) for a in alerts.values())
         return jsonify(team_id=team,teams=choices,leads=leaders(db,team),page=page,page_size=size,
                        team_summary=team_summary,filtered_total=summary['total'],can_export=can_export(db,team),
-                       profiles=[dict(r,expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
+                       profiles=[dict(r,blacklist_alert=alerts.get(r['id']),expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
 
     @app.route('/api/staff/roster/<pid>',methods=['GET','PUT'])
     @login_required
@@ -532,7 +538,7 @@ def install(app,get_db,login_required,permissions):
         db = get_db()
         if request.method=='GET':
             p = managed(db,pid)
-            return jsonify(**view(p),**history(db,p),notes=p['notes'],revision=p['revision'],lead_id=p['lead_id'],
+            return jsonify(**view(p),**history(db,p),blacklist_alert=risk.alerts(db,[p])[pid],notes=p['notes'],revision=p['revision'],lead_id=p['lead_id'],
                            portal_user_id=p['portal_user_id'],expired=accounts.expired(p),resign_reason=p['resign_reason'],
                            requests=requests_for(db,"c.profile_id=? AND c.status='pending'",(pid,)))
         data = payload()
@@ -573,7 +579,7 @@ def install(app,get_db,login_required,permissions):
         p,_ = managed(db,pid,True)
         if accounts.expired(p):
             raise StaffError(409)
-        risk.check(db,*risk.hashes(db,p))
+        risk.check_profile(db,p)
         if request.path.endswith('/portal'):
             accounts.create_account(db,p)
             event = 'portal_created'

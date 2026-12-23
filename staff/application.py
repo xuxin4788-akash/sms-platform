@@ -101,7 +101,7 @@ def validate(data, current=None):
     if creating or 'phone' in data or 'contact_phone' in data:
         if 'phone' in data and 'contact_phone' in data:
             raise StaffError()
-        phone = required(data.get('contact_phone',data.get('phone')),64)
+        phone = required(risk.normalize_phone(nation,data.get('contact_phone',data.get('phone'))),64)
         fields.update(contact_phone=phone,phone_hash=risk.fingerprint('phone',phone))
     if creating or 'identity' in data:
         value = data.get('identity')

@@ -68,7 +68,7 @@ class Onboarding(base.PolicyTest):
         def step(who,pid,rev,action,status=200,**kw):
             return call(who,C+'/'+pid+'/review',dict(action=action,revision=rev,**kw),status)
 
-        def applicant(number='5551112222',**opts):
+        def applicant(number='+584241112222',**opts):
             example = dict(contact_phone=number,first_names='Ana María',last_names='Pérez López',
                            identity='V12345678',email='test+hr@example.org',age=24,
                            residence_state='Distrito Capital',avail_9_to_6=1,has_stable_internet=0,
@@ -76,7 +76,7 @@ class Onboarding(base.PolicyTest):
                            power_backup_other='Solar')
             return {**example,**opts}
 
-        def add(phone='5551112222',**opts):
+        def add(phone='+584241112222',**opts):
             return call('root',C,applicant(phone,recruiter_id=ids['hr'],**opts),201)['id']
 
         for who in ('hr','teach'):
@@ -166,7 +166,7 @@ class Onboarding(base.PolicyTest):
             ('power_backup',['Otro']),('power_backup',['Mini UPS','Mini UPS']),
             ('power_backup',['Ninguno']),('power_backup',['Ninguno','Powerbank']),
             ('power_backup_other',35),('website','spam'),('created_at','2000-01-01'),
-            ('full_name','spoof'),('phone','5552223333'),('identity_hash','injected'),
+            ('full_name','spoof'),('phone','4142223333'),('identity_hash','injected'),
             *[(key,value) for key in application.QUESTIONS for value in (False,2,'0',None)]]]
         bad.append(('empty power',applicant(power_backup=[],power_backup_other='')))
         for i,(field,data) in enumerate(bad):
@@ -174,16 +174,8 @@ class Onboarding(base.PolicyTest):
                 call(None,url,data,400)
         self.assertEqual(call('hr',L)['links'][0]['used_count'],0)
         self.assertEqual(call('hr',C)['candidates'],[])
-        call('hr',C,dict(full_name='Old',phone='5551112222'),400)
-        block_id = call('root',B,dict(identity='v12345678',reason='id check'),201)['id']
-        denied = call(None,url,applicant('5556667777',email='other@example.org'),400)
-        self.assertEqual(denied,call(None,S+'/apply/invalid',applicant(),400))
-        self.assertEqual(call('hr',L)['links'][0]['used_count'],0)
-        self.assertFalse(call('hr',C)['candidates'])
-        call('root',B,dict(lift=block_id,lift_reason='ok'))
-        phone_id = call('root',B,dict(phone='5551112222',reason='phone check'),201)['id']
-        self.assertEqual(denied,call(None,url,applicant(identity='V23456789'),400))
-        call('root',B,dict(lift=phone_id,lift_reason='ok'))
+        call('hr',C,dict(full_name='Old',phone='+584241112222'),400)
+        phone_id = call('root',B,dict(phone='4241112222',reason='phone check'),201)['id']
         self.assertCountEqual(race(lambda i:call(None,url,applicant(),None)),[201,400])
         invalid = call(None,url,applicant(),400)
         key,url = link()
@@ -196,6 +188,15 @@ class Onboarding(base.PolicyTest):
             db.commit()
         call(None,url,status=400)
         pid = call('hr',C)['candidates'][0]['id']
+        hit = call('root',C+'/'+pid)
+        self.assertEqual(hit['blacklist_alert'],dict(fields=['phone'],reason='phone check'))
+        self.assertIn('blacklist_hit',str(hit['reviews']))
+        self.assertNotIn('phone_hash',hit)
+        self.assertNotIn('identity_hash',hit)
+        self.assertNotIn('blacklist',str(call('hr',C+'/'+pid)))
+        step('hr',pid,1,'hr_approve',409)
+        call('root',B,dict(lift=phone_id,lift_reason='ok'))
+        self.assertIsNone(call('root',C+'/'+pid)['blacklist_alert'])
         def check_channel(who):
             queue = next(r for r in call(who,C)['candidates'] if r['id']==pid)
             for item in (queue,call(who,C+'/'+pid)):
@@ -269,12 +270,12 @@ class Onboarding(base.PolicyTest):
             self.assertFalse(row['is_active'])
             self.assertIsNone(row['session_token'])
         key,url = link()
-        self.assertEqual(call(None,url,applicant(),400),invalid)
+        self.assertEqual(call(None,url,applicant(),201),dict(ok=True))
         call('root',C,applicant(recruiter_id=ids['hr']),409)
         call('root',B,dict(lift=block),400)
         call('root',B,dict(lift=block,lift_reason='cleared'))
         call('one',S,bind)
-        self.assertEqual(call(None,url,applicant(),201),dict(ok=True))
+        self.assertEqual(call(None,url,applicant(),400),invalid)
         second = call('hr',C)['candidates'][0]['id']
         self.assertEqual(call('hr',C+'/'+second)['history'][0]['stage'],'confirmed')
         step('hr',second,1,'reject',400)
@@ -283,8 +284,8 @@ class Onboarding(base.PolicyTest):
         third = add()
         self.assertEqual(len(call('hr',C+'/'+third)['history']),2)
         block = call('root',B,dict(identity='TEST-001',reason='review'),201)['id']
-        step('hr',third,1,'edit',409,phone='5552223333',identity='test001')
-        call('root',C,applicant('5552223333',identity='test001',recruiter_id=ids['hr']),409)
+        step('hr',third,1,'edit',409,phone='4142223333',identity='test001')
+        call('root',C,applicant('4142223333',identity='test001',recruiter_id=ids['hr']),409)
         call('root',B,dict(lift=block,lift_reason='clear'))
         step('hr',third,1,'edit',identity='test001')
         block = call('root',B,dict(identity='test001',reason='again'),201)['id']
@@ -347,7 +348,7 @@ class Onboarding(base.PolicyTest):
         _,first_url = link()
         other_url = S+'/apply/'+call('hr2',L,dict(source='Computrabajo'),201)['token']
         urls = [first_url,other_url]
-        self.assertEqual(race(lambda i:call(None,urls[i],applicant('555888111'+str(i),
+        self.assertEqual(race(lambda i:call(None,urls[i],applicant('416888111'+str(i),
             identity='V98765432'),None)),[201,201])
         first,second = [call(who,C)['candidates'][0]['id'] for who in ('hr','hr2')]
         fields = {'stage','created_at','rejected_at','confirmed_at','reject_reason'}
@@ -612,7 +613,7 @@ class TenantIsolation(base.PolicyTest):
         self.assertEqual([r['recruiter_id'] for r in alpha.get(H).json['recruiters']],[ids['legacy']])
         admin.post(B,json=dict(identity=candidate()['identity'],reason='private blacklist'))
         for url,client in ((url1,hr),(url2,hb)):
-            self.assertNotIn('private',str(apply(url,400)))
+            self.assertNotIn('private',str(apply(url)))
             manual = client.post(C,data=multipart(candidate()))
             self.assertEqual(manual.status_code,400)
             self.assertEqual(manual.json,{'error':'No es posible procesar esta solicitud / 当前无法受理此申请'})
@@ -1052,7 +1053,7 @@ class EmployeePortal(base.PolicyTest):
             token=call('hr',L,dict(country=cc,source='Facebook'),201)['token']
             url=S+'/apply/'+token
             self.assertEqual(call('hr',url)['country'],cc)
-            data=dict(candidate(),identity='V900'+str(seq),contact_phone='55100000'+str(seq),
+            data=dict(candidate(),identity='V900'+str(seq),contact_phone='422100000'+str(seq),
                       residence_state='La Paz' if cc=='bo' else 'Lara')
             client=a.app.test_client()
             for bad in ['V 1234','V-1234','12345 ']:
@@ -1091,7 +1092,13 @@ class EmployeePortal(base.PolicyTest):
         R=S+'/roster'
         P='/api/staff-portal'
         path=R+'/'+pid
-        call('boss',S+'/profiles',dict(team=team,number='LEG-025',full_name='Legacy',lead_id=None,identity='V1234567'))
+        manual = dict(team=team,number='LEG-025',full_name='Legacy',lead_id=None,identity='V1234567')
+        call('boss',S+'/profiles',dict(manual,phone='04240000000'),400)
+        call('boss',S+'/profiles',dict(manual,phone='+58 (0)412 7654321'))
+        with a.app.app_context():
+            saved = a.get_db().execute("SELECT contact_phone,phone_hash FROM staff_profiles WHERE number='LEG-025'").fetchone()
+            self.assertEqual(saved['contact_phone'],'+584127654321')
+            self.assertEqual(saved['phone_hash'],risk.fingerprint('phone','584127654321'))
         legacy=call('boss',R+'?portal=missing&q=LEG-025')['profiles'][0]
         with a.app.app_context():
             row=a.get_db().execute("""SELECT d.ciphertext FROM staff_documents d JOIN staff_document_log l
@@ -1341,7 +1348,7 @@ class LegacyRoster(base.PolicyTest):
             db.execute(
                 """INSERT INTO staff_blacklist(id,phone_hash,reason,created_by,created_at)
                 VALUES ('bl',?,'test',?,CURRENT_TIMESTAMP)""",
-                (risk.fingerprint('phone', '554444444'), team),
+                (risk.fingerprint('phone', '04123456789'), team),
             )
             db.commit()
         book = download()
@@ -1360,8 +1367,8 @@ class LegacyRoster(base.PolicyTest):
             self.assertEqual(r.status_code, status, r.json)
             return r.json
 
-        auto = ['Ana', 'Venezuela', 'chief', 'A', '', '551111111']
-        manual = ['Luis', 've', 'chief', 'a', 'a-010', '552222222', 'AB123', 'a@demo.com', '00123']
+        auto = ['Ana', 'Venezuela', 'chief', 'A', '', '0424-1234567']
+        manual = ['Luis', 've', 'chief', 'a', 'a-010', '4123456789', ' A.B-1 23 ', 'a@demo.com', '00123']
         bo = ['Eva', 'Bolivia', 'chief', 'B', '', '553333333']
         bad = upload(
             [
@@ -1379,7 +1386,7 @@ class LegacyRoster(base.PolicyTest):
         )
         self.assertEqual({e['row'] for e in bad['errors']}, {4, 5, 6, 8, 9, 10})
         upload([auto] * 501, 400)
-        upload([manual, bo[:5] + ['554444444']], 409)
+        upload([auto[:5]+['04240000000']],400)
         with a.app.app_context():
             db = a.get_db()
             self.assertEqual(db.execute('SELECT count(*) n FROM staff_profiles').fetchone()['n'], 0)
@@ -1396,6 +1403,20 @@ class LegacyRoster(base.PolicyTest):
         result = upload([auto, manual, bo], 201)
         self.assertEqual([r['number'] for r in result['items']], ['A-011', 'A-010', 'B-001'])
         self.assertEqual(result['imported_count'], 3)
+        alert_id = result['items'][1]['id']
+        expected = dict(fields=['phone'],reason='test')
+        self.assertEqual(result['blacklist_alerts'],[dict(row=3,id=alert_id,**expected)])
+        roster = c.get('/api/staff/roster').json
+        self.assertEqual(roster['summary']['blacklist_count'],1)
+        self.assertEqual(c.get('/api/staff/roster/'+alert_id).json['blacklist_alert'], expected)
+        by_number = {p['number']:p for p in roster['profiles']}
+        self.assertEqual(by_number['A-011']['contact_phone'],'+584241234567')
+        self.assertEqual(by_number['B-001']['contact_phone'],'553333333')
+        self.assertEqual(by_number['A-010']['blacklist_alert'],expected)
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertTrue(db.execute("SELECT 1 FROM staff_review_log WHERE action='blacklist_hit' AND profile_id=?",
+                                       (result['items'][1]['id'],)).fetchone())
         upload([auto[:4] + ['A-500', auto[5]], manual], 409)
         with a.app.app_context():
             db = a.get_db()
@@ -1457,15 +1478,23 @@ class LegacyRoster(base.PolicyTest):
         with a.app.app_context():
             db = a.get_db()
             db.execute("""INSERT INTO staff_blacklist(id,identity_hash,full_name,reason,created_by,created_at)
-                VALUES ('blocked',?,'Test','test',?,'2026-01-01')""",(risk.fingerprint('identity','BO1234'),team))
+                VALUES ('blocked',?,'Test','test',?,'2026-01-01')""",(risk.fingerprint('identity','BO9999'),team))
             db.commit()
-        for identity,status in [('AB123',409),('BO1234',409),('A-B123',400)]:
+        for identity,status in [('AB123',409),('A-B123',400)]:
             self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),identity=identity)).status_code,status)
         self.assertFalse(store.objects)
         response = bo_user.post(complete,data=dict(form,**photos()))
         self.assertEqual(response.status_code,200,response.json)
         self.assertEqual(response.headers['Cache-Control'],'private, no-store')
         self.assertNotIn(b'BO9999',response.data)
+        self.assertNotIn(b'blacklist',response.data)
+        me = bo_user.get('/api/staff-portal/me')
+        self.assertEqual(me.status_code,200)
+        self.assertNotIn(b'blacklist',me.data)
+        self.assertEqual(c.get('/api/staff/roster/'+result['items'][2]['id']).json['blacklist_alert']['fields'],['identity'])
+        with a.app.app_context():
+            self.assertTrue(a.get_db().execute("SELECT 1 FROM staff_review_log WHERE action='blacklist_hit' AND profile_id=?",
+                                               (result['items'][2]['id'],)).fetchone())
         self.assertEqual(missing(bo_user),set())
         self.assertEqual(len(store.objects),2)
         self.assertTrue(all(not raw.startswith(b'\xff\xd8') for raw in store.objects.values()))
