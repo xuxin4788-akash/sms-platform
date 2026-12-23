@@ -19,9 +19,9 @@ import threading
 import time
 import types
 
-BASE = '976971b1da14a1f0980b1175be6754b585329a93'
+BASE = '4824b118d374cbade84e0def1e3d3983d1e92c27'
 TARGET = '823f0640268c2ec4480093319472f5f9aed0f4d4'
-OLD = 'sha256:c832ddbcd51b251342356e5cb1a3fe310f3bd9b2e46781cac133af60462570a4'
+OLD = 'sha256:2e2de218299402253562002307057731f77942023eae9cb3ed076559da0a3eb9'
 ROOT = Path('/opt/sms-platform')
 BACKUP = ROOT.parent / 'sms-platform-backup'
 PREFIX = 'staff-823f064-'
@@ -87,28 +87,27 @@ def load():
         '迁移文件异常',
     )
     h.check(h.ref(BASE, 'deploy/staff-guard.py') == guard, '基线维护策略不同')
-    h.static_files = (
-        h.git('diff', '--name-only', '-z', BASE, TARGET, '--', 'static/').decode().split('\0')[:-1]
-    )
+    changes = h.git('diff', '--no-renames', '--name-status', BASE, TARGET, '--', 'static/')
+    expected = {
+        'static/css/staff.css': 'M',
+        'static/js/access.js': 'M',
+        'static/js/app.js': 'M',
+        'static/js/core/api.js': 'M',
+        'static/js/core/spreadsheet.js': 'A',
+        'static/js/labels.js': 'M',
+        'static/js/language.js': 'M',
+        'static/js/pages/account-stages.js': 'M',
+        'static/js/staff/activity.js': 'A',
+        'static/js/staff/application.js': 'M',
+        'static/js/staff/directory.js': 'M',
+        'static/js/staff/documents.js': 'M',
+        'static/js/staff/roster.js': 'A',
+        'static/js/staff/workbench.js': 'M',
+    }
+    h.static_files = sorted(expected)
     h.check(
-        set(h.static_files)
-        == {
-            'static/css/staff.css',
-            'static/js/access.js',
-            'static/js/app.js',
-            'static/js/core/api.js',
-            'static/js/core/spreadsheet.js',
-            'static/js/labels.js',
-            'static/js/language.js',
-            'static/js/pages/account-stages.js',
-            'static/js/staff/activity.js',
-            'static/js/staff/application.js',
-            'static/js/staff/directory.js',
-            'static/js/staff/documents.js',
-            'static/js/staff/roster.js',
-            'static/js/staff/workbench.js',
-        },
-        '目标静态清单不符',
+        changes.decode().splitlines() == [f'{expected[path]}\t{path}' for path in h.static_files],
+        '目标静态清单或变更类型不符',
     )
 
 
