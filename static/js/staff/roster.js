@@ -72,8 +72,8 @@ function editor(p,leads){
         <label>Email<input type="email" name="email" value="${esc(p.email)}"></label>
         ${select('residence_state',names.residence_state,{'':'—',...options},p.residence_state)}
         ${leads?`<label>Notas<textarea name="notes" maxlength="500">${esc(p.notes)}</textarea></label>`:''}
-        <div>${leads||p.payout_account?payField(p,!leads):'<small>Registra primero tu Binance ID en el formulario superior.</small>'}</div></div>
-        <p class="flag">${verify}</p>${leads?'':`<p>${payoutInfo}</p>`}
+        ${leads||p.country==='ve'?payField(p,!leads):''}</div>
+        ${leads||p.country==='ve'?`<p class="flag">${verify}</p>${leads?'':`<p>${payoutInfo}</p>`}`:''}
         <div class="hire-grid">${Object.entries(questions).map(([k,v])=>select(k,v,{'':'—',1:'Sí',0:'No'},p[k]??'')).join('')}</div>
         <fieldset><legend>${names.power_backup}</legend>${power.map(k=>`<label><input type="checkbox" name="power_backup" value="${k}" ${p.power_backup.includes(k)?'checked':''}>${k}</label>`).join('')}</fieldset>
         <label>Otro<input name="power_backup_other" maxlength="120" value="${esc(p.power_backup_other)}"></label>
@@ -100,20 +100,64 @@ function changes(r){
     return Object.entries(r.changes).map(([k,v])=>`<p><strong>${esc(fields[k])}</strong> · ${show(k,r.previous[k])} → ${show(k,v)}</p>`).join('');
 }
 
+function completionForm(p){
+    const missing=new Set(p.missing_fields);
+    if(!missing.size)return '';
+    const need=k=>missing.has(k);
+    const payout=p.country==='ve'&&need('payout_account');
+    const photo=(key,label)=>need(key)?`<label><span>${label}</span>
+        <input required type="file" name="${key}" accept="image/jpeg,image/png,image/webp"></label>`:'';
+    return `<section><h2 class="flag">Completa tu ficha personal al iniciar sesión por primera vez</h2>
+        <form data-complete ${payout?'data-pay':''} autocomplete="off"><div class="hire-grid">
+        ${need('identity')?`<label><span>${names.identity}</span><input required name="identity" pattern="[A-Za-z0-9]{4,48}" maxlength="48"></label>`:''}
+        ${photo('front','Foto de Cédula de Identidad')}${photo('portrait','Foto del empleado')}
+        ${need('email')?'<label>Email<input required type="email" name="email" maxlength="254"></label>':''}
+        ${need('residence_state')?`<label><span>${names.residence_state}</span><select required name="residence_state">
+            <option value="">—</option>${regions(p.country).map(s=>`<option translate="no" value="${s}">${s}</option>`).join('')}</select></label>`:''}
+        ${payout?payField(p,true,true):''}</div>
+        ${need('power_backup')?`<fieldset><legend>${names.power_backup}</legend>
+            ${power.map(k=>`<label><input type="checkbox" name="power_backup" value="${k}">${k}</label>`).join('')}
+            <label><input type="checkbox" data-other> Otro</label></fieldset>`:''}
+        ${need('power_backup')||need('power_backup_other')?`<label ${need('power_backup')?'hidden':''}>Otro
+            <input name="power_backup_other" required maxlength="120" ${need('power_backup')?'disabled':''}></label>`:''}
+        ${payout?`<p class="flag">${verify}</p><p>${payoutInfo}</p>
+            <label><input type="checkbox" required> Confirmo que es mi cuenta</label>`:''}
+        ${save}</form></section>`;
+}
+
+function bindCompletion(root,form){
+    const other=form.querySelector('[data-other]');
+    if(other)form.querySelector('fieldset').onchange=({target})=>{
+        for(const box of form.querySelectorAll('fieldset input')){
+            if(target.checked&&box!==target&&(target.value==='Ninguno'||box.value==='Ninguno'))box.checked=false;
+        }
+        const text=form.elements.power_backup_other;
+        text.disabled=text.parentElement.hidden=!other.checked;
+    };
+    bind(form,async data=>{
+        if(data.payout_account!==data.repeat_payout)throw Error(t('Los ID de Binance no coinciden.'));
+        const body=new FormData(form);
+        body.delete('repeat_payout');
+        if(other&&!other.checked&&!body.has('power_backup'))throw Error(t('Selecciona un método de respaldo eléctrico.'));
+        await post(portal+'complete-profile',body);
+        form.reset();
+        await personal(root);
+    });
+}
+
 async function personal(root){
     if(state.user.must_change_password)return password(root,true);
     const p=await api(portal+'me');
     const statuses={pending:'Pendiente',approved:'Aprobada',rejected:'Rechazada',canceled:'Cancelada'};
     root.innerHTML=`<div class="hire-row"><h1>Mi ficha personal</h1><button data-password>Cambiar contraseña</button></div>
+        ${completionForm(p)}
         ${p.last_day?`<strong class="flag"><span>Baja registrada. Último día de acceso en Venezuela</span> · ${p.last_day} · <span>El acceso termina al día siguiente.</span></strong>`:''}
         <section><div class="hire-row"><h2>${plain(p.number)} · ${plain(p.full_name)}</h2>${countries[p.country]}
         ${p.has_portrait?'<button data-photo>Foto del empleado</button>':'<small>Sin foto</small>'}
         </div><p><span>Equipo</span> · ${plain(p.team_name)} · <span>Líder</span> · ${plain(p.lead_name)}
         · <span>Fecha de contratación</span> · ${plain(p.confirmed_at?formatDate(p.confirmed_at):'—')}</p><p>${plain(p.contact_phone)} · ${plain(p.email)} · ${plain(p.residence_state)}</p>
-        <p>Binance ID · ${plain(p.payout_account)}</p>
-        ${p.payout_account?'':`<form data-pay>${payField(p,true,p.country!=='bo')}<p class="flag">${verify}</p><p>${payoutInfo}</p>
-        <label><input type="checkbox" required> Confirmo que es mi cuenta</label>${save}</form>`}</section>
-        <section><h2>Solicitar cambios</h2>${editor(p)}</section>
+        ${p.country==='ve'?`<p>Binance ID · ${plain(p.payout_account)}</p>`:''}</section>
+        ${p.missing_fields.length?'':`<section><h2>Solicitar cambios</h2>${editor(p)}</section>`}
         <section><h2>Mis solicitudes</h2>${p.requests.map(r=>`<article><b>${statuses[r.status]}</b> · ${formatDate(r.created_at)}
         ${changes(r)}${plain(r.review_note)} ${r.status==='pending'?`<button data-cancel="${esc(r.id)}">Retirar solicitud</button>`:''}</article>`).join('')}</section><p role="alert"></p>`;
     const receipts=document.createElement('section');
@@ -124,13 +168,9 @@ async function personal(root){
     });
     root.querySelector('[data-password]').onclick=()=>password(root,false);
     if(p.has_portrait)root.querySelector('[data-photo]').onclick=()=>attachments(root,p,true);
-    const pay=root.querySelector('[data-pay]');
-    if(pay)bind(pay,async ({payout_account,repeat_payout})=>{
-        if(payout_account!==repeat_payout)throw Error(t('Los ID de Binance no coinciden.'));
-        await post(portal+'payout',{payout_account,confirmed:true});
-        await personal(root);
-    });
-    onEdit(root,p,async changes=>{await post(portal+'change-requests',{changes,confirmed:'payout_account' in changes});await personal(root);});
+    const completion=root.querySelector('[data-complete]');
+    if(completion)bindCompletion(root,completion);
+    else onEdit(root,p,async changes=>{await post(portal+'change-requests',{changes,confirmed:'payout_account' in changes});await personal(root);});
     const cancel=root.querySelector('[data-cancel]');
     if(cancel)cancel.onclick=async()=>{
         try{await post(portal+'change-requests/'+cancel.dataset.cancel+'/cancel');await personal(root);}

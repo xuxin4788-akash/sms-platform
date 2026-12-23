@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from flask import g, jsonify, request
 
-from . import risk
+from . import application, risk
 from .bindings import release
 from .directory import TRAINING, directory, leaders, teams
 from access_policy import lead_members
@@ -24,6 +24,7 @@ FIELDS = {
 
 
 def install(app, get_db, login_required, lock, permissions):
+    @app.post('/api/staff/profiles')
     @app.route('/api/staff', methods=['GET','POST'])
     @login_required
     def staff_directory():
@@ -44,6 +45,9 @@ def install(app, get_db, login_required, lock, permissions):
             return jsonify(teams=options,team=int(team),**directory(db,int(team),lead,training))
 
         data = request.get_json(silent=True)
+        if request.path=='/api/staff/profiles' and isinstance(data,dict):
+            if data.setdefault('action','create')!='create':
+                return invalid
         if not isinstance(data,dict) or not isinstance(data.get('action'),str):
             return invalid
         action, team = data['action'], data.get('team')
@@ -117,12 +121,15 @@ def install(app, get_db, login_required, lock, permissions):
                         db.execute('UPDATE staff_lead_codes SET next_seq=? WHERE code=? AND next_seq<=?',
                                    (int(seq)+1,code,int(seq)))
                 number_lock(db,number.strip().upper())
+                pid = uuid4().hex
                 result = db.execute("""INSERT INTO staff_profiles
                     (id,number,full_name,team_id,lead_id,enabled,created_by,created_at,phone_hash,identity_hash,contact_phone)
                     VALUES (?,?,?,?,?,1,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-                    (uuid4().hex,number.strip().upper(),name.strip(),team,owner,uid,now,phone,identity,data.get('phone')))
+                    (pid,number.strip().upper(),name.strip(),team,owner,uid,now,phone,identity,data.get('phone')))
                 if not result.rowcount:
                     return jsonify(error='Número no disponible / 工号已占用'),409
+                if identity:
+                    application.save_identity(db,pid,data['identity'],uid)
             else:
                 if profile['resigned_at'] or profile['portal_user_id']:
                     return jsonify(error='Edite en la nómina / 请在花名册维护'),409

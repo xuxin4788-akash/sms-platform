@@ -14,7 +14,7 @@ from .risk import StaffError
 FIELDS = ('front','portrait','resume')
 
 
-def form_data():
+def form_data(*,completion=False):
     if request.mimetype!='multipart/form-data':
         raise StaffError()
     if request.content_length is None or request.content_length>12*1024*1024:
@@ -22,6 +22,11 @@ def form_data():
     form = request.form
     if any(len(form.getlist(k))!=1 for k in form if k!='power_backup'):
         raise StaffError()
+    if completion:
+        values = form.to_dict()
+        if 'power_backup' in form:
+            values['power_backup'] = form.getlist('power_backup')
+        return values
     if set(form)=={'application'}:
         try:
             data = json.loads(form['application'])
@@ -69,9 +74,19 @@ def submit(db,data,owner,actor,revalidate,link=None):
     db.rollback()  # No user, risk or invitation locks during image decoding or remote I/O.
     if set(request.files)!=set(FIELDS) or any(len(request.files.getlist(k))!=1 for k in FIELDS):
         raise StaffError()
-    store = storage.backend()
     pid = uuid4().hex
-    files = {k:normalize(k,request.files[k]) for k in FIELDS}
+
+    def create():
+        revalidate()
+        workflow.create(db,data,owner,actor,link,pid=pid)
+
+    return upload(db,pid,actor,create)
+
+
+def upload(db,pid,actor,persist):
+    """Caller checks the exact file set. Revalidate and commit only after private uploads."""
+    store = storage.backend() if request.files else None
+    files = {k:normalize(k,request.files[k]) for k in request.files}
     uploaded = {}
     try:
         for field,(mime,raw) in files.items():
@@ -81,8 +96,7 @@ def submit(db,data,owner,actor,revalidate,link=None):
                 store.put(meta[0],payload)
             except Exception:
                 raise StaffError(503,storage.UNAVAILABLE) from None
-        revalidate()
-        workflow.create(db,data,owner,actor,link,pid=pid)
+        persist()
         for field,meta in uploaded.items():
             db.execute("""INSERT INTO staff_attachments
                 (id,profile_id,field,storage,object_key,mime,size_bytes,sha256,version,uploaded_by,uploaded_at)

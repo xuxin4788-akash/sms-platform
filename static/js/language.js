@@ -4,6 +4,8 @@
     'use strict';
     const labels = window.panelLabels;
     Object.assign(labels, {
+        'Completa tu ficha personal al iniciar sesión por primera vez':'首次登录请补齐个人资料',
+        'Selecciona un método de respaldo eléctrico.':'请选择备用供电方式。',
         'Copiar':'复制','Duplicar':'复制此块','Bono TL: 10% del bono del empleado':'组长奖金：员工奖金的 10%',
         'No se permiten dos reglas para el mismo cliente, etapa y país del empleado. Cambie el cliente, la etapa o el país del empleado.':'同甲方、同阶段、同员工国家不可保存两套规则，请修改甲方、阶段或员工国家中的至少一项',
         'Bono TL':'组长绩效提成','Bono TL (%)':'组长提成比例 (%)','Fijo por tramo':'按档固定金额','Porcentaje':'按比例',

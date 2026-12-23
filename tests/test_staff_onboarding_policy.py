@@ -1091,8 +1091,13 @@ class EmployeePortal(base.PolicyTest):
         R=S+'/roster'
         P='/api/staff-portal'
         path=R+'/'+pid
-        call('boss',S,dict(action='create',team=team,number='LEG-025',full_name='Legacy',lead_id=None))
+        call('boss',S+'/profiles',dict(team=team,number='LEG-025',full_name='Legacy',lead_id=None,identity='V1234567'))
         legacy=call('boss',R+'?portal=missing&q=LEG-025')['profiles'][0]
+        with a.app.app_context():
+            row=a.get_db().execute("""SELECT d.ciphertext FROM staff_documents d JOIN staff_document_log l
+                ON l.profile_id=d.profile_id AND l.field=d.field WHERE d.profile_id=? AND d.field='identity'
+                AND l.operation='save' AND l.actor=?""",(legacy['id'],team)).fetchone()
+            self.assertEqual(crypto.decrypt(crypto.cipher(),legacy['id'],'identity',row['ciphertext']),b'V1234567')
         supplement=R+'/'+legacy['id']+'/portal'
         call('other',supplement,{},403)
         call('boss',supplement,{})
@@ -1416,3 +1421,93 @@ class LegacyRoster(base.PolicyTest):
             )
         r = a.app.test_client().post('/api/auth/login', json=dict(username='A-010', password='123456'))
         self.assertEqual(r.status_code, 200)
+
+        from staff_test_storage import image
+        store = Memory()
+        portal = '/api/staff-portal/'
+        complete = portal+'complete-profile'
+
+        def employee(number):
+            member = a.app.test_client()
+            self.assertEqual(member.post('/api/auth/login',json=dict(username=number,password='123456')).status_code,200)
+            self.assertEqual(member.post(complete).status_code,403)
+            self.assertEqual(member.post(portal+'password',json=dict(
+                current_password='123456',new_password='NewPass123')).status_code,200)
+            return member
+
+        def missing(member):
+            response = member.get(portal+'me')
+            self.assertEqual(response.headers['Cache-Control'],'private, no-store')
+            return set(response.json['missing_fields'])
+
+        def photos():
+            return {k:(BytesIO(image()),k+'.jpg') for k in ('front','portrait')}
+
+        ve = employee('A-011')
+        bo_user = employee('B-001')
+        common = {'front','portrait','residence_state','power_backup'}
+        self.assertEqual(missing(ve),common|{'identity','email','payout_account'})
+        self.assertEqual(missing(bo_user),common|{'identity','email'})
+        self.assertEqual(c.post(complete).status_code,403)
+        form = dict(email='eva@example.org',residence_state='Beni',power_backup='Mini UPS',identity='BO9999')
+        self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),payout_account='001')).status_code,400)
+        with patch('staff.storage.backend',side_effect=risk.StaffError(503)):
+            self.assertEqual(bo_user.post(complete,data=dict(form,**photos())).status_code,503)
+        self.enterContext(patch('staff.storage.backend',return_value=store))
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("""INSERT INTO staff_blacklist(id,identity_hash,full_name,reason,created_by,created_at)
+                VALUES ('blocked',?,'Test','test',?,'2026-01-01')""",(risk.fingerprint('identity','BO1234'),team))
+            db.commit()
+        for identity,status in [('AB123',409),('BO1234',409),('A-B123',400)]:
+            self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),identity=identity)).status_code,status)
+        self.assertFalse(store.objects)
+        response = bo_user.post(complete,data=dict(form,**photos()))
+        self.assertEqual(response.status_code,200,response.json)
+        self.assertEqual(response.headers['Cache-Control'],'private, no-store')
+        self.assertNotIn(b'BO9999',response.data)
+        self.assertEqual(missing(bo_user),set())
+        self.assertEqual(len(store.objects),2)
+        self.assertTrue(all(not raw.startswith(b'\xff\xd8') for raw in store.objects.values()))
+        self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),identity='OTHER')).status_code,409)
+        with a.app.app_context():
+            db = a.get_db()
+            row = db.execute("""SELECT p.id,p.identity_hash,d.ciphertext FROM staff_profiles p JOIN staff_documents d
+                ON d.profile_id=p.id WHERE p.number='B-001' AND d.field='identity'""").fetchone()
+            self.assertEqual(row['identity_hash'],risk.fingerprint('identity','BO9999'))
+            self.assertEqual(crypto.decrypt(crypto.cipher(),row['id'],'identity',row['ciphertext']),b'BO9999')
+            self.assertTrue(db.execute("""SELECT 1 FROM staff_review_log
+                WHERE profile_id=? AND action='profile_first_complete'""",(row['id'],)).fetchone())
+            db.execute("UPDATE staff_profiles SET identity_hash=? WHERE number='A-011'",(risk.fingerprint('identity','VE4444'),))
+            db.commit()
+        fields = dict(form,residence_state='Lara',payout_account='00123')
+        self.assertEqual(ve.post(complete,data=dict(fields,**photos())).status_code,409)
+        fields['identity']='VE4444'
+        self.assertEqual(ve.post(complete,data=dict(fields,**photos())).status_code,200)
+        self.assertFalse(missing(ve))
+
+        # Existing ciphertext must not be replaced, even when the fingerprint is missing.
+        manual_user = employee('A-010')
+        self.assertEqual(missing(manual_user),common)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_profiles SET identity_hash=NULL,power_backup='other' WHERE id=?",(pid,))
+            for field in ('front','portrait'):
+                db.execute("""INSERT INTO staff_documents(profile_id,field,ciphertext,version)
+                    VALUES (?,?,?,'old')""",(pid,field,crypto.encrypt(crypto.cipher(),pid,field,image())))
+            db.commit()
+        self.assertEqual(missing(manual_user),{'identity','power_backup_other','residence_state'})
+        def supplement(**changes):
+            data = dict(identity='AB123',power_backup_other='Solar',residence_state='Lara')
+            data.update(changes)
+            return manual_user.post(complete,data=data,content_type='multipart/form-data').status_code
+        self.assertEqual(supplement(identity='DIFFERENT'),409)
+        self.assertEqual(supplement(email='new@example.com'),400)
+        self.assertEqual(supplement(power_backup_other=''),400)
+        with patch('staff.storage.backend',side_effect=AssertionError):
+            self.assertEqual(supplement(),200)
+        self.assertFalse(missing(manual_user))
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertEqual(db.execute("""SELECT ciphertext FROM staff_documents WHERE profile_id=?
+                AND field='identity'""",(pid,)).fetchone()['ciphertext'],value)

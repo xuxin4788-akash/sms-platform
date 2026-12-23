@@ -12,7 +12,7 @@ from werkzeug.security import check_password_hash
 import business_policy
 from auth.passwords import hash_password
 from database.locks import lock_users
-from . import accounts, application, rate_limit, risk, workflow
+from . import accounts, application, attachments, rate_limit, risk, workflow
 from .bindings import close_bindings
 from .directory import teams, leaders
 from .risk import StaffError
@@ -83,6 +83,79 @@ def safe_changes(db,p,data):
     return changes
 
 
+def missing_fields(db,p):
+    documents = {r['field'] for r in db.execute("""
+        SELECT field FROM staff_documents WHERE profile_id=?
+        UNION SELECT field FROM staff_attachments WHERE profile_id=? AND deleted_at IS NULL
+          AND field IN ('front','portrait')""",(p['id'],p['id'])).fetchall()}
+    missing = []
+    if not p['identity_hash'] or 'identity' not in documents:
+        missing.append('identity')
+    missing.extend(k for k in ('front','portrait') if k not in documents)
+    missing.extend(k for k in ('email','residence_state') if not (p[k] or '').strip())
+    other = (p['power_backup_other'] or '').strip()
+    if not other:
+        if p['power_backup'] in ('other','["other"]'):
+            missing.append('power_backup_other')
+        elif not json.loads((p['power_backup'] or '').strip() or '[]'):
+            missing.append('power_backup')
+    if p['country']=='ve' and not (p['payout_account'] or '').strip():
+        missing.append('payout_account')
+    return missing
+
+
+def identity_taken(db,pid,digest):
+    if db.execute('SELECT 1 FROM staff_profiles WHERE identity_hash=? AND id<>? LIMIT 1',
+                  (digest,pid)).fetchone():
+        return True
+    # Only profiles without an indexed fingerprint need the legacy encrypted lookup.
+    legacy = db.execute("""SELECT p.id,p.phone_hash,p.identity_hash FROM staff_profiles p
+        JOIN staff_documents d ON d.profile_id=p.id AND d.field='identity'
+        WHERE (p.identity_hash IS NULL OR p.identity_hash='') AND p.id<>?""",(pid,)).fetchall()
+    return any(risk.hashes(db,row)[1]==digest for row in legacy)
+
+
+def completion(db,p,data):
+    missing = set(missing_fields(db,p))
+    photos = missing & {'front','portrait'}
+    if not missing:
+        raise StaffError(409)
+    if set(request.files)!=photos or any(len(request.files.getlist(k))!=1 for k in photos):
+        raise StaffError()
+    values = dict(data)
+    if 'power_backup' in missing and values.get('power_backup')==['other']:
+        values['power_backup'] = []
+    required = missing - photos
+    if 'power_backup' in missing and values.get('power_backup_other'):
+        required.add('power_backup_other')
+        values.setdefault('power_backup',[])
+    if set(values)!=required or ('payout_account' in values and not values['payout_account']):
+        raise StaffError()
+    identity = values.pop('identity',None)
+    if 'power_backup_other' in missing:
+        # A legacy "other" marker represents a free-text answer, not a named option.
+        application.power([],values['power_backup_other'])
+        changes = {'power_backup_other':values.pop('power_backup_other').strip()}
+    else:
+        changes = {}
+    if values:
+        changes.update(validate(p,values))
+    phone,known = risk.hashes(db,p)
+    digest = known
+    if identity is not None:
+        digest = application.validate({'identity':identity},p)['identity_hash']
+        if known and known!=digest:
+            raise risk.BlockedApplicant()
+        changes['identity_hash'] = digest
+    risk.check(db,phone,digest)
+    if db.execute('SELECT 1 FROM staff_blacklist WHERE source_profile_id=? AND lifted_at IS NULL',
+                  (p['id'],)).fetchone():
+        raise risk.BlockedApplicant()
+    if identity is not None and identity_taken(db,p['id'],digest):
+        raise risk.BlockedApplicant()
+    return changes
+
+
 def finish(db,p,event,note='',status=200,**result):
     workflow.log(db,p,p['stage'],event,g.user['id'],note)
     db.commit()
@@ -96,7 +169,10 @@ def last_day(p):
 
 
 def view(p):
-    result = application.present({k:p[k] for k in PERSONAL})
+    fields = {k:p[k] for k in PERSONAL}
+    if not (fields['power_backup'] or '').strip() or fields['power_backup'] in ('other','["other"]'):
+        fields['power_backup'] = '[]'
+    result = application.present(fields)
     result['last_day'] = last_day(p)
     return result
 
@@ -134,7 +210,8 @@ def own(db,write=True):
         raise StaffError(403)
     if write:
         lock_users(db,uid)
-        current_user(db)
+        if current_user(db)['must_change_password'] and request.endpoint!='portal_password':
+            raise StaffError(403)
     row = db.execute('SELECT id FROM staff_profiles WHERE portal_user_id=?',(uid,)).fetchone()
     if not row or not accounts.eligible(db,uid):
         raise StaffError(403)
@@ -251,13 +328,39 @@ def install(app,get_db,login_required,permissions):
     def portal_me():
         db = get_db()
         p = own(db,False)
-        info = db.execute("""SELECT t.username team_name,l.username lead_name,
-            EXISTS(SELECT 1 FROM staff_attachments WHERE profile_id=? AND field='portrait' AND deleted_at IS NULL
-                   UNION ALL SELECT 1 FROM staff_documents WHERE profile_id=? AND field='portrait') has_portrait
+        info = db.execute("""SELECT t.username team_name,l.username lead_name
             FROM users t LEFT JOIN users l ON l.id=? AND l.team_creator_id=t.id WHERE t.id=?""",
-            (p['id'],p['id'],p['lead_id'],p['team_id'])).fetchone()
+            (p['lead_id'],p['team_id'])).fetchone()
+        missing = missing_fields(db,p)
         return jsonify(**view(p),team_name=info['team_name'],lead_name=info['lead_name'],
-                       has_portrait=bool(info['has_portrait']),requests=requests_for(db,'c.profile_id=?',(p['id'],)))
+                       missing_fields=missing,has_portrait='portrait' not in missing,
+                       requests=requests_for(db,'c.profile_id=?',(p['id'],)))
+
+    @app.post('/api/staff-portal/complete-profile')
+    @login_required
+    def portal_complete():
+        db = get_db()
+        p = own(db,False)
+        data = attachments.form_data(completion=True)
+        completion(db,p,data)
+        db.rollback()
+
+        def persist():
+            fresh = own(db)
+            if fresh['id']!=p['id'] or fresh['revision']!=p['revision']:
+                raise StaffError(409)
+            # Serialize the global duplicate check against concurrent intake and blacklist edits.
+            if 'identity' in data:
+                risk.risk_lock(db,True)
+            changes = completion(db,fresh,data)
+            if 'identity' in data and not db.execute(
+                    "SELECT 1 FROM staff_documents WHERE profile_id=? AND field='identity'",(p['id'],)).fetchone():
+                application.save_identity(db,p['id'],data['identity'],g.user['id'])
+            modify(db,fresh,changes)
+            workflow.log(db,fresh,fresh['stage'],'profile_first_complete',g.user['id'],'')
+
+        attachments.upload(db,p['id'],g.user['id'],persist)
+        return jsonify(ok=True)
 
     @app.post('/api/staff-portal/payout')
     @login_required

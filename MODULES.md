@@ -105,6 +105,7 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 ## 入职 staff v3 后端接口
 
 - `staff/importer.py` 处理 GET `/api/staff/roster/import-template` 和 POST `/api/staff/roster/import` 的实时字典、发号和批量入职。与阶段表共用 `core/spreadsheet.py` 和 `static/js/core/spreadsheet.js` 读写及展示行级错误。
+- staff/routes.py 的 POST `/api/staff/profiles` 与 `/api/staff` 的 create 共用手工建档、证件加密与审计。staff/portal.py 在 me 返回 missing_fields，POST `/api/staff-portal/complete-profile` 仅允许改密后在访问期内的本人补缺。staff/attachments.py 复用私有 OSS 加密上传与失败清理。员工主页按缺项展示，BO 不要求收款账号。
 - staff/accounts.py 与 auth/routes.py 处理个人账号、首登改密及离职宽限期。staff/portal.py 管理 /api/staff-portal/me、password、payout、change-requests、change-requests/<rid>/cancel，以及 /api/staff 下的 roster、roster/export、roster/<pid>、portal、reset-password、resign、revoke-access、lead-roster、change-requests 及审批。static/js/staff/roster.js 注册三个独立角色视图，activity.js 生成授权范围内的报表预筛链接。
 
 
