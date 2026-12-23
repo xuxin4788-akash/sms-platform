@@ -16,7 +16,7 @@ const days=n=>decimal(BigInt(n)*5n,1);
 const statuses={draft:'Borrador',verified:'Verificado',paid:'Pagado'};
 const actions={verify:'Verificar',pay:'Marcar como pagado',reopen:'Volver a borrador'};
 const rulings={pending:'Pendiente',none:'Sin descuento · 100%',half:'Medio día · 50%',full:'Descuento total · 0%'};
-const metrics={collected_amount:'Cobrado',collected_count:'Pagos',amount_recovery_rate:'Recuperación (%)',count_recovery_rate:'Recup. cant. (%)',recovery_rate:'Recuperación (%)'};
+const metrics={collected_amount:'Cobrado',collected_count:'Pagos',amount_recovery_rate:'Recuperación (%)',count_recovery_rate:'Recup. cant. (%)'};
 const cycles={weekly:'Semanal',semimonthly:'Quincenal'};
 const countries={ve:'VE · USDT',bo:'BO · BOB'};
 const option=(key,text)=>`<option value="${esc(key)}">${esc(text)}</option>`;
@@ -60,19 +60,22 @@ function dialog(root,title,body,submit,saveButton=true){
     return f;
 }
 
+const stageTitle=(client,stage)=>[client,stage].filter(Boolean).map(esc).join(' · ')||'—';
 function hits(day){
-    return day.bonus_detail.map(h=>`<details><summary>${esc(h.client_code)} · ${esc(h.stage)} · ${money(h.bonus_micros)} ${h.currency}</summary>
-        <span>${metrics[h.metric]}</span> · ${esc(h.tier.min_op)} ${bound(h.metric,h.tier.min)} ${esc(h.tier.max_op)} ${bound(h.metric,h.tier.max)}
-        <br><span>Cobrado</span> ${money(h.collected_amount_micros)} ${esc(h.from_currency)} · ${h.collected_count}
-        <br>${decimal(h.recovery_rate_bps,2)}% · ${decimal(h.count_recovery_rate_bps,2)}%
-        <br>${decimal(h.tier.rate_bps,2)}% · <span>Bono por pago</span> ${money(h.tier.per_case_bonus_micros??0)} · <span>Bono fijo</span> ${money(h.tier.flat_bonus_micros)}
-        <br>${money(h.commission_raw)} × ${h.fx_rate_micros?money(h.fx_rate_micros):'—'} + ${money(h.fixed_micros)}
-        ${h.missing_fx?'<b class="pay-warn">'+esc(h.missing_pair)+'</b>':''}</details>`).join('');
+    return day.bonus_detail.map(h=>{
+        const limits=['min','max'].filter(k=>h.tier[k]!=null).map(k=>
+            esc(h.tier[k+'_op'])+' '+bound(h.metric,h.tier[k])+(h.metric==='collected_amount'?' '+esc(h.client_currency):'')
+        ).join(' · ');
+        return `<details><summary>${stageTitle(h.client_code,h.stage)} · ${money(h.bonus_micros)} ${esc(h.currency)}</summary>
+            <span>${metrics[h.metric]}</span> ${limits}
+            <br><span>Cobrado</span> ${money(h.collected_amount_micros)} ${esc(h.client_currency)} · <span>Pagos</span> ${h.collected_count}
+            <br><span>Recuperación (%)</span> ${decimal(h.recovery_rate_bps,2)}% · <span>Recup. cant. (%)</span> ${decimal(h.count_recovery_rate_bps,2)}%</details>`;
+    }).join('');
 }
 
 function details(root,{entry:e,items},manage){
     const edit=manage&&e.status==='draft';
-    const rows=items.map(d=>[esc(d.work_date_ve),esc(d.account_username)||'—',[d.client_code,d.stage_code].map(esc).join(' · '),
+    const rows=items.map(d=>[esc(d.work_date_ve),esc(d.account_username)||'—',stageTitle(d.client_code,d.stage_code),
         money(d.rate_micros),d.unbound_today?esc(d.unbind_time_ve)+' '+(edit?
         `<select name="${d.work_date_ve}">${choice(d.unbind_ruling,rulings)}</select>`:`<span>${rulings[d.unbind_ruling]}</span>`):'—',
         `<b data-base>${money(d.base_micros)}</b>`,money(d.bonus_micros)+hits(d)]);
@@ -135,7 +138,7 @@ async function mount(host){
     host.innerHTML=`<section class="case-panel payroll"><header><h1>Nómina y bonos</h1>
         <select aria-label="Equipo" data-team ${teams.length<=1?'hidden':''}>${teams.map(t=>option(t.id,t.label||t.username)).join('')}</select></header>
         <article><form data-periods>${select('cycle','Ciclo',cycles)}<select name="period"></select>
-        ${btn('new','Nuevo período',true)}${btn('recalc','Recalcular borradores')}${btn('rates','Bases diarias')}${btn('fx','Tipos de cambio')}${btn('export','Exportar nómina .xlsx')}</form></article>
+        ${btn('new','Nuevo período',true)}${btn('recalc','Recalcular borradores')}${btn('rates','Bases diarias')}${btn('export','Exportar nómina .xlsx')}</form></article>
         <p role="alert"></p><div data-kpis></div>
         <article data-main hidden><nav>${btn('employees','Nómina por empleado',true)}${btn('groups','Por líder y país')}</nav>
         <form data-filter><input type="search" placeholder="Código, nombre o Binance ID" name="q">
@@ -167,7 +170,7 @@ async function mount(host){
         $('[data-kpis]').innerHTML=kpi('Neto VE',money(v.net_total_micros),'USDT')+kpi('Neto BO',money(b.net_total_micros),'BOB')+
             kpi('Desvinculaciones pendientes',v.pending_unbind_count+b.pending_unbind_count,'')+
             kpi('Progreso de revisión',(v.verified+b.verified+v.paid+b.paid)+' / '+(v.count+b.count),
-            `<span>Sin Binance ID</span> ${v.missing_binance+b.missing_binance} · <span>Falta tipo de cambio</span> ${v.missing_fx+b.missing_fx}`);
+            `<span>Sin Binance ID</span> ${v.missing_binance+b.missing_binance}`);
         const lead=filters.elements.lead_id,prev=lead.value;
         lead.innerHTML=options({'':'Todos',...data.leaders});
         lead.value=prev;
@@ -179,7 +182,7 @@ async function mount(host){
                 esc(e.number)+' · '+esc(e.full_name)+(e.resigned&&e.status!=='paid'?'<b class="pay-warn">Baja pendiente de pago</b>':''),
                 countries[e.country],esc(e.lead_name),days(e.payable_days_halves)+(e.pending_unbind_count?`<b class="pay-warn"><span>Pendiente</span> ${e.pending_unbind_count}</b>`:''),
                 ...totals(e),esc(e.note),e.binance_id?btn('copy',esc(e.binance_id)):'<b class="pay-warn">Sin Binance ID</b>',
-                status(e)+(e.missing_fx?'<b class="pay-warn">Falta tipo de cambio</b>':''),btn('details','Detalle diario / Decidir')]));
+                status(e),btn('details','Detalle diario / Decidir')]));
     }
     async function load(chosen){
         const rev=++revision;
@@ -188,7 +191,7 @@ async function mount(host){
         $('[data-main]').hidden=true;
         $('[data-kpis]').replaceChildren();
         $('[data-op=export]').hidden=true;
-        root.querySelectorAll('[data-op=new],[data-op=rates],[data-op=fx]').forEach(b=>b.disabled=!team.value);
+        root.querySelectorAll('[data-op=new],[data-op=rates]').forEach(b=>b.disabled=!team.value);
         $('[data-op=recalc]').disabled=true;
         if(!team.value)return;
         const data=await api(url('periods'));
@@ -198,22 +201,18 @@ async function mount(host){
         if(chosen)period.value=chosen;
         await refresh();
     }
-    async function config(kind){
+    async function configRates(){
         const target=team.value;
-        const fx=kind==='fx',endpoint=fx?'fx-rates':'rates';
-        const {rates}=await api(url(endpoint));
-        const fields=fx?select('from_currency','Origen',{MXN:'MXN',PEN:'PEN',COP:'COP',USD:'USD'})+
-            select('to_currency','Destino',{USDT:'USDT',BOB:'BOB'})+amount('rate','Tipo de cambio',1000000):
-            select('stage_id','Cliente · Etapa',Object.fromEntries((await api('/api/cases/stages?team_id='+team.value)).stages
+        const {rates}=await api(url('rates'));
+        const fields=select('stage_id','Cliente · Etapa',Object.fromEntries((await api('/api/cases/stages?team_id='+team.value)).stages
                 .map(s=>[s.id,[s.client_code,s.code,s.name].filter(Boolean).join(' · ')])))+
             select('country','País',countries)+label('Desde','<input name="effective_from" type="date" required>')+amount('rate','Base diaria');
         if(!root.isConnected||team.value!==target)return;
-        const rows=rates.map(r=>fx?[r.from_currency,r.to_currency,money(r.rate_micros)]:
-            [esc(r.client_code)+' · '+esc(r.stage_code),countries[r.country],r.effective_from,money(r.daily_base_micros)]);
-        dialog(root,fx?'Tipos de cambio':'Bases diarias',fields+table(fx?['Origen','Destino','Tipo de cambio']:['Cliente · Etapa','País','Desde','Base diaria'],rows),
+        const rows=rates.map(r=>[stageTitle(r.client_code,r.stage_code),countries[r.country],r.effective_from,money(r.daily_base_micros)]);
+        dialog(root,'Bases diarias',fields+table(['Cliente · Etapa','País','Desde','Base diaria'],rows),
             async data=>{
                 const {rate,...rest}=data;
-                await post(url(endpoint),JSON.stringify(rest).slice(0,-1)+`,"${fx?'rate_micros':'daily_base_micros'}":${units(rate,6)}}`);
+                await post(url('rates'),JSON.stringify(rest).slice(0,-1)+`,"daily_base_micros":${units(rate,6)}}`);
             });
     }
     root.onclick=ev=>{
@@ -223,9 +222,9 @@ async function mount(host){
             const k=b.dataset.op;
             if(k==='new')return dialog(root,'Nuevo período',label('Desde','<input name="date_from" type="date" required>')+label('Hasta','<input name="date_to" type="date" required>'),
                 async data=>load((await post(url('periods'),{...data,cycle_type:cycle.value})).id));
-            if(k==='rates'||k==='fx'){
+            if(k==='rates'){
                 b.disabled=true;
-                try{await config(k);}finally{b.disabled=false;}
+                try{await configRates();}finally{b.disabled=false;}
                 return;
             }
             if(k==='export')return downloadSheet(url(path()+'/export')+'&'+query(),'nomina.xlsx');

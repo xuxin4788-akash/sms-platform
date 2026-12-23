@@ -11,8 +11,13 @@ test('exact micros and basis points reject excess precision',async()=>{
 test('interval country and large amounts survive a visual round trip',async()=>{
     const {serialize,deserialize}=await tools;
     const rows=[{bucket:'A"12',metric:'collected_amount',country:'bo',tiers:[
-        {min:'9007199254.740993',min_op:'>',max:'',max_op:'<',rate:'0.01',per:'0.000001',flat:'3'}]}];
+        {min:'9007199254.740993',min_op:'>',max:'',max_op:'<',bonus:'3.000001'}]}];
     const text=serialize(rows);
     assert.match(text,/"min":9007199254740993/);
     assert.deepEqual(deserialize(text),rows);
+    assert.match(text,/"bonus_micros":3000001/);
+    assert.deepEqual(Object.keys(JSON.parse(text).entries[0].tiers[0]),['min','min_op','max','max_op','bonus_micros']);
+    for(const country of ['all','',null])assert.throws(()=>serialize([{...rows[0],country}]));
+    rows[0].tiers[0].bonus='1.0000001';
+    assert.throws(()=>serialize(rows));
 });

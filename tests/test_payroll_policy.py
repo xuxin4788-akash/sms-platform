@@ -1,6 +1,7 @@
 """Offline payroll policy regression, same fixtures on PostgreSQL and SQLite."""
 
 from io import BytesIO
+import unittest
 import test_access_policy as base
 from cases import schema as cases
 from payroll import schema
@@ -19,6 +20,17 @@ def install(db):
         db.commit()
 
 
+class FixedBonus(unittest.TestCase):
+    def test_classic_rules_are_only_for_case_reports(self):
+        from payroll.calc import calculate_bonus
+
+        spec = dict(metric='collected_amount', buckets={
+            'S1': [dict(min=0, max=100, rate_bps=10000, flat_bonus_micros=10)]
+        })
+        sample = dict(assigned_count=1, assigned_amount_micros=100, collected_count=1, collected_amount_micros=50)
+        self.assertIsNone(calculate_bonus({'code': 'AC', 'currency': 'USD'}, {'id': 'old'}, spec, 've', 'S1', sample))
+
+
 class Contract(base.PolicyTest):
     def check_policy(self, a):
         with a.app.app_context():
@@ -26,6 +38,12 @@ class Contract(base.PolicyTest):
             install(db)
             if db.db_type == 'postgres':
                 db.execute(schema.contract())
+                tables = db.execute(
+                    "SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename LIKE 'payroll_%'"
+                ).fetchall()
+                self.assertEqual({r['tablename'] for r in tables}, {
+                    'payroll_daily_rates', 'payroll_periods', 'payroll_entries', 'payroll_daily_items'
+                })
                 for privilege in ('DELETE', 'TRUNCATE', 'CREATE'):
                     db.execute(
                         f"GRANT {privilege} ON "
@@ -104,7 +122,7 @@ def seed(a):
             mode='interval',
             entries=[
                 dict(
-                    country='all',
+                    country=country,
                     bucket='S1',
                     metric='collected_count',
                     tiers=[
@@ -113,12 +131,11 @@ def seed(a):
                             min_op='>=',
                             max=None,
                             max_op=None,
-                            rate_bps=5000,
-                            flat_bonus_micros=2,
-                            per_case_bonus_micros=1,
+                            bonus_micros=bonus,
                         )
                     ],
                 )
+                for country, bonus in [('ve', 10), ('bo', 13)]
             ],
         )
         db.execute(
@@ -191,7 +208,7 @@ class Payroll(base.PolicyTest):
         bo_row = req('periods/' + former['id'] + '?country=bo')['entries'][0]
         self.assertTrue(bo_row['resigned'])
         self.assertEqual(bo_row['payable_days_halves'], 0)
-        self.assertEqual(bo_row['bonus_total_micros'], 6)
+        self.assertEqual(bo_row['bonus_total_micros'], 26)
         feb = req('periods', half)
         self.assertFalse(req('periods/' + feb['id'])['entries'])
         with a.app.app_context():
@@ -212,8 +229,30 @@ class Payroll(base.PolicyTest):
         req('entries/' + rows['ve']['id'] + '?team_id=' + str(ids['other']), status=404)
         login('boss')
         self.assertEqual(rows['bo']['payable_days_halves'], 14)
-        self.assertEqual(rows['ve']['bonus_total_micros'], 6)
-        self.assertEqual(rows['ve']['missing_fx'], 1)
+        for cc, currency, fixed in [('ve', 'USDT', 10), ('bo', 'BOB', 13)]:
+            row = rows[cc]
+            self.assertNotIn('missing_fx', row)
+            self.assertEqual((row['currency'], row['bonus_total_micros']), (currency, 2 * fixed))
+            hit = req('entries/' + row['id'])['items'][0]['bonus_detail'][0]
+            self.assertEqual((hit['currency'], hit['client_currency'], hit['bonus_micros']), (currency, 'MXN', fixed))
+            self.assertEqual(set(hit), {
+                'client_code', 'client_currency', 'stage', 'country', 'currency', 'metric', 'rule_id', 'tier',
+                'assigned_count', 'assigned_amount_micros', 'collected_count', 'collected_amount_micros',
+                'recovery_rate_bps', 'count_recovery_rate_bps', 'bonus_micros',
+            })
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_bindings SET ended_at='2026-01-06 04:00:00' WHERE id='one'")
+            db.execute("UPDATE staff_bindings SET ended_at=NULL WHERE id='two'")
+            db.commit()
+        req(path + '/recalculate', {})
+        day = req('entries/' + rows['ve']['id'])['items'][1]
+        self.assertEqual((day['bound'], day['unbound_today'], day['unbind_time_ve']), (1, 0, ''))
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_bindings SET ended_at='2026-01-06 22:17:00' WHERE id='two'")
+            db.commit()
+        req(path + '/recalculate', {})
         self.assertEqual(len(req(path + '?pending_unbind=1')['entries']), 1)
         eid = rows['ve']['id']
         bo = rows['bo']['id']
@@ -228,11 +267,9 @@ class Payroll(base.PolicyTest):
         def change(action, status=200, targets=None):
             req('entries/status', dict(entry_ids=targets or [eid], action=action), status)
 
-        change('verify', 409, [bo])
+        change('verify', targets=[bo])
+        change('reopen', targets=[bo])
         change('pay', 409)
-        for currency, rate in [('BOB', 2000000), ('USDT', 1500000)]:
-            req('fx-rates', dict(from_currency='MXN', to_currency=currency, rate_micros=rate))
-        req(path + '/recalculate', {})
         change('verify', 409, [bo, eid])
         self.assertEqual(req('entries/' + bo)['entry']['status'], 'draft')
         self.assertEqual(req('entries/' + bo)['entry']['bonus_total_micros'], 26)

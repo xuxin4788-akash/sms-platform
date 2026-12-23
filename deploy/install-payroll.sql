@@ -23,16 +23,6 @@ CREATE TABLE IF NOT EXISTS payroll_daily_rates (
     FOREIGN KEY(team_id, stage_id) REFERENCES case_stages(team_id, id),
     UNIQUE(team_id, stage_id, country, effective_from)
 );
-CREATE TABLE IF NOT EXISTS payroll_fx_rates (
-    id TEXT PRIMARY KEY,
-    team_id INTEGER NOT NULL REFERENCES users(id),
-    from_currency TEXT NOT NULL,
-    to_currency TEXT NOT NULL CHECK(to_currency IN ('USDT','BOB')),
-    rate_micros BIGINT NOT NULL CHECK(rate_micros>0),
-    updated_by INTEGER NOT NULL REFERENCES users(id),
-    updated_at TIMESTAMP NOT NULL,
-    UNIQUE(team_id, from_currency, to_currency)
-);
 CREATE TABLE IF NOT EXISTS payroll_periods (
     id TEXT PRIMARY KEY,
     team_id INTEGER NOT NULL REFERENCES users(id),
@@ -61,7 +51,6 @@ CREATE TABLE IF NOT EXISTS payroll_entries (
     deduction_micros BIGINT NOT NULL DEFAULT 0 CHECK(deduction_micros>=0),
     net_total_micros BIGINT NOT NULL DEFAULT 0 CHECK(net_total_micros>=0),
     pending_unbind_count INTEGER NOT NULL DEFAULT 0 CHECK(pending_unbind_count>=0),
-    missing_fx INTEGER NOT NULL DEFAULT 0 CHECK(missing_fx IN (0,1)),
     status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','verified','paid')),
     note TEXT NOT NULL DEFAULT '',
     verified_by INTEGER REFERENCES users(id),
@@ -103,8 +92,8 @@ CREATE INDEX IF NOT EXISTS payroll_entries_profile ON payroll_entries(profile_id
 INSERT INTO module_migrations(module,version,applied_at) VALUES ('payroll',1,CURRENT_TIMESTAMP)
  ON CONFLICT(module,version) DO NOTHING;
 -- END PAYROLL
-REVOKE ALL ON payroll_daily_rates, payroll_fx_rates, payroll_periods, payroll_entries, payroll_daily_items FROM PUBLIC, sms_runtime;
-GRANT SELECT, INSERT, UPDATE ON payroll_daily_rates, payroll_fx_rates, payroll_periods, payroll_entries, payroll_daily_items TO sms_runtime;
+REVOKE ALL ON payroll_daily_rates, payroll_periods, payroll_entries, payroll_daily_items FROM PUBLIC, sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON payroll_daily_rates, payroll_periods, payroll_entries, payroll_daily_items TO sms_runtime;
 -- BEGIN PAYROLL CONTRACT
 DO $contract$
 DECLARE r record; obj regclass; priv text;
@@ -133,20 +122,6 @@ BEGIN
       'FOREIGN KEY (updated_by) REFERENCES users(id)',
       'FOREIGN KEY (team_id, stage_id) REFERENCES case_stages(team_id, id)',
       'UNIQUE (team_id, stage_id, country, effective_from)']),
- ('payroll_fx_rates',
-    ARRAY[
-      'id:text!',
-      'team_id:integer!',
-      'from_currency:text!',
-      'to_currency:text!',
-      'rate_micros:bigint!',
-      'updated_by:integer!',
-      'updated_at:timestamp without time zone!'],
-    ARRAY[
-      'PRIMARY KEY (id)',
-      'FOREIGN KEY (team_id) REFERENCES users(id)',
-      'FOREIGN KEY (updated_by) REFERENCES users(id)',
-      'UNIQUE (team_id, from_currency, to_currency)']),
  ('payroll_periods',
     ARRAY[
       'id:text!',
@@ -180,7 +155,6 @@ BEGIN
       'deduction_micros:bigint!',
       'net_total_micros:bigint!',
       'pending_unbind_count:integer!',
-      'missing_fx:integer!',
       'status:text!',
       'note:text!',
       'verified_by:integer',

@@ -2,14 +2,13 @@
 
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
-import json
 from uuid import uuid4
 from cases import analytics, stages, rules
 from cases.rules import integer, require
 from core.time_utils import VE_TZ, ve_day_utc_bounds
 from staff.attribution import payroll_people, payroll_bindings
 
-CURRENCY = {'ve': 'USDT', 'bo': 'BOB'}
+CURRENCY = rules.BONUS_CURRENCY
 
 
 class Conflict(Exception):
@@ -34,40 +33,25 @@ def period_key(cycle, lo, hi):
     return lo[:7] + ('-H1' if start.day == 1 else '-H2')
 
 
-def calculate_bonus(client, rule, spec, cc, bucket, part, fx):
-    amount = part['collected_amount_micros']
-    count = part['collected_count']
+def calculate_bonus(client, rule, spec, cc, bucket, part):
+    if spec.get('mode') != 'interval':
+        return None
     bps = analytics.rate(part)
     ratio = analytics.count_rate(part)
-    if spec.get('mode') == 'interval':
-        hit = rules.interval_tier(
-            spec,
-            dict(
-                country=cc,
-                bucket=bucket,
-                collected_amount_micros=amount,
-                collected_count=count,
-                recovery_rate_bps=bps,
-                count_recovery_rate_bps=ratio,
-            ),
-        )
-        if not hit:
-            return
-        metric, tier = hit
-    else:
-        metric = spec.get('metric')
-        value = amount if metric == 'collected_amount' else min(10000, bps)
-        tier = next(
-            (t for t in spec.get('buckets', {}).get(bucket, []) if t['min'] <= value <= t['max']), None
-        )
-        if not tier:
-            return
-    src, dst = client['currency'], CURRENCY[cc]
-    raw = amount * tier['rate_bps'] // 10000
-    fixed = tier['flat_bonus_micros'] + count * tier.get('per_case_bonus_micros', 0)
-    rate = 1000000 if src == dst else fx.get((src, dst))
-    missing = bool(raw and not rate)
-    commission = raw * (rate or 0) // 1000000
+    hit = rules.interval_tier(
+        spec,
+        dict(
+            country=cc,
+            bucket=bucket,
+            collected_amount_micros=part['collected_amount_micros'],
+            collected_count=part['collected_count'],
+            recovery_rate_bps=bps,
+            count_recovery_rate_bps=ratio,
+        ),
+    )
+    if not hit:
+        return None
+    metric, tier = hit
     return dict(
         **part,
         client_code=client['code'],
@@ -77,24 +61,14 @@ def calculate_bonus(client, rule, spec, cc, bucket, part, fx):
         rule_id=rule['id'],
         recovery_rate_bps=bps,
         count_recovery_rate_bps=ratio,
-        currency=dst,
-        from_currency=src,
-        fx_rate_micros=rate,
-        commission_raw=raw,
-        commission_micros=commission,
-        fixed_micros=fixed,
+        currency=CURRENCY[cc],
+        client_currency=client['currency'],
         tier=tier,
-        missing_fx=missing,
-        missing_pair=f'{src}/{dst}' if missing else '',
-        bonus_micros=integer(commission + fixed),
+        bonus_micros=integer(tier['bonus_micros']),
     )
 
 
 def bonuses(db, team, lo, hi, people):
-    fx = {
-        (r['from_currency'], r['to_currency']): r['rate_micros']
-        for r in db.execute('SELECT * FROM payroll_fx_rates WHERE team_id=?', (team,)).fetchall()
-    }
     result = defaultdict(lambda: defaultdict(list))
     for client in db.execute(
         "SELECT id,code,currency FROM case_clients WHERE team_id=? ORDER BY code", (team,)
@@ -121,7 +95,7 @@ def bonuses(db, team, lo, hi, people):
             rule, spec = analytics.select_rule(db, team, cid, 'bonus_tiers', None)
             for (pid, d, key), part in sorted(groups.items()):
                 details = result[pid][d]
-                hit = calculate_bonus(client, rule, spec, people[pid]['country'], key, part, fx)
+                hit = calculate_bonus(client, rule, spec, people[pid]['country'], key, part)
                 if hit:
                     details.append(hit)
     return result
@@ -142,8 +116,9 @@ def spans(rows, key):
 
 def daily(day, cc, bindings, history, rates, old, details):
     lo, hi = map(datetime.fromisoformat, ve_day_utc_bounds(day, day))
-    active = [r for start, end, r in bindings if start < hi and end > lo]
-    last = max((end for start, end, _ in bindings if lo <= end < hi), default=None) if active else None
+    overlap = [(end, r) for start, end, r in bindings if start < hi and end > lo]
+    active = [r for _, r in overlap]
+    last = max((end for end, _ in overlap if lo < end < hi), default=None)
     stage = next(
         (s for b in active for start, end, s in history[b['account_id']] if start < hi and end > lo), None
     )
@@ -254,7 +229,6 @@ def recalculate(db, period, only=None):
             base_total_micros=base,
             bonus_total_micros=bonus,
             pending_unbind_count=sum(d['unbind_ruling'] == 'pending' for d in days),
-            missing_fx=int(any(h['missing_fx'] for hits in earned[pid].values() for h in hits)),
             net_total_micros=integer(
                 max(0, base + bonus + old.get('allowance_micros', 0) - old.get('deduction_micros', 0))
             ),

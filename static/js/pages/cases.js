@@ -38,8 +38,13 @@ const staffName=r=>display([r.staff_number,r.staff_name].filter(Boolean).join(' 
 
 function bonusTable(data,download) {
     const lead=data.group_by==='lead', s=data.summary;
+    const bonus=r=>{
+        if(r.bonus_currency)return money(r.bonus_micros)+' '+esc(r.bonus_currency);
+        if(r.bonus_usdt_micros!=null)return money(r.bonus_usdt_micros)+' USDT · '+money(r.bonus_bob_micros)+' BOB';
+        return money(r.bonus_micros);
+    };
     const metrics=r=>[display(r.staff_country?.toUpperCase()),r.assigned_count,money(r.assigned_amount_micros),r.collected_count,
-        money(r.collected_amount_micros),fixed(r.recovery_rate_bps,2)+'%',fixed(r.count_recovery_rate_bps,2)+'%',money(r.bonus_micros)];
+        money(r.collected_amount_micros),fixed(r.recovery_rate_bps,2)+'%',fixed(r.count_recovery_rate_bps,2)+'%',bonus(r)];
     const rows=data.items.flatMap(r=>{
         const name=lead?display(r.lead_name):staffName(r);
         return [[`<strong>${name}</strong>`,badge('Total'),...metrics(r)],
@@ -244,7 +249,7 @@ async function mount(host) {
                             `{"kind":"bonus_tiers","spec":${ui.spec()},"sample":${ui.sample()}}`;
                         const r=await post('rules/validate',payload);
                         if (n===revision) $('output').innerHTML= r.bonus_micros==null?'Regla válida':
-                            '<span>Bono estimado</span> '+money(r.bonus_micros);
+                            '<span>Bono estimado</span> '+money(r.bonus_micros)+' '+esc(r.bonus_currency);
                     } catch { if (n===revision) $('output').textContent='Revise la regla o la muestra'; }
                 },350);
             }

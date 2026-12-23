@@ -16,10 +16,11 @@ const scale=m=>m==='collected_amount'?6:m==='collected_count'?0:2;
 const quote=JSON.stringify;
 export function serialize(entries){
     const blocks=entries.map(({bucket,country,metric,tiers})=>{
+        if(!['ve','bo'].includes(country))throw Error('País del empleado');
         const rows=tiers.map(t=>{
             const bound=key=>t[key]===''?`"${key}":null,"${key}_op":null`:
                 `"${key}":${units(t[key],scale(metric))},"${key}_op":${quote(t[key+'_op'])}`;
-            return `{${bound('min')},${bound('max')},"rate_bps":${units(t.rate,2)},"per_case_bonus_micros":${units(t.per,6)},"flat_bonus_micros":${units(t.flat,6)}}`;
+            return `{${bound('min')},${bound('max')},"bonus_micros":${units(t.bonus,6)}}`;
         });
         return `{"bucket":${quote(bucket.trim())},"country":${quote(country)},"metric":${quote(metric)},"tiers":[${rows}]}`;
     });
@@ -31,12 +32,12 @@ export function deserialize(text){
     return spec.entries.map(e=>({...e,tiers:e.tiers.map(t=>({
         min:t.min===null?'':decimal(t.min,scale(e.metric)),min_op:t.min_op||'>=',
         max:t.max===null?'':decimal(t.max,scale(e.metric)),max_op:t.max_op||'<',
-        rate:decimal(t.rate_bps,2),per:decimal(t.per_case_bonus_micros,6),flat:decimal(t.flat_bonus_micros,6)
+        bonus:decimal(t.bonus_micros,6)
     }))}));
 }
 
 export function editor(root,stages,client,check){
-    const countries={all:'Todos',ve:'Venezuela',bo:'Bolivia'};
+    const countries={ve:'Venezuela · USDT',bo:'Bolivia · BOB'};
     const choices=opts=>Object.entries(opts).map(([key,v])=>`<option value="${key}">${v}</option>`).join('');
     const number=(key,title,value='0')=>`<label>${title}<input data-key="${key}" inputmode="decimal" value="${value}"></label>`;
     const context=`<label>Etapa o tramo<input data-key="bucket" list="active-stages" maxlength="120"></label>
@@ -57,7 +58,7 @@ export function editor(root,stages,client,check){
         row.className='interval-row';
         row.innerHTML=`<label>Desde<select data-key="min_op"><option>&gt;=</option><option>&gt;</option></select></label>
             ${number('min','Mínimo','')}<label>Hasta<select data-key="max_op"><option>&lt;</option><option>&lt;=</option></select></label>
-            ${number('max','Máximo','')}${number('rate','Comisión (%)')}${number('per','Bono por pago')}${number('flat','Bono fijo')}${button('remove-tier','Quitar')}`;
+            ${number('max','Máximo','')}${number('bonus','Bono')}${button('remove-tier','Quitar')}`;
         el.querySelector('[data-rows]').append(row);
         for(const [k,v] of Object.entries(values))field(row,k).value=v;
     }

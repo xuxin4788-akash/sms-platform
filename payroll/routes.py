@@ -51,15 +51,15 @@ def transition(db, team, body):
     marks = ','.join('?' for _ in ids)
     where = f'team_id=? AND id IN ({marks})'
     rows = db.execute(
-        'SELECT status,pending_unbind_count,missing_fx FROM payroll_entries WHERE ' + where, (team, *ids)
+        'SELECT status,pending_unbind_count FROM payroll_entries WHERE ' + where, (team, *ids)
     ).fetchall()
     if len(rows) != len(ids):
         raise LookupError
     if any(r['status'] != before for r in rows):
         raise calc.Conflict
-    if action != 'reopen' and any(r['missing_fx'] or r['pending_unbind_count'] for r in rows):
+    if action != 'reopen' and any(r['pending_unbind_count'] > 0 for r in rows):
         raise calc.Conflict(
-            'Resuelva las bajas de cuenta y complete las tasas de cambio / 请先裁定解绑并补齐汇率'
+            'Resuelva las bajas de cuenta / 请先裁定解绑'
         )
     now = datetime.utcnow()
     audit = [] if action == 'reopen' else [g.user['id'], now]
@@ -210,37 +210,6 @@ def install(app, get_db, login_required):
                     """SELECT d.*,s.code AS stage_code,c.code AS client_code
             FROM payroll_daily_rates d JOIN case_stages s ON s.team_id=d.team_id AND s.id=d.stage_id
             LEFT JOIN case_clients c ON c.team_id=s.team_id AND c.id=s.client_id WHERE d.team_id=? ORDER BY effective_from DESC""",
-                    (team,),
-                ).fetchall()
-            ]
-        )
-
-    @route('fx-rates', ('GET', 'POST'))
-    def fx(db, team, data):
-        if request.method == 'POST':
-            src, dst = data['from_currency'], data['to_currency']
-            rate = integer(data['rate_micros'])
-            require(rate > 0 and re.fullmatch('[A-Z]{3}', src) and dst in calc.CURRENCY.values())
-            calc.upsert(
-                db,
-                'payroll_fx_rates',
-                dict(
-                    id=uuid4().hex,
-                    team_id=team,
-                    from_currency=src,
-                    to_currency=dst,
-                    rate_micros=rate,
-                    updated_by=g.user['id'],
-                    updated_at=datetime.utcnow(),
-                ),
-                'team_id,from_currency,to_currency',
-                {'id'},
-            )
-        return dict(
-            rates=[
-                dict(r)
-                for r in db.execute(
-                    'SELECT * FROM payroll_fx_rates WHERE team_id=? ORDER BY from_currency,to_currency',
                     (team,),
                 ).fetchall()
             ]

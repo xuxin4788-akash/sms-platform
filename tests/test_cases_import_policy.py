@@ -595,13 +595,11 @@ class Analytics(base.PolicyTest):
                         min_op='>=',
                         max=None,
                         max_op=None,
-                        rate_bps=0,
-                        flat_bonus_micros=flat,
-                        per_case_bonus_micros=1,
+                        bonus_micros=flat,
                     )
                 ],
             )
-            for cc, flat in [('all', 2), ('ve', 7)]
+            for cc, flat in [('bo', 3), ('ve', 8)]
         ]
         activate('bonus_tiers', dict(mode='interval', entries=entries), cid)
         for group in ['lead', 'staff']:
@@ -726,7 +724,19 @@ class Analytics(base.PolicyTest):
         )
         result = req(mixed)['items'][0]
         self.assertIsNone(result['staff_country'])
-        self.assertEqual(result['bonus_micros'], 4)
+        self.assertEqual(result['bonus_micros'], 0)
+        self.assertIsNone(result['bonus_currency'])
+        by_staff = mixed.replace('group_by=lead', 'group_by=staff')
+        totals = req(by_staff)['summary']
+        self.assertEqual((totals['bonus_micros'], totals['bonus_currency']), (0, None))
+        self.assertEqual((totals['bonus_usdt_micros'], totals['bonus_bob_micros']), (8, 3))
+        for cc, currency in [('bo', 'BOB'), ('ve', 'USDT')]:
+            filtered = req(mixed + '&country=' + cc)
+            self.assertEqual(filtered['summary']['bonus_currency'], currency)
+            self.assertEqual(filtered['items'][0]['buckets'][0]['bonus_currency'], currency)
+        raw = req(by_staff.replace('performance?', 'performance/export?'))
+        exported = csv.DictReader(raw.decode('utf-8-sig').splitlines())
+        self.assertEqual({r['bonus_currency'] for r in exported}, {'USDT', 'BOB'})
         self.assertEqual(req(mixed + '&country=ve')['summary']['bonus_micros'], 8)
         self.assertEqual(req(mixed + '&country=bo')['summary']['bonus_micros'], 3)
 
@@ -947,9 +957,7 @@ class Intervals(unittest.TestCase):
             min_op=None,
             max=10001,
             max_op='<',
-            rate_bps=0,
-            flat_bonus_micros=0,
-            per_case_bonus_micros=0,
+            bonus_micros=0,
         )
         high = dict(
             low,
@@ -957,9 +965,7 @@ class Intervals(unittest.TestCase):
             min_op='>=',
             max=None,
             max_op=None,
-            rate_bps=1,
-            flat_bonus_micros=3,
-            per_case_bonus_micros=2,
+            bonus_micros=13,
         )
 
         def rule(tiers, metric='amount_recovery_rate'):
@@ -975,12 +981,15 @@ class Intervals(unittest.TestCase):
         )
         for metric in ('amount_recovery_rate', 'count_recovery_rate', 'collected_amount', 'collected_count'):
             spec = validate('bonus_tiers', rule([low, high], metric))
-            self.assertEqual(simulate(spec, sample), 20006)
-        spec['entries'].append(dict(spec['entries'][0], country='all', tiers=[dict(high, rate_bps=0)]))
-        validate('bonus_tiers', spec)
-        self.assertEqual(simulate(spec, sample), 20006)
-        for country in (None, 'bo', 'all'):
-            self.assertEqual(simulate(spec, dict(sample, country=country)), 20005)
+            self.assertEqual(simulate(spec, sample), 13)
+            self.assertEqual(simulate(spec, dict(sample, collected_amount_micros=MAX, collected_count=MAX)), 13)
+        for country in (None, '', 'all', 'mx'):
+            self.assertEqual(simulate(spec, dict(sample, country=country)), 0)
+            with self.assertRaises(ValueError):
+                validate('bonus_tiers', dict(spec, entries=[dict(spec['entries'][0], country=country)]))
+        self.assertEqual(simulate(spec, dict(sample, country='bo')), 0)
+        spec['entries'].append(dict(spec['entries'][0], country='bo', tiers=[dict(high, bonus_micros=MAX)]))
+        self.assertEqual(simulate(validate('bonus_tiers', spec), dict(sample, country='bo')), MAX)
         spec['entries'] *= 2
         with self.assertRaises(ValueError):
             validate('bonus_tiers', spec)
@@ -991,13 +1000,17 @@ class Intervals(unittest.TestCase):
             [dict(low, max_op=None)],
             [dict(high, max=10001, max_op='<')],
             [dict(low, max=None, max_op=None)],
-            [dict(high, rate_bps=True)],
-            [dict(high, flat_bonus_micros=MAX + 1)],
+            [dict(high, rate_bps=1)],
+            [dict(high, per_case_bonus_micros=1)],
+            [dict(high, flat_bonus_micros=1)],
+            [dict(high, bonus_micros=True)],
+            [dict(high, bonus_micros=-1)],
+            [dict(high, bonus_micros=MAX + 1)],
             [dict(low, extra=1)],
         ):
             with self.assertRaises(ValueError):
                 validate('bonus_tiers', rule(tiers))
-        one = rule([dict(high, max=10001, max_op='<=', per_case_bonus_micros=0, flat_bonus_micros=0)])
+        one = rule([dict(high, max=10001, max_op='<=', bonus_micros=1)])
         self.assertEqual(simulate(validate('bonus_tiers', one), sample), 1)
         self.assertEqual(simulate(one, dict(sample, recovery_rate_bps=10002)), 0)
 

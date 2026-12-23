@@ -357,6 +357,8 @@ def install(app, get_db, login_required):
         if 'sample' in body:
             require(body['kind'] == 'bonus_tiers')
             result['bonus_micros'] = rules.simulate(spec, body['sample'])
+            if spec.get('mode') == 'interval':
+                result['bonus_currency'] = rules.BONUS_CURRENCY.get(str(body['sample'].get('country')))
         return jsonify(safe_numbers(result))
 
     @route('rules/<rid>/activate')

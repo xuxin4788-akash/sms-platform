@@ -94,6 +94,9 @@ METRICS = dict(
 )
 
 
+BONUS_CURRENCY = {'ve': 'USDT', 'bo': 'BOB'}
+
+
 def intervals(spec):
     require(set(spec) == {'mode', 'entries'})
     entries = spec['entries']
@@ -102,7 +105,7 @@ def intervals(spec):
     for entry in entries:
         require(isinstance(entry, dict) and set(entry) == {'bucket', 'country', 'metric', 'tiers'})
         key = label(entry['bucket']), entry['country']
-        require(key[0] == entry['bucket'] and key[1] in ('ve', 'bo', 'all') and key not in seen)
+        require(key[0] == entry['bucket'] and key[1] in ('ve', 'bo') and key not in seen)
         seen.add(key)
         require(isinstance(entry['metric'], str) and entry['metric'] in METRICS)
         tiers = entry['tiers']
@@ -111,16 +114,7 @@ def intervals(spec):
         for tier in tiers:
             require(
                 isinstance(tier, dict)
-                and set(tier)
-                == {
-                    'min',
-                    'min_op',
-                    'max',
-                    'max_op',
-                    'rate_bps',
-                    'per_case_bonus_micros',
-                    'flat_bonus_micros',
-                }
+                and set(tier) == {'min', 'min_op', 'max', 'max_op', 'bonus_micros'}
             )
             lo, hi = tier['min'], tier['max']
             left, right = tier['min_op'], tier['max_op']
@@ -141,20 +135,18 @@ def intervals(spec):
                     and (end < lo or (end == lo and (previous['max_op'] == '<' or left == '>')))
                 )
             previous = tier
-            integer(tier['rate_bps'], 10000)
-            integer(tier['per_case_bonus_micros'])
-            integer(tier['flat_bonus_micros'])
+            integer(tier['bonus_micros'])
 
 
 def interval_tier(spec, sample):
     require(isinstance(sample, dict) and set(sample) <= {'bucket', 'country', *METRICS.values()})
     country = sample.get('country')
-    require(country in (None, 'all', 've', 'bo'))
+    if country not in ('ve', 'bo'):
+        return None
     bucket = label(sample.get('bucket'))
     for field in METRICS.values():
         integer(sample.get(field, 0))
-    options = {e['country']: e for e in spec['entries'] if e['bucket'] == bucket}
-    entry = options.get(country, options.get('all'))
+    entry = next((e for e in spec['entries'] if e['bucket'] == bucket and e['country'] == country), None)
     if not entry:
         return None
     value = sample.get(METRICS[entry['metric']], 0)
@@ -169,14 +161,7 @@ def interval_tier(spec, sample):
 
 def interval_bonus(spec, sample):
     match = interval_tier(spec, sample)
-    if match:
-        _, t = match
-        return integer(
-            sample.get('collected_amount_micros', 0) * t['rate_bps'] // 10000
-            + sample.get('collected_count', 0) * t['per_case_bonus_micros']
-            + t['flat_bonus_micros']
-        )
-    return 0
+    return integer(match[1]['bonus_micros']) if match else 0
 
 
 def validate(kind, spec):

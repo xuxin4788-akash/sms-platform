@@ -87,7 +87,6 @@ def totals(cc):
         verified=0,
         paid=0,
         pending_unbind_count=0,
-        missing_fx=0,
         missing_binance=0,
         **dict.fromkeys(AMOUNTS, 0),
     )
@@ -125,7 +124,7 @@ def report(db, period, args, export):
             t['verified'] += int(e['status'] == 'verified')
             t['paid'] += int(e['status'] == 'paid')
             t['missing_binance'] += int(not e['binance_id'])
-            for k in (*AMOUNTS, 'pending_unbind_count', 'missing_fx'):
+            for k in (*AMOUNTS, 'pending_unbind_count'):
                 t[k] += e[k]
     return dict(
         period=period,

@@ -679,7 +679,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 - columns 可用字段另含 debtor_name、phone、identity、dpd、bucket、principal、total_due、currency、assigned_date、due_date、paid_date_ve。未显式设置的列按中英西别名推荐。可指定 sheet_name、header_row（从 1 开始），默认首张工作表、前 15 行找案件号表头。支持 UTF-8（含 BOM）、Latin-1 逗号或分号 CSV、只读 XLSX。限制 10 MiB、5 万数据行、256 列、XLSX 解压总计 64 MiB。空行及默认忽略的总计行不参与统计。身份证号只保留 staff.risk 同域 HMAC，电话仅留末 10 位数字。异常表只留行号、类型、必要的案件及催收员引用，不存原始行。
 - priority_scoring 保留两组非负整数权重字典 dpd_weights、amount_weights 与非负整数 no_touch_days_bonus、promise_overdue_bonus。仅保存和校验规则，暂缓评分接口与优先级列表。
-- bonus_tiers 的 metric 为 recovery_rate（基点）或 collected_amount（micros）。buckets 是账龄名到阶梯数组的映射。每阶 min、max 为闭区间，升序不重叠，rate_bps 为 0–10000，flat_bonus_micros 为非负整数。向 rules/validate 提交 spec 和 sample（bucket、collected_amount_micros，按回收率时加 recovery_rate_bps）仅试算单一命中阶梯。结果为实收微单位乘费率基点整除 10000 加固定微单位，未达档为零。不入账、不改变结算。
+- cases v1 历史规则（bonus_tiers 无 mode）的 metric 为 recovery_rate（基点）或 collected_amount（micros）。buckets 是账龄名到阶梯数组的映射。每阶 min、max 为闭区间，升序不重叠，rate_bps 为 0–10000，flat_bonus_micros 为非负整数。向 rules/validate 提交 spec 和 sample（bucket、collected_amount_micros，按回收率时加 recovery_rate_bps）仅试算单一命中阶梯。结果为实收微单位乘费率基点整除 10000 加固定微单位，未达档为零。不入账、不改变结算。
 
 ### 业务日、归属和幂等
 
@@ -691,7 +691,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 ## 阶段 3B · 账户阶段与业绩奖金试算
 
-cases v2 沿用原有权限和既有数据。系统管理员必须指定团队，团队管理员须拥有本队 case_import 与 manage。所有查询限定该团队的一个甲方，金额沿用该甲方币种。日期按 America/Caracas 自然日，含首尾日。指定规则版本必须属于本团队、当前甲方或团队通用且类型相符，可试算未激活版本。未指定时按甲方激活版本、团队通用激活版本顺序选取。无规则返回 rule=null，奖金为零。所有计算使用整数，超出 JS 安全整数的 JSON 值以十进制字符串传输。分析操作不改数据、不派案、不触发短信或外呼、不计费。
+cases v2 沿用原有权限和既有数据。系统管理员必须指定团队，团队管理员须拥有本队 case_import 与 manage。所有查询限定该团队的一个甲方，委案额、回款额沿用该甲方币种，区间奖金按员工国家定币种。日期按 America/Caracas 自然日，含首尾日。指定规则版本必须属于本团队、当前甲方或团队通用且类型相符，可试算未激活版本。未指定时按甲方激活版本、团队通用激活版本顺序选取。无规则返回 rule=null，奖金为零。所有计算使用整数，超出 JS 安全整数的 JSON 值以十进制字符串传输。分析操作不改数据、不派案、不触发短信或外呼、不计费。
 
 ### 账户阶段
 
@@ -706,25 +706,26 @@ cases v2 沿用原有权限和既有数据。系统管理员必须指定团队�
 ### 业绩与奖金
 
 - GET `/api/cases/performance` 默认本月首日至今天。委案取 assigned_date 范围内 active 的应还及件数。回款独立取 paid_date_ve 范围内 matched 的实收及笔数，即使对应委案在期外也计入。回款账龄取关联分案。按分案、回款各自保存的 staff_profile_id（默认，跨账号合并）或 lead_id 汇总。作废排除，未匹配行、缺少员工或所选归属的记录只计入 unmatched_count 与 unmatched_amount_micros（未归属委案应还与回款实收合计），不计入个人或组长合计。
-- 每个主体、每个阶段或账龄分别计算。回款率基点为实收 micros × 10000 整除委案 micros，分母为零取零。展示实际值，recovery_rate 阶梯匹配最高取 10000，collected_amount 按实际实收 micros 匹配。沿用 simulate 的闭区间阶梯，奖金为实收 micros × rate_bps 整除 10000 再加 flat_bonus_micros，无规则或未命中取零。主体奖金累加各阶段或账龄结果，总奖金累加各主体结果，汇总回款率按汇总金额重新计算。
-- bonus_tiers 未提供 mode 时沿用以上旧口径。interval 模式按阶段或账龄及员工档案国家选规则，ve、bo 优先，缺项回退 all。组长同一阶段混合多国仅用 all，指定国家先过滤再汇总。精确国家已有规则但未命中档位时奖金为零。
-- 区间指标为实收金额 micros、金额催回率 bps、有效回款笔数或个数催回率 bps。个数催回率为有效回款笔数 × 10000 整除有效委案笔数。两种比率分母为零取零，汇总后重算，区间试算不截断超过 100% 的比率。上下界使用显式开闭符号，可缺首档下限或末档上限。命中档奖金 micros 为实收 micros × rate_bps 整除 10000，再加有效回款笔数 × per_case_bonus_micros 和 flat_bonus_micros。全程整数试算，不入账。
+- 旧版无 mode 规则仅供 cases v1 历史试算。每个主体、每个阶段或账龄分别计算。回款率基点为实收 micros × 10000 整除委案 micros，分母为零取零。展示实际值，recovery_rate 阶梯匹配最高取 10000，collected_amount 按实际实收 micros 匹配。沿用 simulate 的闭区间阶梯，奖金为实收 micros × rate_bps 整除 10000 再加 flat_bonus_micros，无规则或未命中取零。主体奖金累加各阶段或账龄结果，总奖金累加各主体结果，汇总回款率按汇总金额重新计算。
+- cases v2 的 bonus_tiers 使用 mode=interval。按阶段或账龄及员工国家精确匹配 (bucket, country)，只允许 ve（USDT）和 bo（BOB）。不设通用国家，缺少国家或未命中时奖金为零。组长视角下同一组长含两国员工时，未筛国家则该组长及下属阶段不试算，bonus_micros=0，bonus_currency=null。按国家筛选后重新聚合计算。
+- 员工、组长、阶段及 CSV 明细带 bonus_currency，汇总分别累计 bonus_usdt_micros 和 bonus_bob_micros。仅一种币种时 bonus_currency 及 bonus_micros 为该币种与合计，多币种时分别为 null 和 0，界面分列金额，禁止跨币种相加。
+- 区间指标为实收金额 micros、金额催回率 bps、有效回款笔数或个数催回率 bps。个数催回率为有效回款笔数 × 10000 整除有效委案笔数。两种比率分母为零取零，汇总后重算，区间试算不截断超过 100% 的比率。上下界使用显式开闭符号，可缺首档下限或末档上限。每档仅有 min、min_op、max、max_op 和 bonus_micros。四种指标只用于命中判断，每次命中直接取该档固定奖金（0 至 2^63−1 的整数 micros），不按比例或笔数乘算。全程整数试算，不入账。
 - GET `/api/cases/performance/export` 使用相同筛选与试算逻辑。UTF-8 BOM CSV 每个主体一行，含 staff_country 和 count_recovery_rate_bps，buckets 为分阶段或分账龄 JSON，文本前导公式字符加单引号转义。导出不含证件、手机号或原始导入行。
 
 ## 员工工资与奖金结算（payroll v1）
 
 ### 安装和范围
-- 依赖 staff v3、cases v2。数据库所有者在批准的迁移窗口显式执行 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-payroll.sql`。单事务创建 5 张新表、索引和复合外键，登记 module_migrations('payroll',1)。重复执行保留记录。Web 请求不建表。sms_runtime 仅获 SELECT、INSERT、UPDATE，禁止转授、DELETE、TRUNCATE 和 CREATE。
+- 依赖 staff v3、cases v2。数据库所有者在批准的迁移窗口显式执行 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-payroll.sql`。单事务创建 4 张新表、索引和复合外键，登记 module_migrations('payroll',1)。重复执行保留记录。Web 请求不建表。sms_runtime 仅获 SELECT、INSERT、UPDATE，禁止转授、DELETE、TRUNCATE 和 CREATE。
 - 管理端为 admin 指定的团队或有 case_import、manage 的活跃 team_admin 本队。写入按用户 ID 升序锁定操作人和团队，重验会话、授权、团队状态及模块版本。团队导出还要求 export。所有金额、费率用整数，1 单位 = 1,000,000 micros，1% = 100 bps。时间戳存 naive UTC。业务日期均为 America/Caracas 自然日，含首尾两日，按次日零点排他。
 - payroll_periods 以团队、周期类型和起止日唯一。weekly 为周一至周日的 ISO 年周 YYYY-Www，semimonthly 为每月 1–15 日 H1 或 16 日至月末 H2。重复创建取已有周期，按需显式重算。两类周期独立，实际发薪应选定一种周期以免重复结算。
 - 仅纳入团队 stage=confirmed 的档案。期间有正式绑定、有效委案、有效回款或已有本期结算行即可，包含离职员工。只认 started_at 不早于 confirmed_at 的绑定，confirmed_at 为空时兼容历史档案。员工 VE 结算 USDT，BO 结算 BOB。不同币种的金额严禁直接合计。
 
 ### 底薪与解绑
 - payroll_daily_rates 以团队、阶段 ID、员工国家和生效日唯一，同日覆盖，取不晚于业务日的最新标准。每个 payroll_daily_items 对应一个 entry_id 和 VE 日期。以 started_at < hi 且 ended_at 为空或大于 lo 判重叠。无绑定日计 0。多账号记录全部用户名，按绑定开始时间倒序取首个有阶段的账号，阶段也按当日重叠且开始时间最新优先。每人每天至多一份日薪。无有效标准按 0 计。
-- 有绑定且存在当日结束事件时显示最晚解绑 VE 时间 HH:MM，默认 pending。pending 暂计全薪并阻止核对。管理员裁定 none 不扣、half 扣一半、full 全扣，分别累计 2、1、0 个半天，半薪按 daily_base_micros 整除 2。按日保留裁定人和 UTC 时间。重算保留人工裁定、补贴、扣款、内部备注。
+- 只在当日实际重叠的绑定中统计 lo < ended_at < hi 的解绑事件，恰好零点结束不触发次日待裁定。存在当日结束事件时显示最晚解绑 VE 时间 HH:MM，默认 pending。pending 暂计全薪并阻止核对。管理员裁定 none 不扣、half 扣一半、full 全扣，分别累计 2、1、0 个半天，半薪按 daily_base_micros 整除 2。按日保留裁定人和 UTC 时间。重算保留人工裁定、补贴、扣款、内部备注。
 
 ### 奖金与结算
 - 按 VE 日、甲方、员工、账户阶段逐组计算后累加。包括有历史业务的停用甲方。委案按 assigned_date 和 active，金额优先 total_due_micros 再取 principal_micros。回款按 paid_date_ve 和 matched，以付款笔数、实际回款额为准。阶段沿用 cases v2 的同人委案账号回退、绑定重叠、甲方隔离与 SIN_ETAPA 兜底。金额和笔数催回率各自为回款 × 10000 整除委案，分母 0 时为 0。
-- 重算时取激活的甲方 bonus_tiers，否则回退团队通用规则。区间模式优先员工国家再回退 all，旧版金额催回率最多 10000 bps。无匹配档则该组奖金为 0。比例提成先用甲方原币回款额 × rate_bps 整除 10000。payroll_fx_rates 以团队、来源币和目标币唯一，换算金额为原币提成 × rate_micros 整除 1000000。同币按 1 比 1，USD 转 USDT 仍需显式汇率。正提成缺汇率时该部分暂计 0，标记缺失币种对并阻止核对。有效回款笔数 × 单件奖金 + 固定奖金直接按员工币种计入。bonus_detail_json 留存甲方、阶段、国家、规则 ID、档位、指标、币种、汇率和计算分项。
-- payroll_entries 每期每人唯一，底薪、奖金分别累计，补贴和扣款为非负 BIGINT，实发 = max(0, 底薪 + 奖金 + 补贴 − 扣款)，溢出拒绝整笔。仅 draft 可改动和重算。1–500 行同队原子流转，draft → verified → paid，verified 可显式退回 draft。核对及发放均要求待裁定数和缺汇率为 0。paid 终态。标记发放只记录操作人、时间与状态，不触发外部转账。修改标准、汇率或业务数据后须重算草稿。
+- 重算时取激活的甲方 bonus_tiers，否则回退团队通用规则。仅 interval 规则参与工资，历史无 mode 规则不入账。按员工国家和阶段精确匹配，命中即按该档 bonus_micros 发放 VE 的 USDT 或 BO 的 BOB，未命中为 0。甲方原币仅用于指标展示与判断，不做汇率换算。bonus_detail_json 留存甲方及原币、阶段、国家、结算币种、规则 ID、档位、指标、委案及回款笔数和金额、两种催回率与固定奖金。
+- payroll_entries 每期每人唯一，底薪、奖金分别累计，补贴和扣款为非负 BIGINT，实发 = max(0, 底薪 + 奖金 + 补贴 − 扣款)，溢出拒绝整笔。仅 draft 可改动和重算。1–500 行同队原子流转，draft → verified → paid，verified 可显式退回 draft。核对及发放均要求待裁定数为 0。paid 终态。标记发放只记录操作人、时间与状态，不触发外部转账。修改标准、规则或业务数据后须重算草稿。
 - 管理总表按国家币种和组长分别统计。姓名、工号和 Binance ID 从当前档案读取，金额与逐日计算依据取结算快照。发薪表仅导出筛选结果，VE_USDT、BO_BOB 和 Resumen_Lideres 分表，使用文本单元格保留前导零。员工端要求有效 staff_member、完成首登改密、未拉黑并通过 staff 访问期限检查，仅展示本人 verified / paid，排除内部备注和操作人。响应禁止缓存。

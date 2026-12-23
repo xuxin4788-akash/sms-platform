@@ -150,11 +150,11 @@ staff/attachments.py 负责提交补偿、授权与审计，staff/storage.py 负
 - `cases/clients.py` 实现 GET `/api/cases/clients/import-template` 与 POST `/api/cases/clients/import` 的甲方及阶段增量导入。
 - GET `/api/cases/account-stages/export` 和 POST `/api/cases/account-stages/import` 由 `cases/stages.py` 实现。文件覆盖和手动分配共用同一时间线切换逻辑。
 - `cases/stages.py` 管理 GET/POST `/api/cases/stages`、PUT `/api/cases/stages/<sid>`、GET `/api/cases/account-stages`、GET `/api/cases/account-stages/<account_id>/history` 与 POST `/api/cases/account-stages/assign`。在职员工与组长通过 `staff/attribution.py` 查询。
-- `cases/analytics.py` 提供 GET `/api/cases/performance` 和 `/api/cases/performance/export`，按 VE 业务日匹配账户阶段或采用案件账龄。复用 `cases/rules.py` 的奖金试算，口径见 DATA_SPEC.md。保留 priority_scoring 规则存储与校验，不提供打分或排序页面。
+- `cases/analytics.py` 提供 GET `/api/cases/performance` 和 `/api/cases/performance/export`，按 VE 业务日匹配账户阶段或采用案件账龄。复用 `cases/rules.py` 的奖金试算。区间规则按国家和阶段匹配固定档位，VE 按 USDT、BO 按 BOB 分开汇总，混合国家组长需先筛国家，口径见 DATA_SPEC.md。保留 priority_scoring 规则存储与校验，不提供打分或排序页面。
 - cases v2 由 `deploy/install-cases.sql` 显式安装，依赖 staff v2 或以上。表为 case_clients、case_rule_versions、case_import_batches、case_assignments、case_repayments、case_import_issues、case_stages、case_account_stages。后两张表记录按团队、甲方隔离的阶段字典与账户分配历史。v1 数据升级保留空 client_id，需先在隔离库演练迁移，旧 v1 代码不接受 v2 契约。运行角色仅有 SELECT、INSERT、UPDATE，契约由 `cases/schema.py` 复用。
 
 ## payroll v1 · 工资与奖金
-- `deploy/install-payroll.sql` 由数据库所有者安装，依赖 staff v3 与 cases v2。新增 payroll_daily_rates（团队阶段国家生效日日薪）、payroll_fx_rates（团队币种对）、payroll_periods（周期）、payroll_entries（员工汇总与核对发放审计）、payroll_daily_items（按日绑定、裁定、奖金快照）。`payroll/schema.py` 供双引擎测试和 `deploy/check-db-modules.sh` 复用契约。生产只在显式迁移中安装。
-- app.py 注册 payroll/routes.py。GET/POST `/api/payroll/rates`、`fx-rates`、`periods`，GET `periods/<pid>` 和 `periods/<pid>/export`，POST `periods/<pid>/recalculate`，GET/PUT `entries/<eid>`，POST `entries/status`。管理界面 `#/payroll` 懒加载 static/js/pages/payroll.js。写操作持锁复核，团队权限复用 business_policy.case_access。
+- `deploy/install-payroll.sql` 由数据库所有者安装，依赖 staff v3 与 cases v2。新增 4 张表，包括 payroll_daily_rates（团队阶段国家生效日日薪）、payroll_periods（周期）、payroll_entries（员工汇总与核对发放审计）、payroll_daily_items（按日绑定、裁定、奖金快照）。`payroll/schema.py` 供双引擎测试和 `deploy/check-db-modules.sh` 复用契约。生产只在显式迁移中安装。
+- app.py 注册 payroll/routes.py。GET/POST `/api/payroll/rates`、`periods`，GET `periods/<pid>` 和 `periods/<pid>/export`，POST `periods/<pid>/recalculate`，GET/PUT `entries/<eid>`，POST `entries/status`。管理界面 `#/payroll` 懒加载 static/js/pages/payroll.js。写操作持锁复核，团队权限复用 business_policy.case_access。
 - 员工在 `#/my-profile` 通过 GET `/api/staff-portal/payroll` 及 `/api/staff-portal/payroll/<eid>` 查看已核对及已发放工资条。auth 保留首登、离职宽限及会话门禁，staff/attribution.py 提供受限档案与绑定读接口，payroll 不直接访问 staff 表。
-- payroll/calc.py 复用 cases.analytics 的业务明细与规则选择、cases.stages.matcher 的历史归属和 cases.rules 的区间命中。payroll/reports.py 提供分币种汇总、个人明细与 Excel 导出，复用 core/spreadsheet.py 的下载响应。具体日薪、汇率、取整和状态规则见 DATA_SPEC.md。无后台自动发薪任务。
+- payroll/calc.py 复用 cases.analytics 的业务明细与规则选择、cases.stages.matcher 的历史归属和 cases.rules 的区间命中。payroll/reports.py 提供分币种汇总、个人明细与 Excel 导出，复用 core/spreadsheet.py 的下载响应。只计入 interval 固定奖金，按员工国家直接发 USDT 或 BOB，无汇率换算。具体日薪、取整和状态规则见 DATA_SPEC.md。无后台自动发薪任务。

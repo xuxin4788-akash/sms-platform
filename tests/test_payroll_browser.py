@@ -59,11 +59,7 @@ class PayrollBrowser(unittest.TestCase):
             p.fill('[name=effective_from]', '2026-01-01')
             p.fill('[name=rate]', '10.000001')
             save()
-            for dest in ['USDT', 'BOB']:
-                click('fx')
-                p.select_option('[name=to_currency]', dest)
-                p.fill('[name=rate]', '1.5')
-                save()
+            expect(p.locator('[data-op=fx]')).to_have_count(0)
             click('new')
             p.fill('dialog [name=date_from]', '2026-01-05')
             p.fill('dialog [name=date_to]', '2026-01-11')
@@ -93,5 +89,10 @@ class PayrollBrowser(unittest.TestCase):
                 q.click('.payroll button')
                 expect(q.locator('dialog[open]')).to_contain_text(currency)
                 expect(q.locator('dialog[open]')).to_contain_text('S1')
+                hit = q.locator('dialog details').first
+                hit.locator('summary').click()
+                expect(hit).to_contain_text('0.00001 USDT' if cc == 've' else '0.000013 BOB')
+                expect(hit).to_contain_text('MXN')
+                expect(hit).to_contain_text('>= 1')
                 q.close()
             browser.close()

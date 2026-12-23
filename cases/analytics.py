@@ -100,15 +100,21 @@ def performance(db, team, cid, args, now):
         part = groups[key][bucket]
         part[row['metric'] + '_count'] += 1
         part[row['metric'] + '_amount_micros'] += row['amount']
+    interval = spec.get('mode') == 'interval'
+    currencies = set()
+    if interval:
+        summary.update(bonus_usdt_micros=0, bonus_bob_micros=0)
     items = []
     for key in sorted(groups):
+        origins = set().union(*(countries[key, b] for b in groups[key]))
+        origin = next(iter(origins)) if len(origins) == 1 else None
+        currency = rules.BONUS_CURRENCY.get(origin) if interval else None
         item = totals()
         buckets = []
         for bucket, part in sorted(groups[key].items()):
             bps = rate(part)
-            origins = countries[key, bucket]
-            origin = next(iter(origins)) if len(origins) == 1 else None
-            if spec.get('mode') == 'interval' and bucket:
+            # A mixed-country lead has no single applicable national schedule.
+            if interval and currency and bucket:
                 part['bonus_micros'] = rules.simulate(
                     spec,
                     dict(
@@ -131,11 +137,16 @@ def performance(db, team, cid, args, now):
                 )
             for field, value in part.items():
                 item[field] += value
-                summary[field] += value
+                if not interval or field != 'bonus_micros':
+                    summary[field] += value
+            if interval:
+                part['bonus_currency'] = currency
             buckets.append(
                 dict(
                     bucket=bucket,
-                    staff_country=origin,
+                    staff_country=(
+                        next(iter(countries[key, bucket])) if len(countries[key, bucket]) == 1 else None
+                    ),
                     count_recovery_rate_bps=count_rate(part),
                     recovery_rate_bps=bps,
                     **part
@@ -148,12 +159,23 @@ def performance(db, team, cid, args, now):
             )
         else:
             item.update(lead_id=key, lead_name=leads.get(key))
-        origins = set().union(*(countries[key, b] for b in groups[key]))
+        if interval:
+            item['bonus_currency'] = currency
+            currencies.update(rules.BONUS_CURRENCY[c] for c in origins if c in rules.BONUS_CURRENCY)
+            if currency:
+                summary[f'bonus_{currency.lower()}_micros'] += item['bonus_micros']
         item.update(
-            staff_country=next(iter(origins)) if len(origins) == 1 else None,
+            staff_country=origin,
             count_recovery_rate_bps=count_rate(item),
         )
         items.append(dict(**item, buckets=buckets, recovery_rate_bps=rate(item)))
+    if interval:
+        if country:
+            currencies.add(rules.BONUS_CURRENCY[country])
+        currency = next(iter(currencies)) if len(currencies) == 1 else None
+        summary['bonus_currency'] = currency
+        if currency:
+            summary['bonus_micros'] = summary[f'bonus_{currency.lower()}_micros']
     summary['count_recovery_rate_bps'] = count_rate(summary)
     summary['recovery_rate_bps'] = rate(summary)
     return dict(
@@ -170,6 +192,7 @@ def csv_export(report):
         'lead_id',
         'lead_name',
         *totals(),
+        'bonus_currency',
         'recovery_rate_bps',
         'staff_country',
         'count_recovery_rate_bps',
