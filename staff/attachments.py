@@ -111,6 +111,8 @@ def allowed(db,user,p,permissions):
     if role=='admin':
         return basic | sensitive | {'back'}
     team = uid if role=='team_admin' else user['team_creator_id']
+    if role=='team_admin' and stage=='confirmed':
+        return basic if p['team_id'] in {t['id'] for t in teams(db,user,permissions)} else set()
     if not business_policy.onboarding_enabled(db,team):
         return set()
     if role=='hr_recruiter' and p['recruiter_id']==uid and stage not in ('lead_review','final_review'):
@@ -119,7 +121,7 @@ def allowed(db,user,p,permissions):
             'SELECT id FROM users WHERE id=? AND team_creator_id=?',
             (p['recruiter_id'],user['team_creator_id'])).fetchone():
         return basic | sensitive if stage=='training_review' else basic
-    if (role=='team_admin' and stage in ('lead_review','final_review','confirmed')
+    if (role=='team_admin' and stage in ('lead_review','final_review')
             and p['team_id'] in {t['id'] for t in teams(db,user,permissions)}):
         return basic
     return set()

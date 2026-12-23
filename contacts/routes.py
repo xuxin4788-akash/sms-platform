@@ -74,7 +74,7 @@ def install(app, deps):
         owner = _group_shared_owner(uid, role)
         if owner is not None:
             return (f"({alias}.created_by = ? OR {alias}.created_by IN "
-                f"(SELECT id FROM users WHERE team_creator_id = ?))", [owner, owner])
+                f"(SELECT id FROM users WHERE team_creator_id = ? AND role<>'staff_member'))", [owner, owner])
         return f"{alias}.created_by = ?", [uid]
 
 
@@ -440,7 +440,7 @@ def install(app, deps):
             # Historical aggregates include ALL direct reports, even archived
             # and onboarding accounts. _team_member_ids would narrow this set.
             rec_params = [uid] + [row['id'] for row in db.execute(
-                "SELECT id FROM users WHERE team_creator_id = ?", (uid,)).fetchall()]
+                "SELECT id FROM users WHERE team_creator_id = ? AND role<>'staff_member'", (uid,)).fetchall()]
         elif role != 'admin':
             rec_params = [uid]
 

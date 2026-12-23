@@ -42,7 +42,7 @@ def install(app, deps):
                 teams.append({'id': t['id'], 'label': (t['full_name'] or t['username'])})
             all_users = db.execute(
                 "SELECT id, username, full_name, role FROM users "
-                "WHERE is_active=1 ORDER BY full_name, username").fetchall()
+                "WHERE is_active=1 AND role<>'staff_member' ORDER BY full_name, username").fetchall()
         else:
             # non-admin: only their own team unit
             if role == 'team_admin':
@@ -57,7 +57,7 @@ def install(app, deps):
                                   + (' (Equipo)' if role == 'team_admin' else '')})
                 all_users = db.execute(
                     "SELECT id, username, full_name, role FROM users WHERE is_active=1 "
-                    "AND (id=? OR team_creator_id=?)", (owner, owner)).fetchall()
+                    "AND role<>'staff_member' AND (id=? OR team_creator_id=?)", (owner, owner)).fetchall()
             else:
                 all_users = db.execute(
                     "SELECT id, username, full_name, role FROM users WHERE id=?", (uid,)).fetchall()
@@ -463,7 +463,7 @@ def install(app, deps):
         if not n:
             return []
         ids = [leader] + [r['id'] for r in db.execute(
-            "SELECT id FROM users WHERE team_creator_id=?", (leader,)).fetchall()]
+            "SELECT id FROM users WHERE role<>'staff_member' AND team_creator_id=?", (leader,)).fetchall()]
         return ids
 
 

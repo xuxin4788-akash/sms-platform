@@ -104,7 +104,7 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 ## 入职 staff v3 后端接口
 
-- staff/accounts.py 与 auth/routes.py 处理个人账号、首登改密及离职宽限期。staff/portal.py 管理 /api/staff-portal/me、password、payout、change-requests、change-requests/<rid>/cancel，以及 /api/staff 下的 roster、roster/<pid>、portal、reset-password、resign、lead-roster、change-requests 及审批。static/js/staff/roster.js 注册三个独立角色视图，activity.js 生成授权范围内的报表预筛链接。
+- staff/accounts.py 与 auth/routes.py 处理个人账号、首登改密及离职宽限期。staff/portal.py 管理 /api/staff-portal/me、password、payout、change-requests、change-requests/<rid>/cancel，以及 /api/staff 下的 roster、roster/export、roster/<pid>、portal、reset-password、resign、revoke-access、lead-roster、change-requests 及审批。static/js/staff/roster.js 注册三个独立角色视图，activity.js 生成授权范围内的报表预筛链接。
 
 
 - `auth/routes.py` 的 POST /api/auth/password 仅供人事本人验证旧密码后轮换密码和会话。批量重置由 users/batch.py 在预览和锁后按团队与角色复核。

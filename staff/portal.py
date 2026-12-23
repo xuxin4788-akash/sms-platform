@@ -1,13 +1,15 @@
 """Scoped read models and atomic changes for the employee portal and roster."""
 from datetime import datetime, timedelta
+from io import BytesIO
 import json
 import re
 import secrets
 from uuid import uuid4
 
-from flask import g, jsonify, request, session
+from flask import g, jsonify, request, send_file, session
 from werkzeug.security import check_password_hash
 
+import business_policy
 from auth.passwords import hash_password
 from database.locks import lock_users
 from . import accounts, application, rate_limit, risk, workflow
@@ -87,12 +89,26 @@ def finish(db,p,event,note='',status=200,**result):
     return jsonify(ok=True,**result),status
 
 
-def view(p):
-    result = application.present({k:p[k] for k in PERSONAL})
+def last_day(p):
     if p['portal_access_until']:
         until = datetime.fromisoformat(str(p['portal_access_until']))
-        result['last_day'] = (until-DAY-timedelta(seconds=1)).date().isoformat()
+        return (until-DAY-timedelta(seconds=1)).date().isoformat()
+
+
+def view(p):
+    result = application.present({k:p[k] for k in PERSONAL})
+    result['last_day'] = last_day(p)
     return result
+
+
+def request_values(raw):
+    values = json.loads(raw)
+    if 'power_backup' in values:
+        value = values['power_backup']
+        if isinstance(value,str):
+            value = json.loads(value or '[]')
+        values['power_backup'] = value or []
+    return values
 
 
 def requests_for(db,where,args):
@@ -101,7 +117,7 @@ def requests_for(db,where,args):
         JOIN staff_profiles p ON p.id=c.profile_id AND c.team_id=p.team_id
         WHERE {where} ORDER BY c.created_at DESC""",args).fetchall()
     return [{**{k:r[k] for k in r.keys() if not k.endswith('_json')},
-             'changes':json.loads(r['changes_json']),'previous':json.loads(r['previous_json'])} for r in rows]
+             'changes':request_values(r['changes_json']),'previous':request_values(r['previous_json'])} for r in rows]
 
 
 def current_user(db):
@@ -235,7 +251,13 @@ def install(app,get_db,login_required,permissions):
     def portal_me():
         db = get_db()
         p = own(db,False)
-        return jsonify(**view(p),requests=requests_for(db,'c.profile_id=?',(p['id'],)))
+        info = db.execute("""SELECT t.username team_name,l.username lead_name,
+            EXISTS(SELECT 1 FROM staff_attachments WHERE profile_id=? AND field='portrait' AND deleted_at IS NULL
+                   UNION ALL SELECT 1 FROM staff_documents WHERE profile_id=? AND field='portrait') has_portrait
+            FROM users t LEFT JOIN users l ON l.id=? AND l.team_creator_id=t.id WHERE t.id=?""",
+            (p['id'],p['id'],p['lead_id'],p['team_id'])).fetchone()
+        return jsonify(**view(p),team_name=info['team_name'],lead_name=info['lead_name'],
+                       has_portrait=bool(info['has_portrait']),requests=requests_for(db,'c.profile_id=?',(p['id'],)))
 
     @app.post('/api/staff-portal/payout')
     @login_required
@@ -261,9 +283,15 @@ def install(app,get_db,login_required,permissions):
         p = own(db)
         note = text(data,'note')
         data.pop('note',None)
+        confirmed = data.pop('confirmed',None)
         changes = data['changes'] if set(data)=={'changes'} else data
         if not isinstance(changes,dict) or any(not isinstance(k,str) for k in changes):
             raise StaffError()
+        if 'payout_account' in changes:
+            if not p['payout_account']:
+                raise StaffError(409,'Registra primero tu Binance ID / 请先首次录入 Binance ID')
+            if confirmed is not True:
+                raise StaffError()
         checked = safe_changes(db,p,changes)
         keys = set(checked)
         previous = {k:p[k] for k in keys}
@@ -297,23 +325,63 @@ def install(app,get_db,login_required,permissions):
         rows = db.execute('SELECT '+','.join(BASIC)+' FROM staff_profiles p WHERE '+where+' ORDER BY number',args)
         return jsonify(profiles=[dict(r) for r in rows.fetchall()])
 
+    def can_export(db,team):
+        return g.user['role']=='admin' or business_policy.allowed(business_policy.load(db,team),'export') is True
+
+    joins = """ FROM staff_profiles p LEFT JOIN users u ON u.id=p.portal_user_id
+        LEFT JOIN users l ON l.id=p.lead_id AND l.team_creator_id=p.team_id
+        LEFT JOIN staff_profile_change_requests c ON c.profile_id=p.id AND c.team_id=p.team_id AND c.status='pending'
+        WHERE """
+    columns = """SELECT p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,
+        p.portal_user_id,p.portal_access_until,u.must_change_password,p.payout_account,c.id AS pending,
+        l.username AS lead_name"""
+
+    @app.get('/api/staff/roster/export')
+    @login_required
+    def roster_export():
+        from xlsxwriter import Workbook
+        db = get_db()
+        team,_ = options(db,g.user)
+        if not can_export(db,team):
+            raise StaffError(403)
+        where,args = filters(team)
+        rows = db.execute(columns+joins+where+' ORDER BY p.number',args).fetchall()
+        stream = BytesIO()
+        with Workbook(stream,{'in_memory':True,'strings_to_formulas':False,'strings_to_urls':False}) as book:
+            sheet = book.add_worksheet('Nómina')
+            sheet.freeze_panes(1,0)
+            sheet.set_column(0,7,23)
+            sheet.write_row(0,0,['Número','Nombre','País','Líder','Estado','Acceso hasta','Binance ID','Teléfono'],
+                            book.add_format({'bold':True,'bg_color':'#DDEEFF'}))
+            for i,p in enumerate(rows,1):
+                values = (p['number'],p['full_name'],p['country'].upper(),p['lead_name'],
+                          'Activo' if p['enabled'] else 'Baja',last_day(p),p['payout_account'],p['contact_phone'])
+                for j,value in enumerate(values):
+                    # Force literal text even for formula prefixes, URLs and leading zeros.
+                    sheet.write_string(i,j,value or '')
+        stream.seek(0)
+        return send_file(stream,as_attachment=True,download_name='nomina.xlsx')
+
     @app.get('/api/staff/roster')
     @login_required
     def roster():
         db = get_db()
         team,choices = options(db,g.user)
         where,args = filters(team)
-        sql = """ FROM staff_profiles p LEFT JOIN users u ON u.id=p.portal_user_id
-            LEFT JOIN staff_profile_change_requests c ON c.profile_id=p.id AND c.status='pending' WHERE """+where
-        summary = dict(db.execute("""SELECT count(*) total,coalesce(sum(p.enabled),0) active,
-            count(c.id) pending,count(p.portal_user_id) created,count(NULLIF(p.payout_account,'')) filled"""+sql,args).fetchone())
+        sql = joins+where
+        totals = """SELECT count(*) total,coalesce(sum(p.enabled),0) active,
+            count(c.id) pending,count(p.portal_user_id) created,count(NULLIF(p.payout_account,'')) filled"""
+        summary = dict(db.execute(totals+sql,args).fetchone())
+        all_rows = db.execute(totals+joins+"p.stage='confirmed' AND p.team_id=?",(team,)).fetchone()
+        total = all_rows['total']
+        team_summary = dict(active=all_rows['active'],resigned=total-all_rows['active'],pending=all_rows['pending'],
+                            payout_empty=total-all_rows['filled'],portal_missing=total-all_rows['created'])
         page = max(1,min(1000000,request.args.get('page',1,type=int)))
         size = max(1,min(100,request.args.get('page_size',30,type=int)))
-        rows = db.execute("""SELECT p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,
-            p.portal_user_id,p.portal_access_until,u.must_change_password,p.payout_account,c.id AS pending"""
-            +sql+' ORDER BY p.number LIMIT ? OFFSET ?',(*args,size,(page-1)*size)).fetchall()
+        rows = db.execute(columns+sql+' ORDER BY p.number LIMIT ? OFFSET ?',(*args,size,(page-1)*size)).fetchall()
         return jsonify(team_id=team,teams=choices,leads=leaders(db,team),page=page,page_size=size,
-                       profiles=[dict(r,expired=accounts.expired(r)) for r in rows],summary=summary)
+                       team_summary=team_summary,filtered_total=summary['total'],can_export=can_export(db,team),
+                       profiles=[dict(r,expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
 
     @app.route('/api/staff/roster/<pid>',methods=['GET','PUT'])
     @login_required
@@ -321,7 +389,7 @@ def install(app,get_db,login_required,permissions):
         db = get_db()
         if request.method=='GET':
             p = managed(db,pid)
-            return jsonify(**view(p),**history(db,p),revision=p['revision'],lead_id=p['lead_id'],
+            return jsonify(**view(p),**history(db,p),notes=p['notes'],revision=p['revision'],lead_id=p['lead_id'],
                            portal_user_id=p['portal_user_id'],expired=accounts.expired(p),resign_reason=p['resign_reason'],
                            requests=requests_for(db,"c.profile_id=? AND c.status='pending'",(pid,)))
         data = payload()
@@ -331,6 +399,9 @@ def install(app,get_db,login_required,permissions):
             raise StaffError(409)
         data.pop('revision')
         extra = {}
+        if 'notes' in data:
+            extra['notes'] = text(data,'notes')
+            data.pop('notes')
         if 'lead_id' in data:
             data.pop('lead_id')
             if lead!=p['lead_id']:
@@ -387,6 +458,17 @@ def install(app,get_db,login_required,permissions):
         modify(db,p,dict(enabled=0,resigned_at=now,resigned_by=g.user['id'],resign_reason=reason,
                          portal_access_until=accounts.deadline(now)))
         return finish(db,p,'resign',reason)
+
+    @app.post('/api/staff/roster/<pid>/revoke-access')
+    @login_required
+    def revoke_access(pid):
+        db = get_db()
+        p,_ = managed(db,pid,True)
+        if not (p['resigned_at'] and p['portal_user_id'] and p['portal_access_until']) or accounts.expired(p):
+            raise StaffError(409)
+        modify(db,p,dict(portal_access_until=datetime.utcnow()))
+        db.execute("UPDATE users SET session_token=NULL WHERE id=? AND role='staff_member'",(p['portal_user_id'],))
+        return finish(db,p,'portal_access_revoked')
 
     @app.get('/api/staff/change-requests')
     @login_required

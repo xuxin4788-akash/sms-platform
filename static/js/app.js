@@ -524,7 +524,7 @@ function showMainApp() {
     const requestedPage = hashPage();
     if(role==='staff_member'||canEnter(state.user,requestedPage)) return navigateTo(requestedPage);
     if (trainerCanNavigate(state.user, requestedPage)) return navigateTo(requestedPage);
-    if(staffOnly(role)||location.hash==='#/staff-onboarding') return navigateTo('staff-onboarding');
+    if(staffOnly(role)||requestedPage === 'staff-onboarding') return navigateTo('staff-onboarding');
     if (role === 'data_agent') {
         closeSidebar();
         return navigateTo(hashPage() || 'agent-report');

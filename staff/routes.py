@@ -101,6 +101,21 @@ def install(app, get_db, login_required, lock, permissions):
                 identity = risk.fingerprint('identity',data['identity']) if 'identity' in extra else None
                 risk.check(db, phone, identity)
                 from .workflow import number_lock
+                # Manual historical entries can be higher than the configured counter.
+                # Keep the same order as issue(): counter before the number lock.
+                imported = re.fullmatch(r'([A-Z0-9]{1,8})-([0-9]+)',number.strip().upper())
+                if imported:
+                    code,seq = imported.groups()
+                    if db.db_type=='postgres':
+                        db.execute("SELECT pg_advisory_xact_lock(hashtext('staff_lead_codes'))").fetchone()
+                    counter = db.execute('SELECT lead_id FROM staff_lead_codes WHERE code=?',(code,)).fetchone()
+                    if counter:
+                        if counter['lead_id'] not in {r['id'] for r in leaders(db,team)}:
+                            return denied
+                        if int(seq)>=2147483647:
+                            return invalid
+                        db.execute('UPDATE staff_lead_codes SET next_seq=? WHERE code=? AND next_seq<=?',
+                                   (int(seq)+1,code,int(seq)))
                 number_lock(db,number.strip().upper())
                 result = db.execute("""INSERT INTO staff_profiles
                     (id,number,full_name,team_id,lead_id,enabled,created_by,created_at,phone_hash,identity_hash,contact_phone)

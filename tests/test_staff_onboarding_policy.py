@@ -1009,7 +1009,8 @@ class EmployeePortal(base.PolicyTest):
                 call('root',K,dict(country=cc,lead_id=ids['lead'],code='BB'))
             call('other',path,approval,403)
             call('lead',path,approval,403)
-            return pid,call('boss',path,approval)['issued_number']
+            with patch('staff.workflow.next_number',side_effect=AssertionError('unexpected prefix scan')):
+                return pid,call('boss',path,approval)['issued_number']
         for code in (' A','A-','abc','AA '):
             call('root',K,dict(lead_id=ids['lead'],code=code),400)
         call('root',K,dict(lead_id=ids['lead'],code='a'))
@@ -1051,7 +1052,33 @@ class EmployeePortal(base.PolicyTest):
             call('staff',login,dict(username=name,password='123456'))
             self.assertEqual(call('staff',P+'/me',status=403)['code'],'password_change_required')
             call('staff',pw,dict(current_password='123456',new_password='Secret23!'))
+        export=R+'/export'
+        for name in ('hr','coach','work','lead','other'):
+            call(name,export+'?team_id='+str(team),status=403)
+        with a.app.app_context():
+            db=a.get_db()
+            self.assertEqual(db.execute('SELECT team_creator_id FROM users WHERE id=?',(uid,)).fetchone()['team_creator_id'],team)
+            db.execute("UPDATE business_access SET settings=? WHERE uid=?",('{"export":false}',team))
+            db.commit()
+        for field in ('portrait','resume'):
+            self.assertEqual(clients['boss'].get(S+'/'+pid+'/attachments/'+field).status_code,200)
+        call('boss',S+'/'+pid+'/attachments/front',status=403)
+        call('boss',export,status=403)
+        self.assertFalse(call('boss',R)['can_export'])
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE business_access SET settings=? WHERE uid=?",('{"staff_onboarding":true}',team))
+            db.commit()
+        stats=call('root','/api/admin/team-stats')['teams']
+        self.assertEqual(next(t['member_count'] for t in stats if t['team_admin_id']==team),3)
+        for who in ('root','boss'):
+            call(who,f'/api/users/{uid}/policy',status=404)
+            self.assertNotIn(uid,[r['id'] for r in call(who,'/api/records/filters')['accounts']])
+            self.assertNotIn(number,str(call(who,'/api/users')))
         enter(second)
+        call('staff',P+'/change-requests',dict(confirmed=True,changes=dict(payout_account='1')),409)
+        info=call('staff',P+'/me')
+        self.assertEqual((info['team_name'],info['lead_name'],info['has_portrait']),('boss','lead',True))
         call('staff',P+'/payout',dict(confirmed=True,payout_account=''))
         call('staff',P+'/payout',dict(confirmed=True,payout_account='0009'))
         with patch('staff.rate_limit.minute',return_value=999):
@@ -1071,22 +1098,45 @@ class EmployeePortal(base.PolicyTest):
         call('staff',P+'/payout',dict(confirmed=True,payout_account='0123'),409)
         changes=P+'/change-requests'
         call('staff',changes,dict(full_name='Unsafe'),400)
-        rid=call('staff',changes,dict(payout_account='456'),201)['id']
-        call('staff',changes,dict(payout_account='789'),409)
+        call('staff',changes,dict(payout_account='456'),400)
+        call('staff',changes,dict(confirmed=1,changes=dict(payout_account='456')),400)
+        rid=call('staff',changes,dict(confirmed=True,payout_account='456'),201)['id']
+        call('staff',changes,dict(confirmed=True,payout_account='789'),409)
         call('staff',changes+'/'+rid+'/cancel',{})
-        rid=call('staff',changes,dict(payout_account='001234'),201)['id']
+        rid=call('staff',changes,dict(confirmed=True,changes=dict(payout_account='001234',power_backup=['Powerbank'])),201)['id']
         review=S+'/change-requests/'+rid+'/review'
         call('other',review,dict(action='approve'),403)
         call('boss',review,dict(action='reject'),400)
         filtered=R+'?country=ve&pending=yes&status=active&portal=created&payout=filled&q=0123&lead_id='+str(ids['lead'])
         self.assertEqual(call('boss',filtered)['summary']['total'],1)
+        queue=call('boss',S+'/change-requests?team_id='+str(team))['requests']
+        self.assertEqual((queue[0]['previous']['power_backup'],queue[0]['changes']['power_backup']),(['Mini UPS'],['Powerbank']))
+        page=call('boss',filtered)
+        self.assertEqual(page['filtered_total'],1)
+        self.assertEqual(page['team_summary'],dict(active=4,resigned=0,pending=1,payout_empty=2,portal_missing=0))
+        self.assertEqual(page['profiles'][0]['lead_name'],'lead')
         call('boss',review,dict(action='approve'))
         self.assertEqual(call('staff',P+'/me')['payout_account'],'001234')
         call('lead',S,dict(action='bind',profile=pid,account=ids['work'],team=team))
         row=call('boss',path)
         self.assertEqual(row['report_link_scope']['account_ids'],[ids['work']])
         call('boss',path,dict(revision=row['revision'],lead_id=None),409,'PUT')
-        call('boss',path,dict(revision=row['revision'],full_name='New Name'),method='PUT')
+        call('boss',path,dict(revision=row['revision'],notes='a'*501),400,'PUT')
+        call('boss',path,dict(revision=row['revision'],notes='Memo',full_name='=2+3'),method='PUT')
+        self.assertEqual(call('boss',path)['notes'],'Memo')
+        from openpyxl import load_workbook
+        from io import BytesIO
+        res=clients['boss'].get(export+'?country=ve&q=001234')
+        self.assertEqual(res.headers['Cache-Control'],'private, no-store')
+        self.assertEqual(res.headers['X-Content-Type-Options'],'nosniff')
+        book=load_workbook(BytesIO(res.data))
+        sheet=book.active
+        self.assertEqual((sheet.max_row,sheet.max_column),(2,8))
+        self.assertEqual((sheet['B2'].value,sheet['B2'].data_type,sheet['G2'].value),('=2+3','s','001234'))
+        self.assertEqual(list(sheet.values)[0],('Número','Nombre','País','Líder','Estado','Acceso hasta','Binance ID','Teléfono'))
+        book.close()
+        call('boss',path,dict(revision=call('boss',path)['revision'],full_name='New Name'),method='PUT')
+        call('boss',path+'/revoke-access',{},409)
         self.assertEqual(call('staff','/api/auth/me')['user']['full_name'],'New Name')
         row=call('boss',path)
         call('boss',path+'/resign',dict(revision=row['revision'],reason='Retiro'))
@@ -1107,10 +1157,14 @@ class EmployeePortal(base.PolicyTest):
         self.assertEqual(accounts.deadline(datetime(2026,2,1,3,59)),datetime(2026,2,11,4))
         call('boss',path+'/reset-password',{})
         enter(number)
+        self.assertEqual(call('boss',R+'?status=resigned')['profiles'][0]['last_day'],call('staff',P+'/me')['last_day'])
+        call('other',path+'/revoke-access',{},403)
+        call('boss',path+'/revoke-access',{})
+        call('boss',path+'/revoke-access',{},409)
         with a.app.app_context():
             db=a.get_db()
-            db.execute("UPDATE staff_profiles SET portal_access_until='2020-01-01' WHERE id=?",(pid,))
-            db.commit()
+            self.assertFalse(db.execute('SELECT 1 FROM staff_blacklist').fetchone())
+            self.assertTrue(db.execute("SELECT 1 FROM staff_review_log WHERE profile_id=? AND action='portal_access_revoked'",(pid,)).fetchone())
         call('staff',P+'/me',status=401)
         call('staff',login,dict(username=number,password='Secret23!'),403)
         call('boss',path+'/reset-password',{},409)
@@ -1118,6 +1172,12 @@ class EmployeePortal(base.PolicyTest):
         call('root',B,dict(profile_id=bo,reason='Risk'),201)
         call('staff',P+'/me',status=401)
         call('staff',login,dict(username=second,password='Secret23!'),403)
+        call('boss',S,dict(action='create',team=team,number='A-080',full_name='Legacy',lead_id=ids['lead']))
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("INSERT INTO users(username,role,password_hash) VALUES ('A-081','team_member','x')")
+            db.commit()
+        self.assertEqual(hire('ve',4)[1],'A-082')
 
 
 class StaffV3Upgrade(base.PolicyTest):

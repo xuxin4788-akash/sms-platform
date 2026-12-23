@@ -273,6 +273,10 @@ export function mount(root){
                     }catch(err){error.textContent=err.message;}
                 };
                 handle('form',async d=>{await request('lead-codes',{code:d.code,country:d.country,lead_id:Number(d.lead_id),next_seq:Number(d.next_seq)});refresh();});
+                if(teams.length){
+                    team.value=String(teams[0].id);
+                    await team.onchange();
+                }
             }
             if(tab==='blocks'){
                 const {entries}=await request('blacklist');

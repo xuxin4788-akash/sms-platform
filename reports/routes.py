@@ -110,7 +110,7 @@ def install(app, deps):
                 if g.user['role'] == 'team_admin' and uid != g.user['id']:
                     # ensure the chosen user belongs to this team
                     owner = db.execute(
-                        "SELECT COUNT(*) AS c FROM users WHERE id=? AND (id=? OR team_creator_id=?)",
+                        "SELECT COUNT(*) AS c FROM users WHERE role<>'staff_member' AND id=? AND (id=? OR team_creator_id=?)",
                         [uid, g.user['id'], g.user['id']]
                     ).fetchone()['c']
                     if not owner:
@@ -213,7 +213,7 @@ def install(app, deps):
         elif g.user['role'] == 'team_admin':
             total_contacts = db.execute(
                 "SELECT COUNT(*) as count FROM contacts WHERE created_by IN "
-                "(SELECT id FROM users WHERE id=? OR team_creator_id=?)",
+                "(SELECT id FROM users WHERE role<>'staff_member' AND (id=? OR team_creator_id=?))",
                 [g.user['id'], g.user['id']]
             ).fetchone()['count']
         else:
@@ -286,7 +286,7 @@ def install(app, deps):
         if user['role'] == 'team_member':
             return ' AND r.created_by = ?'
         if user['role'] == 'team_admin':
-            return ' AND (r.created_by IN (SELECT id FROM users WHERE id=? OR team_creator_id=?))'
+            return " AND (r.created_by IN (SELECT id FROM users WHERE role<>'staff_member' AND (id=? OR team_creator_id=?)))"
         return ''
 
 
@@ -316,7 +316,7 @@ def install(app, deps):
             rparams.append(date_to)
         scope_r_params = []
         if user['role'] == 'team_admin':
-            recon_scope = ' AND (r.created_by IN (SELECT id FROM users WHERE id=? OR team_creator_id=?))'
+            recon_scope = " AND (r.created_by IN (SELECT id FROM users WHERE role<>'staff_member' AND (id=? OR team_creator_id=?)))"
             scope_r_params = [user['id'], user['id']]
         elif user['role'] == 'team_member':
             recon_scope = ' AND r.created_by = ?'
@@ -478,7 +478,7 @@ def install(app, deps):
         summary_filter = ''
         summary_params = list(date_params_s)
         if g.user['role'] == 'team_admin':
-            summary_filter = ' AND created_by IN (SELECT id FROM users WHERE id=? OR team_creator_id=?)'
+            summary_filter = " AND created_by IN (SELECT id FROM users WHERE role<>'staff_member' AND (id=? OR team_creator_id=?))"
             summary_params.extend([g.user['id'], g.user['id']])
         summary = db.execute(f"""
         SELECT
@@ -567,7 +567,7 @@ def install(app, deps):
         #  - custom role (data agent) may pick the whole team that created it
         #  - team_member can only ever see their own account
         if role == 'admin':
-            scope_rows = db.execute("SELECT id FROM users").fetchall()
+            scope_rows = db.execute("SELECT id FROM users WHERE role<>'staff_member'").fetchall()
         else:
             vis_ids = _scope_user_ids(user_id, role)
             scope_rows = [] if not vis_ids else db.execute(
@@ -1701,7 +1701,7 @@ def install(app, deps):
             scope = ' AND created_by = ?'
             params = [g.user['id']]
         elif g.user['role'] == 'team_admin':
-            scope = ' AND created_by IN (SELECT id FROM users WHERE id=? OR team_creator_id=?)'
+            scope = " AND created_by IN (SELECT id FROM users WHERE role<>'staff_member' AND (id=? OR team_creator_id=?))"
             params = [g.user['id'], g.user['id']]
         # Venezuela business timezone (UTC-4, no DST): daily buckets use local day.
         _day_expr = tz_date_expr('initiated_at', -4)

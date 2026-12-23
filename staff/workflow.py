@@ -129,12 +129,12 @@ def issue(db,lead=None,country='ve'):
                      (lead,country)).fetchone()
     if not row:
         raise StaffError(409,'Solicite al administrador el código de líder para este país / 请联系管理员配置该国家的组长代号')
-    seq = max(row['next_seq'],next_number(db,row['code']))
+    seq = row['next_seq']
     while seq < 2147483647:
         number = f"{row['code']}-{seq:03d}"
         number_lock(db,number)
         seq += 1
-        if not db.execute('SELECT 1 FROM staff_profiles WHERE number=? UNION ALL SELECT 1 FROM users WHERE upper(username)=?',
+        if not db.execute('SELECT 1 FROM staff_profiles WHERE number=? UNION ALL SELECT 1 FROM users WHERE username=? AND deleted_at IS NULL',
                           (number,number)).fetchone():
             db.execute('UPDATE staff_lead_codes SET next_seq=? WHERE lead_id=? AND country=?',(seq,lead,country))
             return number

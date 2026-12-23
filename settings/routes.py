@@ -118,7 +118,7 @@ def install(app, deps):
     """
         db = get_db()
         user_rows = {r['id']: dict(r) for r in db.execute(
-            "SELECT id, username, full_name, role, team_creator_id, country FROM users"
+            "SELECT id, username, full_name, role, team_creator_id, country FROM users WHERE role<>'staff_member'"
         ).fetchall()}
         teams = db.execute('''
         SELECT tc.id, tc.team_admin_id, tc.daily_email_limit,

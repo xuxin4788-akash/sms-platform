@@ -503,7 +503,7 @@ async function renderAgentReport(container) {
         end.value=preset.get('end')||end.value;
         pinned=!!(start.value&&end.value&&start.value<=end.value);
         if(!pinned) start.value=end.value=todayLocalStr();
-        form.insertAdjacentHTML('beforebegin',`<p class="card" data-scope><strong>Historial de actividad</strong>
+        form.insertAdjacentHTML('beforebegin',`<p class="card" data-scope><strong>Historial de actividad</strong> <span class="text-danger" data-no-match hidden>Sin cuentas activas coincidentes</span>
             <span translate="no">${esc(preset.get('staff')||'')}</span>
             <button type="button" class="btn btn-secondary">Mostrar todos</button></p>`);
         container.querySelector('[data-scope] button').onclick=()=>{
@@ -708,6 +708,8 @@ async function renderAgentReport(container) {
             const oldGrid = output.querySelector('.agent-grid');
             const left = oldGrid?.scrollLeft || 0, top = oldGrid?.scrollTop || 0;
             data=next;
+            const notice=container.querySelector('[data-scope] [data-no-match]');
+            if(notice)notice.hidden=!ids.size||data.rows.some(row=>ids.has(String(row.id)));
             if(ids.size) for(const row of data.rows){
                 if(!seen.has(row.id)&&!ids.has(String(row.id))) hidden.add(row.id);
                 seen.add(row.id);

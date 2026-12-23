@@ -562,7 +562,7 @@ def install(app, deps, accounts):
             SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
                    u.team_creator_id, u.last_login_ip, u.last_login_at, u.extnumber
             FROM users u
-            WHERE u.deleted_at IS NULL AND (u.id=? OR (u.team_creator_id=? AND u.role NOT IN ('admin','team_admin','hr_recruiter','trainer')))
+            WHERE u.deleted_at IS NULL AND (u.id=? OR (u.team_creator_id=? AND u.role NOT IN ('admin','team_admin','hr_recruiter','trainer','staff_member')))
             ORDER BY u.id
         """, (current_user['id'], current_user['id'])).fetchall()
         else:

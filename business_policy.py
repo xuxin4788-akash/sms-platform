@@ -433,7 +433,7 @@ def install(api, archive_report):
             lock_users(db, g.user['id'], parent_id, uid)
         row = db.execute("""SELECT id,username,role,team_creator_id,country,extnumber,permissions,
                             is_active FROM users WHERE id=? AND deleted_at IS NULL""", (uid,)).fetchone()
-        if not row or row['role'] == 'admin':
+        if not row or row['role'] in ('admin','staff_member'):
             return jsonify(error='Cuenta no disponible'), 404
         user = dict(row)
         leader = user['role'] == 'team_admin'

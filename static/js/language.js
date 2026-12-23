@@ -138,7 +138,7 @@
         const memory = originals.get(node);
         const last = memory?.get(name);
         const source = last?.shown===current ? last.source : current;
-        const shown = !name && node.parentElement.matches('[data-personnel="lead-staff"], [data-lead-title]')
+        const shown = !name && node.parentElement.matches('[data-personnel="lead-staff"] > span, [data-lead-title]')
             ? (lang==='zh'?'我的员工':'Mi equipo')
             : !name && node.parentElement.matches('.badge-status') && Object.hasOwn(statusLabels,source)
             ? statusLabels[source][lang==='zh' ? 1 : 0] : translate(source);

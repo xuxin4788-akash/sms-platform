@@ -929,7 +929,7 @@ def install(app, deps, callbacks, extensions, infinity):
             scope_where = 'created_by = ?'
             scope_params = [g.user['id']]
         elif g.user['role'] == 'team_admin':
-            scope_where = 'created_by IN (SELECT id FROM users WHERE id=? OR team_creator_id=?)'
+            scope_where = "created_by IN (SELECT id FROM users WHERE role<>'staff_member' AND (id=? OR team_creator_id=?))"
             scope_params = [g.user['id'], g.user['id']]
         row = db.execute(
             f"SELECT id, record_file, country, created_by FROM voice_records WHERE id=? AND {scope_where}",

@@ -33,11 +33,11 @@ def validate_employee_password(value, current):
 def create_account(db,p):
     if p['portal_user_id'] or not p['enabled'] or p['resigned_at'] or expired(p):
         raise StaffError(409)
-    if db.execute('SELECT 1 FROM users WHERE upper(username)=upper(?)',(p['number'],)).fetchone():
+    if db.execute('SELECT 1 FROM users WHERE username=? AND deleted_at IS NULL',(p['number'],)).fetchone():
         raise StaffError(409,'Usuario ya existe / 登录名已存在')
-    row = db.execute("""INSERT INTO users(username,full_name,password_hash,role,is_active,must_change_password)
-          VALUES (?,?,?,'staff_member',TRUE,1) ON CONFLICT DO NOTHING RETURNING id""",
-          (p['number'],p['full_name'],hash_password('123456'))).fetchone()
+    row = db.execute("""INSERT INTO users(username,full_name,password_hash,role,is_active,must_change_password,team_creator_id)
+          VALUES (?,?,?,'staff_member',TRUE,1,?) ON CONFLICT DO NOTHING RETURNING id""",
+          (p['number'],p['full_name'],hash_password('123456'),p['team_id'])).fetchone()
     if not row:
         raise StaffError(409)
     db.execute('UPDATE staff_profiles SET portal_user_id=? WHERE id=?',(row['id'],p['id']))

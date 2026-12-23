@@ -41,3 +41,18 @@ dialog.hire::backdrop{background:#11193692}
 .hire .steps [aria-current=true]{background:#4135a4;color:white}
 @media(max-width:760px){.hire .split,.hire .hire-grid{grid-template-columns:1fr}.hire .split section{max-height:none;margin:4px 0}.hire.apply{margin:12px auto 40px}.hire .viewer{height:40vh}}
 .staff-only #quick-sms-fab,.staff-only #quick-sms-overlay{display:none!important}
+
+.roster [hidden]{display:none!important}
+.roster [data-summary]{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:16px 0}
+.roster [data-count]{display:grid;gap:6px;text-align:left}
+.roster [data-count] b{font-size:22px;color:var(--brand)}
+.roster [data-badge]{background:#eef0fc;color:#4135a4;padding:2px 7px;border-radius:10px}
+.roster [data-filters]{align-items:flex-end}
+.roster-scroll{overflow:auto;max-width:100%;border:1px solid var(--line);border-radius:12px}
+.roster-scroll table{background:white;width:100%;border-collapse:collapse;text-align:left}
+.roster-scroll th,.roster-scroll td{white-space:nowrap;text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);font-size:14px}
+.roster-scroll th{background:#eef0fc;color:#34395b}
+.roster-scroll tr:hover{background:#f6f7fe}
+.roster-scroll button{font-size:13px;padding:6px 9px}
+.roster .change-card{margin:14px 0;padding:18px;border-radius:12px;border:1px solid var(--line);background:white;overflow-wrap:anywhere}
+.roster .change-card label{margin:12px 0}
