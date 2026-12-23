@@ -46,8 +46,13 @@ class PayrollRelease(unittest.TestCase):
     def test_scope(self):
         m = self.m
         self.assertEqual(m.BASE, 'd9aa3e734bb1d244723bfcab56c4561f493c477b')
-        self.assertEqual(m.TARGET, '13639492d5cb65d4fbba8d10ce8f31c6651d95eb')
-        self.assertEqual(len(m.changed_js()), 5)
+        self.assertEqual(m.TARGET, '276de21e387bf3144a632b6f17a892599bf726e2')
+        self.assertEqual(m.PREFIX, 'payroll-276de21-')
+        self.assertEqual(m.RECEIPT.name, 'payroll-276de21.json')
+        self.assertEqual(set(m.changed_js()), {
+            'static/js/language.js', 'static/js/pages/cases.js', 'static/js/pages/intervals.js',
+            'static/js/pages/payroll.js', 'static/js/pages/users.js',
+        })
         self.assertNotIn(b'account-stages.js', m.manifest())
         self.assertIn(b'  payroll/schema.py\n', m.manifest())
         with patch.object(m.h, 'git', return_value=m.TARGET.encode()), self.assertRaisesRegex(
@@ -215,6 +220,7 @@ class PayrollRelease(unittest.TestCase):
         git = m.h.git
         guard = m.h.ref(m.TARGET, 'deploy/staff-guard.py')
         for key, extra, reason in (
+            (m.RULE_BASE, b'unexpected.py\n', '奖金规则'),
             ('*.sql', b'deploy/install-cases.sql\n', 'SQL'),
             ('--diff-filter=D', b'gone.py\n', '删除'),
             ('static/', b'static/js/new.js\0', '静态'),

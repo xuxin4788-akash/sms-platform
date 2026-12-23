@@ -20,13 +20,20 @@ import time
 import types
 
 BASE = 'd9aa3e734bb1d244723bfcab56c4561f493c477b'
-TARGET = '13639492d5cb65d4fbba8d10ce8f31c6651d95eb'
+TARGET = '276de21e387bf3144a632b6f17a892599bf726e2'
 PAYROLL_PIN = 'e622d634170b3eb7bc0e50575a358661fd5b111d4d863f8bb2dc463a045c96b1'
+RULE_BASE = 'f12a16c53135426a84256b251ca53c9e7f3c2d7d'
+RULE_FILES = {
+    'DATA_SPEC.md', 'cases/analytics.py', 'cases/routes.py', 'cases/rules.py',
+    'static/js/language.js', 'static/js/pages/cases.js', 'static/js/pages/intervals.js',
+    'tests/test_cases_browser.py', 'tests/test_cases_import_policy.py',
+    'tests/test_intervals.js', 'tests/test_payroll_policy.py',
+}
 OLD = None
 ROOT = Path('/opt/sms-platform')
 BACKUP = ROOT.parent / 'sms-platform-backup'
-PREFIX = 'payroll-1363949-'
-RECEIPT = BACKUP / 'payroll-1363949.json'
+PREFIX = 'payroll-276de21-'
+RECEIPT = BACKUP / 'payroll-276de21.json'
 QA = 'sms-local:staff-browser-qa'
 TENANT_PIN = '4016c520d7ee5aba364c9b0f3898ac76d6ac970ed465d087a79d568c6b9290a5'
 GUARD_PIN = 'b44baeccd6ed10dd00dfa60d27ed6754f8fc91d4e1e1872d0575434c2a7326a7'
@@ -67,6 +74,11 @@ def load():
 def validate_scope(guard):
     h.check(h.sha(installer('payroll')) == PAYROLL_PIN, '工资升级 SQL 摘要异常')
     h.git('merge-base', '--is-ancestor', BASE, TARGET)
+    h.git('merge-base', '--is-ancestor', RULE_BASE, TARGET)
+    h.check(
+        set(h.git('diff', '--name-only', RULE_BASE, TARGET).decode().splitlines()) == RULE_FILES,
+        '奖金规则增量清单不符',
+    )
     h.git(
         'diff',
         '--quiet',
@@ -187,7 +199,7 @@ def keep_backup(out, since=None):
 
 def tags():
     suffix = t.D.name.removeprefix(PREFIX)
-    return 'sms-local:payroll-1363949-' + suffix, f'sms-local:rollback-{BASE[:7]}-{suffix}'
+    return 'sms-local:payroll-276de21-' + suffix, f'sms-local:rollback-{BASE[:7]}-{suffix}'
 
 
 def manifest():
@@ -275,7 +287,8 @@ def require_engine_case(lines, mod, engine):
 def validate_logs(logs, browser, passwords):
     lines = logs.rstrip().splitlines()
     h.check(
-        all(lines.count(x) == 1 for x in ('# tests 35', '# pass 35', '# fail 0', '# skipped 0'))
+        all(lines.count(x) == 1 for x in ('# tests 36', '# pass 36', '# fail 0', '# skipped 0'))
+        and 'country overrides copied TL fields and duplicate keys require an explicit revision' in logs
         and 'signed fixed TL and percent rules round-trip without losing micros' in logs
         and 'filtered points salary uses exact period denominator and signed TL' in logs
         and 'payroll filters by team report fields' in logs
@@ -293,8 +306,9 @@ def validate_logs(logs, browser, passwords):
         expected.append('checkout test requires git')
     h.check(
         skips == sorted(map(repr, expected))
+        and '(test_payroll_policy.FixedBonus.test_country_locked_commissions_and_legacy_reads) ... ok' in logs
         and lines[-1] == f'OK (skipped={len(expected)})'
-        and re.findall(r'(?m)^Ran (\d+) tests ', logs) == ['208'],
+        and re.findall(r'(?m)^Ran (\d+) tests ', logs) == ['209'],
         'Python 回归或跳过项异常',
     )
     for mod in (
@@ -352,12 +366,12 @@ def validate_logs(logs, browser, passwords):
         'test_voice_pages_browser.VoicePages.test_lazy_routes_keep_ve_time',
     ):
         h.check(browser.count('(' + case + ') ...') == 1, 'Chromium 缺少或重复 ' + case)
-    h.print('JS 35，Python 208（预期跳过', len(expected), '），改密专项 4，Chromium 18 通过')
+    h.print('JS 36，Python 209（预期跳过', len(expected), '），改密专项 4，Chromium 18 通过')
 
     return dict(
-        js=35,
-        python_total=208,
-        python_passed=208 - len(expected),
+        js=36,
+        python_total=209,
+        python_passed=209 - len(expected),
         python_skips=expected,
         passwords=4,
         chromium=18,
