@@ -19,16 +19,28 @@ function signed(input){
     const s=String(input).trim();
     return s.startsWith('-')?String(-BigInt(units(s.slice(1),6))):units(s,6);
 }
+export const duplicateMessage='No se permiten dos reglas para el mismo cliente, etapa y país del empleado. Cambie el cliente, la etapa o el país del empleado.';
+export const fingerprint=(client,e)=>quote([client||'',e.bucket.trim(),e.country]);
+export function conflicts(entries,client,owners=new Map(),previous=null,source=new Set()){
+    const seen=new Set();
+    return entries.some(e=>{
+        const key=fingerprint(client,e);
+        if(seen.has(key)||source.has(key)||(owners.has(key)&&owners.get(key)!==previous))return true;
+        seen.add(key);
+        return false;
+    });
+}
 export function serialize(entries){
-    const blocks=entries.map(({bucket,country,metric,tiers,tl_mode,tl_rate})=>{
+    if(conflicts(entries,''))throw Error(duplicateMessage);
+    const blocks=entries.map(({bucket,country,metric,tiers})=>{
         if(!['ve','bo'].includes(country))throw Error('País del empleado');
         const rows=tiers.map(t=>{
             const bound=key=>t[key]===''?`"${key}":null,"${key}_op":null`:
                 `"${key}":${units(t[key],scale(metric))},"${key}_op":${quote(t[key+'_op'])}`;
-            const fixed=tl_mode==='fixed'&&t.tl_bonus!==''&&t.tl_bonus!=null?`,"tl_bonus_micros":${signed(t.tl_bonus)}`:'';
+            const fixed=country==='ve'&&t.tl_bonus!==''&&t.tl_bonus!=null?`,"tl_bonus_micros":${signed(t.tl_bonus)}`:'';
             return `{${bound('min')},${bound('max')},"bonus_micros":${signed(t.bonus)}${fixed}}`;
         });
-        const tl=tl_mode==='percent'?`,"tl_mode":"percent","tl_rate_bps":${units(tl_rate,2)}`:tl_mode==='fixed'?',"tl_mode":"fixed"':'';
+        const tl=country==='bo'?',"tl_mode":"percent","tl_rate_bps":1000':',"tl_mode":"fixed"';
         return `{"bucket":${quote(bucket.trim())},"country":${quote(country)},"metric":${quote(metric)}${tl},"tiers":[${rows}]}`;
     });
     return `{"mode":"interval","entries":[${blocks}]}`;
@@ -71,21 +83,23 @@ export function editor(root,stages,client,check){
         sync(el);
     }
     function sync(el){
-        const percent=field(el,'tl_mode').value==='percent';
-        field(el,'tl_rate').closest('label').hidden=!percent;
+        const percent=field(el,'country').value==='bo';
+        el.querySelector('[data-percent]').hidden=!percent;
         el.querySelectorAll('[data-key=tl_bonus]').forEach(f=>f.closest('label').hidden=percent);
     }
     function block(e){
         const el=document.createElement('fieldset');
         el.innerHTML=context+`<label>Indicador<select data-key="metric">${choices(metrics)}</select></label>
-            <label>Bono TL<select data-key="tl_mode"><option value="fixed">Fijo por tramo</option><option value="percent">Porcentaje</option></select></label>
-            ${number('tl_rate','Bono TL (%)')}
+            <span data-percent>Bono TL: 10% del bono del empleado</span>
+            ${button('duplicate','Duplicar')}
             ${button('remove','Quitar regla')}<div data-rows></div>${button('tier','Agregar intervalo')}`;
         blocks.append(el);
         if(e){
-            for(const key of ['bucket','country','metric','tl_mode','tl_rate'])if(e[key]!=null)field(el,key).value=e[key];
+            for(const key of ['bucket','country','metric'])if(e[key]!=null)field(el,key).value=e[key];
             e.tiers.forEach(t=>tier(el,t));
         }else tier(el,{min:'0'});
+        sync(el);
+        return el;
     }
     root.onclick=e=>{
         const b=e.target.closest('[data-edit]');
@@ -93,6 +107,13 @@ export function editor(root,stages,client,check){
         const el=b.closest('fieldset');
         switch(b.dataset.edit){
             case 'add':block();break;
+            case 'duplicate':{
+                const copy=block(read(el));
+                el.after(copy);
+                field(copy,'bucket').focus();
+                field(copy,'bucket').select();
+                break;
+            }
             case 'remove':el.remove();break;
             case 'tier':tier(el);break;
             case 'remove-tier':b.closest('.interval-row').remove();break;
@@ -100,13 +121,17 @@ export function editor(root,stages,client,check){
         check();
     };
     root.oninput=e=>{
-        if(e.target.dataset.key==='tl_mode')sync(e.target.closest('fieldset'));
+        if(e.target.dataset.key==='country'&&blocks.contains(e.target))sync(e.target.closest('fieldset'));
         check();
     };
     function values(el){
         return Object.fromEntries([...el.querySelectorAll('[data-key]')].map(f=>[f.dataset.key,f.value]));
     }
+    function read(el){
+        return {...values(el),tiers:[...el.querySelectorAll('.interval-row')].map(values)};
+    }
     return {
+        entries:()=>[...blocks.children].map(read),
         load(text){
             catalog();
             blocks.replaceChildren();
@@ -114,7 +139,7 @@ export function editor(root,stages,client,check){
             field(trial,'bucket').value=field(blocks,'bucket').value;
             field(trial,'country').value=field(blocks,'country').value;
         },
-        spec:()=>serialize([...blocks.children].map(el=>({...values(el),tiers:[...el.querySelectorAll('.interval-row')].map(values)}))),
+        spec:()=>serialize([...blocks.children].map(read)),
         sample(){
             const v=values(trial);
             return `{"bucket":${quote(v.bucket||field(blocks,'bucket').value)},"country":${quote(v.country)},"collected_amount_micros":${units(v.amount,6)},"recovery_rate_bps":${units(v.recovery,2)},"collected_count":${units(v.count,0)},"count_recovery_rate_bps":${units(v.ratio,2)}}`;

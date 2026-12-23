@@ -21,6 +21,26 @@ def install(db):
 
 
 class FixedBonus(unittest.TestCase):
+    def test_country_locked_commissions_and_legacy_reads(self):
+        from cases.rules import validate
+
+        tier = dict(min=0, min_op='>=', max=None, max_op=None, bonus_micros=7)
+        ve = dict(
+            country='ve', bucket='S1', metric='collected_count',
+            tiers=[dict(tier, tl_bonus_micros=-3)], tl_mode='fixed',
+        )
+        bo = dict(ve, country='bo', tl_mode='percent', tl_rate_bps=1000, tiers=[tier])
+        spec = dict(mode='interval', entries=[ve, bo])
+        validate('bonus_tiers', spec)
+        for invalid in (
+            dict(bo, tl_rate_bps=999), dict(bo, tl_rate_bps=1000.0),
+            dict(bo, tiers=ve['tiers']), dict(ve, tl_rate_bps=1000), dict(ve, country='bo'),
+            dict(bo, country='ve'), {k: v for k, v in ve.items() if k != 'tl_mode'},
+        ):
+            with self.assertRaises(ValueError):
+                validate('bonus_tiers', dict(spec, entries=[invalid]))
+        validate('bonus_tiers', dict(spec, entries=[dict(bo, tl_rate_bps=750)]), stored=True)
+
     def test_classic_rules_are_only_for_case_reports(self):
         from payroll.calc import calculate_bonus
 

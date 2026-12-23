@@ -102,7 +102,11 @@ def signed(value):
     return value
 
 
-def intervals(spec):
+class DuplicateInterval(ValueError):
+    """A new rule must not shadow a saved client/stage/country combination."""
+
+
+def intervals(spec, *, stored=False):
     require(set(spec) == {'mode', 'entries'})
     entries = spec['entries']
     require(isinstance(entries, list) and 1 <= len(entries) <= 200)
@@ -112,14 +116,21 @@ def intervals(spec):
             isinstance(entry, dict)
             and set(entry) - {'tl_mode', 'tl_rate_bps'} == {'bucket', 'country', 'metric', 'tiers'}
         )
-        mode = entry.get('tl_mode', 'fixed')
+        mode = entry.get('tl_mode', 'fixed' if stored else None)
+        if not stored:
+            if entry['country'] == 'bo':
+                require(mode == 'percent' and entry.get('tl_rate_bps') == 1000)
+            else:
+                require(mode == 'fixed')
         require(mode in ('percent', 'fixed'))
         if mode == 'percent':
             integer(entry.get('tl_rate_bps'), 10000)
         else:
             require('tl_rate_bps' not in entry)
         key = label(entry['bucket']), entry['country']
-        require(key[0] == entry['bucket'] and key[1] in ('ve', 'bo') and key not in seen)
+        require(key[0] == entry['bucket'] and key[1] in ('ve', 'bo'))
+        if key in seen:
+            raise DuplicateInterval
         seen.add(key)
         require(isinstance(entry['metric'], str) and entry['metric'] in METRICS)
         tiers = entry['tiers']
@@ -181,7 +192,7 @@ def interval_bonus(spec, sample):
     return signed(match[1]['bonus_micros']) if match else 0
 
 
-def validate(kind, spec):
+def validate(kind, spec, *, stored=False):
     if isinstance(spec, str):
         require(len(spec.encode()) <= 32768)
         spec = json.loads(spec)
@@ -203,7 +214,7 @@ def validate(kind, spec):
         integer(spec['no_touch_days_bonus'])
         integer(spec['promise_overdue_bonus'])
     elif kind == 'bonus_tiers' and spec.get('mode') == 'interval':
-        intervals(spec)
+        intervals(spec, stored=stored)
     elif kind == 'bonus_tiers':
         require(
             set(spec) == {'metric', 'buckets'} and spec['metric'] in ('recovery_rate', 'collected_amount')

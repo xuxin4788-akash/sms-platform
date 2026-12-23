@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from functools import wraps
 from hashlib import sha256
+import json
 import re
 from uuid import uuid4
 
@@ -33,6 +34,34 @@ def one(db, team, table, uid):
     if not row:
         raise PermissionError
     return dict(row)
+
+
+def check_interval_version(db, team, client, spec, previous):
+    # The caller holds the team lock. Versions are immutable, so only the
+    # newest saved version per key can be used as its explicit predecessor.
+    pending = {(e['bucket'], e['country']) for e in spec['entries']}
+    found = False
+    rows = db.execute(
+        """SELECT id,spec_json FROM case_rule_versions
+           WHERE team_id=? AND coalesce(client_id,'')=? AND kind='bonus_tiers'
+           ORDER BY version DESC""",
+        (team, client or ''),
+    ).fetchall()
+    for row in rows:
+        saved = json.loads(row['spec_json'])
+        if saved.get('mode') != 'interval':
+            continue
+        if row['id'] == previous:
+            found = True
+        overlap = pending.intersection((e['bucket'], e['country']) for e in saved['entries'])
+        if overlap:
+            if row['id'] != previous or saved == spec:
+                raise rules.DuplicateInterval
+            pending -= overlap
+            if not pending:
+                break
+    if previous is not None and not found:
+        raise rules.DuplicateInterval
 
 
 def new_rule(db, team, client, kind, name, spec):
@@ -195,6 +224,12 @@ def install(app, get_db, login_required):
                     return exc.response()
                 except PermissionError:
                     return jsonify(error='Acceso denegado / 无权访问'), 403
+                except rules.DuplicateInterval:
+                    return jsonify(error=(
+                        'No se permiten dos reglas para el mismo cliente, etapa y país del empleado. '
+                        'Cambie el cliente, la etapa o el país del empleado. / '
+                        '同甲方、同阶段、同员工国家不可保存两套规则，请修改甲方、阶段或员工国家中的至少一项'
+                    )), 409
                 except (Conflict, stages.Conflict):
                     return jsonify(error='Registro duplicado o en conflicto / 重复或存在关联记录'), 409
                 except StaffError:
@@ -346,6 +381,8 @@ def install(app, get_db, login_required):
         if cid:
             one(db, team, 'case_clients', cid)
         spec = rules.validate(body['kind'], body.get('spec', body.get('spec_json')))
+        if spec.get('mode') == 'interval':
+            check_interval_version(db, team, cid, spec, body.get('previous_version_id'))
         return jsonify(new_rule(db, team, cid, body['kind'], body['name'], spec)), 201
 
     @route('rules/validate', readonly=True)

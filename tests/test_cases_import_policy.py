@@ -589,6 +589,7 @@ class Analytics(base.PolicyTest):
         entries = [
             dict(
                 country=cc,
+                **(dict(tl_mode='fixed') if cc == 've' else dict(tl_mode='percent', tl_rate_bps=1000)),
                 bucket='M0',
                 metric='count_recovery_rate',
                 tiers=[
@@ -603,7 +604,20 @@ class Analytics(base.PolicyTest):
             )
             for cc, flat in [('bo', 3), ('ve', 8)]
         ]
-        activate('bonus_tiers', dict(mode='interval', entries=entries), cid)
+        original = activate('bonus_tiers', dict(mode='interval', entries=entries), cid)
+        draft = dict(kind='bonus_tiers', client_id=cid, name='Test - copia')
+        new_key = dict(entries[0], bucket='NEW')
+        for blocks in (entries, entries[:1], [new_key, new_key]):
+            result = req('rules', dict(draft, spec=dict(mode='interval', entries=blocks)), status=409)
+            self.assertIn('同甲方', result['error'])
+        duplicate = dict(draft, spec=dict(mode='interval', entries=entries))
+        req('rules', dict(duplicate, previous_version_id=original), status=409)
+        req('rules', dict(duplicate, client_id=other_cid), who='other', status=201)
+        unsaved = dict(draft, spec=dict(mode='interval', entries=[new_key]))
+        req('rules', unsaved, status=201)
+        req('rules', unsaved, status=409)
+        for bad in (dict(entries[0], tl_rate_bps=999), dict(entries[1], tl_mode='percent', tl_rate_bps=1000)):
+            req('rules', dict(draft, spec=dict(mode='interval', entries=[bad])), status=400)
         for group in ['lead', 'staff']:
             current = req('performance' + query + '&country=ve&group_by=' + group)
             self.assertEqual(current['summary']['bonus_micros'], 8)
@@ -719,7 +733,11 @@ class Analytics(base.PolicyTest):
             db.commit()
         for entry in entries:
             entry['tiers'][0]['min'] = 0
-        activate('bonus_tiers', dict(mode='interval', entries=entries), cid)
+        update = dict(draft, spec=dict(mode='interval', entries=entries), previous_version_id=original)
+        req('rules', dict(update, previous_version_id=None), status=409)
+        rid = req('rules', update, status=201)['id']
+        req('rules', update, status=409)
+        req('rules/' + rid + '/activate', {})
         mixed = (
             f'performance?client_id={cid}&date_from=2024-02-01&date_to=2024-02-01'
             '&stage_source=case_bucket&group_by=lead'
@@ -971,7 +989,7 @@ class Intervals(unittest.TestCase):
         )
 
         def rule(tiers, metric='amount_recovery_rate'):
-            return dict(mode='interval', entries=[dict(bucket='S', country='ve', metric=metric, tiers=tiers)])
+            return dict(mode='interval', entries=[dict(bucket='S', country='ve', metric=metric, tiers=tiers, tl_mode='fixed')])
 
         sample = dict(
             bucket='S',
@@ -990,7 +1008,7 @@ class Intervals(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate('bonus_tiers', dict(spec, entries=[dict(spec['entries'][0], country=country)]))
         self.assertEqual(simulate(spec, dict(sample, country='bo')), 0)
-        spec['entries'].append(dict(spec['entries'][0], country='bo', tiers=[dict(high, bonus_micros=MAX)]))
+        spec['entries'].append(dict(spec['entries'][0], country='bo', tl_mode='percent', tl_rate_bps=1000, tiers=[dict(high, bonus_micros=MAX)]))
         self.assertEqual(simulate(validate('bonus_tiers', spec), dict(sample, country='bo')), MAX)
         spec['entries'][1]['tiers'][0]['bonus_micros'] = -MAX
         self.assertEqual(simulate(validate('bonus_tiers', spec), dict(sample, country='bo')), -MAX)

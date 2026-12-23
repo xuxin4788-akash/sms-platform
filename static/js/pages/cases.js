@@ -1,6 +1,6 @@
 import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {smsText} from '../core/i18n.js';
-import {editor} from './intervals.js';
+import {editor,conflicts,duplicateMessage,fingerprint} from './intervals.js';
 import {api} from '../core/api.js';
 import {escapeHtml} from '../core/format.js';
 import {state} from '../core/state.js';
@@ -219,6 +219,17 @@ async function mount(host) {
             };
         } else if (tab==='rules') {
             const {rules}=await get('rules');
+            const owners=new Map(),intervals=new Map();
+            for(const r of rules){
+                if(r.kind!=='bonus_tiers')continue;
+                const spec=JSON.parse(r.spec_json);
+                if(spec.mode!=='interval')continue;
+                const keys=spec.entries.map(e=>fingerprint(r.client_id,e));
+                intervals.set(r.id,keys);
+                for(const key of keys)if(!owners.has(key)||owners.get(key).version<r.version)owners.set(key,r);
+            }
+            const latest=new Map([...owners].map(([key,r])=>[key,r.id]));
+            let previous=null,source=new Set();
             view.innerHTML=`<form><label>Cliente<select name="client_id"><option value="">Todo el equipo</option>${options(clients)}</select></label>
                 <label>Tipo<select name="kind">${Object.keys(templates).map(k=>`<option value="${k}">${kinds[k]}</option>`).join('')}</select></label>
                 <label>Nombre<input name="name" required maxlength="120"></label>
@@ -230,14 +241,41 @@ async function mount(host) {
                 <output aria-live="polite"></output></form>`+
                 table(['Cliente','Tipo','Nombre','Versión','Estado','Acciones'],rules.map(r=>[
                     r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),esc(r.name),
-                    r.version,r.is_active?badge('Activo'):'—',button('Ver','view',r.id)+(r.is_active?'':button('Activar','activate',r.id))]));
+                    r.version,r.is_active?badge('Activo'):'—',button('Ver','view',r.id)+
+                    (intervals.has(r.id)?button('Copiar','copy',r.id):'')+(r.is_active?'':button('Activar','activate',r.id))]));
             const f=$('form').elements;
             const mode=$('[data-mode]'), root=$('[data-editor]');
             const ui=editor(root,(await get('stages')).stages,f.client_id,check);
             let timer,revision=0;
+            function predecessor(){
+                return previous&&(previous.client_id||'')===f.client_id.value?previous.id:null;
+            }
+            function duplicate(){
+                if(f.kind.value!=='bonus_tiers')return false;
+                let entries;
+                if(root.hidden){
+                    try {
+                        const spec=JSON.parse(f.spec.value);
+                        if(spec.mode!=='interval'||!Array.isArray(spec.entries))return false;
+                        entries=spec.entries;
+                    }catch{return false;}
+                }else entries=ui.entries();
+                return entries.every(e=>typeof e?.bucket==='string')&&
+                    conflicts(entries,f.client_id.value,latest,predecessor(),source);
+            }
             function check() {
                 const n=++revision;
                 clearTimeout(timer);
+                if(alert.dataset.duplicate){
+                    alert.textContent='';
+                    delete alert.dataset.duplicate;
+                }
+                const conflict=duplicate();
+                $('output').style.color=conflict?'var(--danger, #b42318)':'';
+                if(conflict){
+                    $('output').textContent=duplicateMessage;
+                    return;
+                }
                 $('output').textContent='…';
                 timer=setTimeout(async()=>{
                     try {
@@ -271,17 +309,36 @@ async function mount(host) {
                 f.sample.value=pretty({bucket:Object.keys(spec.buckets||{})[0],recovery_rate_bps:500,collected_amount_micros:1000000});
                 toggleMode();
             }
-            f.kind.onchange=()=>edit(f.kind.value,templates[f.kind.value]);
+            f.client_id.onchange=check;
+            f.kind.onchange=()=>{
+                previous=null;
+                source=new Set();
+                edit(f.kind.value,templates[f.kind.value]);
+            };
             f.spec.oninput=f.sample.oninput=check;
             actions.format=()=>{f.spec.value=pretty(JSON.parse(f.spec.value));check();};
-            actions.view=id=>{
+            function openRule(id,copy){
                 const r=rules.find(x=>x.id===id);
+                previous=!copy&&intervals.has(id)?r:null;
+                source=new Set(copy?intervals.get(id):[]);
                 f.client_id.value=r.client_id||'';
-                f.name.value=r.name;
+                f.name.value=copy?r.name.slice(0,112)+' - copia':r.name;
                 edit(r.kind,JSON.parse(r.spec_json),r.spec_json);
-                f.spec.focus();
+                f.name.focus();
+            }
+            actions.view=id=>openRule(id,false);
+            actions.copy=id=>openRule(id,true);
+            actions.save=async data=>{
+                if(duplicate()){
+                    alert.dataset.duplicate='1';
+                    throw Error(smsText(duplicateMessage,'同甲方、同阶段、同员工国家不可保存两套规则，请修改甲方、阶段或员工国家中的至少一项'));
+                }
+                delete data.sample;
+                if(!root.hidden)data.spec=ui.spec();
+                if(predecessor())data.previous_version_id=predecessor();
+                await post('rules',data);
+                await render(tab);
             };
-            actions.save=async data=>{delete data.sample;if(!root.hidden)data.spec=ui.spec();await post('rules',data);await render(tab);};
             actions.activate=async id=>{await post('rules/'+id+'/activate');await render(tab);};
             edit('import_mapping',draft?.mapping||templates.import_mapping);
             if (draft) f.client_id.value=draft.cid;

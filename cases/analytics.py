@@ -33,7 +33,7 @@ def select_rule(db, team, cid, kind, rid):
         if rid:
             raise PermissionError
         return None, {}
-    return {k: row[k] for k in ('id', 'name', 'version')}, rules.validate(kind, row['spec_json'])
+    return {k: row[k] for k in ('id', 'name', 'version')}, rules.validate(kind, row['spec_json'], stored=True)
 
 
 def lead_names(db, team):
