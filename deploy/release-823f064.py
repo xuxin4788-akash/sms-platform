@@ -631,13 +631,13 @@ def installer():
     return data
 
 
-def contracts(version):
+def contract_parts(version):
     staff = h.ref(BASE, 'deploy/install-staff.sql') if version == 2 else installer()
     cases = h.ref(TARGET, 'deploy/install-cases.sql')
     return (
-        staff.split(b'-- BEGIN STAFF CONTRACT')[1].split(b'-- END STAFF CONTRACT')[0]
-        + cases.split(b'-- BEGIN CONTRACT')[1].split(b'-- END CONTRACT')[0]
-        + b"""
+        staff.split(b'-- BEGIN STAFF CONTRACT')[1].split(b'-- END STAFF CONTRACT')[0],
+        cases.split(b'-- BEGIN CONTRACT')[1].split(b'-- END CONTRACT')[0],
+        b"""
 DO $runtime$
 BEGIN
  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='sms_runtime' AND rolcanlogin
@@ -650,6 +650,10 @@ BEGIN
 END $runtime$;
 """
     )
+
+
+def contracts(version):
+    return b'\n'.join(contract_parts(version))
 
 
 # V2 already has validated CHECKs. The new country/defaults and nullable
@@ -739,8 +743,93 @@ def observe(out, since):
         t.classify = original
 
 
+# Never log stderr, SQL text, identifiers from the dump or exception arguments.
+SQL_ERRORS = {
+    '42P01': 'undefined_table', '42703': 'undefined_column', '42501': 'insufficient_privilege',
+    '42704': 'undefined_object', '23505': 'unique_violation', '23514': 'check_violation',
+    '23503': 'foreign_key_violation', '23502': 'not_null_violation', 'P0001': 'guard_exception',
+    '55P03': 'lock_not_available', '57014': 'query_canceled', '53100': 'disk_full',
+    '53200': 'out_of_memory', '42P07': 'duplicate_table', '42710': 'duplicate_object',
+}
+
+
+def diagnostic(exc):
+    state = code = None
+    kind = 'validation_failed'
+    if isinstance(exc, subprocess.CalledProcessError):
+        code = exc.returncode
+        # psql VERBOSITY=verbose exposes SQLSTATE. pg_restore may omit it.
+        match = re.search(rb'(?m)^(?:pg_restore: error: [^\n]*?: )?(?:ERROR|FATAL|PANIC): +([0-9A-Z]{5}):',
+                          exc.stderr or b'')
+        state = match[1].decode('ascii') if match else None
+        kind = SQL_ERRORS.get(state, 'postgres_error' if state else 'command_failed')
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        kind = 'timeout'
+    elif isinstance(exc, OSError):
+        kind = 'io_error'
+    return dict(step=h.phase, sqlstate=state, error=kind, exit_code=code)
+
+
+def replica_command(cmd, *, data=None, stdin=None, timeout=600):
+    h.window()
+    return subprocess.run(cmd, input=data, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=min(timeout, max(1, h.END - time.time())), check=True).stdout
+
+
+def check_replica(query, version, label):
+    steps = (f'staff v{version} 契约', 'cases v1 契约', 'runtime 最小权限及索引')
+    parts = contract_parts(version)
+    h.check(len(parts) == len(steps) and all(parts), '副本契约不完整')
+    for step, sql in zip(steps, parts):
+        h.mark(f'{label} {step}')
+        query(sql, 'sms_runtime')
+
+
+def rehearse_schema(query):
+    # A valid daily dump may predate installation of cases v1. Never fabricate
+    # the missing schema or grant privileges to make a stale dump pass.
+    h.mark('副本基线版本 staff v2 / cases v1')
+    versions = query(b"""SELECT max(version) FILTER (WHERE module='staff'),
+                         max(version) FILTER (WHERE module='cases') FROM module_migrations;""")
+    h.check(versions.strip() == b'2|1', '备份不是 staff v2 + cases v1，请生成当前基线的已验证备份')
+    check_replica(query, 2, '迁移前')
+    h.mark('副本 staff_member 与 v3 约束预检')
+    query(PREFLIGHT)
+
+    def summary(label):
+        h.mark(label + ' 原表历史摘要')
+        history = query(HISTORY)
+        h.mark(label + ' 邮箱暂停、邮件与授权计费摘要')
+        return h.sha(history + query(h.ref(TARGET, 'deploy/staff-snapshot.sql')))
+
+    before = summary('迁移前')
+    for step in (1, 2):
+        label = f'副本安装 {step}/2'
+        h.mark(label + ' 执行 install-staff.sql')
+        query(installer())
+        check_replica(query, 3, label)
+        after = summary(label)
+        h.mark(label + ' 摘要一致性')
+        h.check(after == before, '副本历史数据或邮件计费摘要变化')
+    return before
+
+
 def rehearsal(out, digest):
-    h.mark('断网 PG16 恢复真实备份')
+    try:
+        restore_and_verify(out, digest)
+    except Exception as exc:
+        report = diagnostic(exc)
+        h.print('隔离演练失败', report['step'], 'SQLSTATE', report['sqlstate'] or '未提供',
+                '类型', report['error'], '退出码', report['exit_code'])
+        try:
+            h.atomic(out / 'rehearsal-error.json', json.dumps(report, ensure_ascii=False).encode(), 0o600)
+        except OSError:
+            h.print('脱敏诊断写入失败')
+        raise
+
+
+def restore_and_verify(out, digest):
+    h.mark('创建断网 PG16 副本')
     capacity()
     image = h.inspect('sms-platform-db')[0]['Image']
     cid = (
@@ -777,51 +866,30 @@ def rehearsal(out, digest):
     base = ['docker', 'exec', '-i', cid]
 
     def query(data, role='sms_user'):
-        return h.run(
-            *base,
-            'psql',
-            '-XqAt',
-            '-v',
-            'ON_ERROR_STOP=1',
-            '-v',
-            'quiet=false',
-            '-U',
-            role,
-            '-d',
-            h.LIVE,
-            data=data,
-            timeout=600,
+        return replica_command(
+            [*base, 'psql', '-XqAt', '-v', 'VERBOSITY=verbose', '-v', 'ON_ERROR_STOP=1',
+             '-v', 'quiet=false', '-U', role, '-d', h.LIVE], data=data,
         )
-
-    def summary():
-        return h.sha(query(HISTORY) + query(h.ref(TARGET, 'deploy/staff-snapshot.sql')))
 
     try:
         cfg = h.inspect(cid)[0]['HostConfig']
         h.check(cfg['NetworkMode'] == 'none' and not cfg['Binds'] and not cfg['PortBindings'], '副本隔离异常')
         h.wait_for(lambda: h.run(*base, 'pg_isready', '-h', '127.0.0.1', '-U', 'sms_user') is not None, 90)
+        h.mark('副本 PG16 版本')
         version = query(b'SHOW server_version_num;').strip()
         h.check(re.fullmatch(b'16[0-9]{4}', version), '要求 PG16')
+        h.mark('副本初始化 sms_runtime')
         query(
             b'CREATE ROLE sms_runtime LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;'
         )
+        h.mark('pg_restore 恢复完整备份与原权限')
         with (out / 'before.dump').open('rb') as f:
-            subprocess.run(
+            replica_command(
                 [*base, 'pg_restore', '--exit-on-error', '-U', 'sms_user', '-d', h.LIVE],
-                stdin=f,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=min(1200, max(1, h.END - time.time())),
-                check=True,
+                stdin=f, timeout=1200,
             )
-        query(contracts(2), 'sms_runtime')
-        query(PREFLIGHT)
-        before = summary()
-        for step in (1, 2):
-            h.mark(f'副本升级 staff v3 与 cases v1 双契约复核 {step}/2')
-            query(installer())
-            query(contracts(3), 'sms_runtime')
-            h.check(summary() == before, '副本历史数据或邮件计费摘要变化')
+        before = rehearse_schema(query)
+        h.mark('保存副本演练证据')
         h.atomic(
             out / 'rehearsal.json',
             json.dumps(
@@ -836,13 +904,16 @@ def rehearsal(out, digest):
             ).encode(),
         )
     finally:
-        subprocess.run(
-            ['docker', 'rm', '-fv', cid],
-            timeout=60,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        # Preserve the primary error even if removal also fails.
+        failed = sys.exc_info()[0] is not None
+        try:
+            subprocess.run(['docker', 'rm', '-fv', cid], timeout=60, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            h.print('隔离 PG16 清理失败，请人工检查', cid[:12])
+            if not failed:
+                h.mark('清理隔离 PG16')
+                raise
 
 
 def capacity():
