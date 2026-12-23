@@ -118,7 +118,10 @@ async function personal(root){
         ${changes(r)}${plain(r.review_note)} ${r.status==='pending'?`<button data-cancel="${esc(r.id)}">Retirar solicitud</button>`:''}</article>`).join('')}</section><p role="alert"></p>`;
     const receipts=document.createElement('section');
     root.lastElementChild.before(receipts);
-    import('../pages/payroll.js').then(m=>m.personal(receipts)).catch(e=>{receipts.textContent=e.message;});
+    import('../pages/payroll.js').then(m=>m.personal(receipts),()=>{
+        receipts.innerHTML='<p>Sistema actualizado, recargue la página</p><button type="button">Recargar</button>';
+        receipts.querySelector('button').onclick=()=>location.reload();
+    });
     root.querySelector('[data-password]').onclick=()=>password(root,false);
     if(p.has_portrait)root.querySelector('[data-photo]').onclick=()=>attachments(root,p,true);
     const pay=root.querySelector('[data-pay]');

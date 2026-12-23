@@ -2141,8 +2141,10 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 .payroll [data-kpis] section:first-child strong {color:#fff}
 .payroll [data-filter],.payroll [data-actions] {margin:14px 0}
 .payroll [data-filter] label:has([type=checkbox]) {display:flex;align-items:center}
-.payroll .badge.paid {background:#e1f8ee;color:#08724f}
-.payroll .badge.draft {background:#fff4dc;color:#885607}
+.pay-dialog [data-days] {width:100%;min-width:0}
+.pay-dialog [data-days] .case-scroll,.payroll [data-days] .case-scroll {margin:12px 0}
+.pay-dialog [data-days] td:last-child,.payroll [data-days] td:last-child {white-space:normal;overflow-wrap:anywhere;min-width:145px}
+.payroll [data-kpis] a {color:#1458aa;text-decoration:underline}
 .payroll .pay-warn,.payroll [role=alert],.pay-dialog [role=alert] {display:block;color:#b73324}
 .payroll .case-scroll td,.pay-dialog td {white-space:nowrap}
 .pay-dialog.case-panel {position:fixed;inset:0;width:min(1050px,95vw);max-height:90vh;padding:22px;border:none;border-radius:15px;overflow:auto;margin:auto;background:white}

@@ -24,11 +24,16 @@ class FixedBonus(unittest.TestCase):
     def test_classic_rules_are_only_for_case_reports(self):
         from payroll.calc import calculate_bonus
 
-        spec = dict(metric='collected_amount', buckets={
-            'S1': [dict(min=0, max=100, rate_bps=10000, flat_bonus_micros=10)]
-        })
-        sample = dict(assigned_count=1, assigned_amount_micros=100, collected_count=1, collected_amount_micros=50)
-        self.assertIsNone(calculate_bonus({'code': 'AC', 'currency': 'USD'}, {'id': 'old'}, spec, 've', 'S1', sample))
+        spec = dict(
+            metric='collected_amount',
+            buckets={'S1': [dict(min=0, max=100, rate_bps=10000, flat_bonus_micros=10)]},
+        )
+        sample = dict(
+            assigned_count=1, assigned_amount_micros=100, collected_count=1, collected_amount_micros=50
+        )
+        self.assertIsNone(
+            calculate_bonus({'code': 'AC', 'currency': 'USD'}, {'id': 'old'}, spec, 've', 'S1', sample)
+        )
 
 
 class Contract(base.PolicyTest):
@@ -41,18 +46,20 @@ class Contract(base.PolicyTest):
                 tables = db.execute(
                     "SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename LIKE 'payroll_%'"
                 ).fetchall()
-                self.assertEqual({r['tablename'] for r in tables}, {
-                    'payroll_daily_rates', 'payroll_periods', 'payroll_entries', 'payroll_daily_items'
-                })
-                for privilege in ('DELETE', 'TRUNCATE', 'CREATE'):
+                self.assertEqual(
+                    {r['tablename'] for r in tables},
+                    {'payroll_daily_rates', 'payroll_unbind_rulings', 'payroll_adjustments'},
+                )
+                for privilege in ('DELETE', 'TRUNCATE', 'CREATE', 'REFERENCES', 'TRIGGER', 'SELECT'):
                     db.execute(
                         f"GRANT {privilege} ON "
                         + (
                             'SCHEMA ' + db.execute('SELECT current_schema() AS n').fetchone()['n']
                             if privilege == 'CREATE'
-                            else 'payroll_entries'
+                            else 'payroll_adjustments'
                         )
                         + ' TO sms_runtime'
+                        + (' WITH GRANT OPTION' if privilege == 'SELECT' else '')
                     )
                     with self.assertRaisesRegex(Exception, 'privileges'):
                         db.execute(schema.contract())
@@ -192,147 +199,139 @@ class Payroll(base.PolicyTest):
         req('periods?team_id=' + str(ids['other']), status=403)
         for cc, day, v in [('ve', '05', 5), ('ve', '06', 7), ('bo', '05', 3)]:
             req('rates', dict(stage_id='s', country=cc, daily_base_micros=v, effective_from='2026-01-' + day))
-        week = dict(cycle_type='weekly', date_from='2026-01-05', date_to='2026-01-11')
-        req('periods', dict(week, date_to='2026-01-12'), 400)
-        half = dict(cycle_type='semimonthly', date_from='2026-02-16', date_to='2026-02-28')
-        req('periods', dict(half, date_to='2026-02-27'), 400)
-        # Training-only bindings must never pay salary. Valid payments still
-        # qualify a former employee even when no formal binding overlaps.
-        with a.app.app_context():
-            db = a.get_db()
-            db.execute(
-                "UPDATE staff_profiles SET confirmed_at='2026-02-01', enabled=0, resigned_at='2026-02-02' WHERE id='bo'"
-            )
-            db.commit()
-        former = req('periods', dict(cycle_type='semimonthly', date_from='2026-01-01', date_to='2026-01-15'))
-        bo_row = req('periods/' + former['id'] + '?country=bo')['entries'][0]
-        self.assertTrue(bo_row['resigned'])
-        self.assertEqual(bo_row['payable_days_halves'], 0)
-        self.assertEqual(bo_row['bonus_total_micros'], 26)
-        feb = req('periods', half)
-        self.assertFalse(req('periods/' + feb['id'])['entries'])
-        with a.app.app_context():
-            db = a.get_db()
-            db.execute(
-                "UPDATE staff_profiles SET confirmed_at=NULL, enabled=1, resigned_at=NULL WHERE id='bo'"
-            )
-            db.commit()
-        req('periods', dict(half, date_from='2026-02-01', date_to='2026-02-15'))
-        path = 'periods/' + req('periods', week)['id']
-        self.assertEqual(path, 'periods/' + req('periods', week)['id'])
-        rows = {e['country']: e for e in req(path)['entries']}
-        self.assertEqual(rows['ve']['base_total_micros'], 12)
-        self.assertEqual(req(path + '?country=ve&status=draft&q=00123456')['summary']['bo_bob']['count'], 0)
-        self.assertEqual(len(req(path + '?lead_id=' + str(ids['lead']))['groups']), 2)
-        login('admin')
-        req(path + '?team_id=' + str(ids['other']), status=404)
-        req('entries/' + rows['ve']['id'] + '?team_id=' + str(ids['other']), status=404)
-        login('boss')
-        self.assertEqual(rows['bo']['payable_days_halves'], 14)
-        for cc, currency, fixed in [('ve', 'USDT', 10), ('bo', 'BOB', 13)]:
-            row = rows[cc]
-            self.assertNotIn('missing_fx', row)
-            self.assertEqual((row['currency'], row['bonus_total_micros']), (currency, 2 * fixed))
-            hit = req('entries/' + row['id'])['items'][0]['bonus_detail'][0]
-            self.assertEqual((hit['currency'], hit['client_currency'], hit['bonus_micros']), (currency, 'MXN', fixed))
-            self.assertEqual(set(hit), {
-                'client_code', 'client_currency', 'stage', 'country', 'currency', 'metric', 'rule_id', 'tier',
-                'assigned_count', 'assigned_amount_micros', 'collected_count', 'collected_amount_micros',
-                'recovery_rate_bps', 'count_recovery_rate_bps', 'bonus_micros',
-            })
-        with a.app.app_context():
-            db = a.get_db()
-            db.execute("UPDATE staff_bindings SET ended_at='2026-01-06 04:00:00' WHERE id='one'")
-            db.execute("UPDATE staff_bindings SET ended_at=NULL WHERE id='two'")
-            db.commit()
-        req(path + '/recalculate', {})
-        day = req('entries/' + rows['ve']['id'])['items'][1]
-        self.assertEqual((day['bound'], day['unbound_today'], day['unbind_time_ve']), (1, 0, ''))
-        with a.app.app_context():
-            db = a.get_db()
-            db.execute("UPDATE staff_bindings SET ended_at='2026-01-06 22:17:00' WHERE id='two'")
-            db.commit()
-        req(path + '/recalculate', {})
-        self.assertEqual(len(req(path + '?pending_unbind=1')['entries']), 1)
-        eid = rows['ve']['id']
-        bo = rows['bo']['id']
-        item = 'entries/' + eid
-        portal = '/api/staff-portal/payroll'
-        login('ve')
-        self.assertFalse(req(portal)['entries'])
-        req(portal + '/' + eid, status=404)
-        req('periods', status=403)
-        login('boss')
+        from unittest.mock import patch
+        from datetime import date
 
-        def change(action, status=200, targets=None):
-            req('entries/status', dict(entry_ids=targets or [eid], action=action), status)
-
-        change('verify', targets=[bo])
-        change('reopen', targets=[bo])
-        change('pay', 409)
-        change('verify', 409, [bo, eid])
-        self.assertEqual(req('entries/' + bo)['entry']['status'], 'draft')
-        self.assertEqual(req('entries/' + bo)['entry']['bonus_total_micros'], 26)
-        for ruling, total in [('none', 12), ('full', 5), ('half', 8)]:
-            r = req(
-                item,
-                dict(
-                    allowance_micros=4,
-                    deduction_micros=1,
-                    note='internal',
-                    rulings=[dict(work_date_ve='2026-01-06', unbind_ruling=ruling)],
-                ),
-                method='PUT',
-            )
-            self.assertEqual(r['entry']['base_total_micros'], total)
-            self.assertEqual(r['items'][1]['unbind_time_ve'], '18:17')
-            self.assertEqual(r['items'][2]['base_micros'], 0)
-        req(path + '/recalculate', {})
-        self.assertEqual(req(item)['entry']['net_total_micros'], 31)
-        req(item, dict(allowance_micros=2**63 - 1), 400, 'PUT')
-        self.assertEqual(req(item)['entry']['allowance_micros'], 4)
-        change('verify')
-        change('reopen')
-        change('verify', targets=[bo, eid])
-        req('rates', dict(country='ve', stage_id='s', daily_base_micros=999, effective_from='2026-01-05'))
-        req(path + '/recalculate', {})
-        self.assertEqual(req(item)['entry']['net_total_micros'], 31)
-        change('pay')
-        change('reopen', 409)
-        req(item, dict(note='change'), 409, 'PUT')
-        req(path + '/recalculate', {})
-        self.assertEqual(req(item)['entry']['net_total_micros'], 31)
-        file = req(path + '/export')
-        self.assertEqual(file.headers['Cache-Control'], 'private, no-store')
-        self.assertEqual(file.headers['X-Content-Type-Options'], 'nosniff')
-        book = load_workbook(BytesIO(file.data))
-        self.assertEqual(book.sheetnames, ['VE_USDT', 'BO_BOB', 'Resumen_Lideres'])
-        self.assertEqual(book.active['F2'].value, '00123456')
-        self.assertEqual(book.active['E2'].data_type, 's')
-
-        def update(sql, *params):
+        def update(sql, *args):
             with a.app.app_context():
                 db = a.get_db()
-                db.execute(sql, params)
+                db.execute(sql, args)
                 db.commit()
 
+        week = '?cycle=weekly&period=2026-W02'
+        half = '?cycle=semimonthly&period=2026-01-H1'
+        with patch('payroll.calc.today', return_value=date(2025, 12, 31)):
+            options = req('periods')['periods']
+            self.assertEqual(len(options), 26)
+            self.assertEqual(options[0]['period_key'], '2026-W01')
+            self.assertEqual(req('periods?cycle=semimonthly')['periods'][1]['period_key'], '2025-12-H1')
+        req('report?cycle=weekly&date_from=2026-01-05&date_to=2026-01-12', status=400)
+        req('report?cycle=semimonthly&period=2026-02-H3', status=400)
+        self.assertEqual(req('report?cycle=semimonthly&period=2024-02-H2')['period']['date_to'], '2024-02-29')
+        report = req('report' + week)
+        self.assertEqual(len(report['groups']), 2)
+        self.assertEqual(report['summary']['ve_usdt']['bonus_total_micros'], 20)
+        self.assertEqual(report['summary']['bo_bob']['bonus_total_micros'], 26)
+        self.assertEqual(
+            req('report' + week + '&country=ve&q=00123456&pending_unbind=1')['summary']['bo_bob']['count'], 0
+        )
+        path = 'employees/ve/days'
+        ve = req(path + week)
+        self.assertEqual(ve['entry']['base_total_micros'], 12)
+        self.assertEqual(ve['items'][1]['unbind_time_ve'], '18:17')
+        self.assertEqual(ve['items'][1]['unbind_ruling'], 'pending')
+        self.assertEqual(ve['items'], req(path + half)['items'][4:11])
+        rule = dict(profile_id='ve', work_date_ve='2026-01-06', ruling='half')
+        req('rulings', dict(rule, work_date_ve='2026-01-05'), 409, 'PUT')
+        for decision, total in [('full', 5), ('none', 12), ('half', 8)]:
+            req('rulings', dict(rule, ruling=decision), method='PUT')
+            self.assertEqual(req(path + week)['entry']['base_total_micros'], total)
+        self.assertEqual(req(path + half)['items'][5]['base_micros'], 3)
+        change = dict(
+            profile_id='ve', work_date_ve='2026-01-06', kind='allowance', amount_micros=4, reason='=Travel'
+        )
+        for invalid in [
+            dict(reason=' '),
+            dict(amount_micros=0),
+            dict(work_date_ve='2999-01-01'),
+            dict(amount_micros=2**63 - 1),
+        ]:
+            req('adjustments', dict(change, **invalid), 400)
+        req('adjustments', change)
+        did = req('adjustments', dict(change, kind='deduction', amount_micros=1, reason='Late'))['id']
+        self.assertEqual(req(path + week)['entry']['net_total_micros'], 31)
+        self.assertEqual(req(path + week)['items'], req(path + half)['items'][4:11])
+        void = 'adjustments/' + did + '/void'
+        login('admin')
+        cross = '?team_id=' + str(ids['other'])
+        req(void + cross, {}, 404)
+        req(path + cross, status=404)
+        req('adjustments' + cross, change, 404)
+        login('boss')
+        req(void, {})
+        req(void, {}, 409)
+        self.assertEqual(req(path + week)['entry']['net_total_micros'], 32)
+        req('rates', dict(stage_id='s', country='ve', daily_base_micros=9, effective_from='2026-01-06'))
+        self.assertEqual(req(path + week)['entry']['net_total_micros'], 33)
+        req('rates', dict(stage_id='s', country='ve', daily_base_micros=7, effective_from='2026-01-06'))
+        file = req('export' + week)
+        self.assertEqual(file.headers['Cache-Control'], 'private, no-store')
+        self.assertIn('2026-W02', file.headers['Content-Disposition'])
+        book = load_workbook(BytesIO(file.data))
+        self.assertEqual(book.sheetnames, ['VE_USDT', 'BO_BOB', 'Resumen_Lideres', 'Detalle_diario'])
+        self.assertEqual(book.active['F2'].value, '00123456')
+        self.assertEqual(book.active['E2'].data_type, 's')
+        self.assertEqual(book.worksheets[-1].max_row, 15)
+        tpl = load_workbook(BytesIO(req('rates/template').data))
+        ws = tpl.active
+        self.assertEqual(ws.max_row, 2)
+        self.assertEqual((ws['F2'].value, ws['H2'].value), ('BO', '0.000003'))
+        self.assertTrue(ws.data_validations.count)
+
+        def upload(status):
+            buf = BytesIO()
+            tpl.save(buf)
+            buf.seek(0)
+            r = c.post('/api/payroll/rates/import', data={'file': (buf, 'base.xlsx')})
+            self.assertEqual(r.status_code, status, r.json)
+            return r.json
+
+        ws['J2'] = 1.000002
+        ws['K2'] = '2026-01-05'
+        ws.append(['AC', '', 'S1', '', '', 'VE', '', '', '', '0.0000001', '2026-01-05'])
+        self.assertEqual(upload(400)['errors'][0]['row'], 3)
+        self.assertEqual(req('employees/bo/days' + week)['items'][0]['rate_micros'], 3)
+        ws['J3'] = None
+        self.assertEqual(upload(200)['updated'], 1)
+        self.assertEqual(req('employees/bo/days' + week)['items'][0]['rate_micros'], 1000002)
+        self.assertEqual(len(req('rates')['rates']), 3)
+        update("UPDATE staff_bindings SET ended_at='2026-01-06 04:00:00' WHERE id='one'")
+        update("UPDATE staff_bindings SET ended_at=NULL WHERE id='two'")
+        self.assertFalse(req(path + week)['items'][1]['unbound_today'])
+        req('rulings', rule, 409, 'PUT')
+        update("UPDATE staff_bindings SET ended_at='2026-01-06 22:17:00' WHERE id='two'")
+        update(
+            "UPDATE case_repayments SET match_status='unmatched_staff',staff_profile_id=NULL WHERE id='bo2026-01-05'"
+        )
+        update("UPDATE case_account_stages SET ended_at='2026-01-06 04:00:00' WHERE id='three'")
+        template = load_workbook(BytesIO(req('rates/template').data))
+        self.assertEqual([r[5].value for r in list(template.active.rows)[1:]], ['VE', 'BO'])
+        self.assertEqual(req('report' + week)['hints'], dict(unmatched_count=1, unassigned_stage_count=1))
         update(
             """UPDATE business_access SET settings='{"case_import":true,"export":false}' WHERE uid=?""",
             ids['boss'],
         )
-        req(path + '/export', status=403)
+        req('export' + week, status=403)
+        req('rates/template', status=403)
         login('ve')
-        self.assertEqual(len(req(portal)['entries']), 1)
-        req(portal + '/' + bo, status=404)
-        detail = req(portal + '/' + eid)
-        self.assertNotIn('note', detail['entry'])
-        self.assertNotIn('ruled_by', detail['items'][1])
+        req('report' + week, status=403)
+        portal = '/api/staff-portal/payroll'
+        req(portal + week + '&profile_id=bo', status=403)
+        own = req(portal + week)
+        self.assertEqual(own['entry']['number'], 've-001')
+        self.assertEqual(
+            own['items'][1]['adjustments'],
+            [dict(kind='allowance', reason='=Travel', amount_micros=4, currency='USDT')],
+        )
+        self.assertNotIn('ruled_by', own['items'][1])
+        self.assertNotIn('stage_id', own['items'][1])
+        self.assertNotIn('rule_id', own['items'][1]['bonus_detail'][0])
         update(
             "UPDATE staff_profiles SET enabled=0,resigned_at=?,portal_access_until=? WHERE id='ve'",
             datetime.utcnow(),
             datetime.utcnow() + timedelta(days=1),
         )
-        req(portal)
+        self.assertEqual(req(portal + week)['entry']['net_total_micros'], 32)
         update("UPDATE staff_profiles SET portal_access_until='2025-01-01' WHERE id='ve'")
         req(portal, status=401)
 

@@ -2,7 +2,8 @@
 
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
-from uuid import uuid4
+import re
+from calendar import monthrange
 from cases import analytics, stages, rules
 from cases.rules import integer, require
 from core.time_utils import VE_TZ, ve_day_utc_bounds
@@ -31,6 +32,49 @@ def period_key(cycle, lo, hi):
     require(cycle == 'semimonthly' and lo[:7] == hi[:7])
     require((start.day == 1 and end.day == 15) or (start.day == 16 and (end + timedelta(days=1)).day == 1))
     return lo[:7] + ('-H1' if start.day == 1 else '-H2')
+
+
+def today():
+    return datetime.utcnow().replace(tzinfo=timezone.utc).astimezone(VE_TZ).date()
+
+
+def period(cycle, day):
+    if cycle == 'weekly':
+        start = day - timedelta(days=day.weekday())
+        end = start + timedelta(days=6)
+    else:
+        require(cycle == 'semimonthly')
+        start = day.replace(day=1 if day.day <= 15 else 16)
+        end = day.replace(day=15 if day.day <= 15 else monthrange(day.year, day.month)[1])
+    lo, hi = start.isoformat(), end.isoformat()
+    return dict(cycle=cycle, period_key=period_key(cycle, lo, hi), date_from=lo, date_to=hi)
+
+
+def periods(cycle, day):
+    result = []
+    for _ in range(26):
+        result.append(period(cycle, day))
+        day = calendar_day(result[-1]['date_from']) - timedelta(days=1)
+    return result
+
+
+def selected(args, day):
+    cycle = args.get('cycle', 'weekly')
+    key = args.get('period', args.get('period_key'))
+    if 'date_from' in args or 'date_to' in args:
+        dates_key = period_key(cycle, args.get('date_from'), args.get('date_to'))
+        require(key is None or key == dates_key)
+        key = dates_key
+    if key is not None:
+        if cycle == 'weekly':
+            require(re.fullmatch(r'[0-9]{4}-W[0-9]{2}', key))
+            day = date.fromisocalendar(int(key[:4]), int(key[-2:]), 1)
+        else:
+            require(re.fullmatch(r'[0-9]{4}-[0-9]{2}-H[12]', key))
+            day = calendar_day(key[:7] + ('-01' if key.endswith('1') else '-16'))
+    result = period(cycle, day)
+    require(key is None or key == result['period_key'])
+    return result
 
 
 def calculate_bonus(client, rule, spec, cc, bucket, part):
@@ -68,7 +112,7 @@ def calculate_bonus(client, rule, spec, cc, bucket, part):
     )
 
 
-def bonuses(db, team, lo, hi, people):
+def bonuses(db, team, lo, hi, people, hints):
     result = defaultdict(lambda: defaultdict(list))
     for client in db.execute(
         "SELECT id,code,currency FROM case_clients WHERE team_id=? ORDER BY code", (team,)
@@ -83,11 +127,18 @@ def bonuses(db, team, lo, hi, people):
         rows = analytics.performance_rows(db, team, cid, lo, hi)
         for r in iter(rows.fetchone, None):
             pid = r['staff_profile_id']
-            if pid not in people or r['state'] not in ('active', 'matched'):
+            if r['metric'] == 'collected' and (r['state'] != 'matched' or not pid):
+                hints['unmatched_count'] += 1
+                continue
+            if r['state'] not in ('active', 'matched'):
                 continue
             if match is None:
                 match = stages.matcher(db, team, lo, hi, client_id=cid)
             key = match(r['account_id'], r['day'], pid)
+            if key == stages.UNASSIGNED and r['metric'] == 'collected':
+                hints['unassigned_stage_count'] += 1
+            if pid not in people:
+                continue
             part = groups[pid, r['day'], key]
             part[r['metric'] + '_count'] += 1
             part[r['metric'] + '_amount_micros'] += r['amount']
@@ -114,8 +165,8 @@ def spans(rows, key):
     return result
 
 
-def daily(day, cc, bindings, history, rates, old, details):
-    lo, hi = map(datetime.fromisoformat, ve_day_utc_bounds(day, day))
+def daily(day, cc, bindings, history, rates, decision, details, bounds):
+    lo, hi = bounds
     overlap = [(end, r) for start, end, r in bindings if start < hi and end > lo]
     active = [r for _, r in overlap]
     last = max((end for end, _ in overlap if lo < end < hi), default=None)
@@ -124,9 +175,7 @@ def daily(day, cc, bindings, history, rates, old, details):
     )
     sid = stage['stage_id'] if stage else None
     rate = next((v for d, v in rates[sid, cc] if d <= day), 0) if active else 0
-    ruling = 'none'
-    if last:
-        ruling = old['unbind_ruling'] if old and old['ruled_by'] is not None else 'pending'
+    ruling = (decision or 'pending') if last else 'none'
     factor = {'full': 0, 'half': 1}.get(ruling, 2) if active else 0
     return dict(
         work_date_ve=day,
@@ -141,43 +190,18 @@ def daily(day, cc, bindings, history, rates, old, details):
         rate_micros=rate,
         base_micros=rate * factor // 2,
         bonus_micros=integer(sum(h['bonus_micros'] for h in details)),
-        bonus_detail_json=rules.encode(details),
+        bonus_detail=details,
         factor=factor,
     )
 
 
-def upsert(db, table, data, unique, immutable):
-    # A period has at most 16 days. Write one employee's days in a single
-    # statement, below even SQLite's legacy 999-parameter limit.
-    rows = data if isinstance(data, list) else [data]
-    keys = list(rows[0])
-    columns = ','.join(keys)
-    marks = '(' + ','.join('?' for _ in keys) + ')'
-    values = ','.join([marks] * len(rows))
-    changes = ','.join(f'{k}=excluded.{k}' for k in keys if k not in immutable)
-    db.execute(
-        f"INSERT INTO {table} ({columns}) VALUES {values} ON CONFLICT ({unique}) DO UPDATE SET {changes}",
-        tuple(row[k] for row in rows for k in keys),
-    )
-
-
-def recalculate(db, period, only=None):
-    team, key, lo, hi = (period[k] for k in ('team_id', 'id', 'date_from', 'date_to'))
+def ledger(db, team, period, person=None, *, portal=False):
+    """Calculate one shared day model without materializing periods or pay rows."""
+    lo, hi = period['date_from'], period['date_to']
     start, end = ve_day_utc_bounds(lo, hi)
-    now = datetime.utcnow()
-    existing = {
-        r['profile_id']: dict(r)
-        for r in db.execute(
-            'SELECT * FROM payroll_entries WHERE team_id=? AND period_id=?', (team, key)
-        ).fetchall()
-    }
-    people = {
-        pid: p
-        for pid, p in payroll_people(db, team).items()
-        if (only is None or only == pid) and existing.get(pid, {}).get('status', 'draft') == 'draft'
-    }
-    if only and only not in people:
-        raise Conflict
+    people = {person['id']: person} if person else payroll_people(db, team)
+    hints = dict(unmatched_count=0, unassigned_stage_count=0)
+    leads = analytics.lead_names(db, team)
     bindings = spans(payroll_bindings(db, team, start, end), 'profile_id')
     history = spans(
         db.execute(
@@ -196,61 +220,69 @@ def recalculate(db, period, only=None):
         (team, hi),
     ).fetchall():
         rates[r['stage_id'], r['country']].append((r['effective_from'], r['daily_base_micros']))
-    earned = bonuses(db, team, lo, hi, people)
-    prior = {
-        (r['entry_id'], r['work_date_ve']): r
-        for r in db.execute(
-            'SELECT entry_id,work_date_ve,ruled_by,unbind_ruling FROM payroll_daily_items WHERE team_id=? AND period_id=?',
-            (team, key),
-        ).fetchall()
+    earned = bonuses(db, team, lo, hi, people, hints)
+    scope = ' WHERE team_id=? AND work_date_ve BETWEEN ? AND ?'
+    params = (team, lo, hi)
+    if person:
+        scope += ' AND profile_id=?'
+        params += (person['id'],)
+    rulings = {
+        (r['profile_id'], r['work_date_ve']): r['ruling']
+        for r in db.execute('SELECT * FROM payroll_unbind_rulings' + scope, params).fetchall()
     }
+    changes = defaultdict(list)
+    for row in db.execute(
+        'SELECT * FROM payroll_adjustments' + scope + ' AND voided_at IS NULL ORDER BY created_at,id', params
+    ).fetchall():
+        change = {k: row[k] for k in ('kind', 'amount_micros', 'currency', 'reason')}
+        if not portal:
+            change['id'] = row['id']
+        changes[row['profile_id'], row['work_date_ve']].append(change)
     first = calendar_day(lo)
     dates = [(first + timedelta(days=i)).isoformat() for i in range((calendar_day(hi) - first).days + 1)]
-    for pid, p in people.items():
-        if pid not in existing and pid not in bindings and pid not in earned:
-            continue
-        old = existing.get(pid, {})
-        eid = old.get('id') or uuid4().hex
+    bounds = {day: tuple(map(datetime.fromisoformat, ve_day_utc_bounds(day, day))) for day in dates}
+    entries = []
+    for pid, p in sorted(people.items(), key=lambda pair: (pair[1]['number'] or '', pair[0])):
         cc = p['country']
-        days = [
-            daily(d, cc, bindings[pid], history, rates, prior.get((eid, d)), earned[pid][d]) for d in dates
-        ]
-        base = integer(sum(d['base_micros'] for d in days))
-        bonus = integer(sum(d['bonus_micros'] for d in days))
-        data = dict(
-            id=eid,
-            team_id=team,
-            period_id=key,
-            profile_id=pid,
-            lead_id=p['lead_id'],
+        days = []
+        for day in dates:
+            item = daily(
+                day, cc, bindings[pid], history, rates, rulings.get((pid, day)), earned[pid][day], bounds[day]
+            )
+            item['adjustments'] = changes[pid, day]
+            for kind in ('allowance', 'deduction'):
+                item[kind + '_micros'] = 0
+            for change in item['adjustments']:
+                if change['currency'] != CURRENCY[cc]:
+                    raise Conflict('Moneda incompatible / 币种不一致')
+                field = change['kind'] + '_micros'
+                item[field] = integer(item[field] + change['amount_micros'])
+            days.append(item)
+        base, bonus, allowance, deduction = (
+            integer(sum(d[k + '_micros'] for d in days)) for k in ('base', 'bonus', 'allowance', 'deduction')
+        )
+        entry = dict(
+            number=p['number'],
+            full_name=p['full_name'],
+            binance_id=p['payout_account'] or '',
+            lead_name=leads.get(p['lead_id']) or '—',
+            resigned=bool(p['resigned_at'] or not p['enabled']),
             country=cc,
             currency=CURRENCY[cc],
-            payable_days_halves=sum(d.pop('factor') for d in days),
+            payable_days_halves=sum(d['factor'] for d in days),
             base_total_micros=base,
             bonus_total_micros=bonus,
+            allowance_total_micros=allowance,
+            deduction_total_micros=deduction,
+            net_total_micros=max(0, integer(base + bonus + allowance) - deduction),
             pending_unbind_count=sum(d['unbind_ruling'] == 'pending' for d in days),
-            net_total_micros=integer(
-                max(0, base + bonus + old.get('allowance_micros', 0) - old.get('deduction_micros', 0))
-            ),
-            created_at=now,
-            updated_at=now,
         )
-        upsert(
-            db,
-            'payroll_entries',
-            data,
-            'period_id,profile_id',
-            {'id', 'team_id', 'period_id', 'profile_id', 'created_at'},
-        )
-        items = [
-            dict(d, id=uuid4().hex, team_id=team, entry_id=eid, period_id=key, profile_id=pid, updated_at=now)
-            for d in days
-        ]
-        upsert(
-            db,
-            'payroll_daily_items',
-            items,
-            'entry_id,work_date_ve',
-            {'id', 'entry_id', 'period_id', 'team_id', 'profile_id', 'work_date_ve'},
-        )
-    db.execute('UPDATE payroll_periods SET updated_at=? WHERE team_id=? AND id=?', (now, team, key))
+        if not portal:
+            entry.update(profile_id=pid, lead_id=p['lead_id'])
+        else:
+            for day in days:
+                day.pop('stage_id', None)
+                for hit in day['bonus_detail']:
+                    hit.pop('rule_id', None)
+        entries.append(dict(entry=entry, items=days))
+    return entries, hints

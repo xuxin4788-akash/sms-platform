@@ -12,7 +12,8 @@ from cases.rules import require, integer, label
 from database.locks import lock_users
 from staff.accounts import eligible
 from staff.attribution import payroll_people
-from . import calc, reports
+from core.spreadsheet import InvalidSheet
+from . import calc, reports, rates as bases
 
 
 def version(db):
@@ -22,93 +23,21 @@ def version(db):
     )
 
 
-def period(db, team, pid):
-    row = db.execute("SELECT * FROM payroll_periods WHERE team_id=? AND id=?", (team, pid)).fetchone()
-    if not row:
-        raise LookupError
-    return dict(row)
-
-
 def can_export(db, team):
     return (
         g.user['role'] == 'admin' or business_policy.allowed(business_policy.load(db, team), 'export') is True
     )
 
 
-def transition(db, team, body):
-    ids, action = body['entry_ids'], body['action']
-    require(
-        isinstance(ids, list)
-        and 1 <= len(ids) <= 500
-        and all(isinstance(i, str) and i for i in ids)
-        and len(set(ids)) == len(ids)
-    )
-    before, after, fields = {
-        'verify': ('draft', 'verified', 'verified_by=?,verified_at=?'),
-        'pay': ('verified', 'paid', 'paid_by=?,paid_at=?'),
-        'reopen': ('verified', 'draft', 'verified_by=NULL,verified_at=NULL'),
-    }[action]
-    marks = ','.join('?' for _ in ids)
-    where = f'team_id=? AND id IN ({marks})'
-    rows = db.execute(
-        'SELECT status,pending_unbind_count FROM payroll_entries WHERE ' + where, (team, *ids)
-    ).fetchall()
-    if len(rows) != len(ids):
-        raise LookupError
-    if any(r['status'] != before for r in rows):
-        raise calc.Conflict
-    if action != 'reopen' and any(r['pending_unbind_count'] > 0 for r in rows):
-        raise calc.Conflict(
-            'Resuelva las bajas de cuenta / 请先裁定解绑'
-        )
-    now = datetime.utcnow()
-    audit = [] if action == 'reopen' else [g.user['id'], now]
-    changed = db.execute(
-        f'UPDATE payroll_entries SET status=?,updated_at=?,{fields} WHERE ' + where + ' AND status=?',
-        (after, now, *audit, team, *ids, before),
-    ).rowcount
-    if changed != len(ids):
-        raise calc.Conflict
-    return dict(ok=True, updated=changed)
-
-
-def edit(db, team, eid, body):
-    require(set(body) <= {'team_id', 'rulings', 'allowance_micros', 'deduction_micros', 'note'})
-    found = db.execute('SELECT * FROM payroll_entries WHERE team_id=? AND id=?', (team, eid)).fetchone()
+def employee(db, team, pid):
+    found = payroll_people(db, team).get(label(pid))
     if not found:
         raise LookupError
-    if found['status'] != 'draft':
-        raise calc.Conflict
-    now = datetime.utcnow()
-    note = body.get('note', found['note'])
-    require(isinstance(note, str) and len(note) <= 500 and '\0' not in note)
-    rulings = body.get('rulings', [])
-    require(isinstance(rulings, list) and len(rulings) <= 16)
-    seen = set()
-    for r in rulings:
-        day, value = r['work_date_ve'], r['unbind_ruling']
-        calc.calendar_day(day)
-        require(day not in seen and value in ('none', 'half', 'full'))
-        seen.add(day)
-        require(
-            db.execute(
-                """UPDATE payroll_daily_items SET unbind_ruling=?,ruled_by=?,ruled_at=?
-            WHERE entry_id=? AND team_id=? AND work_date_ve=? AND unbound_today=1""",
-                (value, g.user['id'], now, eid, team, day),
-            ).rowcount
-            == 1
-        )
-    db.execute(
-        "UPDATE payroll_entries SET allowance_micros=?,deduction_micros=?,note=? WHERE id=? AND team_id=?",
-        (
-            integer(body.get('allowance_micros', found['allowance_micros'])),
-            integer(body.get('deduction_micros', found['deduction_micros'])),
-            note,
-            eid,
-            team,
-        ),
-    )
-    calc.recalculate(db, period(db, team, found['period_id']), found['profile_id'])
+    return found
+
+
+def selection():
+    return calc.selected(request.args, calc.today())
 
 
 def install(app, get_db, login_required):
@@ -128,7 +57,10 @@ def install(app, get_db, login_required):
                         and not business_policy.case_access(db, uid)
                     ):
                         raise PermissionError
-                    data = request.get_json(silent=True) if write and request.data else {}
+                    if path == 'rates/import':
+                        data = request.form.to_dict()
+                    else:
+                        data = request.get_json(silent=True) if write and request.data else {}
                     require(isinstance(data, dict))
                     raw = data.get('team_id', request.args.get('team_id', uid if role == 'team_admin' else 0))
                     require(type(raw) in (int, str) and re.fullmatch('[0-9]{1,10}', str(raw)))
@@ -163,6 +95,8 @@ def install(app, get_db, login_required):
                     if write:
                         db.commit()
                     return response
+                except InvalidSheet as exc:
+                    return exc.response()
                 except PermissionError:
                     return jsonify(error='Acceso denegado / 无权访问'), 403
                 except calc.Conflict as exc:
@@ -184,25 +118,13 @@ def install(app, get_db, login_required):
             cc = data['country']
             day = data['effective_from']
             calc.calendar_day(day)
-            if not db.execute("SELECT id FROM case_stages WHERE team_id=? AND id=?", (team, sid)).fetchone():
+            if not db.execute(
+                '''SELECT s.id FROM case_stages s LEFT JOIN case_clients c ON c.team_id=s.team_id AND c.id=s.client_id
+                   WHERE s.team_id=? AND s.id=? AND s.is_active AND (s.client_id IS NULL OR c.is_active)''',
+                (team, sid),
+            ).fetchone():
                 raise PermissionError
-            calc.upsert(
-                db,
-                'payroll_daily_rates',
-                dict(
-                    id=uuid4().hex,
-                    team_id=team,
-                    stage_id=sid,
-                    country=cc,
-                    currency=calc.CURRENCY[cc],
-                    effective_from=day,
-                    daily_base_micros=integer(data['daily_base_micros']),
-                    updated_at=datetime.utcnow(),
-                    updated_by=g.user['id'],
-                ),
-                'team_id,stage_id,country,effective_from',
-                {'id'},
-            )
+            bases.save(db, team, g.user['id'], sid, cc, day, data['daily_base_micros'])
         return dict(
             rates=[
                 dict(r)
@@ -215,65 +137,114 @@ def install(app, get_db, login_required):
             ]
         )
 
-    @route('periods', ('GET', 'POST'))
-    def periods(db, team, data):
-        if request.method == 'GET':
-            return dict(
-                periods=[
-                    dict(r)
-                    for r in db.execute(
-                        "SELECT * FROM payroll_periods WHERE team_id=? ORDER BY date_to DESC", (team,)
-                    ).fetchall()
-                ],
-                can_export=can_export(db, team),
-            )
-        cycle, lo, hi = data['cycle_type'], data['date_from'], data['date_to']
-        key = calc.period_key(cycle, lo, hi)
-        row = db.execute(
-            'SELECT id FROM payroll_periods WHERE team_id=? AND cycle_type=? AND date_from=? AND date_to=?',
-            (team, cycle, lo, hi),
-        ).fetchone()
-        if row:
-            return period(db, team, row['id'])
-        pid = uuid4().hex
-        now = datetime.utcnow()
-        db.execute(
-            """INSERT INTO payroll_periods(id,team_id,cycle_type,period_key,date_from,date_to,created_by,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?)""",
-            (pid, team, cycle, key, lo, hi, g.user['id'], now, now),
-        )
-        calc.recalculate(db, period(db, team, pid))
-        return period(db, team, pid)
-
-    @route('periods/<pid>/recalculate', ('POST',))
-    def recalc(db, team, data, pid):
-        calc.recalculate(db, period(db, team, pid))
-        return dict(ok=True)
-
-    @route('periods/<pid>')
-    def overview(db, team, data, pid):
-        return reports.report(db, period(db, team, pid), request.args, can_export(db, team))
-
-    @route('periods/<pid>/export')
-    def export(db, team, data, pid):
+    @route('rates/template')
+    def rate_template(db, team, data):
         if not can_export(db, team):
             raise PermissionError
-        return reports.sheet(reports.report(db, period(db, team, pid), request.args, True))
+        return bases.template(db, team)
 
-    @route('entries/<eid>', ('GET', 'PUT'))
-    def entry(db, team, data, eid):
-        if request.method == 'PUT':
-            edit(db, team, eid, data)
-        return reports.detail(db, team, eid)
+    @route('rates/import', ('POST',))
+    def rate_import(db, team, data):
+        return bases.import_sheet(db, team, g.user['id'], request.files.get('file'))
 
-    @route('entries/status', ('POST',))
-    def status(db, team, data):
-        return transition(db, team, data)
+    @route('periods')
+    def periods(db, team, data):
+        today = calc.today()
+        return dict(
+            periods=calc.periods(request.args.get('cycle', 'weekly'), today),
+            today=today.isoformat(),
+            can_export=can_export(db, team),
+        )
+
+    @route('report')
+    def overview(db, team, data):
+        return reports.report(db, team, selection(), request.args, can_export(db, team))
+
+    @route('export')
+    def export(db, team, data):
+        if not can_export(db, team):
+            raise PermissionError
+        return reports.sheet(reports.report(db, team, selection(), request.args, True, include_days=True))
+
+    @route('employees/<profile_id>/days')
+    def days(db, team, data, profile_id):
+        person = employee(db, team, profile_id)
+        period = selection()
+        records, _ = calc.ledger(db, team, period, person)
+        return dict(period=period, **records[0])
+
+    @route('rulings', ('PUT',))
+    def rule_day(db, team, data):
+        person = employee(db, team, data['profile_id'])
+        day, ruling = data['work_date_ve'], data['ruling']
+        calc.calendar_day(day)
+        require(ruling in ('none', 'half', 'full'))
+        records, _ = calc.ledger(db, team, dict(date_from=day, date_to=day), person)
+        if not records[0]['items'][0]['unbound_today']:
+            raise calc.Conflict('Sin desvinculación en esta fecha / 当天没有解绑记录')
+        db.execute(
+            """INSERT INTO payroll_unbind_rulings
+            (id,team_id,profile_id,work_date_ve,ruling,ruled_by,ruled_at) VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(team_id,profile_id,work_date_ve) DO UPDATE SET ruling=excluded.ruling,
+            ruled_by=excluded.ruled_by,ruled_at=excluded.ruled_at""",
+            (uuid4().hex, team, person['id'], day, ruling, g.user['id'], datetime.utcnow()),
+        )
+        return dict(ok=True)
+
+    @route('adjustments', ('POST',))
+    def adjust(db, team, data):
+        person = employee(db, team, data['profile_id'])
+        day, kind = data['work_date_ve'], data['kind']
+        date = calc.calendar_day(day)
+        require(date <= calc.today() and kind in ('allowance', 'deduction'))
+        value = integer(data['amount_micros'])
+        require(value > 0 and isinstance(data['reason'], str))
+        reason = data['reason'].strip()
+        require(1 <= len(reason) <= 200 and '\0' not in reason)
+        key = uuid4().hex
+        cc = person['country']
+        db.execute(
+            """INSERT INTO payroll_adjustments
+            (id,team_id,profile_id,work_date_ve,kind,amount_micros,country,currency,reason,created_by,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                key,
+                team,
+                person['id'],
+                day,
+                kind,
+                value,
+                cc,
+                calc.CURRENCY[cc],
+                reason,
+                g.user['id'],
+                datetime.utcnow(),
+            ),
+        )
+        # Reject overflow before committing an adjustment in either view.
+        for cycle in ('weekly', 'semimonthly'):
+            calc.ledger(db, team, calc.period(cycle, date), person)
+        return dict(id=key)
+
+    @route('adjustments/<aid>/void', ('POST',))
+    def void(db, team, data, aid):
+        row = db.execute('SELECT * FROM payroll_adjustments WHERE team_id=? AND id=?', (team, aid)).fetchone()
+        if not row:
+            raise LookupError
+        if (
+            db.execute(
+                """UPDATE payroll_adjustments SET voided_by=?,voided_at=?
+            WHERE team_id=? AND id=? AND voided_at IS NULL""",
+                (g.user['id'], datetime.utcnow(), team, aid),
+            ).rowcount
+            != 1
+        ):
+            raise calc.Conflict
+        return dict(ok=True)
 
     @app.get('/api/staff-portal/payroll')
-    @app.get('/api/staff-portal/payroll/<eid>')
     @login_required
-    def portal_payroll(eid=None):
+    def portal_payroll():
         db = get_db()
         uid = g.user['id']
         if g.user['role'] != 'staff_member' or g.user['must_change_password'] or not eligible(db, uid):
@@ -281,14 +252,16 @@ def install(app, get_db, login_required):
         if not version(db):
             return jsonify(error='Nómina no instalada'), 503
         p = next(iter(payroll_people(db, portal_user=uid).values()), None)
-        if not p:
+        if not p or set(request.args) - {'cycle', 'period', 'period_key', 'date_from', 'date_to'}:
             return jsonify(error='Acceso denegado'), 403
         try:
-            result = (
-                reports.detail(db, p['team_id'], eid, p)
-                if eid
-                else dict(entries=reports.entries(db, p['team_id'], person=p))
+            today = calc.today()
+            period = calc.selected(request.args, today)
+            records, _ = calc.ledger(db, p['team_id'], period, p, portal=True)
+            return jsonify(
+                portable(dict(periods=calc.periods(period['cycle'], today), period=period, **records[0]))
             )
-            return jsonify(portable(result))
-        except LookupError:
-            return jsonify(error='No disponible'), 404
+        except calc.Conflict:
+            return jsonify(error='Moneda incompatible / 币种不一致'), 409
+        except (ValueError, TypeError, OverflowError):
+            return jsonify(error='Revise los datos / 请检查输入'), 400

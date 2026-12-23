@@ -1,7 +1,7 @@
 import {api} from '../core/api.js';
 import {state,language} from '../core/state.js';
 import {escapeHtml} from '../core/format.js';
-import {downloadSheet} from '../core/spreadsheet.js';
+import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {units,decimal} from './intervals.js';
 
 const esc=v=>escapeHtml(String(v??'')).replaceAll('"','&quot;').replaceAll("'",'&#39;');
@@ -13,9 +13,7 @@ function bound(metric,n){
     return decimal(n,2)+'%';
 }
 const days=n=>decimal(BigInt(n)*5n,1);
-const statuses={draft:'Borrador',verified:'Verificado',paid:'Pagado'};
-const actions={verify:'Verificar',pay:'Marcar como pagado',reopen:'Volver a borrador'};
-const rulings={pending:'Pendiente',none:'Sin descuento · 100%',half:'Medio día · 50%',full:'Descuento total · 0%'};
+const rulings={pending:'Por confirmar',none:'Sin descuento · 100%',half:'Medio día · 50%',full:'Descuento total · 0%'};
 const metrics={collected_amount:'Cobrado',collected_count:'Pagos',amount_recovery_rate:'Recuperación (%)',count_recovery_rate:'Recup. cant. (%)'};
 const cycles={weekly:'Semanal',semimonthly:'Quincenal'};
 const countries={ve:'VE · USDT',bo:'BO · BOB'};
@@ -28,9 +26,8 @@ const amount=(key,title,n=0)=>label(title,`<input name="${key}" inputmode="decim
 const table=(heads,rows)=>`<div class="case-scroll"><table><thead><tr>${heads.map(x=>'<th>'+x+'</th>').join('')}</tr></thead>
     <tbody>${rows.map(r=>'<tr>'+r.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')}</tbody></table></div>`;
 const post=(url,body={})=>api(url,{method:'POST',body});
-const status=e=>`<span class="badge ${e.status}">${statuses[e.status]}</span>`;
 const choice=(v,choices)=>Object.entries(choices).map(([k,t])=>`<option value="${k}" ${v===k?'selected':''} ${k==='pending'?'disabled':''}>${t}</option>`).join('');
-const fields=['base_total_micros','bonus_total_micros','allowance_micros','deduction_micros','net_total_micros'];
+const fields=['base_total_micros','bonus_total_micros','allowance_total_micros','deduction_total_micros','net_total_micros'];
 const titles=['Base acumulada','Bonos diarios','Adicional','Descuento','Neto'];
 const totals=e=>fields.map((key,i)=>i===4?`<strong>${money(e[key])} ${e.currency}</strong>`:money(e[key]));
 const error=root=>root.querySelector('[role=alert]');
@@ -73,188 +70,225 @@ function hits(day){
     }).join('');
 }
 
-function details(root,{entry:e,items},manage){
-    const edit=manage&&e.status==='draft';
-    const rows=items.map(d=>[esc(d.work_date_ve),esc(d.account_username)||'—',stageTitle(d.client_code,d.stage_code),
-        money(d.rate_micros),d.unbound_today?esc(d.unbind_time_ve)+' '+(edit?
-        `<select name="${d.work_date_ve}">${choice(d.unbind_ruling,rulings)}</select>`:`<span>${rulings[d.unbind_ruling]}</span>`):'—',
-        `<b data-base>${money(d.base_micros)}</b>`,money(d.bonus_micros)+hits(d)]);
-    const info=`<p>${esc(e.number)} · ${esc(e.full_name)} · Binance ID ${esc(e.binance_id)||'—'} · ${status(e)}</p>`;
-    const body=info+table(['Fecha','Cuenta','Cliente · Etapa','Base diaria','Desvinculación','Base','Bono'],rows)+
-        table(titles,[totals(e)])+
-        (edit?amount('allowance','Adicional',e.allowance_micros)+amount('deduction','Descuento',e.deduction_micros)+
-        label('Nota',`<textarea name="note" maxlength="500">${esc(e.note)}</textarea>`)+
-        '<label><span>Neto</span><output></output></label><button type="submit" class="selected">Guardar</button><button value="verify">Guardar y verificar</button>':'')+
-        (manage&&!edit?`<p>${esc(e.note)}</p>`:'')+
-        (manage&&e.status==='verified'?'<button value="pay">Marcar como pagado</button><button value="reopen">Volver a borrador</button>':'');
-    const f=dialog(root,esc(e.period_key)+' · '+e.currency,body,manage&&e.status!=='paid'?async(data,action)=>{
-        if(action==='pay'&&!confirmPay())throw Error('Cancelado');
-        if(edit){
-            const decisions=items.filter(d=>d.unbound_today&&data[d.work_date_ve]!=='pending'&&data[d.work_date_ve]!==d.unbind_ruling)
-                .map(d=>({work_date_ve:d.work_date_ve,unbind_ruling:data[d.work_date_ve]}));
-            await api(manage.url('entries/'+e.id),{method:'PUT',body:
-                `{"rulings":${JSON.stringify(decisions)},"note":${JSON.stringify(data.note)},"allowance_micros":${units(data.allowance,6)},"deduction_micros":${units(data.deduction,6)}}`});
+const periodControls=()=>`<form data-periods>${select('cycle','Ciclo',cycles)}
+    ${label('Período','<select name="period"></select>')}${btn('current','Período actual')}${btn('previous','Período anterior')}</form>`;
+function picker(root,load){
+    const form=root.querySelector('[data-periods]'), {cycle,period}=form.elements;
+    form.onsubmit=e=>e.preventDefault();
+    cycle.onchange=()=>load(true);
+    period.onchange=()=>load(false);
+    for(const [i,key] of ['current','previous'].entries()){
+        form.querySelector('[data-op='+key+']').onclick=()=>{period.selectedIndex=i;load(false);};
+    }
+    return {
+        cycle:()=>cycle.value,
+        query:()=>new URLSearchParams(new FormData(form)),
+        show(list){
+            const selected=period.value;
+            period.innerHTML=list.map(p=>option(p.period_key,p.period_key+' · '+p.date_from+' – '+p.date_to)).join('');
+            if(list.some(p=>p.period_key===selected))period.value=selected;
         }
-        try{if(action)await post(manage.url('entries/status'),{entry_ids:[e.id],action});}
-        finally{await manage.refresh();}
-    }:null,false);
-    if(!edit)return;
-    f.oninput=()=>{
-        const output=f.querySelector('output');
-        try{
-            let net=BigInt(e.bonus_total_micros)+BigInt(units(f.elements.allowance.value,6))-BigInt(units(f.elements.deduction.value,6));
-            const cells=f.querySelectorAll('[data-base]');
-            items.forEach((d,i)=>{
-                const decision=f.elements.namedItem(d.work_date_ve)?.value;
-                const v=BigInt(d.rate_micros);
-                const base=decision==='half'?v/2n:decision==='full'?0n:v;
-                cells[i].textContent=money(base);
-                net+=base;
-            });
-            output.textContent=money(net<0n?0n:net)+' '+e.currency;
-        }catch{output.textContent='—';}
     };
-    f.oninput();
+}
+
+function dailyView({entry:e,items},manage=false){
+    const rows=items.map(d=>{
+        const decision=manage?`<select data-day="${d.work_date_ve}">${choice(d.unbind_ruling,rulings)}</select>`:
+            `<span>${rulings[d.unbind_ruling]}</span>`;
+        const changes=d.adjustments.map(a=>`<div>${a.kind==='allowance'?'+':'−'}${money(a.amount_micros)} ${esc(a.currency)}
+            <span translate="no">${esc(a.reason)}</span> ${manage?btn('void-'+a.id,'Anular'):''}</div>`).join('');
+        return [esc(d.work_date_ve),esc(d.account_username)||'—',stageTitle(d.client_code,d.stage_code),
+            money(d.rate_micros),d.unbound_today?esc(d.unbind_time_ve)+' '+decision:'—',
+            money(d.base_micros),money(d.bonus_micros)+hits(d),changes||'—'];
+    });
+    return `<p>${esc(e.number)} · ${esc(e.full_name)} · Binance ID ${esc(e.binance_id)||'—'} · ${esc(e.currency)}</p>`+
+        table(titles,[totals(e)])+table(['Fecha','Cuenta','Cliente · Etapa','Base diaria','Desvinculación','Base','Bono','Ajustes'],rows);
 }
 
 export async function personal(root){
-    const url='/api/staff-portal/payroll';
-    const {entries}=await api(url);
     root.classList.add('case-panel','payroll');
-    root.innerHTML='<h2>Mis recibos de pago</h2>'+table(['Período','Estado','Neto',''],entries.map(e=>[
-        esc(e.period_key)+' · '+esc(e.date_from)+' – '+esc(e.date_to),status(e),money(e.net_total_micros)+' '+e.currency,btn(e.id,'Detalle diario')]))+'<p role="alert"></p>';
-    root.onclick=async ev=>{
-        const key=ev.target.closest('[data-op]')?.dataset.op;
-        if(!key||ev.target.closest('dialog'))return;
-        try{details(root,await api(url+'/'+key));}catch(e){error(root).textContent=e.message;}
+    root.innerHTML='<h2>Mi detalle de salarios y bonos</h2>'+periodControls()+'<p role="alert"></p><div data-days></div>';
+    const pickerUI=picker(root,load), days=root.querySelector('[data-days]');
+    let revision=0;
+    async function load(reset){
+        const rev=++revision;
+        days.replaceChildren();
+        error(root).textContent='';
+        try{
+            const query=pickerUI.query();
+            if(reset)query.delete('period');
+            const data=await api('/api/staff-portal/payroll?'+query);
+            if(rev!==revision||!root.isConnected)return;
+            pickerUI.show(data.periods);
+            days.innerHTML=dailyView(data);
+        }catch(e){if(rev===revision)error(root).textContent=e.message;}
+    }
+    await load(true);
+}
+
+function detailDialog(root,data,url,refresh,today){
+    const pid=data.entry.profile_id;
+    const dates=Object.fromEntries(data.items.filter(d=>d.work_date_ve<=today).map(d=>[d.work_date_ve,d.work_date_ve]));
+    const add=Object.keys(dates).length?select('work_date_ve','Fecha',dates)+
+        select('kind','Ajuste',{allowance:'Adicional',deduction:'Descuento'})+amount('amount','Importe')+
+        label('Motivo','<input name="reason" required maxlength="200" pattern=".*\\S.*">')+
+        '<button type="submit" class="selected">Agregar ajuste</button>':'';
+    const form=dialog(root,esc(data.period.period_key)+' · '+data.entry.currency,
+        '<div data-days>'+dailyView(data,true)+'</div>'+add,null,false);
+    const d=form.closest('dialog'), content=form.querySelector('[data-days]');
+    d.oncancel=e=>{if(form.inert)e.preventDefault();};
+    d.querySelector('[data-op=close]').onclick=()=>{if(!form.inert)d.close();};
+    async function mutate(fn){
+        if(form.inert)return;
+        form.inert=true;
+        error(d).textContent='';
+        try{
+            await fn();
+            await refresh();
+            const next=await api(url('employees/'+encodeURIComponent(pid)+'/days'));
+            data=next;
+            content.innerHTML=dailyView(next,true);
+        }catch(e){error(d).textContent=e.message;}
+        finally{form.inert=false;}
+    }
+    form.onchange=e=>{
+        const field=e.target;
+        if(!field.dataset.day)return;
+        mutate(async()=>{
+            try{
+                await api(url('rulings'),{method:'PUT',body:{profile_id:pid,work_date_ve:field.dataset.day,ruling:field.value}});
+            }catch(e){field.value=data.items.find(i=>i.work_date_ve===field.dataset.day).unbind_ruling;throw e;}
+        });
+    };
+    form.onclick=e=>{
+        const key=e.target.closest('[data-op]')?.dataset.op;
+        if(key?.startsWith('void-')&&confirm(language()==='zh'?'确认作废这笔调整？':'¿Anular este ajuste?')){
+            mutate(()=>post(url('adjustments/'+key.slice(5)+'/void')));
+        }
+    };
+    form.onsubmit=e=>{
+        e.preventDefault();
+        mutate(async()=>{
+            const {amount,...values}=Object.fromEntries(new FormData(form));
+            const json=JSON.stringify({...values,profile_id:pid});
+            await post(url('adjustments'),json.slice(0,-1)+`,"amount_micros":${units(amount,6)}}`);
+            form.elements.reason.value='';
+            form.elements.amount.value='0';
+        });
     };
 }
 
-const confirmPay=()=>confirm(language()==='zh'?'确认标记为已发放？此操作不可撤销。':'¿Marcar como pagado? Esta acción es irreversible.');
 async function mount(host){
     const viewer=state.user;
-    const teams=state.user.role==='admin'?(await api('/api/teams')).teams:[state.user];
+    const teams=viewer.role==='admin'?(await api('/api/teams')).teams:[viewer];
     if(state.currentPage!=='payroll'||viewer!==state.user)return;
     host.innerHTML=`<section class="case-panel payroll"><header><h1>Nómina y bonos</h1>
-        <select aria-label="Equipo" data-team ${teams.length<=1?'hidden':''}>${teams.map(t=>option(t.id,t.label||t.username)).join('')}</select></header>
-        <article><form data-periods>${select('cycle','Ciclo',cycles)}<select name="period"></select>
-        ${btn('new','Nuevo período',true)}${btn('recalc','Recalcular borradores')}${btn('rates','Bases diarias')}${btn('export','Exportar nómina .xlsx')}</form></article>
-        <p role="alert"></p><div data-kpis></div>
+        <select aria-label="Equipo" data-team ${teams.length<=1?'hidden':''}>${teams.map(t=>option(t.id,t.label||t.username)).join('')}</select>
+        ${btn('rates','Bases diarias')}${btn('export','Exportar .xlsx')}</header>
+        <article>${periodControls()}</article><p role="alert"></p><div data-kpis></div>
         <article data-main hidden><nav>${btn('employees','Nómina por empleado',true)}${btn('groups','Por líder y país')}</nav>
         <form data-filter><input type="search" placeholder="Código, nombre o Binance ID" name="q">
         ${select('country','País',{'':'Todos',...countries})}${select('lead_id','Líder',{'':'Todos'})}
-        ${select('status','Estado',{'':'Todos',...statuses})}<label><input type="checkbox" name="pending_unbind" value="1"><span>Solo desvinculaciones pendientes</span></label>
-        </form><div data-actions>${Object.entries(actions).map(([k,v])=>btn(k,v)).join('')}</div><div data-grid></div></article></section>`;
-    const root=host.firstElementChild, $=s=>root.querySelector(s), team=$('[data-team]'), period=$('[name=period]'),cycle=$('[name=cycle]'),filters=$('[data-filter]');
-    const url=p=>'/api/payroll/'+p+'?team_id='+team.value;
-    const path=()=> 'periods/'+period.value;
-    const query=()=>new URLSearchParams(new FormData(filters));
-    let grouped=false,revision=0;
-    async function run(fn){
+        <label><input type="checkbox" name="pending_unbind" value="1"><span>Solo desvinculaciones pendientes</span></label>
+        </form><div data-grid></div></article></section>`;
+    const root=host.firstElementChild, $=s=>root.querySelector(s), team=$('[data-team]'),filters=$('[data-filter]');
+    const pickerUI=picker(root,load);
+    const url=p=>'/api/payroll/'+p+'?team_id='+team.value+'&'+pickerUI.query();
+    const filtered=p=>url(p)+'&'+new URLSearchParams(new FormData(filters));
+    let grouped=false,revision=0,today,report;
+    function draw(){
+        const card=(name,value,href)=>`<section>${href?`<a href="${href}">${name}</a>`:`<span>${name}</span>`}<strong>${value}</strong></section>`;
+        const {ve_usdt:v,bo_bob:b}=report.summary;
+        $('[data-kpis]').innerHTML=card('Neto VE',money(v.net_total_micros)+' USDT')+
+            card('Neto BO',money(b.net_total_micros)+' BOB')+
+            card('Desvinculaciones pendientes',v.pending_unbind_count+b.pending_unbind_count)+
+            card('Pagos sin empleado',report.hints.unmatched_count,'#/case-imports')+
+            card('Pagos sin etapa',report.hints.unassigned_stage_count,'#/users');
+        $('[data-op=groups]').classList.toggle('selected',grouped);
+        $('[data-op=employees]').classList.toggle('selected',!grouped);
+        $('[data-grid]').innerHTML=grouped?
+            table(['Líder','País','Personas',...titles],report.groups.map(e=>[esc(e.lead_name),countries[e.country],e.count,...totals(e)])):
+            table(['Código','Nombre','Líder','País','Binance ID','Días',...titles,'Desvinculaciones pendientes',''],
+                report.entries.map((e,i)=>[esc(e.number),esc(e.full_name)+(e.resigned?'<small> · <span>Exempleado</span></small>':''),
+                    esc(e.lead_name),countries[e.country],e.binance_id?`<button type="button" data-copy>${esc(e.binance_id)}</button>`:'—',
+                    days(e.payable_days_halves),...totals(e),e.pending_unbind_count,btn('details-'+i,'Detalle diario')]));
+    }
+    async function load(reset=false){
+        const rev=++revision;
         error(root).textContent='';
-        try{await fn();}catch(e){error(root).textContent=e.message;}
-    }
-    async function refresh(){
-        const rev=++revision;
-        const valid=!!period.value;
-        $('[data-main]').hidden=!valid;
-        $('[data-op=recalc]').disabled=!valid;
-        $('[data-op=export]').disabled=!valid;
-        $('[data-kpis]').replaceChildren();
-        $('[data-grid]').replaceChildren();
-        if(!valid)return;
-        const data=await api(url(path())+'&'+query());
-        if(rev!==revision||!root.isConnected)return;
-        const {ve_usdt:v,bo_bob:b}=data.summary;
-        const kpi=(name,value,sub)=>`<section><small>${name}</small><strong>${value}</strong><span>${sub}</span></section>`;
-        $('[data-kpis]').innerHTML=kpi('Neto VE',money(v.net_total_micros),'USDT')+kpi('Neto BO',money(b.net_total_micros),'BOB')+
-            kpi('Desvinculaciones pendientes',v.pending_unbind_count+b.pending_unbind_count,'')+
-            kpi('Progreso de revisión',(v.verified+b.verified+v.paid+b.paid)+' / '+(v.count+b.count),
-            `<span>Sin Binance ID</span> ${v.missing_binance+b.missing_binance}`);
-        const lead=filters.elements.lead_id,prev=lead.value;
-        lead.innerHTML=options({'':'Todos',...data.leaders});
-        lead.value=prev;
-        $('[data-actions]').hidden=grouped;
-        $('[data-grid]').innerHTML=grouped?table(['Líder','País','Personas',...titles],data.groups.map(e=>
-            [esc(e.lead_name),countries[e.country],e.count,...totals(e)])):
-            table(['','Empleado','País','Líder','Días',...titles,'Nota','Binance ID','Estado',''],data.entries.map(e=>[
-                `<input type="checkbox" data-id="${esc(e.id)}" ${e.status==='paid'?'disabled':''}>`,
-                esc(e.number)+' · '+esc(e.full_name)+(e.resigned&&e.status!=='paid'?'<b class="pay-warn">Baja pendiente de pago</b>':''),
-                countries[e.country],esc(e.lead_name),days(e.payable_days_halves)+(e.pending_unbind_count?`<b class="pay-warn"><span>Pendiente</span> ${e.pending_unbind_count}</b>`:''),
-                ...totals(e),esc(e.note),e.binance_id?btn('copy',esc(e.binance_id)):'<b class="pay-warn">Sin Binance ID</b>',
-                status(e),btn('details','Detalle diario / Decidir')]));
-    }
-    async function load(chosen){
-        const rev=++revision;
-        filters.reset();
-        period.replaceChildren();
-        $('[data-main]').hidden=true;
-        $('[data-kpis]').replaceChildren();
         $('[data-op=export]').hidden=true;
-        root.querySelectorAll('[data-op=new],[data-op=rates]').forEach(b=>b.disabled=!team.value);
-        $('[data-op=recalc]').disabled=true;
+        $('[data-grid]').replaceChildren();
+        $('[data-kpis]').replaceChildren();
+        report=null;
+        $('[data-op=rates]').disabled=true;
         if(!team.value)return;
-        const data=await api(url('periods'));
-        if(rev!==revision)return;
-        $('[data-op=export]').hidden=!data.can_export;
-        period.innerHTML=data.periods.filter(p=>p.cycle_type===cycle.value).map(p=>option(p.id,p.period_key+' · '+p.date_from+' – '+p.date_to)).join('');
-        if(chosen)period.value=chosen;
-        await refresh();
+        try{
+            if(reset){
+                const res=await api('/api/payroll/periods?team_id='+team.value+'&cycle='+pickerUI.cycle());
+                if(rev!==revision)return;
+                pickerUI.show(res.periods);
+                today=res.today;
+            }
+            const data=await api(filtered('report'));
+            if(rev!==revision||!root.isConnected)return;
+            report=data;
+            $('[data-op=rates]').disabled=false;
+            const lead=filters.elements.lead_id, value=lead.value;
+            lead.innerHTML=options({'':'Todos',...data.leaders});
+            lead.value=value in data.leaders?value:'';
+            $('[data-main]').hidden=false;
+            $('[data-op=export]').hidden=!data.can_export;
+            draw();
+        }catch(e){if(rev===revision)error(root).textContent=e.message;}
     }
     async function configRates(){
-        const target=team.value;
+        const rev=revision;
         const {rates}=await api(url('rates'));
-        const fields=select('stage_id','Cliente · Etapa',Object.fromEntries((await api('/api/cases/stages?team_id='+team.value)).stages
-                .map(s=>[s.id,[s.client_code,s.code,s.name].filter(Boolean).join(' · ')])))+
-            select('country','País',countries)+label('Desde','<input name="effective_from" type="date" required>')+amount('rate','Base diaria');
-        if(!root.isConnected||team.value!==target)return;
+        const catalog=await api('/api/cases/stages?team_id='+team.value);
+        if(rev!==revision||!root.isConnected)return;
+        const fields=select('stage_id','Cliente · Etapa',Object.fromEntries(catalog.stages.filter(s=>s.is_active&&s.client_active)
+            .map(s=>[s.id,[s.client_code,s.code,s.name].filter(Boolean).join(' · ')])))+
+            select('country','País',countries)+label('Desde',`<input name="effective_from" type="date" value="${today}" required>`)+amount('rate','Base diaria');
         const rows=rates.map(r=>[stageTitle(r.client_code,r.stage_code),countries[r.country],r.effective_from,money(r.daily_base_micros)]);
-        dialog(root,'Bases diarias',fields+table(['Cliente · Etapa','País','Desde','Base diaria'],rows),
-            async data=>{
+        const form=dialog(root,'Bases diarias',fields+btn('import','Importar bases')+
+            table(['Cliente · Etapa','País','Desde','Base diaria'],rows),async data=>{
                 const {rate,...rest}=data;
                 await post(url('rates'),JSON.stringify(rest).slice(0,-1)+`,"daily_base_micros":${units(rate,6)}}`);
+                await load();
             });
-    }
-    root.onclick=ev=>{
-        const b=ev.target.closest('[data-op]');
-        if(!b||ev.target.closest('dialog')||b.disabled)return;
-        run(async()=>{
-            const k=b.dataset.op;
-            if(k==='new')return dialog(root,'Nuevo período',label('Desde','<input name="date_from" type="date" required>')+label('Hasta','<input name="date_to" type="date" required>'),
-                async data=>load((await post(url('periods'),{...data,cycle_type:cycle.value})).id));
-            if(k==='rates'){
-                b.disabled=true;
-                try{await configRates();}finally{b.disabled=false;}
-                return;
-            }
-            if(k==='export')return downloadSheet(url(path()+'/export')+'&'+query(),'nomina.xlsx');
-            if(k==='copy')return navigator.clipboard.writeText(b.textContent);
-            if(k==='details'){
-                const id=b.closest('tr').querySelector('[data-id]').dataset.id;
-                const rev=revision,detail=await api(url('entries/'+id));
-                if(rev===revision&&root.isConnected)details(root,detail,{url,refresh});
-                return;
-            }
-            if(k==='employees'||k==='groups'){
-                grouped=k==='groups';
-                for(const tab of root.querySelectorAll('nav button'))tab.classList.toggle('selected',tab===b);
-                return refresh();
-            }
-            if(k==='recalc')await post(url(path()+'/recalculate'));
-            else {
-                const ids=[...root.querySelectorAll('[data-id]:checked')].map(el=>el.dataset.id);
-                if(!ids.length||k==='pay'&&!confirmPay())return;
-                await post(url('entries/status'),{action:k,entry_ids:ids});
-            }
-            await refresh();
+        form.querySelector('[data-op=import]').onclick=()=>importDialog(root,{
+            title:'Importar bases',fields:report.can_export?'<button type="button" data-template>Descargar plantilla</button>':'',
+            template:report.can_export?()=>downloadSheet(url('rates/template'),'bases.xlsx'):null,
+            url:url('rates/import'),summary:r=>String(r.updated),
+            refresh:async()=>{form.closest('dialog').close();await load();}
         });
+    }
+    root.onclick=async ev=>{
+        const button=ev.target.closest('button');
+        if(!button||button.closest('dialog,form'))return;
+        const k=button.dataset.op, rev=revision;
+        try{
+            if(button.hasAttribute('data-copy'))await navigator.clipboard.writeText(button.textContent);
+            if(report&&(k==='groups'||k==='employees')){grouped=k==='groups';draw();}
+            if(k==='rates')await configRates();
+            if(k==='export')await downloadSheet(filtered('export'),'nomina_'+report.period.period_key+'.xlsx');
+            if(k?.startsWith('details-')){
+                const id=report.entries[Number(k.slice(8))].profile_id;
+                const data=await api(url('employees/'+encodeURIComponent(id)+'/days'));
+                if(rev===revision&&root.isConnected)detailDialog(root,data,url,load,today);
+            }
+        }catch(e){error(root).textContent=e.message;}
     };
-    team.onchange=cycle.onchange=()=>run(()=>load());
-    period.onchange=()=>run(refresh);
-    filters.onsubmit=e=>e.preventDefault();
-    $('[data-periods]').onsubmit=e=>e.preventDefault();
     let timer;
-    filters.oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>run(refresh),220);};
-    await load();
+    team.onchange=()=>{
+        clearTimeout(timer);
+        filters.reset();
+        filters.elements.lead_id.innerHTML=option('','Todos');
+        $('[data-main]').hidden=true;
+        load(true);
+    };
+    filters.onsubmit=e=>e.preventDefault();
+    filters.oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>load(),220);};
+    await load(true);
 }
 export function createPage(){return {handlers:{},mount};}

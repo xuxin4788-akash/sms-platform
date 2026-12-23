@@ -53,6 +53,7 @@ function bonusTable(data,download) {
     rows.push([badge('Total'),'—',...metrics(s)]);
     return `<p><span>Sin vincular</span> ${s.unmatched_count} · <span>Importe sin vincular</span> ${money(s.unmatched_amount_micros)}</p>
         <a href="${esc(download)}" download>Exportar CSV</a>`+
+        '<p>El bono estimado se calcula sobre todo el intervalo. Consulte Nómina y bonos para ver el acumulado diario real.</p>'+
         table([lead?'Líder':'Gestor',data.stage_source==='account_stage'?'Etapa':'Tramo','País','Casos','Importe asignado','Pagos','Cobrado','Recuperación','Recup. cant.','Bono estimado'],rows);
 }
 

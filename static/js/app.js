@@ -633,6 +633,14 @@ window.addEventListener('resize', function() {
 // ============================================================
 // Router
 // ============================================================
+function renderReload(content) {
+    const message = smsText('Sistema actualizado, recargue la página', '系统已更新，请刷新页面');
+    const button = document.createElement('button');
+    button.textContent = smsText('Recargar', '刷新页面');
+    button.onclick = () => location.reload();
+    content.replaceChildren(message, button);
+}
+
 function renderAccessDenied(content) {
     content.innerHTML =
         '<div class="empty-state" style="margin-top:48px;">' +
@@ -691,7 +699,9 @@ function navigateTo(page) {
         document.querySelectorAll('.sidebar-nav [data-page],#staff-home').forEach(a=>a.classList.remove('active'));
         import('./staff/roster.js').then(m=>{
             if(content.isConnected&&canEnter(state.user,page)) return m.mount(content,page);
-        }).catch(()=>renderAccessDenied(content));
+        },()=>{
+            if(content.isConnected && state.currentPage===page)renderReload(content);
+        });
         return;
     }
     if(staffOnly(state.user?.role) && !trainerCanNavigate(state.user, page)){
@@ -705,7 +715,9 @@ function navigateTo(page) {
         document.querySelectorAll('.sidebar-nav [data-page]').forEach(el=>el.classList.remove('active'));
         import('./staff/workbench.js').then(m=>{
             if(content.isConnected&&canReview(state.user)) m.mount(content);
-        }).catch(()=>renderAccessDenied(content));
+        },()=>{
+            if(content.isConnected && state.currentPage===page)renderReload(content);
+        });
         return;
     }
     if (state.user && ['data_agent','trainer'].includes(state.user.role)) {
@@ -1270,8 +1282,18 @@ async function pageAction(name, action, args, container, host) {
     const viewer = state.user;
     const view = host || container || document.getElementById('page-content');
     if (container && !loadedPages.has(name)) container.innerHTML = loadingHtml();
+    const route = state.currentPage;
+    let page;
     try {
-        const page = await loadPage(name);
+        page = await loadPage(name);
+    } catch {
+        if (viewer === state.user && view?.isConnected && route === state.currentPage) {
+            if (container) renderReload(container);
+            else showToast(smsText('Sistema actualizado, recargue la página', '系统已更新，请刷新页面'), 'error');
+        }
+        return;
+    }
+    try {
         if (viewer !== state.user || !view?.isConnected) return;
         return await page[action](...args);
     } catch (error) {

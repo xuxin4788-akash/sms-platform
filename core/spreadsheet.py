@@ -73,7 +73,9 @@ def attachment(output, filename):
     return result
 
 
-def read(upload, limit, headers, *, required=None):
+def read(upload, limit, headers, *, required=None, decimals=(), dates=()):
+    from datetime import date, datetime
+    from decimal import Decimal
     from openpyxl import load_workbook
 
     if not upload or not upload.filename.lower().endswith('.xlsx'):
@@ -130,6 +132,12 @@ def read(upload, limit, headers, *, required=None):
                     key = keys[j]
                     if required and key not in required | {'Nota'}:
                         continue
+                    if key in decimals and type(value) is float:
+                        value = format(Decimal(str(value)), 'f')
+                    if key in dates and isinstance(value, date):
+                        if isinstance(value, datetime) and value.time() != datetime.min.time():
+                            invalid.append(key)
+                        value = value.isoformat()[:10]
                     if type(value) in (int, float) and abs(value) < 10**15 and int(value) == value:
                         value = str(int(value))
                     if not isinstance(value, str) or cell.data_type == 'e':

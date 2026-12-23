@@ -1,4 +1,4 @@
-"""Owner installation and disposable test databases only."""
+"""Live ledger v1. Only rates, unbind decisions and adjustments are persisted."""
 
 from pathlib import Path
 
@@ -23,6 +23,7 @@ def init(db, *, runtime=False):
             != v
         ):
             raise ValueError('Missing ' + module)
-    for cmd in sql.split('-- BEGIN PAYROLL\n')[1].split('-- END PAYROLL\n')[0].split(';'):
+    ddl = sql.split('-- BEGIN PAYROLL\n')[1].split('-- END PAYROLL\n')[0]
+    for cmd in ddl.split(';'):
         if cmd.strip():
             db.execute(cmd)
