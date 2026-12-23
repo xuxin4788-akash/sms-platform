@@ -15,6 +15,16 @@ STATES = (
     'Miranda', 'Monagas', 'Nueva Esparta', 'Portuguesa', 'Sucre', 'Táchira',
     'Trujillo', 'Yaracuy', 'Zulia', 'Distrito Capital',
 )
+PROVINCES = ('Beni','Chuquisaca','Cochabamba','La Paz','Oruro','Pando','Potosí','Santa Cruz','Tarija')
+
+
+def country(data):
+    value = data.get('country','ve')
+    if value not in ('ve','bo'):
+        raise StaffError()
+    return value
+
+
 POWER = ('Mini UPS', 'Powerbank', 'Estación de Energía', 'Planta Eléctrica', 'Ninguno')
 QUESTIONS = ('avail_9_to_6', 'has_stable_internet', 'has_android', 'has_computer')
 COLUMNS = ('first_names','last_names','email','age','contact_phone','residence_state',
@@ -45,6 +55,9 @@ def validate(data, current=None):
     """Return only whitelisted profile fields. Never include the raw identity."""
     fields = {}
     creating = current is None
+    nation = country(data if creating else current)
+    if creating:
+        fields['country'] = nation
     for key in ('first_names','last_names'):
         if creating or key in data:
             value = required(data.get(key),100)
@@ -69,7 +82,7 @@ def validate(data, current=None):
         fields['age'] = age
     if creating or 'residence_state' in data:
         state = data.get('residence_state')
-        if state not in STATES:
+        if state not in (STATES if nation=='ve' else PROVINCES):
             raise StaffError()
         fields['residence_state'] = state
     for key in QUESTIONS:
@@ -91,9 +104,9 @@ def validate(data, current=None):
         phone = required(data.get('contact_phone',data.get('phone')),64)
         fields.update(contact_phone=phone,phone_hash=risk.fingerprint('phone',phone))
     if creating or 'identity' in data:
-        value = required(data.get('identity'),48)
+        value = data.get('identity')
         # Same portable alphabet as the encrypted document restore validator.
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ./-]{3,47}',value):
+        if not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9]{4,48}',value):
             raise StaffError()
         fields['identity_hash'] = risk.fingerprint('identity',value)
     return fields

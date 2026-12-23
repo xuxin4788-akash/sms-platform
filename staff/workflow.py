@@ -13,9 +13,8 @@ MOVES = {
     'hr_review': {'edit':'hr_review', 'hr_approve':'training_review'},
     'training_review': {'training_confirm':'in_training', 'return_to_hr':'hr_review'},
     'in_training': {'training_pass':'lead_review', 'retrain':'in_training'},
-    'lead_review': {'lead_approve':'final_review', 'reassign_lead':'lead_review',
-                    'return_to_training':'in_training'},
-    'final_review': {'final_confirm':'confirmed', 'final_return':'lead_review'},
+    'lead_review': {'lead_approve':'confirmed','return_to_training':'in_training'},
+    'final_review': {'final_confirm':'confirmed','lead_approve':'confirmed','return_to_training':'in_training','final_return':'lead_review'},
 }
 STAGES = (*MOVES,'confirmed','rejected')
 
@@ -67,18 +66,15 @@ def scope(db, user, permissions):
     if role=='admin':
         return '1=1',()
     if role=='hr_recruiter':
-        return 'recruiter_id=?',(uid,)
+        return "recruiter_id=? AND stage NOT IN ('lead_review','final_review')",(uid,)
     if role=='trainer':
         return """stage IN ('training_review','in_training') AND EXISTS (
             SELECT 1 FROM users r WHERE r.id=staff_profiles.recruiter_id AND r.team_creator_id=?)""",(user['team_creator_id'],)
-    if role in ('team_admin','data_agent'):
-        allowed = teams(db,user,permissions)
-        if allowed:
-            clause = "stage='lead_review' AND team_id=?"
-            team = allowed[0]['id']
-            if role=='data_agent':
-                return clause+' AND lead_id=?',(team,uid)
-            return clause,(team,)
+    if role=='team_admin' and teams(db,user,permissions):
+        # A manual application needs a second reviewer, but never a global final review.
+        return """(stage IN ('lead_review','final_review') AND team_id=?) OR
+            (stage='hr_review' AND invite_link_id IS NULL AND EXISTS (
+             SELECT 1 FROM users r WHERE r.id=staff_profiles.recruiter_id AND r.team_creator_id=?))""",(uid,uid)
     raise StaffError(403)
 
 
@@ -114,7 +110,13 @@ def create(db,data,recruiter,actor,link=None,*,pid):
     return pid
 
 
-def issue(db,lead=None):
+def next_number(db,code):
+    numbers = db.execute('SELECT number FROM staff_profiles WHERE number LIKE ?', (code+'-%',)).fetchall()
+    return 1 + max((int(r['number'].split('-')[1]) for r in numbers
+                    if r['number'].partition('-')[2].isascii() and r['number'].partition('-')[2].isdigit()), default=0)
+
+
+def issue(db,lead=None,country='ve'):
     if lead is None:
         row = db.execute("""INSERT INTO staff_sequences(seq_key,next_val) VALUES ('training',2)
             ON CONFLICT(seq_key) DO UPDATE SET next_val=staff_sequences.next_val+1
@@ -122,15 +124,21 @@ def issue(db,lead=None):
         return f"TR-{row['next_val']-1:04d}"
     # UPDATE locks the lead counter. Other leads may reuse a former prefix;
     # manual inserts share the number lock until the transaction commits.
-    while True:
-        row = db.execute("""UPDATE staff_lead_codes SET next_seq=next_seq+1 WHERE lead_id=?
-                            RETURNING code,next_seq""",(lead,)).fetchone()
-        if not row:
-            raise StaffError(409,'Falta código de líder / 请配置组长缩写')
-        number = f"{row['code']}-{row['next_seq']-1:03d}"
+    suffix = ' FOR UPDATE' if db.db_type=='postgres' else ''
+    row = db.execute('SELECT code,next_seq FROM staff_lead_codes WHERE lead_id=? AND country=?'+suffix,
+                     (lead,country)).fetchone()
+    if not row:
+        raise StaffError(409,'Solicite al administrador el código de líder para este país / 请联系管理员配置该国家的组长代号')
+    seq = max(row['next_seq'],next_number(db,row['code']))
+    while seq < 2147483647:
+        number = f"{row['code']}-{seq:03d}"
         number_lock(db,number)
-        if not db.execute('SELECT 1 FROM staff_profiles WHERE number=?',(number,)).fetchone():
+        seq += 1
+        if not db.execute('SELECT 1 FROM staff_profiles WHERE number=? UNION ALL SELECT 1 FROM users WHERE upper(username)=?',
+                          (number,number)).fetchone():
+            db.execute('UPDATE staff_lead_codes SET next_seq=? WHERE lead_id=? AND country=?',(seq,lead,country))
             return number
+    raise StaffError(409)
 
 
 def number_lock(db,number):
@@ -145,13 +153,19 @@ def review(db,user,permissions,pid,data):
     if role == 'trainer' and action in MOVES['lead_review']:
         raise StaffError(403)
     where,args = scope(db,user,permissions)
-    if not db.execute(f'SELECT 1 FROM staff_profiles WHERE id=? AND {where}',(pid,*args)).fetchone():
+    if not db.execute(f'SELECT 1 FROM staff_profiles WHERE id=? AND ({where})',(pid,*args)).fetchone():
         # A stale submission may already have left this reviewer's queue.
         if db.execute('SELECT 1 FROM staff_review_log WHERE profile_id=? AND actor=?',(pid,uid)).fetchone():
             raise StaffError(409)
         raise StaffError(403)
     old = profile(db,pid)
     ids = [integer(data,k) for k in ('team_id','lead_id') if k in data]
+    if action=='training_pass':
+        recruiter = db.execute('SELECT team_creator_id FROM users WHERE id=?',(old['recruiter_id'],)).fetchone()
+        if not recruiter or not recruiter['team_creator_id']:
+            raise StaffError(403)
+        team = recruiter['team_creator_id']
+        ids.extend([team,old['recruiter_id']])
     closing = old['stage'] == 'in_training' and action in ('training_pass','reject')
     if closing:
         accounts = db.execute('SELECT account_id FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',
@@ -163,17 +177,17 @@ def review(db,user,permissions,pid,data):
     if p['revision']!=revision or old['revision']!=revision:
         raise StaffError(409)
     where,args = scope(db,user,permissions)
-    if not db.execute(f'SELECT 1 FROM staff_profiles WHERE id=? AND {where}',(pid,*args)).fetchone():
+    if not db.execute(f'SELECT 1 FROM staff_profiles WHERE id=? AND ({where})',(pid,*args)).fetchone():
         raise StaffError(403)
     stage = p['stage']
     # Recruiters retain read access to their funnel, not later approval powers.
+    if role=='team_admin' and stage=='hr_review' and action not in ('hr_approve','reject'):
+        raise StaffError(403)
     if role=='hr_recruiter' and stage!='hr_review':
         raise StaffError(403)
     if stage not in MOVES or action not in (*MOVES[stage],'reject'):
         raise StaffError(409)
     if role!='admin' and p['created_by']==uid and not p['invite_link_id'] and action!='edit':
-        raise StaffError(403)
-    if action=='reassign_lead' and role not in ('admin','team_admin'):
         raise StaffError(403)
     note = text(data,'reason',action in ('reject','return_to_hr','return_to_training','final_return'))
     target = 'rejected' if action=='reject' else MOVES[stage][action]
@@ -184,7 +198,7 @@ def review(db,user,permissions,pid,data):
     fields = {'revision','action','reason'}
     if action=='edit':
         fields.update(application.INPUTS | {'notes'})
-    elif action in ('training_pass','reassign_lead'):
+    elif action in ('training_pass','lead_approve','final_confirm'):
         fields.update(('team_id','lead_id'))
     elif action=='final_return':
         fields.add('to_stage')
@@ -202,20 +216,20 @@ def review(db,user,permissions,pid,data):
     elif action=='training_confirm' and not p['training_number']:
         issued = issue(db)
         changes.update(training_number=issued,training_issued_at=now)
-    elif action in ('training_pass','reassign_lead'):
-        team = integer(data,'team_id') if action=='training_pass' else p['team_id']
-        if role=='trainer' and team!=user['team_creator_id']:
+    elif action=='training_pass':
+        if (data.get('team_id',team)!=team or (role=='trainer' and team!=user['team_creator_id'])
+                or not db.execute('SELECT id FROM users WHERE id=? AND team_creator_id=?',(p['recruiter_id'],team)).fetchone()
+                or not business_policy.onboarding_enabled(db,team)):
             raise StaffError(403)
-        lead = integer(data,'lead_id')
-        if data.get('team_id',team)!=team:
+        changes.update(team_id=team,lead_id=None)
+    elif action in ('lead_approve','final_confirm'):
+        team = p['team_id']
+        lead = p['lead_id'] if stage=='final_review' and 'lead_id' not in data else integer(data,'lead_id')
+        if data.get('team_id',team)!=team or lead not in {r['id'] for r in leaders(db,team)}:
             raise StaffError(403)
         lead_valid(db,team,lead)
-        changes.update(team_id=team,lead_id=lead)
-    elif action in ('lead_approve','final_confirm'):
-        lead_valid(db,p['team_id'],p['lead_id'])
-        if action=='final_confirm':
-            issued = issue(db,p['lead_id'])
-            changes.update(number=issued,confirmed_at=now,enabled=1)
+        issued = issue(db,lead,p['country'])
+        changes.update(number=issued,confirmed_at=now,enabled=1,lead_id=lead)
     elif action=='reject':
         changes.update(reject_reason=note,rejected_at=now)
     elif target in ('hr_review','in_training') and stage in ('final_review','lead_review'):
@@ -235,5 +249,9 @@ def review(db,user,permissions,pid,data):
     if action=='edit' and 'identity' in data:
         application.save_identity(db,pid,data['identity'],uid)
     p.update(changes)
+    if target=='confirmed':
+        from .accounts import create_account
+        create_account(db,p)
+        log(db,p,target,'portal_created',uid)
     log(db,p,stage,action,uid,note,issued)
     return dict(stage=target,revision=revision+1,issued_number=issued)

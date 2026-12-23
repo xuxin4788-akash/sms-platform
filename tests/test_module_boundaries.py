@@ -426,7 +426,7 @@ with ExitStack() as stack:
                     not part.isidentifier() for part in relative.parts[:-1]):
                 continue
             self.assertNotRegex(source.read_text(),
-                r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|documents|document_log|review_log|invite_links|lead_codes|sequences|blacklist|attachments|apply_rate)\b',
+                r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|documents|document_log|review_log|invite_links|lead_codes|sequences|blacklist|attachments|apply_rate|profile_change_requests)\b',
                 f'{source.name} must use staff interfaces')
 
 

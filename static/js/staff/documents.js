@@ -52,7 +52,8 @@ export async function openStaffDocuments(parent, profile, viewer) {
             line.style.marginBottom='12px';
             const saved=info.fields.includes(key);
             line.innerHTML=`<label style="display:block">${title} · <small></small>
-                <input class="form-control" name="${key}" ${key==='identity'?'type="text" maxlength="48" autocomplete="off" spellcheck="false"':'type="file" accept="image/jpeg,image/png,image/webp"'}></label>`;
+                <input class="form-control" name="${key}" ${key==='identity'?'type="text" maxlength="48" pattern="[A-Za-z0-9]{4,48}" autocomplete="off" spellcheck="false"':'type="file" accept="image/jpeg,image/png,image/webp"'}></label>`;
+            if(key==='identity') line.insertAdjacentHTML('beforeend','<small>Solo letras y números, sin espacios ni símbolos (ej. V12345678)</small>');
             line.querySelector('small').textContent=saved?(key==='identity'?info.masked:t('Guardado','已保存')):t('Pendiente','待补充');
             if (saved) {
                 const view=document.createElement('button');

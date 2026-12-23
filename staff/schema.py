@@ -14,7 +14,7 @@ def init(db):
     # change foreign_keys inside a transaction; never commit a caller's work.
     if db.db_type == 'sqlite' and db.conn.execute('PRAGMA foreign_keys').fetchone()[0]:
         columns = [r[1] for r in db.conn.execute('PRAGMA table_info(staff_profiles)')]
-        if columns and 'email' not in columns:
+        if columns and not {'country','email'} <= set(columns):
             if db.conn.in_transaction:
                 raise RuntimeError('Run SQLite staff upgrade before starting a transaction')
             db.conn.execute('PRAGMA foreign_keys=OFF')
@@ -42,24 +42,37 @@ def _install(db):
                 db.execute(sql)
 
     if db.db_type == 'sqlite':
+        def existing(table):
+            return {r[1] for r in db.conn.execute(f'PRAGMA table_info({table})')}
+        if 'must_change_password' not in existing('users'):
+            db.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0 CHECK(must_change_password IN (0,1))")
+        if existing('staff_invite_links') and 'country' not in existing('staff_invite_links'):
+            db.execute("ALTER TABLE staff_invite_links ADD COLUMN country TEXT NOT NULL DEFAULT 've' CHECK(country IN ('ve','bo'))")
+        legacy = existing('staff_lead_codes') and 'country' not in existing('staff_lead_codes')
+        if legacy:
+            db.execute('ALTER TABLE staff_lead_codes RENAME TO old_staff_codes')
         before = before.replace('upper(code)=code', "code NOT GLOB '*[^A-Z0-9]*'")
     apply(before)
+    if db.db_type == 'sqlite' and legacy:
+        db.execute("""INSERT INTO staff_lead_codes(lead_id,code,next_seq,updated_by,updated_at)
+                      SELECT lead_id,code,next_seq,updated_by,updated_at FROM old_staff_codes""")
+        db.execute('DROP TABLE old_staff_codes')
     if db.db_type == 'postgres':
         db.execute(pg)
     else:
-        # SQLite cannot drop NOT NULL in place. Rebuild v1 or early v2 during
+        # SQLite cannot drop NOT NULL in place. Rebuild v1 or v2 during
         # isolated bootstrap, with child tables retained under their old names.
         columns = [row[1] for row in db.conn.execute('PRAGMA table_info(staff_profiles)')]
-        if columns and 'email' not in columns:
-            ddl = after.split(';',1)[0].replace('staff_profiles ', 'staff_profiles_v2 ')
+        if columns and not {'country','email'} <= set(columns):
+            ddl = after.split(';',1)[0].replace('staff_profiles ', 'staff_profiles_v3 ')
             db.execute(ddl)
-            target = {row[1] for row in db.conn.execute('PRAGMA table_info(staff_profiles_v2)')}
+            target = {row[1] for row in db.conn.execute('PRAGMA table_info(staff_profiles_v3)')}
             if set(columns) - target:
                 raise RuntimeError('Unexpected profile columns, refusing lossy migration')
             keys = ','.join(columns)
-            db.execute(f'INSERT INTO staff_profiles_v2({keys}) SELECT {keys} FROM staff_profiles')
+            db.execute(f'INSERT INTO staff_profiles_v3({keys}) SELECT {keys} FROM staff_profiles')
             db.execute('DROP TABLE staff_profiles')
-            db.execute('ALTER TABLE staff_profiles_v2 RENAME TO staff_profiles')
+            db.execute('ALTER TABLE staff_profiles_v3 RENAME TO staff_profiles')
     apply(after)
 
     if db.db_type == 'postgres':

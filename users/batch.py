@@ -465,7 +465,7 @@ def install(app, deps, accounts):
 
         def authorized(rows):
             actor = g.user['id']
-            if len(rows) != len(ids) or any(r['id'] == actor or r['role'] == 'admin' for r in rows):
+            if len(rows) != len(ids) or any(r['id'] == actor or r['role'] in ('admin','staff_member') for r in rows):
                 return False
             if g.user['role'] == 'admin':
                 return True
@@ -538,7 +538,7 @@ def install(app, deps, accounts):
         """Return the list of users visible to the current user, with joined fields."""
         db = get_db()
         if directory or current_user['role'] == 'admin':
-            where, params = _directory_filter(current_user) if directory else (' WHERE u.deleted_at IS NULL ORDER BY u.id', ())
+            where, params = _directory_filter(current_user) if directory else (" WHERE u.deleted_at IS NULL AND u.role<>'staff_member' ORDER BY u.id", ())
             rows = db.execute(f"""
             SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.created_at,
                    {_DIRECTORY_LEAD} AS group_lead,
@@ -755,6 +755,9 @@ def install(app, deps, accounts):
             except (TypeError, ValueError, OverflowError):
                 continue
         lock_users(db, current['id'], *targets)
+        if any(db.execute("SELECT 1 FROM users WHERE id=? AND role='staff_member'",(target,)).fetchone()
+               for target in targets):
+            return jsonify(error='Rol restringido'),403
         deleted = []
         errors = []
         for uid in ids:

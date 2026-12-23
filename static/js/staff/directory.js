@@ -110,8 +110,8 @@ export function openStaff() {
                 ${training||p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${lead ?
                 ((p.slot_count ?? p.bindings.length) >= 2?'2 / 2':choices?`<select class="form-control"><option value="">${t('Elegir cuenta','选择账户')}</option>${choices}</select>${btn('bind',t('Vincular','绑定'))}`:t('Sin cuentas libres','无空闲账户')) :
                 esc(owner?.username || '—')+' '+btn('edit',t('Editar','编辑'))}</td><td></td>`;
-            row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('files','Ver adjuntos'));
-            row.querySelector('[data-action=files]').onclick=async()=>{
+            if(!lead||training) row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('files','Ver adjuntos'));
+            if(!lead||training) row.querySelector('[data-action=files]').onclick=async()=>{
                 const {preview}=await import('./preview.js');
                 if(!valid()) return;
                 const dialog=document.createElement('dialog');

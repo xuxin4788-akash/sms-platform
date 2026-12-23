@@ -488,6 +488,29 @@ async function renderAgentReport(container) {
     }
     start.value = end.value = todayLocalStr();
     let pinned = false;
+    const preset=new URLSearchParams(location.hash.split('?')[1]||'');
+    const ids=new Set((preset.get('accounts')||'').split(',').filter(id=>/^[1-9][0-9]*$/.test(id)));
+    const seen=new Set();
+    let initialTeam=team?preset.get('team'):'';
+    const clearScope=()=>{
+        ids.clear(); hidden.clear(); initialTeam='';
+        if(team) team.value='';
+        container.querySelector('[data-scope]')?.remove();
+        history.replaceState(history.state,'','#/agent-report');
+    };
+    if(ids.size){
+        start.value=preset.get('start')||start.value;
+        end.value=preset.get('end')||end.value;
+        pinned=!!(start.value&&end.value&&start.value<=end.value);
+        if(!pinned) start.value=end.value=todayLocalStr();
+        form.insertAdjacentHTML('beforebegin',`<p class="card" data-scope><strong>Historial de actividad</strong>
+            <span translate="no">${esc(preset.get('staff')||'')}</span>
+            <button type="button" class="btn btn-secondary">Mostrar todos</button></p>`);
+        container.querySelector('[data-scope] button').onclick=()=>{
+            clearScope(); lead.value=query.value=country.value='';
+            if(data){refreshLeads();filterMembers();}
+        };
+    }
     start.oninput = end.oninput = () => { pinned = true; };
     function refreshLeads() {
         if (!data) return;
@@ -685,12 +708,17 @@ async function renderAgentReport(container) {
             const oldGrid = output.querySelector('.agent-grid');
             const left = oldGrid?.scrollLeft || 0, top = oldGrid?.scrollTop || 0;
             data=next;
+            if(ids.size) for(const row of data.rows){
+                if(!seen.has(row.id)&&!ids.has(String(row.id))) hidden.add(row.id);
+                seen.add(row.id);
+            }
             const previous=country.value;
             country.length=1;
             for (const cc of new Set(data.rows.map(r=>r.country).filter(Boolean))) country.add(new Option(cc,cc));
             country.value=previous; if (!country.value) country.value='';
             if (team) {
-                const current=team.value;
+                const current=initialTeam||team.value;
+                initialTeam='';
                 team.length=1;
                 for (const name of new Set(data.rows.map(r=>r.team).sort())) {
                     const option=new Option(name,name);
@@ -721,7 +749,7 @@ async function renderAgentReport(container) {
     lead.onchange=country.onchange=query.oninput=filterMembers;
     if (team) team.onchange=()=>{ lead.value=''; refreshLeads(); filterMembers(); };
     form.querySelector('[data-reset]').onclick=()=>{
-        pinned=false; sort='name'; sign=1; hidden.clear(); if (team) team.value=''; query.value=country.value=lead.value=''; start.value=end.value=todayLocalStr();refresh();
+        clearScope(); pinned=false; sort='name'; sign=1; hidden.clear(); if (team) team.value=''; query.value=country.value=lead.value=''; start.value=end.value=todayLocalStr();refresh();
     };
     excel.onclick=async()=>{
         const args=new URLSearchParams({kind:'overview',export:1,day:data.start,end:data.end});

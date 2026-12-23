@@ -1,6 +1,6 @@
 from auth.passwords import MAX_PASSWORD_LENGTH, hash_password
 from werkzeug.security import check_password_hash
-from staff import rate_limit
+from staff import rate_limit, accounts
 from core.assets import panel_assets
 from flask import g
 from flask import jsonify
@@ -71,7 +71,7 @@ def install(app, deps):
                 session.clear()
                 return jsonify({'error': 'Sesion expirada'}), 401
             user = dict(user_row)
-            if user['role'] != 'admin' and (user['role'] in STAFF_ROLES or request.endpoint in {
+            if user['role'] not in ('admin','staff_member') and (user['role'] in STAFF_ROLES or request.endpoint in {
                     'staff_candidates','staff_review','staff_links','staff_summary','staff_targets','staff_attachment'}):
                 team = user['id'] if user['role']=='team_admin' else user['team_creator_id']
                 if not business_policy.onboarding_enabled(get_db(),team):
@@ -83,6 +83,19 @@ def install(app, deps):
             if not user.get('session_token') or session.get('session_token') != user.get('session_token'):
                 session.clear()
                 return jsonify({'error': 'Sesion invalidada. Se ha iniciado sesion en otro dispositivo.'}), 401
+            if user['role']=='staff_member':
+                db = get_db()
+                if not accounts.eligible(db,user['id']):
+                    db.execute('UPDATE users SET session_token=NULL WHERE id=? AND session_token=?',
+                               (user['id'],user['session_token']))
+                    db.commit()
+                    session.clear()
+                    return jsonify(error='Sesión vencida'),401
+                if request.endpoint not in ('get_me','portal_password'):
+                    if user['must_change_password']:
+                        return jsonify(error='Cambie la contraseña',code='password_change_required'),403
+                    if request.endpoint not in ('portal_me','portal_payout','portal_request','portal_cancel','staff_attachment'):
+                        return jsonify(error='Acceso restringido'),403
             if user['role']=='team_member':
                 issued = session.get('login_ms')
                 if issued is None:
@@ -100,7 +113,7 @@ def install(app, deps):
                     allowed.update({'agent_report','agent_voice','trainer_passwords','lead_password','work_watch','staff_directory'})
                 if request.endpoint not in allowed:
                     return jsonify(error='Acceso restringido'),403
-            if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory','staff_candidates','staff_review','staff_attachment'):
+            if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory','lead_roster'):
                 return jsonify(error='Acceso de solo lectura restringido'), 403
             if request.headers.get('X-Work-User',str(user['id']))!=str(user['id']):
                 return jsonify(error='Cuenta cambiada'),409
@@ -316,6 +329,13 @@ def install(app, deps):
                     'SELECT id FROM users WHERE id=? AND team_creator_id=? AND is_active=1 AND deleted_at IS NULL AND password_hash=?',
                     (user['id'],team,user['password_hash'])).fetchone():
                 return jsonify(error='Acceso restringido'),403
+        if user['role']=='staff_member':
+            lock_users(db,user['id'])
+            if not accounts.eligible(db,user['id']):
+                db.execute('UPDATE users SET session_token=NULL WHERE id=?',(user['id'],))
+                db.commit()
+                session.clear()
+                return jsonify(error='Acceso vencido'),403
         # Single-session policy: generate a new token for this login.
         # Any older session with a different token is invalidated.
         session_token = secrets.token_urlsafe(32)
@@ -397,6 +417,10 @@ def install(app, deps):
     @app.route('/api/auth/me', methods=['GET'])
     @login_required
     def get_me():
+        if g.user['role']=='staff_member':
+            info = {k:g.user[k] for k in ('id','username','full_name','role','must_change_password')}
+            return jsonify(user=dict(info,permissions=['my-profile'],sidebar=['my-profile'],
+                                     role_label='Empleado',permsConfigured=True))
         trainer = training_lead(g.user)
         if g.user['role'] in STAFF_ROLES and not trainer:
             info = {k:g.user[k] for k in ('id','username','full_name','role')}
@@ -551,6 +575,8 @@ def install(app, deps):
                 'permsConfigured': perms_configured,
                 'training_access': role=='team_admin' and business_policy.training_access(db,g.user['id']),
                 'staff_onboarding': role=='team_admin' and business_policy.onboarding_enabled(db,g.user['id']),
+                'staff_roster': role=='admin' or (role=='team_admin' and 'users' in permissions
+                    and business_policy.allowed(business_policy.load(db,g.user['id']), 'manage')),
                 'case_import': role=='team_admin' and business_policy.case_access(db,g.user['id']),
                 'work_watch': g.watch_enabled,
                 'server_ms': g.watch_now,

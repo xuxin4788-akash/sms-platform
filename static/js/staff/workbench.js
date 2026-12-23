@@ -1,19 +1,20 @@
 import {api} from '../core/api.js';
 import {state} from '../core/state.js';
 import {formatDate,escapeHtml} from '../core/format.js';
-import {applicationForm,names} from './application.js';
+import {applicationForm,names,countryField} from './application.js';
+import {activity} from './activity.js';
 import {preview} from './preview.js';
 
 const stages={hr_review:'Revisión de RR. HH.',training_review:'Ingreso a capacitación',in_training:'En capacitación',
-    lead_review:'Revisión del líder',final_review:'Aprobación final',confirmed:'Contratado',rejected:'Descartado'};
+    lead_review:'Decisión del equipo',final_review:'Aprobación final',confirmed:'Contratado',rejected:'Descartado'};
 const actions={apply:'Postulación',create:'Registro manual',edit:'Edición',hr_approve:'Enviar a capacitación',
-    training_confirm:'Asignar código de capacitación',training_pass:'Asignar equipo y líder',retrain:'Repetir capacitación',
-    lead_approve:'Enviar a aprobación final',return_to_training:'Devolver a capacitación',return_to_hr:'Devolver a RR. HH.',
+    training_confirm:'Asignar código de capacitación',training_pass:'Aprobar capacitación',retrain:'Repetir capacitación',
+    lead_approve:'Asignar líder y contratar',return_to_training:'Devolver a capacitación',return_to_hr:'Devolver a RR. HH.',
     final_return:'Devolver al líder',final_confirm:'Emitir número de empleado',reject:'Descartar',
     reassign_lead:'Cambiar líder',attachment_cleanup:'Adjunto eliminado'};
 const moves={hr_review:['hr_approve'],training_review:['training_confirm','return_to_hr'],
     in_training:['training_pass','retrain'],lead_review:['lead_approve','return_to_training'],
-    final_review:['final_confirm','final_return']};
+    final_review:['lead_approve','return_to_training']};
 const tabs={queue:'Solicitudes',links:'Enlaces de postulación',entry:'Registro manual',summary:'Embudo de contratación',
     history:'Mis revisiones',codes:'Códigos de líderes',blocks:'Lista de bloqueo',directory:'Personal y cuentas de trabajo'};
 const esc=v=>escapeHtml(String(v??'—'));
@@ -45,9 +46,9 @@ async function review(root,p,refresh){
     dialog.innerHTML=`<div class="hire-row"><h2>${plain(p.full_name)}</h2>
         <select data-review-lang aria-label="Idioma / 语言" translate="no"><option value="es">Español</option><option value="zh">中文</option></select>
         <button data-close>Cerrar</button></div>
-        <div class="steps">${Object.keys(moves).map(k=>`<span aria-current="${p.stage===k}">${stages[k]}</span>`).join('')}</div>
+        <div class="steps">${Object.keys(moves).filter(k=>k!=='final_review'||p.stage===k).map(k=>`<span aria-current="${p.stage===k}">${stages[k]}</span>`).join('')}</div>
         <div class="split"><section><strong>${stages[p.stage]}</strong> · ${stamp(p.created_at)}
-        ${channel(p)}<p>${plain(p.number||p.training_number)}</p>${flags(p)}
+        ${channel(p)} · ${p.country==='bo'?'Bolivia':'Venezuela'}${activity(p)}<p>${plain(p.number||p.training_number)}</p>${flags(p)}
         ${p.history?.length?`<h3>Otras postulaciones</h3>${p.history.map(h=>`<p>${stamp(h.created_at)} · <b>${stages[h.stage]}</b> ${plain(h.reject_reason||'')}</p>`).join('')}`:''}
         <dl>${answers}</dl><p>${plain(p.notes||'')}</p>
         ${choices.length?`<form><div data-placement></div>
@@ -76,34 +77,24 @@ async function review(root,p,refresh){
         if(['return_to_hr','return_to_training','reject','final_return'].includes(action)&&!reason){
             error.textContent='Escribe el motivo.';return;
         }
-        if(action==='training_pass'){
-            body.team_id=Number(form.elements.team?.value);
+        if(action==='lead_approve'){
             body.lead_id=Number(form.elements.lead?.value);
-            if(!body.team_id||!body.lead_id){error.textContent='Selecciona equipo y líder.';return;}
+            if(!body.lead_id){error.textContent='Selecciona un líder.';return;}
         }
         form.inert=true;
         try {
             const result=await request('candidates/'+p.id+'/review',body);
             dialog.close();
             refresh(result.issued_number);
-        } catch {error.textContent=failure;}
+        } catch(err) {error.textContent=err.message;}
         finally {form.inert=false;}
     };
-    if(p.stage==='in_training'){
+    if(choices.includes('lead_approve')){
         try {
-            const {teams}=await request('targets');
-            form.querySelector('[data-placement]').innerHTML=`<label>Equipo<select name="team">${options(teams)}</select></label>
-                <label>Líder<select name="lead"></select></label>`;
-            form.elements.team.onchange=async e=>{
-                const team=e.target.value;
-                form.elements.lead.replaceChildren();
-                if(!team) return;
-                try {
-                    const {leads}=await request('targets?team_id='+team);
-                    if(form.elements.team.value===team) form.elements.lead.innerHTML=options(leads);
-                } catch {error.textContent=failure;}
-            };
-        } catch {error.textContent=failure;}
+            const {leads}=await request('targets?team_id='+p.team_id);
+            form.querySelector('[data-placement]').innerHTML=`<label>Líder<select name="lead">${options(leads)}</select></label>`;
+            form.elements.lead.value=p.lead_id||'';
+        } catch(err) {error.textContent=err.message;}
     }
 }
 
@@ -177,7 +168,7 @@ export function mount(root){
         try {
             if(tab==='queue'){
                 const {candidates}=await request('candidates');
-                const available=Object.keys(stages).filter(k=>admin||hr||(trainer?['training_review','in_training'].includes(k):k==='lead_review'));
+                const available=Object.keys(stages).filter(k=>admin||hr||(trainer?['training_review','in_training'].includes(k):['hr_review','lead_review','final_review'].includes(k)));
                 area.innerHTML=`<div class="hire-row"><select data-stage><option value="">Todas las etapas</option>
                     ${available.map(k=>`<option value="${k}">${stages[k]}</option>`).join('')}</select>
                     <button data-refresh>Actualizar</button></div><div class="hire-list"></div>`;
@@ -224,10 +215,10 @@ export function mount(root){
                         <option value="Recomendado">Recomendado</option>
                     </select></label>
                     <label>Etiqueta<input name="label" maxlength="100" pattern=".*\\S.*" disabled></label>
-                    <label>Usos máximos<input name="max_uses" type="number" min="0" value="1" required></label>
+                    ${countryField}<label>Usos máximos<input name="max_uses" type="number" min="0" value="1" required></label>
                     <label>Horas de validez<input name="hours" type="number" min="1" max="48" value="24" required></label>
                     <button class="primary">Crear enlace</button></form><p data-link></p>
-                    ${links.map(l=>`<p>${linkTitle(l)} · ID ${l.recruiter_id} · ${l.used_count}/${l.max_uses||'∞'} · ${stamp(l.expires_at)}
+                    ${links.map(l=>`<p>${linkTitle(l)} · ${l.country.toUpperCase()} · ID ${l.recruiter_id} · ${l.used_count}/${l.max_uses||'∞'} · ${stamp(l.expires_at)}
                     ${l.revoked_at?'<span>Revocado</span>':`<button data-revoke="${l.id}">Revocar</button>`}</p>`).join('')}`;
                 const {source,label}=get('form').elements;
                 source.onchange=()=>{
@@ -255,11 +246,33 @@ export function mount(root){
                 bindRevoke();
             }
             if(tab==='codes'){
-                const {codes}=await request('lead-codes');
-                area.innerHTML=`<form class="hire-actions"><label>ID del líder<input type="number" min="1" name="lead_id" required></label>
-                    <label>Código<input name="code" pattern="[A-Z0-9]{2,8}" required></label><button>Guardar</button></form>
-                    ${codes.map(c=>`<p>ID ${c.lead_id} · ${plain(c.code)}</p>`).join('')}`;
-                handle('form',async d=>{await request('lead-codes',{...d,lead_id:Number(d.lead_id)});refresh();});
+                const [{codes},{teams}]=await Promise.all([request('lead-codes'),request('targets')]);
+                area.innerHTML=`<form class="hire-actions"><label>Equipo<select name="team" required>${options(teams)}</select></label>
+                    <label>Líder<select name="lead_id" required></select></label>${countryField}
+                    <label>Código<input name="code" pattern="[A-Za-z0-9]{1,2}" required></label>
+                    <label>Próximo número<input type="number" name="next_seq" min="1" value="1" required></label>
+                    <button>Guardar</button></form><div data-codes></div>`;
+                const {team,lead_id,country,code,next_seq}=get('form').elements;
+                lead_id.onchange=country.onchange=()=>{
+                    const prior=codes.find(c=>c.lead_id===Number(lead_id.value)&&c.country===country.value);
+                    next_seq.value=prior?.next_seq||1;
+                    code.value=prior?.code||'';
+                };
+                team.onchange=async()=>{
+                    const id=team.value;
+                    lead_id.replaceChildren();
+                    get('[data-codes]').replaceChildren();
+                    lead_id.onchange();
+                    if(!id)return;
+                    try {
+                        const {leads}=await request('targets?team_id='+id);
+                        if(id!==team.value)return;
+                        lead_id.innerHTML=options(leads);
+                        get('[data-codes]').innerHTML=leads.map(l=>codes.filter(c=>c.lead_id===l.id).map(c=>
+                            `<p>${plain(l.username)} · ${c.country.toUpperCase()} · ${plain(c.code)} · ${c.next_seq}</p>`).join('')).join('');
+                    }catch(err){error.textContent=err.message;}
+                };
+                handle('form',async d=>{await request('lead-codes',{code:d.code,country:d.country,lead_id:Number(d.lead_id),next_seq:Number(d.next_seq)});refresh();});
             }
             if(tab==='blocks'){
                 const {entries}=await request('blacklist');

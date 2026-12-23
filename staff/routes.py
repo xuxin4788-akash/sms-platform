@@ -95,6 +95,8 @@ def install(app, get_db, login_required, lock, permissions):
                 number = data['number']
                 if not isinstance(number,str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,39}',number.strip()):
                     return invalid
+                if 'identity' in extra and (not isinstance(data['identity'],str) or not re.fullmatch('[A-Za-z0-9]{4,48}',data['identity'])):
+                    return invalid
                 phone = risk.fingerprint('phone',data['phone']) if 'phone' in extra else None
                 identity = risk.fingerprint('identity',data['identity']) if 'identity' in extra else None
                 risk.check(db, phone, identity)
@@ -107,6 +109,8 @@ def install(app, get_db, login_required, lock, permissions):
                 if not result.rowcount:
                     return jsonify(error='Número no disponible / 工号已占用'),409
             else:
+                if profile['resigned_at'] or profile['portal_user_id']:
+                    return jsonify(error='Edite en la nómina / 请在花名册维护'),409
                 if type(data['enabled']) != bool:
                     return invalid
                 if data['enabled']:

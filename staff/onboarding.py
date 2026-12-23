@@ -1,4 +1,4 @@
-"""Registration, scoped read models and administrative controls for staff v2."""
+"""Registration, scoped read models and administrative controls for staff v3."""
 import business_policy
 import hashlib
 import re
@@ -44,14 +44,14 @@ def public(db,token):
     digest = hashlib.sha256(token.encode()).hexdigest()
     valid = """token_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)
                AND (max_uses=0 OR used_count<max_uses)"""
-    link = db.execute('SELECT id,recruiter_id,source FROM staff_invite_links WHERE '+valid,
+    link = db.execute('SELECT id,recruiter_id,source,country FROM staff_invite_links WHERE '+valid,
                       (digest,datetime.utcnow())).fetchone()
     if not link:
         raise StaffError()
     uid = link['recruiter_id']
     if request.method!='POST':
         recruiter(db,uid)
-        return jsonify(ok=True)
+        return jsonify(ok=True,country=link['country'])
     recruiter(db,uid)
     data = attachments.form_data()
     if data.get('website') or data.keys()-(application.INPUTS | {'website'}):
@@ -78,6 +78,9 @@ def scoped_owner(db,user,data):
 
 
 def install(app,get_db,login_required,admin_required,permissions):
+    from . import portal
+    portal.install(app,get_db,login_required,permissions)
+
     @app.after_request
     def protect_staff_link(response):
         if request.endpoint in ('staff_apply','staff_form'):
@@ -91,11 +94,11 @@ def install(app,get_db,login_required,admin_required,permissions):
         from core.assets import panel_assets
         db = get_db()
         try:
-            public(db,token)
+            nation = public(db,token).get_json()['country']
         except StaffError as exc:
             db.rollback()
             return 'No es posible procesar esta solicitud',429 if exc.status==429 else 400
-        return render_template('staff-apply.html',**panel_assets(app.static_folder))
+        return render_template('staff-apply.html',country=nation,**panel_assets(app.static_folder))
 
     @app.route('/api/staff/apply/<token>',methods=['GET','POST'])
     def staff_apply(token):
@@ -116,7 +119,7 @@ def install(app,get_db,login_required,admin_required,permissions):
             raise StaffError(403)
         where,args = ('1=1',()) if user['role']=='admin' else ('recruiter_id=?',(user['id'],))
         if request.method=='GET':
-            rows = db.execute(f"""SELECT id,recruiter_id,label,source,max_uses,used_count,expires_at,revoked_at,created_at
+            rows = db.execute(f"""SELECT id,country,recruiter_id,label,source,max_uses,used_count,expires_at,revoked_at,created_at
                 FROM staff_invite_links WHERE {where} ORDER BY created_at DESC""",args).fetchall()
             return jsonify(links=[dict(r) for r in rows])
         data = body()
@@ -140,9 +143,9 @@ def install(app,get_db,login_required,admin_required,permissions):
         token,key = secrets.token_urlsafe(24),uuid4().hex
         expires = now+timedelta(minutes=integer(data,'ttl_minutes',1,2880) if 'ttl_minutes' in data else 1440)
         db.execute("""INSERT INTO staff_invite_links
-            (id,token_hash,recruiter_id,label,source,max_uses,expires_at,created_at) VALUES (?,?,?,?,?,?,?,?)""",
+            (id,token_hash,recruiter_id,label,source,max_uses,expires_at,created_at,country) VALUES (?,?,?,?,?,?,?,?,?)""",
             (key,hashlib.sha256(token.encode()).hexdigest(),owner,label,source,
-             integer(data,'max_uses',0) if 'max_uses' in data else 1,expires,now))
+             integer(data,'max_uses',0) if 'max_uses' in data else 1,expires,now,application.country(data)))
         db.commit()
         return jsonify(id=key,token=token),201
 
@@ -154,7 +157,7 @@ def install(app,get_db,login_required,admin_required,permissions):
         if request.method=='POST':
             data = attachments.form_data()
             owner = scoped_owner(db,user,data)
-            if data.keys()-(application.INPUTS | {'recruiter_id','source','notes'}):
+            if data.keys()-(application.INPUTS | {'recruiter_id','source','notes','country'}):
                 raise StaffError()
             try:
                 key = attachments.submit(db,data,owner,user['id'],lambda:scoped_owner(db,user,data))
@@ -169,7 +172,7 @@ def install(app,get_db,login_required,admin_required,permissions):
             rows = db.execute("""SELECT profile_id,action,from_stage,to_stage,occurred_at
                 FROM staff_review_log WHERE actor=? ORDER BY occurred_at DESC""",(user['id'],)).fetchall()
             return jsonify(history=[dict(r) for r in rows])
-        cols = 'id,full_name,training_number,stage,revision,team_id,lead_id,created_at'
+        cols = 'id,country,full_name,training_number,stage,revision,team_id,lead_id,created_at'
         if role in ('hr_recruiter','admin'):
             cols+=',number,recruiter_id,notes,reject_reason,'+','.join(application.COLUMNS)
         elif role=='trainer':
@@ -196,6 +199,8 @@ def install(app,get_db,login_required,admin_required,permissions):
             raise StaffError(403)
         result = present(row)
         person = flow.profile(db,pid)
+        if role in ('admin','team_admin','trainer'):
+            result.update(portal.history(db,person))
         result['preview_fields'] = sorted(attachments.allowed(db,user,person,permissions)-{'back'})
         result['can_review'] = person['stage'] in flow.MOVES and (
             role!='hr_recruiter' or (person['stage']=='hr_review' and bool(person['invite_link_id'])))
@@ -205,12 +210,13 @@ def install(app,get_db,login_required,admin_required,permissions):
                                            if k not in ('email','contact_phone')})
             result.update(answers)
         result['events'] = [dict(r) for r in db.execute("""SELECT action,occurred_at FROM staff_review_log
-            WHERE profile_id=? ORDER BY occurred_at""",(pid,)).fetchall()]
+            WHERE profile_id=? AND (from_stage IS NULL OR from_stage<>'confirmed') ORDER BY occurred_at""",(pid,)).fetchall()]
         if role in ('admin','hr_recruiter','trainer'):
             condition,params = '',(pid,)
             if role!='admin':
-                condition = """WHERE h.team_id=? OR EXISTS (SELECT 1 FROM users r
-                    WHERE r.id=h.recruiter_id AND r.team_creator_id=?)"""
+                condition = """WHERE h.stage NOT IN ('lead_review','final_review')
+                    AND (h.team_id=? OR EXISTS (SELECT 1 FROM users r
+                    WHERE r.id=h.recruiter_id AND r.team_creator_id=?))"""
                 params += (user['team_creator_id'],)*2
             result['history'] = [dict(r) for r in db.execute(f"""SELECT h.stage,h.created_at,h.rejected_at,h.confirmed_at,h.reject_reason
                 FROM staff_profiles h JOIN staff_profiles p ON p.id=? AND h.id<>p.id
@@ -232,11 +238,13 @@ def install(app,get_db,login_required,admin_required,permissions):
     @app.get('/api/staff/targets')
     @login_required
     def staff_targets():
-        if g.user['role'] not in ('admin','trainer'):
+        if g.user['role'] not in ('admin','trainer','team_admin'):
             raise StaffError(403)
         db = get_db()
         teams = [dict(r) for r in db.execute("""SELECT id,username FROM users WHERE role='team_admin'
                      AND is_active=1 AND deleted_at IS NULL ORDER BY id""").fetchall()]
+        if g.user['role']=='team_admin':
+            teams = flow.teams(db,g.user,permissions)
         if g.user['role']=='trainer':
             teams = [t for t in teams if t['id']==g.user['team_creator_id']]
         if 'team_id' in request.args:
@@ -253,9 +261,11 @@ def install(app,get_db,login_required,admin_required,permissions):
         if request.method=='GET':
             return jsonify(codes=[dict(r) for r in db.execute('SELECT * FROM staff_lead_codes').fetchall()])
         data = body()
-        lead,code = integer(data,'lead_id'),text(data,'code',True,8)
-        if not re.fullmatch('[A-Z0-9]{2,8}',code):
+        lead,nation = integer(data,'lead_id'),application.country(data)
+        code = data.get('code')
+        if not isinstance(code,str) or not code.isascii() or not re.fullmatch('[A-Z0-9]{1,2}',code.upper()):
             raise StaffError()
+        code = code.upper()
         row = db.execute('SELECT team_creator_id FROM users WHERE id=?',(lead,)).fetchone()
         if not row:
             raise StaffError(400)
@@ -264,11 +274,17 @@ def install(app,get_db,login_required,admin_required,permissions):
         flow.lead_valid(db,team,lead)
         if db.db_type=='postgres':
             db.execute("SELECT pg_advisory_xact_lock(hashtext('staff_lead_codes'))").fetchone()
-        if db.execute('SELECT 1 FROM staff_lead_codes WHERE code=? AND lead_id<>?',(code,lead)).fetchone():
+        if db.execute('SELECT 1 FROM staff_lead_codes WHERE code=? AND (lead_id<>? OR country<>?)',
+                      (code,lead,nation)).fetchone():
             raise StaffError(409)
-        db.execute("""INSERT INTO staff_lead_codes(lead_id,code,updated_by,updated_at) VALUES (?,?,?,?)
-           ON CONFLICT(lead_id) DO UPDATE SET code=excluded.code,updated_by=excluded.updated_by,
-           updated_at=excluded.updated_at""",(lead,code,g.user['id'],datetime.utcnow()))
+        prior = db.execute('SELECT next_seq FROM staff_lead_codes WHERE lead_id=? AND country=?',(lead,nation)).fetchone()
+        floor = max(prior['next_seq'] if prior else 1,flow.next_number(db,code))
+        seq = integer(data,'next_seq',1,2147483646) if 'next_seq' in data else floor
+        if seq<floor or seq>=2147483647:
+            raise StaffError(409,'Secuencia ya reservada / 序号已占用')
+        db.execute("""INSERT INTO staff_lead_codes(lead_id,country,code,next_seq,updated_by,updated_at) VALUES (?,?,?,?,?,?)
+           ON CONFLICT(lead_id,country) DO UPDATE SET code=excluded.code,next_seq=excluded.next_seq,
+           updated_by=excluded.updated_by,updated_at=excluded.updated_at""",(lead,nation,code,seq,g.user['id'],datetime.utcnow()))
         db.commit()
         return jsonify(ok=True)
 
@@ -281,9 +297,9 @@ def install(app,get_db,login_required,admin_required,permissions):
                 reason,created_by,created_at,lifted_by,lifted_at,lift_reason FROM staff_blacklist
                 ORDER BY created_at DESC""").fetchall()])
         data = body()
-        flow.actor_lock(db,g.user)
         uid,now = g.user['id'],datetime.utcnow()
         if 'lift' in data:
+            flow.actor_lock(db,g.user)
             risk.risk_lock(db,True)
             if not db.execute("""UPDATE staff_blacklist SET lifted_at=?,lifted_by=?,lift_reason=?
                 WHERE id=? AND lifted_at IS NULL""",(now,uid,text(data,'lift_reason',True),text(data,'lift',True))).rowcount:
@@ -292,7 +308,7 @@ def install(app,get_db,login_required,admin_required,permissions):
             return jsonify(ok=True)
         pid = text(data,'profile_id') or None
         if pid:
-            person = flow.profile(db,pid,True)
+            person = flow.profile(db,pid)
             phone,identity = risk.hashes(db,person)
             name = person['full_name']
         else:
@@ -301,13 +317,26 @@ def install(app,get_db,login_required,admin_required,permissions):
             name = text(data,'full_name',size=100)
         if not phone and not identity:
             raise StaffError()
+        def affected():
+            return {r['portal_user_id'] for r in db.execute("""SELECT portal_user_id FROM staff_profiles
+                WHERE portal_user_id IS NOT NULL AND (phone_hash=? OR identity_hash=? OR id=?)""",
+                (phone,identity,pid)).fetchall()}
+        # Never wait for portal users while holding the exclusive risk lock.
+        locked = affected()
+        flow.actor_lock(db,g.user,*locked)
+        if pid and flow.profile(db,pid,True)['revision']!=person['revision']:
+            raise StaffError(409)
         risk.risk_lock(db,True)
+        if affected()!=locked:
+            raise StaffError(409)
         key = uuid4().hex
         if not db.execute("""INSERT INTO staff_blacklist
             (id,phone_hash,identity_hash,full_name,source_profile_id,reason,created_by,created_at)
             VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
             (key,phone,identity,name,pid,text(data,'reason',True),uid,now)).rowcount:
             raise StaffError(409)
+        db.execute("""UPDATE users SET is_active=0, session_token=NULL WHERE role='staff_member' AND id IN
+            (SELECT portal_user_id FROM staff_profiles WHERE phone_hash=? OR identity_hash=? OR id=?)""",(phone,identity,pid))
         db.commit()
         return jsonify(id=key),201
 
@@ -319,7 +348,8 @@ def install(app,get_db,login_required,admin_required,permissions):
             where = "recruiter_id IN (SELECT id FROM users WHERE role='hr_recruiter' AND team_creator_id=?)"
             args = (g.user['id'],)
         elif g.user['role'] in ('admin','hr_recruiter'):
-            where,args = flow.scope(db,g.user,permissions)
+            # Funnel totals include decisions pending outside the recruiter queue.
+            where,args = ('recruiter_id=?',(g.user['id'],)) if g.user['role']=='hr_recruiter' else ('1=1',())
         else:
             raise StaffError(403)
         start, end = request.args.get('date_from'), request.args.get('date_to')

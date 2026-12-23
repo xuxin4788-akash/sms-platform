@@ -9,12 +9,14 @@ def minute():
     return int(time.time())//60
 
 
-def consume(db, value_key, window, *, password=False):
+def consume(db, value_key, window, *, password=False, portal=False):
     # Bounded fixed buckets across processes, separate address and token domains.
     # Production ingress overwrites X-Real-IP. Never trust X-Forwarded-For.
     ip = request.headers.get('X-Real-IP') or request.remote_addr or ''
     # Two independent 16-bit buckets per operation, always locked IP first.
     base, ip_limit, key_limit = (131072, 30, 5) if password else (0, 60, 20)
+    if portal:
+        base, ip_limit, key_limit = 262144, 30, 5
     permitted = True
     for offset,value,limit in [(base,ip,ip_limit),(base+65536,value_key,key_limit)]:
         bucket = offset + int.from_bytes(hashlib.sha256(value.encode()).digest()[:2],'big')

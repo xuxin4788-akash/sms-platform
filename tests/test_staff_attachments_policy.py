@@ -185,12 +185,12 @@ class AttachmentPolicy(base.PolicyTest):
         view('trainer','identity',403)
         view('trainer','front',403)
         step('trainer',3,'training_pass',team_id=ids['boss'],lead_id=ids['lead'])
-        for who in ('boss','lead'):
+        for who in ('boss',):
             for field in ('portrait','resume'):
                 view(who,field)
             for field in ('front','identity'):
                 view(who,field,403)
-        for who in ('trainer','lead2','cross','agent'):
+        for who in ('trainer','lead','lead2','cross','agent'):
             view(who,'resume',403)
         # Close onboarding during the object read without changing the reviewer's token.
         read = storage.read
@@ -200,7 +200,7 @@ class AttachmentPolicy(base.PolicyTest):
             db.execute("UPDATE business_access SET settings='{}' WHERE uid=?",(team,))
             db.commit()
             return data
-        for who in ('boss','lead'):
+        for who in ('boss',):
             with patch('staff.storage.read',side_effect=close_during_read) as fetch:
                 view(who,'resume',403)
                 fetch.assert_called_once()
@@ -208,7 +208,7 @@ class AttachmentPolicy(base.PolicyTest):
                 db = a.get_db()
                 db.execute('UPDATE business_access SET settings=? WHERE uid=?',('{"staff_onboarding":true}',team))
                 db.commit()
-        step('lead',4,'reject',reason='test')
+        step('boss',4,'reject',reason='test')
         view('lead','portrait',403)
         view('hr','resume')
         view('rootstaff','front')

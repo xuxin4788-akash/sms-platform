@@ -450,7 +450,7 @@ function goLogin() {
 
 function showLogin() {
     document.querySelectorAll('dialog.hire').forEach(d=>d.close());
-    if(state.currentPage==='staff-onboarding') document.getElementById('page-content')?.replaceChildren();
+    if(['staff-onboarding','lead-staff','my-profile','staff-roster'].includes(state.currentPage)) document.getElementById('page-content')?.replaceChildren();
     scheduleEmployeeExpiry(null);
     WorkWatch.clear();
     clearExtensionPanel();
@@ -470,7 +470,7 @@ function showMainApp() {
     if (location.pathname === '/login') {
         history.replaceState(history.state, '', '/panel' + location.search + location.hash);
     }
-    document.body.classList.toggle('staff-only',staffOnly(state.user.role));
+    document.body.classList.toggle('staff-only',staffOnly(state.user.role)||state.user.role==='staff_member');
     WorkWatch.mount(state.user);
     clearExtensionPanel();
     document.getElementById('login-screen').style.display = 'none';
@@ -520,14 +520,16 @@ function showMainApp() {
     document.getElementById('staff-home').style.display=canReview(state.user)?'flex':'none';
     for (const id of ['cases-home','account-stages-home']) document.getElementById(id).style.display=canImport(state.user)?'flex':'none';
     applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement, state.user.agent_voice, state.user.blocked_pages);
-    const requestedPage = location.hash.slice(2);
+    personnelMenu(state.user);
+    const requestedPage = hashPage();
+    if(role==='staff_member'||canEnter(state.user,requestedPage)) return navigateTo(requestedPage);
     if (trainerCanNavigate(state.user, requestedPage)) return navigateTo(requestedPage);
     if(staffOnly(role)||location.hash==='#/staff-onboarding') return navigateTo('staff-onboarding');
     if (role === 'data_agent') {
         closeSidebar();
-        return navigateTo(window.location.hash.slice(2) || 'agent-report');
+        return navigateTo(hashPage() || 'agent-report');
     }
-    const requested = window.location.hash.slice(2);
+    const requested = hashPage();
     if (['case-imports','account-stages'].includes(requested)) return navigateTo(requested);
     const known = Array.from(document.querySelectorAll('.sidebar-nav [data-page]')).some(el=>el.dataset.page===requested);
     navigateTo(known ? requested : 'dashboard');
@@ -551,6 +553,8 @@ async function refreshManagerMenu() {
         for (const id of ['cases-home','account-stages-home']) document.getElementById(id).style.display=canImport(user)?'flex':'none';
         if (['case-imports','account-stages'].includes(state.currentPage) && !canImport(user)) navigateTo('dashboard');
         applyRoleSidebar(user.role,user.sidebar,user.permissions,user.team_settlement,false,user.blocked_pages);
+        personnelMenu(user);
+        if(state.currentPage==='staff-roster'&&!user.staff_roster) navigateTo('dashboard');
         if (state.currentPage === 'staff-onboarding' && !canReview(user)) navigateTo('dashboard');
         if ((state.currentPage === 'settlement' &&
              (before.team_settlement !== user.team_settlement || before.team_export !== user.team_export)) ||
@@ -635,14 +639,22 @@ function renderAccessDenied(content) {
         '</div>';
 }
 
+function hashPage(){return location.hash.replace(/^#\//,'').split('?')[0];}
+function canEnter(user,page){
+    return (page==='my-profile'&&user?.role==='staff_member') ||
+        (page==='staff-roster'&&user?.staff_roster) ||
+        (page==='lead-staff'&&user?.role==='data_agent'&&user.group_lead&&user.permissions.includes('agent-report'));
+}
+function personnelMenu(user){
+    document.querySelectorAll('[data-personnel]').forEach(a=>a.style.display=canEnter(user,a.dataset.personnel)?'flex':'none');
+}
 function canImport(user) {
     return user?.role==='admin' || (user?.role==='team_admin' && user.case_import===true);
 }
 function staffOnly(role){return role==='hr_recruiter'||role==='trainer';}
 function canReview(user){
     return user && (staffOnly(user.role)||user.role==='admin'||
-        (user.staff_onboarding && user.role==='team_admin' && user.permissions?.includes('users'))||
-        (user.staff_onboarding && user.group_lead && user.permissions?.includes('agent-report')));
+        (user.staff_onboarding && user.role==='team_admin' && user.permissions?.includes('users')));
 }
 function trainerCanNavigate(user, page) {
     return user?.role === 'trainer' && user.group_lead &&
@@ -658,6 +670,21 @@ function navigateTo(page) {
     const content = previous.cloneNode(false);
     previous.querySelectorAll('dialog.hire').forEach(d=>d.close());
     previous.replaceWith(content);
+    page=page.split('?')[0];
+    if(state.user?.role==='staff_member'){
+        page='my-profile';
+        if(hashPage()!==page) history.replaceState(null,'','#/my-profile');
+    }
+    document.querySelectorAll('[data-personnel]').forEach(a=>a.classList.toggle('active',a.dataset.personnel===page));
+    if(canEnter(state.user,page)){
+        state.currentPage=page;
+        closeSidebar();
+        document.querySelectorAll('.sidebar-nav [data-page],#staff-home').forEach(a=>a.classList.remove('active'));
+        import('./staff/roster.js').then(m=>{
+            if(content.isConnected&&canEnter(state.user,page)) return m.mount(content,page);
+        }).catch(()=>renderAccessDenied(content));
+        return;
+    }
     if(staffOnly(state.user?.role) && !trainerCanNavigate(state.user, page)){
         page='staff-onboarding';
         if(location.hash!=='#/staff-onboarding') history.replaceState(null,'','#/staff-onboarding');
@@ -781,7 +808,7 @@ function navigateTo(page) {
 }
 
 window.addEventListener('hashchange', function() {
-    var hash = window.location.hash.replace('#/', '') || 'dashboard';
+    var hash = hashPage() || 'dashboard';
     // Sin sesion: solo las paginas publicas de solo lectura pueden mostrarse.
     if (!state.user) {
         if (hash === 'voice-cdr' || hash === 'voice-cdr-stats' || hash === 'extension-stats') {
@@ -1438,6 +1465,7 @@ function menuRestriction(role, id) {
 function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=false, blocked=[]) {
     document.querySelectorAll('.sidebar-nav [data-page]').forEach(el => {
         const id = el.dataset.page;
+        if (role==='staff_member'){el.style.display='none';return;}
         if (role==='data_agent' || role==='trainer') {
             const visible = id==='agent-report' ? perms.includes(id) : id==='voice-cdr' && agentVoice;
             el.style.display = visible ? 'flex' : 'none';

@@ -102,10 +102,13 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 1. 员工综合报表提取一套查询、排序和导出逻辑，核对相同范围的账号集合和金额。
 
-## 入职 v2 后端接口
+## 入职 staff v3 后端接口
+
+- staff/accounts.py 与 auth/routes.py 处理个人账号、首登改密及离职宽限期。staff/portal.py 管理 /api/staff-portal/me、password、payout、change-requests、change-requests/<rid>/cancel，以及 /api/staff 下的 roster、roster/<pid>、portal、reset-password、resign、lead-roster、change-requests 及审批。static/js/staff/roster.js 注册三个独立角色视图，activity.js 生成授权范围内的报表预筛链接。
+
 
 - `auth/routes.py` 的 POST /api/auth/password 仅供人事本人验证旧密码后轮换密码和会话。批量重置由 users/batch.py 在预览和锁后按团队与角色复核。
-- `/api/access/<uid>` 为培训员分配完整成员授权，与正式组长共用互斥和 account_grants 撤权清理。auth、voice、watch 与 access_policy 按当前团队授权限定监控、录音、收件箱和改密。培训员仍使用 trainer 身份，不能代行正式组长二审。
+- `/api/access/<uid>` 为培训员分配完整成员授权，与正式组长共用互斥和 account_grants 撤权清理。auth、voice、watch 与 access_policy 按当前团队授权限定监控、录音、收件箱和改密。培训员仍使用 trainer 身份，不能代行团队管理员入职决策。
 - `GET/POST /api/staff` 由 staff/directory.py 与 staff/routes.py 约束培训绑号，只允许 in_training 学员和本人获授权的账户，直接解绑无需审批。staff/workflow.py 在结业、淘汰时关闭培训绑定；staff/attribution.py 仅向 cases 提供正式归属，排除转正前绑定。
 
 
@@ -116,15 +119,15 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 | `/links` | GET 查看归属链接。POST 创建时 source 必填。Computrabajo、Facebook 的 label 必须为空或省略，Recomendado 的 label 为组长名字（去首尾空白后 1–100 字符）。ttl_minutes 默认 1440，允许 1–2880，max_uses 默认 1。管理员代建时指定 recruiter_id。返回一次性可见的 token，作废时 POST 传 revoke 对应链接 ID。 |
 | `/apply/<token>` | GET 仅验证是否可用。POST 使用 multipart/form-data，留空 website。业务字段可平铺（power_backup 同名多值）或放在 application JSON 字符串中，另附三项文件。拒绝响应隐藏命中原因。 |
 | `/candidates`、`/candidates/<id>` | GET 限定列表和详情。管理员、人事及培训员在各自可见的详情中可查看同手机号或证件指纹的其他申请摘要，包含在途申请和淘汰原因，不返回关联档案的个人资料。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，使用同一表单，另可提供 source、notes。管理员须指定 recruiter_id。人事代录命中黑名单与公开申请相同，返回 400 通用拒绝。 |
-| `/candidates/<id>/review` | POST 包含 action、revision。退回或淘汰填写 reason，培训达标提交 team_id 与 lead_id，终审退回可选 to_stage。冲突后重查待办，禁止自动重放。 |
+| `/candidates/<id>/review` | POST 包含 action、revision。退回或淘汰填写 reason，培训达标自动交本队，团队管理员提交 lead_approve 与 lead_id 直接入职。冲突后重查待办，禁止自动重放。 |
 | `/targets` | GET 返回活跃团队，带 team_id 时返回该队活跃组长。 |
-| `/lead-codes` | 管理员 GET 查询，POST 提交 lead_id 与 code。 |
+| `/lead-codes` | 管理员 GET 查询，POST 提交 lead_id、country、code 和 next_seq。 |
 | `/blacklist` | 管理员 GET 查询，POST 提交 reason 与 profile_id 或 phone、identity。解封提交 lift 对应记录 ID 及 lift_reason。 |
 | `/recruiter-summary` | GET 可选 date_from、date_to（YYYY-MM-DD），依照 DATA_SPEC.md 按申请日汇总参训、转正与淘汰情况。 |
 
 ### Postulación Gestión de Cobranza Remoto
 
-- 公开申请和人事代录均要求 `first_names`、`last_names`、`email`、`age`（整数 18–80）、`contact_phone`、`identity`、`residence_state`。手机号兼容旧键 `phone`，不得同时提交两种键名。州名使用 staff/application.py 的 STATES，含 La Guaira 与 Distrito Capital。服务端生成 full_name 和 UTC created_at。
+- 公开申请和人事代录均要求 `first_names`、`last_names`、`email`、`age`（整数 18–80）、`contact_phone`、`identity`、`residence_state`。手机号兼容旧键 `phone`，不得同时提交两种键名。按链接或手工录入的 country 选择 staff/application.py 的 STATES 或 PROVINCES。服务端生成 full_name 和 UTC created_at。
 - `avail_9_to_6`、`has_stable_internet`、`has_android`、`has_computer` 必须分别提交整数 0 或 1。审核列表和详情的 `qualification_flags` 返回回答 0 的键名。旧档案空值不触发告警。
 - `power_backup` 提交不重复的 JSON 数组，允许 Mini UPS、Powerbank、Estación de Energía、Planta Eléctrica、Ninguno。Otro 填入 `power_backup_other`，仅选 Otro 时数组传 []。Ninguno 必须单选且其他说明为空。
 - 手机与证件号分别计算 HMAC，任一命中有效黑名单即拒绝。提交失败不消耗邀请次数，仍计入防滥用限流。证件号使用独立证件密钥 AES-GCM 加密，绑定档案 ID 和 identity 字段。申请接口不回传原文、密文或指纹。
@@ -136,13 +139,13 @@ staff/attachments.py 负责提交补偿、授权与审计，staff/storage.py 负
 
 公开西语页面展示完整岗位和设备须知，无需 Google 登录。申请与代录一次提交 front、portrait（各 ≤4 MB，最长边 1600px、JPEG q82、去 EXIF）和 resume（≤2 MB，PDF 或压缩图片）。back 仅兼容旧档案。使用证件密钥加密后存墨西哥 OSS 私有桶，淘汰满 60 天清理对象。
 
-分栏预览须由后端鉴权、记入 staff_document_log 并以 no-store, private 流式返回。管理员可核验全部。本人名下人事、培训队列内培训员、待二审或名下的组长及相应团队管理员可看 portrait 和 resume。front 与 identity 除管理员外只对本人名下 hr_review 人事、training_review 培训员开放，其他请求返回 403。
+分栏预览须由后端鉴权、记入 staff_document_log 并以 no-store, private 流式返回。管理员可核验全部。本人名下人事、培训队列内培训员、相应团队管理员可看 portrait 和 resume。员工门户仅可查看本人 portrait，正式组长无附件权限。front 与 identity 除管理员外只对本人名下 hr_review 人事、training_review 培训员开放，其他请求返回 403。
 
-迁移前检查是否有同名自定义角色，确认可信反向代理和日志保护已经就绪。v1 代码会拒绝 v2 数据库契约，且旧版手工建档依赖全列唯一约束。正式发布前要安排停写窗口与可恢复的 v1 备份，切勿在迁移后直接启动旧镜像或删除版本标记。密钥轮换须同时考虑已有证件和不可逆匹配指纹。
+迁移前检查是否有同名自定义角色，确认可信反向代理和日志保护已经就绪。v2 代码会拒绝 v3 数据库契约。正式发布前要安排停写窗口与可恢复的 v2 备份，切勿在迁移后直接启动旧镜像或删除版本标记。密钥轮换须同时考虑已有证件和不可逆匹配指纹。
 
 ## 案件导入、账户阶段与业绩试算
 
 - `cases/routes.py` 统一检查团队和 case_import、manage 授权。前端 `#/case-imports` 对应 `static/js/pages/cases.js`，`#/account-stages` 对应 `static/js/pages/account-stages.js`。
 - `cases/stages.py` 管理 GET/POST `/api/cases/stages`、PUT `/api/cases/stages/<sid>`、GET `/api/cases/account-stages`、GET `/api/cases/account-stages/<account_id>/history` 与 POST `/api/cases/account-stages/assign`。在职员工与组长通过 `staff/attribution.py` 查询。
 - `cases/analytics.py` 提供 GET `/api/cases/performance` 和 `/api/cases/performance/export`，按 VE 业务日匹配账户阶段或采用案件账龄。复用 `cases/rules.py` 的奖金试算，口径见 DATA_SPEC.md。保留 priority_scoring 规则存储与校验，不提供打分或排序页面。
-- cases v1 由 `deploy/install-cases.sql` 显式安装，依赖 staff v2。表为 case_clients、case_rule_versions、case_import_batches、case_assignments、case_repayments、case_import_issues、case_stages、case_account_stages。后两张表记录团队阶段字典与账户分配历史。运行角色仅有 SELECT、INSERT、UPDATE，契约由 `cases/schema.py` 复用。
+- cases v1 由 `deploy/install-cases.sql` 显式安装，依赖 staff v2 或以上。表为 case_clients、case_rule_versions、case_import_batches、case_assignments、case_repayments、case_import_issues、case_stages、case_account_stages。后两张表记录团队阶段字典与账户分配历史。运行角色仅有 SELECT、INSERT、UPDATE，契约由 `cases/schema.py` 复用。

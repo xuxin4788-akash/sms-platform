@@ -243,7 +243,7 @@ def install(app, deps):
 
 
     def _directory_filter(current):
-        clauses = ["u.deleted_at IS NULL", "u.id != ?"]
+        clauses = ["u.deleted_at IS NULL", "u.role<>'staff_member'", "u.id != ?"]
         params = [current['id']]
         if current['role'] != 'admin':
             clauses.extend(["u.team_creator_id = ?", "u.role NOT IN ('admin','team_admin')"])
@@ -431,6 +431,8 @@ def install(app, deps):
         password = (data.get('password') or '').strip()
         full_name = (data.get('full_name') or '').strip()
         role = data.get('role', 'team_member')
+        if role=='staff_member':
+            return jsonify(error='Rol restringido'),403
         if role in STAFF_ROLES and (data.get('assign_extension') or data.get('extnumber')):
             return jsonify(error='Rol restringido'), 403
         group_lead = data.get('group_lead', False)
@@ -580,6 +582,8 @@ def install(app, deps):
         if not user:
             return jsonify({'error': 'Usuario no encontrado'}), 404
         requested = data.get('role',user['role'])
+        if 'staff_member' in (requested,user['role']):
+            return jsonify(error='Rol restringido'),403
         if requested in STAFF_ROLES or user['role'] in STAFF_ROLES:
             if requested != user['role'] or any(data.get(k) for k in (
                     'assign_extension','extnumber','release_extension','group_lead')):
@@ -788,6 +792,8 @@ def install(app, deps):
         user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not user:
             return jsonify({'error': 'Usuario no encontrado'}), 404
+        if user['role']=='staff_member':
+            return jsonify(error='Rol restringido'),403
         # Permission checks
         if current['role'] == 'admin':
             # System admin can delete team_admins (but not other system admins)

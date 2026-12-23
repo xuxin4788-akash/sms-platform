@@ -35,9 +35,9 @@ def install(app, get_db, admin_required, lock):
             if (set(request.form)-{'identity','version','action'} or set(request.files)-PHOTOS
                     or any(len(request.files.getlist(k))!=1 for k in request.files)):
                 return invalid
-            number = request.form.get('identity','').strip()
+            number = request.form.get('identity','')
             if number:
-                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ./-]{3,47}',number):
+                if not re.fullmatch(r'[A-Za-z0-9]{4,48}',number):
                     return invalid
                 changes['identity'] = number.encode()
             try:

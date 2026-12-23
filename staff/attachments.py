@@ -60,6 +60,8 @@ def normalize(field,upload):
 
 
 def submit(db,data,owner,actor,revalidate,link=None):
+    if link:
+        data = dict(data, country=link['country'])
     parsed = application.validate(data)
     risk.check(db,parsed['phone_hash'],parsed['identity_hash'])
     workflow.text(data,'notes')
@@ -101,6 +103,9 @@ def submit(db,data,owner,actor,revalidate,link=None):
 
 def allowed(db,user,p,permissions):
     role,uid,stage = user['role'],user['id'],p['stage']
+    if role=='staff_member':
+        from .accounts import eligible
+        return {'portrait'} if p['portal_user_id']==uid and eligible(db,uid) else set()
     basic = {'portrait','resume'}
     sensitive = {'front','identity'}
     if role=='admin':
@@ -108,14 +113,13 @@ def allowed(db,user,p,permissions):
     team = uid if role=='team_admin' else user['team_creator_id']
     if not business_policy.onboarding_enabled(db,team):
         return set()
-    if role=='hr_recruiter' and p['recruiter_id']==uid:
+    if role=='hr_recruiter' and p['recruiter_id']==uid and stage not in ('lead_review','final_review'):
         return basic | sensitive if stage=='hr_review' else basic
     if role=='trainer' and stage in ('training_review','in_training') and db.execute(
             'SELECT id FROM users WHERE id=? AND team_creator_id=?',
             (p['recruiter_id'],user['team_creator_id'])).fetchone():
         return basic | sensitive if stage=='training_review' else basic
-    if (role in ('team_admin','data_agent') and stage in ('lead_review','confirmed')
-            and (role=='team_admin' or (p['lead_id']==uid and (stage!='confirmed' or p['enabled'])))
+    if (role=='team_admin' and stage in ('lead_review','final_review','confirmed')
             and p['team_id'] in {t['id'] for t in teams(db,user,permissions)}):
         return basic
     return set()

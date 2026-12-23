@@ -70,7 +70,7 @@ class Onboarding(base.PolicyTest):
 
         def applicant(number='5551112222',**opts):
             example = dict(contact_phone=number,first_names='Ana María',last_names='Pérez López',
-                           identity='V-12345678',email='test+hr@example.org',age=24,
+                           identity='V12345678',email='test+hr@example.org',age=24,
                            residence_state='Distrito Capital',avail_9_to_6=1,has_stable_internet=0,
                            has_android=1,has_computer=0,power_backup=['Mini UPS','Powerbank'],
                            power_backup_other='Solar')
@@ -116,7 +116,7 @@ class Onboarding(base.PolicyTest):
             sess.update(user_id=ids['root'],session_token='fixture')
         def save():
             return admin_client.post(S+'/'+legacy+'/documents',headers={'X-Work-User':str(ids['root'])},
-                data=dict(action='save',version='',identity='test legacy')).status_code
+                data=dict(action='save',version='',identity='testlegacy')).status_code
         self.assertEqual(save(),409)
         call('root',B,dict(lift=block,lift_reason='ok'))
         self.assertEqual(save(),200)
@@ -148,7 +148,7 @@ class Onboarding(base.PolicyTest):
             db.commit()
         self.assertIn(('Legacy','Ana'),[(r['source'],r['label']) for r in call('hr',L)['links']])
         key,url = link()
-        self.assertEqual(call(None,url),{'ok':True})
+        self.assertEqual(call(None,url),{'ok':True,'country':'ve'})
         self.assertNotIn('token',call('hr',L)['links'][0])
         self.assertEqual(call('hr2',L)['links'],[])
         call('hr2',L,dict(revoke=key),409)
@@ -182,7 +182,7 @@ class Onboarding(base.PolicyTest):
         self.assertFalse(call('hr',C)['candidates'])
         call('root',B,dict(lift=block_id,lift_reason='ok'))
         phone_id = call('root',B,dict(phone='5551112222',reason='phone check'),201)['id']
-        self.assertEqual(denied,call(None,url,applicant(identity='V-23456789'),400))
+        self.assertEqual(denied,call(None,url,applicant(identity='V23456789'),400))
         call('root',B,dict(lift=phone_id,lift_reason='ok'))
         self.assertCountEqual(race(lambda i:call(None,url,applicant(),None)),[201,400])
         invalid = call(None,url,applicant(),400)
@@ -246,7 +246,7 @@ class Onboarding(base.PolicyTest):
         assign = dict(team_id=team,lead_id=ids['one'])
         step('teach',pid,7,'training_pass',403,team_id=ids['other'],lead_id=ids['one'])
         step('teach',pid,7,'training_pass',**assign)
-        check_channel('one')
+        call('one',C,status=403)
         check_channel('boss')
         bind = dict(action='bind',profile=pid,account=ids['member'],team=team)
         call('one',S,bind,403)
@@ -255,33 +255,24 @@ class Onboarding(base.PolicyTest):
         step('two',pid,8,'lead_approve',403)
         step('other',pid,8,'lead_approve',403)
         step('one',pid,8,'reassign_lead',403,lead_id=ids['two'])
-        step('boss',pid,8,'reassign_lead',lead_id=ids['two'])
-        step('two',pid,9,'return_to_training',reason='again')
-        step('teach',pid,10,'training_pass',**assign)
-        step('one',pid,11,'lead_approve')
-        step('root',pid,12,'final_return',to_stage='hr_review',reason='fix')
-        step('hr',pid,13,'hr_approve')
-        self.assertIsNone(step('coach',pid,14,'training_confirm')['issued_number'])
-        step('teach',pid,15,'training_pass',**assign)
-        step('boss',pid,16,'lead_approve')
-        step('root',pid,17,'final_return',reason='check')
-        step('one',pid,18,'lead_approve')
-        step('root',pid,19,'final_confirm',409)
-        call('root',K,dict(lead_id=ids['one'],code='AA'))
-        self.assertEqual(step('root',pid,19,'final_confirm')['issued_number'],'AA-001')
+        self.assertIsNone(call('boss',C+'/'+pid)['lead_id'])
+        step('boss',pid,8,'return_to_training',reason='again')
+        step('teach',pid,9,'training_pass')
+        step('boss',pid,10,'lead_approve',409,lead_id=ids['one'])
+        step('boss',pid,10,'lead_approve',403,lead_id=ids['other'])
+        call('root',K,dict(lead_id=ids['one'],code='a'))
+        self.assertEqual(step('boss',pid,10,'lead_approve',lead_id=ids['one'])['issued_number'],'A-001')
         block = call('root',B,dict(profile_id=pid,reason='review'),201)['id']
-        edit = dict(action='edit',team=team,profile=pid,full_name='Ana Pérez',lead_id=ids['one'])
         call('one',S,bind,409)
-        call('boss',S,dict(edit,revision=20,enabled=True),409)
-        call('boss',S,dict(edit,revision=20,enabled=False))
-        call('boss',S,dict(edit,revision=21,enabled=True),409)
-        call('one',S,bind,403)
+        with a.app.app_context():
+            row=a.get_db().execute("SELECT is_active,session_token FROM users WHERE username='A-001'").fetchone()
+            self.assertFalse(row['is_active'])
+            self.assertIsNone(row['session_token'])
         key,url = link()
         self.assertEqual(call(None,url,applicant(),400),invalid)
         call('root',C,applicant(recruiter_id=ids['hr']),409)
         call('root',B,dict(lift=block),400)
         call('root',B,dict(lift=block,lift_reason='cleared'))
-        call('boss',S,dict(edit,revision=21,enabled=True))
         call('one',S,bind)
         self.assertEqual(call(None,url,applicant(),201),dict(ok=True))
         second = call('hr',C)['candidates'][0]['id']
@@ -302,6 +293,8 @@ class Onboarding(base.PolicyTest):
         step('hr',third,2,'hr_approve')
         self_created = call('hr',C,applicant(),201)['id']
         step('hr',self_created,1,'hr_approve',403)
+        call('other',C+'/'+self_created,status=403)
+        step('boss',self_created,1,'edit',403,full_name='Not permitted')
         # Competing training and confirmation requests, including a manual gap.
         other = add()
         step('hr',other,1,'hr_approve')
@@ -310,18 +303,17 @@ class Onboarding(base.PolicyTest):
         self.assertCountEqual([r['issued_number'] for r in results],['TR-0002','TR-0003'])
         for i,item in enumerate(pair):
             step('teach',item,4-i,'training_pass',**assign)
-            step('one',item,5-i,'lead_approve')
         call('root',K,dict(lead_id=ids['one'],code='BB'))
         call('boss',S,dict(action='create',team=team,number='BB-002',full_name='Manual',lead_id=None))
-        results = race(lambda i:step('root',pair[i],6-i,'final_confirm'))
+        results = race(lambda i:step('boss',pair[i],5-i,'lead_approve',lead_id=ids['one']))
         self.assertCountEqual([r['issued_number'] for r in results],['BB-003','BB-004'])
         past = call('root',C+'/'+pid)
-        self.assertEqual((past['number'],past['training_number']),('AA-001','TR-0001'))
+        self.assertEqual((past['number'],past['training_number']),('A-001','TR-0001'))
         self.assertEqual(call('one',S)['profiles'][0]['bindings'][0]['account_id'],ids['member'])
         extra = add()
         for rev,(who,action) in enumerate([('hr','hr_approve'),('teach','training_confirm'),
-                ('teach','training_pass'),('one','lead_approve'),('root','reject')],1):
-            kwargs = assign if rev==3 else {'reason':'closed'} if rev==5 else {}
+                ('teach','training_pass'),('boss','reject')],1):
+            kwargs = assign if rev==3 else {'reason':'closed'} if rev==4 else {}
             step(who,extra,rev,action,**kwargs)
         self.assertEqual(call('root',C+'/'+extra)['stage'],'rejected')
         self.assertEqual(call('root',H)['recruiters'][0]['counts']['confirmed'],3)
@@ -356,7 +348,7 @@ class Onboarding(base.PolicyTest):
         other_url = S+'/apply/'+call('hr2',L,dict(source='Computrabajo'),201)['token']
         urls = [first_url,other_url]
         self.assertEqual(race(lambda i:call(None,urls[i],applicant('555888111'+str(i),
-            identity='V-98765432'),None)),[201,201])
+            identity='V98765432'),None)),[201,201])
         first,second = [call(who,C)['candidates'][0]['id'] for who in ('hr','hr2')]
         fields = {'stage','created_at','rejected_at','confirmed_at','reject_reason'}
         for who,item,peer in [('hr',first,second),('hr2',second,first)]:
@@ -957,3 +949,199 @@ class TrainingRoster(base.PolicyTest):
 
         call('boss','/api/users/'+str(first),method='DELETE')
         self.assertEqual(call('boss',pool)['account_ids'],[])
+
+
+class EmployeePortal(base.PolicyTest):
+    def check_policy(self,a):
+        from datetime import datetime
+        from staff import accounts
+        from staff_test_storage import candidate
+        self.enterContext(patch.dict(os.environ,STAFF_DOCUMENT_KEY=os.urandom(32).hex()))
+        self.enterContext(patch('staff.storage.backend',return_value=Memory()))
+        ids={}
+        with a.app.app_context():
+            db=a.get_db()
+            ids['root']=db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+            for name,role in [('boss','team_admin'),('other','team_admin'),('hr','hr_recruiter'),
+                              ('coach','trainer'),('lead','data_agent'),('work','team_member'),('peer','data_agent')]:
+                ids[name]=db.execute("""INSERT INTO users(username,role,password_hash,team_creator_id)
+                    VALUES (?,?,'x',?) RETURNING id""",(name,role,None if role=='team_admin' else ids['boss'])).fetchone()['id']
+            team=ids['boss']
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",(team,team,'{"staff_onboarding":true}'))
+            a.access_policy.replace(db,team,ids['lead'],team,[a.access_policy.LEAD]+
+                                    [[k,str(ids['work'])] for k in a.access_policy.MEMBER_BUNDLE])
+            a.access_policy.replace(db,team,ids['peer'],team,[a.access_policy.LEAD])
+            db.execute("UPDATE users SET session_token='fixture'")
+            db.commit()
+        clients={name:a.app.test_client() for name in ids}
+        for name,client in clients.items():
+            with client.session_transaction() as sess:
+                sess.update(user_id=ids[name],session_token='fixture')
+        worker=clients['staff']=a.app.test_client()
+        def call(name,url,data=None,status=200,method=None):
+            response=clients[name].open(url,json=data,method=method or ('POST' if data is not None else 'GET'))
+            self.assertEqual(response.status_code,status,(name,url,response.status_code,response.json))
+            return response.json
+        def hire(cc,seq,missing=False):
+            token=call('hr',L,dict(country=cc,source='Facebook'),201)['token']
+            url=S+'/apply/'+token
+            self.assertEqual(call('hr',url)['country'],cc)
+            data=dict(candidate(),identity='V900'+str(seq),contact_phone='55100000'+str(seq),
+                      residence_state='La Paz' if cc=='bo' else 'Lara')
+            client=a.app.test_client()
+            for bad in ['V 1234','V-1234','12345 ']:
+                self.assertEqual(client.post(url,data=multipart(dict(data,identity=bad))).status_code,400)
+            self.assertEqual(client.post(url,data=multipart(data)).status_code,201)
+            pid=call('hr',C)['candidates'][0]['id']
+            path=C+'/'+pid+'/review'
+            for rev,(role,action) in enumerate([('hr','hr_approve'),('coach','training_confirm'),('coach','training_pass')],1):
+                call(role,path,dict(action=action,revision=rev))
+            call('hr',C+'/'+pid,status=403)
+            approval=dict(action='lead_approve',revision=4,lead_id=ids['lead'])
+            if seq==3:
+                with a.app.app_context():
+                    db=a.get_db()
+                    db.execute("UPDATE staff_profiles SET stage='final_review',lead_id=? WHERE id=?",(ids['lead'],pid))
+                    db.commit()
+                approval=dict(action='final_confirm',revision=4)
+            if missing:
+                call('boss',path,approval,409)
+                call('root',K,dict(country=cc,lead_id=ids['lead'],code='BB'))
+            call('other',path,approval,403)
+            call('lead',path,approval,403)
+            return pid,call('boss',path,approval)['issued_number']
+        for code in (' A','A-','abc','AA '):
+            call('root',K,dict(lead_id=ids['lead'],code=code),400)
+        call('root',K,dict(lead_id=ids['lead'],code='a'))
+        pid,number=hire('ve',1)
+        self.assertEqual(number,'A-001')
+        call('root',K,dict(lead_id=ids['lead'],country='bo',code='A'),409)
+        bo,second=hire('bo',2,True)
+        self.assertEqual(second,'BB-001')
+        call('root',K,dict(lead_id=ids['lead'],code='A',next_seq=25))
+        call('root',K,dict(lead_id=ids['lead'],code='A',next_seq=2),409)
+        self.assertEqual(hire('ve',3)[1],'A-025')
+        R=S+'/roster'
+        P='/api/staff-portal'
+        path=R+'/'+pid
+        call('boss',S,dict(action='create',team=team,number='LEG-025',full_name='Legacy',lead_id=None))
+        legacy=call('boss',R+'?portal=missing&q=LEG-025')['profiles'][0]
+        supplement=R+'/'+legacy['id']+'/portal'
+        call('other',supplement,{},403)
+        call('boss',supplement,{})
+        call('boss',supplement,{},409)
+        self.assertTrue(call('boss',R+'?portal=must_change&q=LEG-025')['profiles'])
+        profile=call('boss',path)
+        uid=profile['portal_user_id']
+        for who in ('hr','coach','lead','other','work'):
+            call(who,path,status=403)
+            call(who,path+'/reset-password',{},403)
+            call(who,S+'/change-requests?team_id='+str(team),status=403)
+        call('root','/api/users/'+str(uid),status=403,method='DELETE')
+        call('root','/api/users/bulk-delete',dict(ids=[ids['work'],uid]),403)
+        call('root','/api/users/'+str(uid),dict(role='team_member'),403,'PUT')
+        for who in ('root','boss','coach','work','hr'):
+            call(who,S+'/lead-roster',status=403)
+        self.assertFalse(call('peer',S+'/lead-roster')['profiles'])
+        self.assertEqual(set(call('lead',S+'/lead-roster')['profiles'][0]),
+                         {'id','number','full_name','contact_phone','country','enabled'})
+        login='/api/auth/login'
+        pw=P+'/password'
+        def enter(name):
+            call('staff',login,dict(username=name,password='123456'))
+            self.assertEqual(call('staff',P+'/me',status=403)['code'],'password_change_required')
+            call('staff',pw,dict(current_password='123456',new_password='Secret23!'))
+        enter(second)
+        call('staff',P+'/payout',dict(confirmed=True,payout_account=''))
+        call('staff',P+'/payout',dict(confirmed=True,payout_account='0009'))
+        with patch('staff.rate_limit.minute',return_value=999):
+            call('staff',login,dict(username=number,password='123456'))
+            for bad in ('12345678','abcabcabc','123456',' 123456a','abcdef1 '):
+                call('staff',pw,dict(current_password='123456',new_password=bad),400)
+            call('staff',pw,dict(current_password='123456',new_password='Goodpass1'),429)
+        enter(number)
+        for url in ('/api/contacts','/api/my/send-quota',R,S+'/lead-roster',S+'/'+bo+'/attachments/portrait',
+                    S+'/'+pid+'/attachments/front'):
+            call('staff',url,status=403)
+        self.assertEqual(worker.get(S+'/'+pid+'/attachments/portrait').status_code,200)
+        self.assertEqual(worker.get(P+'/me').headers['Cache-Control'],'private, no-store')
+        for bad in ('1a',' 123','１２','123 ','1'*33):
+            call('staff',P+'/payout',dict(confirmed=True,payout_account=bad),400)
+        call('staff',P+'/payout',dict(confirmed=True,payout_account='0123'))
+        call('staff',P+'/payout',dict(confirmed=True,payout_account='0123'),409)
+        changes=P+'/change-requests'
+        call('staff',changes,dict(full_name='Unsafe'),400)
+        rid=call('staff',changes,dict(payout_account='456'),201)['id']
+        call('staff',changes,dict(payout_account='789'),409)
+        call('staff',changes+'/'+rid+'/cancel',{})
+        rid=call('staff',changes,dict(payout_account='001234'),201)['id']
+        review=S+'/change-requests/'+rid+'/review'
+        call('other',review,dict(action='approve'),403)
+        call('boss',review,dict(action='reject'),400)
+        filtered=R+'?country=ve&pending=yes&status=active&portal=created&payout=filled&q=0123&lead_id='+str(ids['lead'])
+        self.assertEqual(call('boss',filtered)['summary']['total'],1)
+        call('boss',review,dict(action='approve'))
+        self.assertEqual(call('staff',P+'/me')['payout_account'],'001234')
+        call('lead',S,dict(action='bind',profile=pid,account=ids['work'],team=team))
+        row=call('boss',path)
+        self.assertEqual(row['report_link_scope']['account_ids'],[ids['work']])
+        call('boss',path,dict(revision=row['revision'],lead_id=None),409,'PUT')
+        call('boss',path,dict(revision=row['revision'],full_name='New Name'),method='PUT')
+        self.assertEqual(call('staff','/api/auth/me')['user']['full_name'],'New Name')
+        row=call('boss',path)
+        call('boss',path+'/resign',dict(revision=row['revision'],reason='Retiro'))
+        self.assertEqual(call('boss',path)['binding_history'][0]['end_reason'],'resigned')
+        self.assertTrue(call('staff',P+'/me')['last_day'])
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE users SET team_creator_id=? WHERE id=?",(ids['other'],ids['work']))
+            db.commit()
+        self.assertFalse(call('boss',path)['binding_history'])
+        with patch('staff.accounts.datetime',wraps=datetime) as clock:
+            expiry={'portal_access_until':'2027-01-11 04:00:00'}
+            clock.utcnow.return_value=datetime(2027,1,11,3,59,59)
+            self.assertFalse(accounts.expired(expiry))
+            clock.utcnow.return_value=datetime(2027,1,11,4)
+            self.assertTrue(accounts.expired(expiry))
+        self.assertEqual(accounts.deadline(datetime(2026,12,22)),datetime(2027,1,11,4))
+        self.assertEqual(accounts.deadline(datetime(2026,2,1,3,59)),datetime(2026,2,11,4))
+        call('boss',path+'/reset-password',{})
+        enter(number)
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE staff_profiles SET portal_access_until='2020-01-01' WHERE id=?",(pid,))
+            db.commit()
+        call('staff',P+'/me',status=401)
+        call('staff',login,dict(username=number,password='Secret23!'),403)
+        call('boss',path+'/reset-password',{},409)
+        call('staff',login,dict(username=second,password='Secret23!'))
+        call('root',B,dict(profile_id=bo,reason='Risk'),201)
+        call('staff',P+'/me',status=401)
+        call('staff',login,dict(username=second,password='Secret23!'),403)
+
+
+class StaffV3Upgrade(base.PolicyTest):
+    def check_policy(self,a):
+        from staff import schema
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE users SET must_change_password=1 WHERE role='admin'")
+            db.execute('DROP TABLE staff_lead_codes')
+            db.execute("""CREATE TABLE staff_lead_codes(
+                lead_id INTEGER PRIMARY KEY REFERENCES users(id),
+                code TEXT NOT NULL UNIQUE CHECK(length(code) BETWEEN 2 AND 8 AND upper(code)=code),
+                next_seq INTEGER NOT NULL,updated_by INTEGER REFERENCES users(id),updated_at TIMESTAMP NOT NULL)""")
+            db.execute("""INSERT INTO staff_lead_codes SELECT id,'HIST',27,id,CURRENT_TIMESTAMP
+                          FROM users WHERE role='admin' LIMIT 1""")
+            db.commit()
+            for _ in range(2):
+                schema.init(db)
+                db.commit()
+            if db.db_type=='sqlite':
+                a.init_db()
+            row=db.execute("""SELECT staff_lead_codes.country,code,next_seq,must_change_password FROM staff_lead_codes
+                              JOIN users u ON u.id=lead_id""").fetchone()
+            self.assertEqual((row['country'],row['code'],row['next_seq'],row['must_change_password']),('ve','HIST',27,1))
+            db.execute("""INSERT INTO staff_lead_codes(lead_id,country,code,next_seq,updated_by,updated_at)
+                          SELECT lead_id,'bo','Q',1,updated_by,CURRENT_TIMESTAMP FROM staff_lead_codes""")
+            db.commit()

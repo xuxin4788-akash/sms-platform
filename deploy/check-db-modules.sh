@@ -26,9 +26,12 @@ try:
     from cases.schema import contract as cases_contract
     c.execute(cases_contract())
     print("分案与回款 v1 权限、规则冻结及去重索引检查通过")
-    print("档案 v2 全部字段、权限及索引契约通过")
+    print("档案 v3 全部字段、权限及索引契约通过")
     specs={
-      'staff_profiles':'id number full_name team_id lead_id enabled revision created_by created_at',
+      'staff_profiles':'id number full_name team_id lead_id enabled revision created_by created_at country portal_user_id payout_method payout_account payout_confirmed_at resigned_at resign_reason resigned_by portal_access_until',
+      'staff_profile_change_requests':'id profile_id team_id requested_by status changes_json previous_json note reviewed_by review_note created_at reviewed_at',
+      'staff_lead_codes':'lead_id country code next_seq updated_by updated_at',
+      'staff_invite_links':'id country recruiter_id',
       'staff_bindings':'id profile_id account_id slot bound_by started_at ended_at ended_by end_reason',
       'staff_requests':'id binding_id requested_by requested_at decision decided_by decided_at',
       'staff_documents':'profile_id field ciphertext version',
@@ -49,7 +52,9 @@ try:
         ok=ok and not missing and grants==required
     for name,table,keys,predicate in [('staff_account','staff_bindings',['account_id'],'ended_at IS NULL'),
             ('staff_slot','staff_bindings',['profile_id','slot'],'ended_at IS NULL'),
-            ('staff_pending','staff_requests',['binding_id'],'decision IS NULL')]:
+            ('staff_pending','staff_requests',['binding_id'],'decision IS NULL'),
+            ('staff_portal_user','staff_profiles',['portal_user_id'],'portal_user_id IS NOT NULL'),
+            ('staff_change_one_pending','staff_profile_change_requests',['profile_id'],"status = 'pending'::text")]:
         rows=query("""SELECT i.indisvalid AND i.indisready AND i.indisunique,
             ARRAY(SELECT pg_get_indexdef(i.indexrelid,n,true) FROM generate_series(1,i.indnkeyatts) AS n),
             pg_get_expr(i.indpred,i.indrelid) FROM pg_index i WHERE i.indexrelid=to_regclass(%s) AND i.indrelid=to_regclass(%s)""",
@@ -58,7 +63,9 @@ try:
         print(name,'唯一索引检查',good)
         ok=ok and good
     key=os.getenv('STAFF_DOCUMENT_KEY','')
-    print('档案字段、表权限和三项索引检查',ok)
+    print('档案字段、表权限和五项索引检查',ok)
+    if not ok:
+        raise RuntimeError('Invalid staff v3 schema')
     print('证件密钥格式及分机密钥区分检查',bool(re.fullmatch('[a-fA-F0-9]{64}',key)) and key.lower()!=os.getenv('EXTENSION_KEY','').lower())
     db.rollback()
     db.close()

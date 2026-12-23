@@ -1939,7 +1939,8 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
                 try:
                     row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
                     s = (row[0] or '') if row else ''
-                    return 'role' in s and 'CHECK' in s
+                    # Independent checks (e.g. must_change_password) must not rebuild users.
+                    return bool(re.search(r'CHECK\s*\(\s*"?role"?\s+IN\s*\(', s, re.I))
                 except Exception:
                     return False
 

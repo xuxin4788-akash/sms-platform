@@ -11,7 +11,9 @@ export const names = {
     ...questions,power_backup:'¿Cuentas con métodos de respaldo eléctrico?',power_backup_other:'Otro'
 };
 const states = 'Amazonas|Anzoátegui|Apure|Aragua|Barinas|Bolívar|Carabobo|Cojedes|Delta Amacuro|Falcón|Guárico|Lara|La Guaira|Mérida|Miranda|Monagas|Nueva Esparta|Portuguesa|Sucre|Táchira|Trujillo|Yaracuy|Zulia|Distrito Capital'.split('|');
-const power = ['Mini UPS','Powerbank','Estación de Energía','Planta Eléctrica','Ninguno'];
+export const regions=country=>country==='bo'?'Beni|Chuquisaca|Cochabamba|La Paz|Oruro|Pando|Potosí|Santa Cruz|Tarija'.split('|'):states;
+export const countryField='<label>País<select required name="country"><option value="ve">Venezuela</option><option value="bo">Bolivia</option></select></label>';
+export const power = ['Mini UPS','Powerbank','Estación de Energía','Planta Eléctrica','Ninguno'];
 const uploads = {front:'Foto de Cédula de Identidad',portrait:'Foto del empleado',resume:'CV / Hoja de Vida'};
 const images = 'image/jpeg,image/png,image/webp';
 
@@ -19,13 +21,15 @@ export function applicationForm(form,send,admin=false) {
     const input = (name,attrs='')=>`<label><span>${names[name]}</span><input required name="${name}" ${attrs}></label>`;
     form.innerHTML = `<section><h2>01 · Datos personales</h2><div class="hire-grid">
         ${admin?'<label><span>ID de reclutador</span><input required type="number" min="1" name="recruiter_id"></label>':''}
+        ${form.dataset.country?`<p>${form.dataset.country==='bo'?'Bolivia':'Venezuela'}</p>`:countryField}
         ${input('email','type="email" maxlength="254" pattern=".+@.+[.].+"')}
         ${input('first_names','maxlength="100"')}${input('last_names','maxlength="100"')}
         ${input('age','type="number" min="18" max="80"')}
-        ${input('identity','minlength="4" maxlength="48"')}
+        <div>${input('identity','autocomplete="off" pattern="[A-Za-z0-9]{4,48}" maxlength="48"')}
+        <small>Solo letras y números, sin espacios ni símbolos (ej. V12345678)</small></div>
         ${input('contact_phone','type="tel" maxlength="64"')}
         <label><span>Estado de Residencia</span><select name="residence_state" required>
-        <option value="">Selecciona un estado</option>${states.map(s=>`<option translate="no" value="${s}">${s}</option>`).join('')}</select></label>
+        <option value="">Selecciona un estado</option>${regions(form.dataset.country).map(s=>`<option translate="no" value="${s}">${s}</option>`).join('')}</select></label>
         </div></section>
         <section><h2>02 · Horario y equipos</h2>
         ${Object.entries(questions).map(([key,q])=>`<fieldset><legend>${q}</legend>
@@ -35,11 +39,15 @@ export function applicationForm(form,send,admin=false) {
         <div>${power.map(v=>`<label><input type="checkbox" name="power_backup" value="${v}"> ${v}</label>`).join('')}
         <label><input type="checkbox" data-other> Otro</label></div>
         <input name="power_backup_other" maxlength="120" placeholder="Especifica el respaldo" disabled hidden></fieldset></section>
-        <section><h2>03 · Documentos</h2>
+        <section><h2>03 · Documentos</h2><p>Envía tus documentos solo por este formulario HTTPS. Se transmiten cifrados. No compartas el enlace.</p>
         ${Object.entries(uploads).map(([key,title])=>`<label class="hire-file"><strong>${title}</strong>
         <small>${key==='resume'?'PDF, JPG, PNG o WebP · 2 MB':'JPG, PNG o WebP · 4 MB · 16 MP'}</small>
         <input type="file" required name="${key}" accept="${images}${key==='resume'?',application/pdf':''}"></label>`).join('')}
         <p role="alert"></p><button type="submit" class="primary">Enviar postulación</button></section>`;
+    if(form.elements.country) form.elements.country.onchange=e=>{
+        form.elements.residence_state.length=1;
+        for(const name of regions(e.target.value)) form.elements.residence_state.add(new Option(name,name));
+    };
     const error=form.querySelector('[role=alert]'), button=form.querySelector('[type=submit]');
     const other=form.querySelector('[data-other]'), text=form.elements.power_backup_other;
     const boxes=[...form.querySelectorAll('[type=checkbox]')];
@@ -60,7 +68,7 @@ export function applicationForm(form,send,admin=false) {
             error.textContent='Indica el respaldo eléctrico o selecciona Ninguno.'; return;
         }
         const phone=form.elements.contact_phone.value.replace(/[ ().-]/g,'');
-        if(!/^\+?[0-9]{7,15}$/.test(phone)||!(/^[A-Za-z0-9][A-Za-z0-9 ./-]{3,47}$/).test(form.elements.identity.value.trim())){
+        if(!/^\+?[0-9]{7,15}$/.test(phone)||!(/^[A-Za-z0-9]{4,48}$/).test(form.elements.identity.value)){
             error.textContent='Revisa el teléfono y la cédula.'; return;
         }
         for(const key of Object.keys(uploads)){
