@@ -1,4 +1,5 @@
 """Read-only reporting views, registered without a Blueprint endpoint prefix."""
+from contextlib import contextmanager
 import io
 import json
 import re
@@ -58,6 +59,24 @@ def install(app, deps):
     stats_cache_namespace = deps.stats_cache_namespace
     table_columns = deps.table_columns
     tz_date_expr = deps.tz_date_expr
+
+    @contextmanager
+    def optional_query(db):
+        if db.db_type != 'postgres':
+            yield
+            return
+        db.execute('SAVEPOINT sms_panel')
+        try:
+            yield
+        except Exception:
+            db.execute('ROLLBACK TO SAVEPOINT sms_panel')
+            raise
+        finally:
+            db.execute('RELEASE SAVEPOINT sms_panel')
+
+    def utc_bound(day, offset, end=False):
+        value = datetime.strptime(day, '%Y-%m-%d')
+        return value + timedelta(days=int(end), hours=4 if offset is None else -offset)
 
     @app.route('/api/sms/statistics', methods=['GET'])
     @login_required
@@ -135,7 +154,8 @@ def install(app, deps):
         # ---------------------------------------------------------------
         recon = None
         try:
-            recon = _sms_reconciliation_block(db, g.user, date_from, date_to, account_filter, account_params, rtz_offset, report_tz)
+            with optional_query(db):
+                recon = _sms_reconciliation_block(db, g.user, date_from, date_to, account_filter, account_params, rtz_offset, report_tz)
         except Exception as e:
             recon = {'total': 0, 'submitted': 0, 'delivered': 0, 'in_flight': 0, 'rejected': 0,
                      'failed': 0, 'simulated': 0, 'billing_parts': 0, 'delivery_rate': 0.0,
@@ -155,18 +175,9 @@ def install(app, deps):
             today_total = recon.get('total', 0)
         else:
             tday = (datetime.utcnow() + timedelta(hours=_py_offset)).strftime('%Y-%m-%d')
-            today_row = db.execute(
-                f"""SELECT
-                  COALESCE(SUM(CASE WHEN r.api_code=0 AND r.status NOT IN ('pending','verifying') THEN 1 ELSE 0 END),0) AS accepted,
-                  COUNT(*) AS total
-                FROM sms_attempts r
-                WHERE coalesce(r.api_msg,'') NOT LIKE '%simulado%'
-                  AND {tz_date_expr('coalesce(r.sent_at, r.created_at)', rtz_offset)} = ?
-                  {_recon_scope_sql(g.user)}{(' AND r.created_by = ?' if account_filter else '')}""",
-                [tday] + _recon_scope_params(g.user) + list(account_params)
-            ).fetchone()
-            top_sent = int(today_row['accepted'] or 0)
-            today_total = int(today_row['total'] or 0)
+            today_row = next((x for x in recon['by_day'] if x['date'] == tday), {})
+            top_sent = today_row.get('submitted', 0)
+            today_total = today_row.get('total', 0)
 
         today_sent = top_sent
         total_sent = recon.get('submitted', 0)
@@ -229,14 +240,15 @@ def install(app, deps):
             if not hday:
                 _with_data = [d['date'] for d in last_7_days if int(d.get('count') or 0) > 0]
                 hday = _with_data[-1] if _with_data else last_7_days[-1]['date']
-            hourly = _sms_hourly_series(db, g.user, hday, rtz_offset,
+            with optional_query(db):
+                hourly = _sms_hourly_series(db, g.user, hday, rtz_offset,
                                         account_filter, account_params, report_tz)
         except Exception as e:
-            app.logger.exception("hourly series failed (degraded dashboard): %s", e)
-            hourly = {'date': None, 'slots': [], 'report_tz': report_tz}
+            hourly = {'error_id': _log_error(e), 'error': 'Error interno del servidor', 'date': None, 'slots': [], 'report_tz': report_tz}
 
         return jsonify(
             {
+            'degraded': bool(recon.get('error') or hourly.get('error')),
             'today_sent': today_sent,
             'today_total': today_total,
             'total_sent': total_sent,
@@ -267,10 +279,10 @@ def install(app, deps):
                    COALESCE(SUM(CASE WHEN r.api_code=0 AND r.status NOT IN ('pending','verifying') THEN 1 ELSE 0 END),0) AS submitted
             FROM sms_attempts r
             WHERE coalesce(r.api_msg,'') NOT LIKE '%simulado%'
-              AND {tz_date_expr(dtcol, rtz_offset)} = ?
+              AND {dtcol} >= ? AND {dtcol} < ?
               {scope_sql}{account_filter}
             GROUP BY 1 ORDER BY 1""",
-            [day] + scope_params + list(account_params)
+            [utc_bound(day, rtz_offset), utc_bound(day, rtz_offset, True)] + scope_params + list(account_params)
         ).fetchall()
         by_bucket = {int(x['bucket']): (int(x['total'] or 0), int(x['submitted'] or 0)) for x in rows}
         slots = []
@@ -309,11 +321,11 @@ def install(app, deps):
         rwhere = ["coalesce(r.api_msg,'') NOT LIKE '%simulado%'"]
         rparams = []
         if date_from:
-            rwhere.append(f"{tz_date_expr(dtcol, rtz_offset)} >= ?")
-            rparams.append(date_from)
+            rwhere.append(f"{dtcol} >= ?")
+            rparams.append(utc_bound(date_from, rtz_offset))
         if date_to:
-            rwhere.append(f"{tz_date_expr(dtcol, rtz_offset)} <= ?")
-            rparams.append(date_to)
+            rwhere.append(f"{dtcol} < ?")
+            rparams.append(utc_bound(date_to, rtz_offset, True))
         scope_r_params = []
         if user['role'] == 'team_admin':
             recon_scope = " AND (r.created_by IN (SELECT id FROM users WHERE role<>'staff_member' AND (id=? OR team_creator_id=?)))"
@@ -325,8 +337,8 @@ def install(app, deps):
         if account_filter:
             recon_acct = ' AND r.created_by = ?'
 
-        recon_sql = f"""
-        SELECT
+        recon_series = db.execute(f"""
+        SELECT {tz_date_expr(dtcol, rtz_offset)} AS dia,
           count(*) AS total,
           count(CASE WHEN r.billed_segments>0 THEN 1 END) AS billable_attempts,
           count(CASE WHEN r.status='verifying' AND r.billed_segments=0 THEN 1 END) AS unproven,
@@ -341,42 +353,12 @@ def install(app, deps):
           coalesce(sum(CASE WHEN coalesce(r.api_msg,'') LIKE '%simulado%' THEN 1 ELSE 0 END),0) AS simulated
         FROM sms_attempts r
         WHERE {' AND '.join(rwhere)} {recon_scope}{recon_acct}
-    """
-        recon_row = db.execute(recon_sql, rparams + scope_r_params + acct_r_params).fetchone()
-        recon = {
-            'billable_attempts': recon_row['billable_attempts'],
-            'unproven': recon_row['unproven'],
-            'total': recon_row['total'],
-            'submitted': recon_row['submitted'],
-            'delivered': recon_row['delivered'],
-            'in_flight': recon_row['in_flight'],
-            'rejected': recon_row['rejected'],
-            'failed': recon_row['failed'],
-            'pending': recon_row['pending'],
-            'verifying': recon_row['verifying'],
-            'simulated': recon_row['simulated'],
-            'billing_parts': int(recon_row['billing_parts']),
-        }
-        # Carrier-style success rate = delivered / submitted
-        recon['delivery_rate'] = round(recon['delivered'] / recon['submitted'] * 100, 1) if recon['submitted'] else 0.0
-
-        recon_series = db.execute(
-            f"""
-        SELECT {tz_date_expr(dtcol, rtz_offset)} AS dia,
-          count(*) AS total,
-          coalesce(sum(CASE WHEN r.api_code=0 AND r.status NOT IN ('pending','verifying') THEN 1 ELSE 0 END),0) AS submitted,
-          coalesce(sum(CASE WHEN r.status='delivered' THEN 1 ELSE 0 END),0) AS delivered,
-          coalesce(sum(CASE WHEN r.status='sent' THEN 1 ELSE 0 END),0) AS in_flight,
-          coalesce(sum(CASE WHEN r.status='failed' AND r.api_code>0 THEN 1 ELSE 0 END),0) AS rejected,
-          coalesce(sum(CASE WHEN r.status='pending' THEN 1 ELSE 0 END),0) AS pending,
-          coalesce(sum(CASE WHEN r.status='verifying' THEN 1 ELSE 0 END),0) AS verifying,
-          coalesce(sum(r.billed_segments),0) AS billing_parts
-        FROM sms_attempts r
-        WHERE {' AND '.join(rwhere)} {recon_scope}{recon_acct}
         GROUP BY 1 ORDER BY 1
-        """,
-            rparams + scope_r_params + acct_r_params
-        ).fetchall()
+        """, rparams + scope_r_params + acct_r_params).fetchall()
+        fields = ('total', 'billable_attempts', 'unproven', 'billing_parts', 'submitted', 'delivered',
+                  'in_flight', 'rejected', 'failed', 'pending', 'verifying', 'simulated')
+        recon = {field: sum(int(row[field]) for row in recon_series) for field in fields}
+        recon['delivery_rate'] = round(recon['delivered'] / recon['submitted'] * 100, 1) if recon['submitted'] else 0.0
         recon['by_day'] = [
             {'date': (None if x['dia'] is None else str(x['dia'])), 'total': x['total'], 'submitted': x['submitted'],
              'delivered': x['delivered'], 'in_flight': x['in_flight'],

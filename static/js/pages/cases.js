@@ -143,13 +143,9 @@ async function mount(host) {
             await analyticsView(view,tab,clients,(await get('rules')).rules,team.value,actions);
         } else if (tab==='clients') {
             const {stages}=await get('stages');
-            const list=id=>stages.filter(s=>s.client_id===id&&s.is_active).map(s=>esc(s.code)+' · '+esc(s.name)).join(', ');
-            const row=(s={})=>`<div class="stage-row">
-                <label>Código<input data-code maxlength="32" required value="${esc(s.code)}" ${s.id?'readonly':''}></label>
-                <label>Nombre<input data-name maxlength="100" required value="${esc(s.name)}"></label>
-                <label>Orden<input data-order type="number" required value="${s.sort_order??0}"></label></div>`;
-            const values=el=>({name:el.querySelector('[data-name]').value,sort_order:Number(el.querySelector('[data-order]').value)});
-            const stage=el=>({...values(el),code:el.querySelector('[data-code]').value});
+            const list=id=>stages.filter(s=>s.client_id===id&&s.is_active).map(s=>esc(s.code)).join(', ');
+            const row=()=>`<label>Código<input data-code maxlength="32" required></label>`;
+            const stage=el=>({code:el.querySelector('[data-code]').value});
             view.innerHTML=`<form><label>Código<input name="code" required maxlength="120"></label>
                 <label>Cliente<input name="name" required maxlength="120"></label>
                 <label>País<input name="country" placeholder="MX" required pattern="[A-Za-z]{2}"></label>
@@ -185,7 +181,7 @@ async function mount(host) {
                 const removed=dialog.querySelector('[data-removed]');
                 function draw(){
                     dialog.querySelector('[data-list]').innerHTML=stages.filter(s=>s.client_id===id&&(s.is_active||removed.checked)).map(s=>
-                        `<form data-sid="${esc(s.id)}">${row(s)}${s.is_active?'<button>Guardar</button><button type="button" data-disable>Quitar</button>':'<button>Restaurar</button>'}</form>`).join('');
+                        `<form data-sid="${esc(s.id)}">${esc(s.code)}${s.is_active?'<button type="button" data-disable>Quitar</button>':'<button>Restaurar</button>'}</form>`).join('');
                 }
                 removed.onchange=draw;
                 draw();
@@ -198,7 +194,7 @@ async function mount(host) {
                     const error=dialog.querySelector('[role=alert]');
                     error.textContent='';
                     try{
-                        const result=sid?await post('stages/'+sid,disable?{is_active:false}:{...values(form),is_active:true},'PUT'):
+                        const result=sid?await post('stages/'+sid,{is_active:!disable},'PUT'):
                             await post('stages',{...stage(form),client_id:id});
                         const prior=stages.find(s=>s.id===result.id);
                         if(prior)Object.assign(prior,result);else stages.push({...result,account_count:0});

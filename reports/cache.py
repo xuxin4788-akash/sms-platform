@@ -40,6 +40,7 @@ def install(app, deps):
                 return None
             return json.loads(row['payload'])
         except Exception:
+            get_db().rollback()
             return None
 
 
@@ -94,13 +95,12 @@ def install(app, deps):
             @wraps(fn)
             def wrapper(*args, **kwargs):
                 force_refresh = request.args.get('refresh') in ('1', 'true', 'yes')
-                qs = '&'.join(
-                    f"{k}={v}" for k, v in sorted(request.args.items()) if k != 'refresh'
-                )
+                qs = json.dumps(sorted((k, v) for k, v in request.args.items() if k != 'refresh'))
                 uid = getattr(g, 'user', None)
                 uid = uid['id'] if uid else 0
                 role = (getattr(g, 'user', None) or {}).get('role', 'anon')
-                cache_key = f"{namespace}|u{uid}|{role}|{qs}"
+                team = (g.user or {}).get('team_creator_id') if role != 'team_admin' else uid
+                cache_key = f"{namespace}|u{uid}|{role}|{team}|{qs}"
                 if not force_refresh:
                     hit = _stats_cache_get(cache_key)
                     if hit is not None:
@@ -122,7 +122,7 @@ def install(app, deps):
                         payload = resp.get_json()
                     except Exception:
                         payload = None
-                if not isinstance(payload, dict):
+                if status != 200 or not isinstance(payload, dict) or payload.get('degraded') or payload.get('error'):
                     return result
                 payload['cached'] = False
                 payload['cache_ttl_minutes'] = STATS_CACHE_TTL_SECONDS // 60

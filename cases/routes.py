@@ -224,8 +224,6 @@ def install(app, get_db, login_required):
                 one(db, team, 'case_clients', cid)
             include = request.args.get('include_inactive', 'true').lower() not in ('0', 'false')
             return jsonify(stages=stages.dictionary(db, team, cid, include))
-        if not sid:
-            require('sort_order' in body)
         old = one(db, team, 'case_stages', sid) if sid else {}
         key = stages.save(db, team, g.user['id'], body, old)
         return jsonify(one(db, team, 'case_stages', key)), 200 if sid else 201
@@ -328,9 +326,9 @@ def install(app, get_db, login_required):
             )
             initial = body.get('stages', [])
             require(isinstance(initial, list))
-            for order, stage in enumerate(initial, 1):
+            for stage in initial:
                 require(isinstance(stage, dict) and set(stage) <= {'code', 'name', 'sort_order'})
-                stages.save(db, team, g.user['id'], dict({'sort_order': order}, **stage, client_id=cid), {})
+                stages.save(db, team, g.user['id'], dict(stage, client_id=cid), {})
         return jsonify(one(db, team, 'case_clients', cid)), 200 if old else 201
 
     @route('rules', ('GET', 'POST'))

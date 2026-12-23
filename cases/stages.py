@@ -57,8 +57,13 @@ def catalog(db, team):
 def save(db, team, actor, body, old):
     allowed = {'name', 'sort_order', 'team_id'} | ({'is_active'} if old else {'code', 'client_id'})
     require(set(body) <= allowed)
-    name = label(body.get('name', old.get('name')))
-    order = body.get('sort_order', old.get('sort_order', 0))
+    name = body.get('name')
+    if name is None or (isinstance(name, str) and not name.strip()):
+        name = old.get('name') or body.get('code')
+    name = label(name)
+    order = body.get('sort_order')
+    if order is None or (isinstance(order, str) and not order.strip()):
+        order = old.get('sort_order', 0)
     enabled = body.get('is_active', bool(old.get('is_active', True)))
     require(len(name) <= 100 and type(order) is int and -(2**31) <= order < 2**31 and type(enabled) is bool)
     now = datetime.utcnow()

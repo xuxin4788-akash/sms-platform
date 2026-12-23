@@ -278,7 +278,7 @@ async function mount(host){
         const catalog=await api('/api/cases/stages?team_id='+team.value);
         if(rev!==revision||!root.isConnected)return;
         const fields=select('stage_id','Cliente · Etapa',Object.fromEntries(catalog.stages.filter(s=>s.is_active&&s.client_active)
-            .map(s=>[s.id,[s.client_code,s.code,s.name].filter(Boolean).join(' · ')])))+
+            .map(s=>[s.id,[s.client_code,s.code].filter(Boolean).join(' · ')])))+
             select('country','País',countries)+label('Desde',`<input name="effective_from" type="date" value="${today}" required>`)+amount('rate','Base diaria');
         const rows=rates.map(r=>[stageTitle(r.client_code,r.stage_code),countries[r.country],r.effective_from,money(r.daily_base_micros)]);
         const form=dialog(root,'Bases diarias',fields+btn('import','Importar bases')+

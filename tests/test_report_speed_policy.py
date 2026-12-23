@@ -107,6 +107,29 @@ class ReportSpeed(base.PolicyTest):
         self.assertEqual(team["total_cost"], 1.50)
         self.assertEqual(client.get(url + "&user_id=" + str(uid)).get_json()["my_team"]["total"], 4)
 
+        stats = "/api/sms/statistics?date_from=2026-04-01&date_to=2026-04-01"
+        execute = a.DBWrapper.execute
+        for hourly in (False, True):
+            def interrupt(db, sql, params=None):
+                if 'FROM sms_attempts r' in sql and ('AS bucket' in sql) == hourly:
+                    if db.db_type == 'postgres':
+                        execute(db, "DO $$ BEGIN RAISE EXCEPTION 'cancel' USING ERRCODE='57014'; END $$")
+                    raise TimeoutError()
+                return execute(db, sql, params)
+
+            with patch.object(a.DBWrapper, 'execute', interrupt):
+                result = client.get(stats + '&refresh=1')
+                self.assertEqual(result.status_code, 200)
+                self.assertTrue(result.json['degraded'])
+                self.assertTrue(result.json['hourly' if hourly else 'reconciliation']['error_id'])
+                self.assertNotIn('cost', result.text)
+            fresh = client.get(stats)
+            self.assertFalse(fresh.json['degraded'])
+            self.assertTrue(client.get(stats).json['cached'])
+        for tz in ('local', 'carrier', 'utc'):
+            report = client.get(stats + '&report_tz=' + tz).json
+            self.assertEqual(report['reconciliation']['total'], sum(r['total'] for r in report['reconciliation']['by_day']))
+            self.assertEqual(sum(r['total'] for r in report['hourly']['slots']), report['total_all'])
         root = a.app.test_client()
         self.assertEqual(
             root.post("/api/auth/login", json=dict(username="auditboss", password="sample123")).status_code,

@@ -77,7 +77,7 @@ export function createPage({
                 stage.dataset.initial=current?.stage_id||'';
                 client.onchange=()=>{
                     stage.replaceChildren(new Option('Sin etapa',''));
-                    for(const s of active.filter(s=>s.client_id===client.value))stage.add(new Option(s.code+' · '+s.name,s.id));
+                    for(const s of active.filter(s=>s.client_id===client.value))stage.add(new Option(s.code,s.id));
                 };
                 client.onchange();
                 if(current){
@@ -196,7 +196,7 @@ export function createPage({
                 try{
                     const {history}=await api('/api/cases/account-stages/'+btn.dataset.history+'/history?team_id='+btn.dataset.team);
                     showModal('Historial de etapas','<div class="table-container"><table><thead><tr><th>Cliente</th><th>Etapa</th><th>Desde</th><th>Hasta</th><th>Nota</th></tr></thead><tbody>'+
-                        history.map(h=>'<tr>'+[h.client_code,h.code+' · '+h.name,formatDate(h.started_at),h.ended_at?formatDate(h.ended_at):'—',h.note].map(v=>'<td>'+escapeHtml(v||'—')+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>');
+                        history.map(h=>'<tr>'+[h.client_code,h.code,formatDate(h.started_at),h.ended_at?formatDate(h.ended_at):'—',h.note].map(v=>'<td>'+escapeHtml(v||'—')+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>');
                 }catch(err){showToast(err.message,'error');}
             };
             if(!stageManagement)container.querySelector('[data-stage-tools]')?.remove();

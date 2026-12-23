@@ -61,6 +61,8 @@ class ContactPage(base.PolicyTest):
 
         full = fetch()
         self.assertEqual(names(full),'DBCA')
+        self.assertEqual(full['contacts'][2]['last_call']['duration'], 11)
+        self.assertEqual(fetch('sort=newest&per_page=2')['contacts'][1]['sms_count'], 2)
         self.assertEqual([(r['sms_count'],r['call_count'],r['talk_time'],r['email_count'])
                           for r in full['contacts']],[(0,0,0,3),(1,2,11,3),(2,2,22,3),(2,2,22,3)])
         for sort,expected in [('calls_asc','DBCA'),('calls_desc','CABD'),('sms_asc','DBCA'),
@@ -109,6 +111,15 @@ class ContactPage(base.PolicyTest):
 
         if postgres:
             self.check_plans(a, outsider, fetch)
+            execute = a.DBWrapper.execute
+
+            def cancel_recent(db, sql, params=None):
+                if 'FROM voice_records WHERE RIGHT' in sql:
+                    execute(db, "DO $$ BEGIN RAISE EXCEPTION 'cancel' USING ERRCODE='57014'; END $$")
+                return execute(db, sql, params)
+
+            with patch.object(a.DBWrapper, 'execute', cancel_recent):
+                self.assertTrue(all(r['last_call'] is None for r in fetch(uid=team)['contacts']))
 
     def check_plans(self, a, outsider, fetch):
         # Give the planner a selective member without disabling sequential scans.
@@ -127,7 +138,7 @@ class ContactPage(base.PolicyTest):
         plans = {}
         execute = a.DBWrapper.execute
         def capture(db, sql, params=None):
-            if 'WITH visible AS' in sql or 'FROM voice_records WHERE (phone LIKE' in sql:
+            if 'WITH visible AS' in sql or 'FROM voice_records WHERE RIGHT' in sql:
                 key = 'page' if 'WITH visible AS' in sql else 'last'
                 plans[key] = execute(db,'EXPLAIN (FORMAT JSON) '+sql,params).fetchone()['QUERY PLAN'][0]['Plan']
             return execute(db,sql,params)

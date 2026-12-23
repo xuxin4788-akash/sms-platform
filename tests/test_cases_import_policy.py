@@ -434,7 +434,9 @@ class Analytics(base.PolicyTest):
             'clients', dict(code='C', name='C', country='MX', currency='MXN'), who='other', status=201
         )['id']
         first = req('stages', dict(client_id=cid, code='D0', name='Day', sort_order=10), status=201)['id']
-        second = req('stages', dict(client_id=cid, code='S1', name='Late', sort_order=0), status=201)['id']
+        created = req('stages', dict(client_id=cid, code='S1'), status=201)
+        self.assertEqual((created['name'], created['sort_order']), ('S1', 0))
+        second = created['id']
         foreign = req(
             'stages',
             dict(client_id=other_cid, code='D0', name='Other', sort_order=0),

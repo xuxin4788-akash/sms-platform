@@ -75,6 +75,7 @@ class PayrollBrowser(unittest.TestCase):
             expect(rows).to_have_count(2)
             self.assertEqual(requests, [])
             click('rates')
+            expect(p.locator('dialog [name=stage_id] option').last).to_have_text('AC · S1')
             p.fill('[name=effective_from]', '2026-01-01')
             p.fill('[name=rate]', '10.000001')
             save()
@@ -127,6 +128,7 @@ class PayrollBrowser(unittest.TestCase):
             expect(rows).to_have_count(2)
             self.assertEqual(requests, [])
             click('rates')
+            expect(p.locator('dialog [name=stage_id] option').last).to_have_text('AC · S1')
             p.click('[data-op=import]')
             with p.expect_download() as dl:
                 p.click('[data-template]')

@@ -349,13 +349,10 @@ def install(app, deps):
         scope = ' AND (' + scope + ')'
         sparams = list(sparams)
 
-        tails8 = sorted({re.sub(r'\D', '', str(c['phone']))[-8:]
-                         for c in contacts
-                         if re.sub(r'\D', '', str(c['phone'] or ''))})
-        if not tails8:
-            return out
-        like_clause = ' OR '.join(['phone LIKE ?'] * len(tails8))
-        like_params = [f'%{t}' for t in tails8]
+        # Keep the all-time lookup separate from the 180-day counts.
+        suffix = 'RIGHT(phone,8)' if get_db().db_type == 'postgres' else 'substr(phone,-8)'
+        tails = sorted({k[-8:] for k in keys})
+        placeholders = ','.join('?' for _ in tails)
 
         def _consider(rows, channel):
             for r in rows:
@@ -383,11 +380,12 @@ def install(app, deps):
         try:
             rows = get_db().execute(
                 "SELECT phone, status, duration, answer_at, initiated_at, finished_at, created_at "
-                "FROM voice_records WHERE (" + like_clause + ")" + scope,
-                like_params + sparams).fetchall()
+                f"FROM voice_records WHERE {suffix} IN ({placeholders})" + scope,
+                tails + sparams).fetchall()
             _consider(rows, 'voice')
-        except Exception:
-            pass
+        except Exception as exc:
+            get_db().rollback()
+            _log_error(exc)
         return out
 
 
@@ -514,9 +512,14 @@ def install(app, deps):
         if early:
             params.extend([per_page, offset])
 
-        # Collapse repeated raw numbers before normalizing. Group again by tail
-        # so different formats combine and duplicate contacts never multiply counts.
-        # Keep the original record visibility independent of contact ownership.
+        # Restrict both aggregates before grouping. Avoid regex on the
+        # common numeric path, preserving formatted and short numbers.
+        if db.db_type == 'postgres':
+            def tail(alias, normalized):
+                return (f"CASE WHEN translate(right({alias}.phone,10),'0123456789','')='' "
+                        f"THEN right({alias}.phone,10) ELSE {normalized} END")
+            sms_key = tail('sr', sms_key)
+            voc_key = tail('vr', voc_key)
         filters = ''.join(' AND ' + cond for cond, _ in activity_filters)
         params.extend(rec_params * 2)
         params.extend(val for _, val in activity_filters)
@@ -532,16 +535,14 @@ def install(app, deps):
                 FROM contacts c WHERE {where}{limit}
             ), phones AS (SELECT DISTINCT k FROM visible),
             sms AS (
-                SELECT {sms_key} AS k, SUM(sr.n) AS n FROM (
-                    SELECT sr.phone, COUNT(*) AS n FROM sms_records sr
-                    WHERE {_sms_cond} GROUP BY sr.phone
-                ) sr GROUP BY 1
+                SELECT p.k, COUNT(*) AS n FROM sms_records sr
+                JOIN phones p ON p.k={sms_key}
+                WHERE {_sms_cond} GROUP BY p.k
             ), calls AS (
-                SELECT {voc_key} AS k, SUM(vr.n) AS n, SUM(vr.t) AS t FROM (
-                    SELECT vr.phone, COUNT(*) AS n,
-                           SUM(CASE WHEN vr.status='completed' THEN vr.duration ELSE 0 END) AS t
-                    FROM voice_records vr WHERE {_voc_cond} GROUP BY vr.phone
-                ) vr GROUP BY 1
+                SELECT p.k, COUNT(*) AS n,
+                       SUM(CASE WHEN vr.status='completed' THEN vr.duration ELSE 0 END) AS t
+                FROM voice_records vr JOIN phones p ON p.k={voc_key}
+                WHERE {_voc_cond} GROUP BY p.k
             ), metrics AS (
                 SELECT p.k, COALESCE(sms_s.n,0) AS sms_count,
                        COALESCE(voc_s.n,0) AS call_count, COALESCE(voc_s.t,0) AS talk_time

@@ -2112,6 +2112,7 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 .case-panel button { font-weight:600; cursor:pointer; margin:2px; }
 .case-panel button:hover { border-color:#2563eb; }
 .case-panel button.selected,.case-panel button[data-action=commit] { background:#1d4ed8; color:white; border-color:#1d4ed8; }
+.case-panel label:has(> input[type=checkbox]) { display:inline-flex; align-items:center; gap:8px; }
 .case-panel label { display:grid; gap:6px; font-weight:600; font-size:13px; max-width:100%; }
 .case-panel .drop { width:100%; text-align:center; justify-items:center; padding:28px; border:2px dashed #9db9e5; background:#f5f9ff; border-radius:10px; }
 .case-panel textarea,.case-panel pre { font:14px/1.55 monospace; width:100%; background:#f6f8fb; padding:14px; max-height:360px; overflow:auto; }
