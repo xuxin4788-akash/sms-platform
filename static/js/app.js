@@ -518,7 +518,7 @@ function showMainApp() {
         }
     }
     document.getElementById('staff-home').style.display=canReview(state.user)?'flex':'none';
-    for (const id of ['cases-home','account-stages-home']) document.getElementById(id).style.display=canImport(state.user)?'flex':'none';
+    document.getElementById('cases-home').style.display=canImport(state.user)?'flex':'none';
     applyRoleSidebar(role, state.user.sidebar, perms, state.user.team_settlement, state.user.agent_voice, state.user.blocked_pages);
     personnelMenu(state.user);
     const requestedPage = hashPage();
@@ -550,8 +550,8 @@ async function refreshManagerMenu() {
         const before = {...prior};
         Object.assign(prior,user);
         document.getElementById('staff-home').style.display=canReview(user)?'flex':'none';
-        for (const id of ['cases-home','account-stages-home']) document.getElementById(id).style.display=canImport(user)?'flex':'none';
-        if (['case-imports','account-stages'].includes(state.currentPage) && !canImport(user)) navigateTo('dashboard');
+        document.getElementById('cases-home').style.display=canImport(user)?'flex':'none';
+        if (state.currentPage==='case-imports' && !canImport(user)) navigateTo('dashboard');
         applyRoleSidebar(user.role,user.sidebar,user.permissions,user.team_settlement,false,user.blocked_pages);
         personnelMenu(user);
         if(state.currentPage==='staff-roster'&&!user.staff_roster) navigateTo('dashboard');
@@ -671,6 +671,12 @@ function navigateTo(page) {
     previous.querySelectorAll('dialog.hire').forEach(d=>d.close());
     previous.replaceWith(content);
     page=page.split('?')[0];
+    document.getElementById('cases-home')?.classList.remove('active');
+    if(page==='account-stages'){
+        const u=state.user;
+        page=(u?.role==='admin'||(u?.role==='team_admin'&&u.permissions?.includes('users'))) && !u.blocked_pages?.includes('users')?'users':'dashboard';
+        history.replaceState(null,'','#/'+page);
+    }
     if(state.user?.role==='staff_member'){
         page='my-profile';
         if(hashPage()!==page) history.replaceState(null,'','#/my-profile');
@@ -713,11 +719,6 @@ function navigateTo(page) {
     closeSidebar();
     if (state.user?.blocked_pages?.includes(page)) return renderAccessDenied(content);
     switch (page) {
-        case 'account-stages':
-            if (!canImport(state.user)) return renderAccessDenied(content);
-            document.getElementById('account-stages-home').classList.add('active');
-            pageAction('accountStages','mount',[content],content);
-            break;
         case 'case-imports':
             if (!canImport(state.user)) return renderAccessDenied(content);
             document.getElementById('cases-home').classList.add('active');
@@ -1181,7 +1182,6 @@ let settlementRequest = 0;
 function nextSettlement() { return ++settlementRequest; }
 function currentSettlement() { return settlementRequest; }
 const pageLoaders = {
-    accountStages: () => import('./pages/account-stages.js'),
     cases: () => import('./pages/cases.js'),
     reports: () => import('./pages/reports.js'),
     config: () => import('./pages/config.js'),
@@ -1197,7 +1197,7 @@ const pageLoaders = {
 const loadedPages = new Map();
 
 function pageDependencies(name) {
-    if (name === 'cases' || name === 'accountStages') return {};
+    if (name === 'cases') return {};
     if (name === 'config') return {
         SMS_PRICING_COUNTRIES, VOICE_COUNTRY_LABELS, applyRoleSidebar, emailView,
         handleSessionExpiry, hideModal, loadPage, loadingHtml, menuRestriction, panelConfirm,

@@ -86,6 +86,91 @@ def mapping(s):
     require(s.get('repayment_dedup_fields', COMPOSITE) in (['external_tx_id'], COMPOSITE))
 
 
+METRICS = dict(
+    collected_amount='collected_amount_micros',
+    amount_recovery_rate='recovery_rate_bps',
+    collected_count='collected_count',
+    count_recovery_rate='count_recovery_rate_bps',
+)
+
+
+def intervals(spec):
+    require(set(spec) == {'mode', 'entries'})
+    entries = spec['entries']
+    require(isinstance(entries, list) and 1 <= len(entries) <= 200)
+    seen = set()
+    for entry in entries:
+        require(isinstance(entry, dict) and set(entry) == {'bucket', 'country', 'metric', 'tiers'})
+        key = label(entry['bucket']), entry['country']
+        require(key[0] == entry['bucket'] and key[1] in ('ve', 'bo', 'all') and key not in seen)
+        seen.add(key)
+        require(isinstance(entry['metric'], str) and entry['metric'] in METRICS)
+        tiers = entry['tiers']
+        require(isinstance(tiers, list) and 1 <= len(tiers) <= 100)
+        previous = None
+        for tier in tiers:
+            require(
+                isinstance(tier, dict)
+                and set(tier)
+                == {
+                    'min',
+                    'min_op',
+                    'max',
+                    'max_op',
+                    'rate_bps',
+                    'per_case_bonus_micros',
+                    'flat_bonus_micros',
+                }
+            )
+            lo, hi = tier['min'], tier['max']
+            left, right = tier['min_op'], tier['max_op']
+            require(lo is not None or hi is not None)
+            for value, op, valid in ((lo, left, ('>=', '>')), (hi, right, ('<=', '<'))):
+                if value is None:
+                    require(op is None)
+                else:
+                    integer(value)
+                    require(op in valid)
+            if lo is not None and hi is not None:
+                require(lo < hi or (lo == hi and left == '>=' and right == '<='))
+            if previous:
+                end = previous['max']
+                require(
+                    end is not None
+                    and lo is not None
+                    and (end < lo or (end == lo and (previous['max_op'] == '<' or left == '>')))
+                )
+            previous = tier
+            integer(tier['rate_bps'], 10000)
+            integer(tier['per_case_bonus_micros'])
+            integer(tier['flat_bonus_micros'])
+
+
+def interval_bonus(spec, sample):
+    require(isinstance(sample, dict) and set(sample) <= {'bucket', 'country', *METRICS.values()})
+    country = sample.get('country')
+    require(country in (None, 'all', 've', 'bo'))
+    bucket = label(sample.get('bucket'))
+    for field in METRICS.values():
+        integer(sample.get(field, 0))
+    options = {e['country']: e for e in spec['entries'] if e['bucket'] == bucket}
+    entry = options.get(country, options.get('all'))
+    if not entry:
+        return 0
+    value = sample.get(METRICS[entry['metric']], 0)
+    for t in entry['tiers']:
+        if t['min'] is not None and (value < t['min'] or value == t['min'] and t['min_op'] == '>'):
+            continue
+        if t['max'] is not None and (value > t['max'] or value == t['max'] and t['max_op'] == '<'):
+            continue
+        return integer(
+            sample.get('collected_amount_micros', 0) * t['rate_bps'] // 10000
+            + sample.get('collected_count', 0) * t['per_case_bonus_micros']
+            + t['flat_bonus_micros']
+        )
+    return 0
+
+
 def validate(kind, spec):
     if isinstance(spec, str):
         require(len(spec.encode()) <= 32768)
@@ -107,6 +192,8 @@ def validate(kind, spec):
                 integer(v)
         integer(spec['no_touch_days_bonus'])
         integer(spec['promise_overdue_bonus'])
+    elif kind == 'bonus_tiers' and spec.get('mode') == 'interval':
+        intervals(spec)
     elif kind == 'bonus_tiers':
         require(
             set(spec) == {'metric', 'buckets'} and spec['metric'] in ('recovery_rate', 'collected_amount')
@@ -122,6 +209,8 @@ def validate(kind, spec):
 
 
 def simulate(spec, sample):
+    if spec.get('mode') == 'interval':
+        return interval_bonus(spec, sample)
     require(
         isinstance(sample, dict) and set(sample) <= {'bucket', 'collected_amount_micros', 'recovery_rate_bps'}
     )

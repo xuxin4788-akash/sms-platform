@@ -7,7 +7,13 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy/install-cases.sql'
 
 def contract():
     sql = SCRIPT.read_text().split('-- BEGIN CONTRACT')[1].split('-- END CONTRACT')[0]
-    for name in ('case_stages', 'case_account_stages', 'case_live_account_stage', 'case_account_stage_hist'):
+    for name in (
+        'case_stage_client_code_ci',
+        'case_stages',
+        'case_account_stages',
+        'case_live_account_stage',
+        'case_account_stage_hist',
+    ):
         if f"'{name}'" not in sql:
             raise RuntimeError(f'Missing cases contract entry: {name}')
     return sql
@@ -20,12 +26,32 @@ def init(db, *, runtime=False):
         db.commit()  # Sync driver transaction state after the installer's COMMIT.
         return
     shared, pg = script.split('-- END CASES')
+    legacy = False
+    if db.db_type == 'sqlite':
+        columns = {r['name'] for r in db.execute('PRAGMA table_info(case_stages)').fetchall()}
+        legacy = bool(columns and 'client_id' not in columns)
+        if legacy:
+            # Rebuild both sides of the FK without disabling foreign key checks.
+            db.execute('SAVEPOINT stage_upgrade')
+            db.execute('ALTER TABLE case_account_stages RENAME TO v1_assignments')
+            db.execute('ALTER TABLE case_stages RENAME TO v1_stages')
+            for idx in ('case_live_account_stage', 'case_account_stage_hist'):
+                db.execute('DROP INDEX IF EXISTS ' + idx)
     for statement in shared.split('-- BEGIN CASES')[1].split(';'):
         if statement.strip():
             db.execute(statement)
     if db.db_type == 'postgres':
         db.execute(pg.split('REVOKE ALL')[0])
     else:
+        if legacy:
+            db.execute("INSERT INTO case_stages SELECT *,NULL FROM v1_stages")
+            db.execute("INSERT INTO case_account_stages SELECT * FROM v1_assignments")
+            db.execute("DROP TABLE v1_assignments")
+            db.execute("DROP TABLE v1_stages")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS case_stage_client_code_ci
+                   ON case_stages(team_id,coalesce(client_id,''),lower(code))""")
+        if legacy:
+            db.execute("RELEASE stage_upgrade")
         db.execute("""CREATE TRIGGER IF NOT EXISTS case_rule_frozen BEFORE UPDATE OF
             id,team_id,client_id,version,kind,name,spec_json,created_by,created_at ON case_rule_versions
             BEGIN SELECT RAISE(ABORT,'Append a new rule version'); END""")

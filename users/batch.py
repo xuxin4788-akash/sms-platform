@@ -9,6 +9,7 @@ from .permissions import STAFF_ROLES
 import sms_numbers
 from flask import g, jsonify, request, session
 from database.locks import lock_users
+from . import stages as account_stages
 from auth.passwords import MAX_PASSWORD_LENGTH
 
 
@@ -78,7 +79,7 @@ def install(app, deps, accounts):
     normalize_country = deps.normalize_country
     resolve_category_id = accounts.resolve_category_id
 
-    def _bulk_create_users_core(current_user, users, default_api_config_id, credentials, assign_extensions=False, default_country=None, default_category_id=None):
+    def _bulk_create_users_core(current_user, users, default_api_config_id, credentials, assign_extensions=False, default_country=None, default_category_id=None, member_team=None):
         """Core bulk-creation logic shared by JSON and Excel upload.
 
         Returns (created, errors, role). Each created item includes the plain-text
@@ -98,7 +99,9 @@ def install(app, deps, accounts):
         if bulk_category_id is None:
             bulk_category_id = get_default_category_id()
 
-        if current_user['role'] == 'admin':
+        if member_team:
+            role,team_creator_id='team_member',member_team
+        elif current_user['role'] == 'admin':
             role = 'team_admin'
             team_creator_id = None
         elif current_user['role'] == 'team_admin':
@@ -152,7 +155,7 @@ def install(app, deps, accounts):
                     continue
             else:
                 country, selected, err = _agent_selection(db,team_creator_id,u.get('country') or requested_default,
-                                                         False,assign_row)
+                                                         bool(member_team),assign_row)
                 if err:
                     errors.append(dict(index=idx,username=username,error=err[0]))
                     continue
@@ -205,6 +208,8 @@ def install(app, deps, accounts):
                     (username, digest, full_name, role, team_creator_id, extnumber, country or None, row_cat)
                 ).fetchone()
                 new_user_id = new_user_row['id']
+                if u.get('stage_id'):
+                    account_stages.assign_created(db, team_creator_id, current_user['id'], new_user_id, u['stage_id'])
                 if role == 'team_admin':
                     db.execute(
                         "INSERT INTO team_config (team_admin_id) VALUES (?)",
@@ -280,6 +285,7 @@ def install(app, deps, accounts):
             return str(s).strip().lower().replace('á', 'a').replace('é', 'e').replace('í', 'i').replace('ó', 'o').replace('ú', 'u').replace('ü', 'u')
 
         header_map = {
+            'cliente':'cliente','etapa':'etapa',
             'usuario': 'username', 'username': 'username', 'user': 'username', 'cuenta': 'username',
             'contrasena': 'password', 'password': 'password', 'clave': 'password', 'pass': 'password',
             'nombre': 'full_name', 'nombre completo': 'full_name', 'nombre_completo': 'full_name', 'fullname': 'full_name', 'name': 'full_name', 'full name': 'full_name',
@@ -308,7 +314,7 @@ def install(app, deps, accounts):
             for ci, h in enumerate(first_norm):
                 if h in header_map:
                     col_index[header_map[h]] = ci
-            for row in rows[1:]:
+            for row_number,row in enumerate(rows[1:],2):
                 if row is None or all(c is None or str(c).strip() == '' for c in row):
                     continue
                 def get(key):
@@ -318,6 +324,7 @@ def install(app, deps, accounts):
                     return '' if row[ci] is None else str(row[ci])
                 users.append({
                     'username': get('username'),
+                    '_sheet_row':row_number,'cliente':get('cliente').strip(),'etapa':get('etapa').strip(),
                     'password': get('password'),
                     'full_name': get('full_name'),
                     'country': parse_country(get('country')),
@@ -421,7 +428,21 @@ def install(app, deps, accounts):
         credentials = [(p, not original, next(hashes) if 6 <= len(p) <= MAX_PASSWORD_LENGTH else None)
                        for p, original in zip(passwords, supplied)]
         # SQLite SAVEPOINTs must have an outer transaction.
-        denial = deps._lock_batch(db)
+        team=defaults.get('team_id')
+        if team not in (None,''):
+            if not str(team).isascii() or not str(team).isdigit() or not 0<int(team)<2**31:
+                return jsonify(error='Equipo inválido'),400
+            team=int(team)
+            if g.user['role']!='admin' and team!=g.user['id']:
+                return jsonify(error='Equipo inválido'),403
+        member_team=team if g.user['role']=='admin' and team else None
+        denial = deps._lock_batch(db,[member_team]) if member_team else deps._lock_batch(db)
+        if denial:
+            return denial
+        if member_team and not account_stages.available(db,member_team):
+            db.rollback()
+            return jsonify(error='Equipo inválido'),403
+        denial=account_stages.batch(db,member_team or g.user['id'],users,defaults)
         if denial:
             return denial
         export = business_policy.user_actions(db, g.user).get('export', True) is True
@@ -430,12 +451,16 @@ def install(app, deps, accounts):
             return jsonify(error='Sin permiso de exportación, indique todas las contraseñas.'), 403
         created, errors, _ = _bulk_create_users_core(
             g.user, users, defaults.get('api_config_id'), credentials, assign_extensions=assign_extensions,
-            default_country=defaults.get('country'), default_category_id=defaults.get('category_id'))
+            default_country=defaults.get('country'), default_category_id=defaults.get('category_id'),member_team=member_team)
         if created is None:
             db.rollback()
             return jsonify(error=errors[0]['error']), 409
+        if errors and any(u.get('stage_id') for u in users):
+            db.rollback()
+            return jsonify(error='Revise los usuarios',errors=errors),400
+        team_name = db.execute('SELECT username FROM users WHERE id=?',(member_team,)).fetchone()['username'] if member_team else None
         for item in created:
-            item['team'] = item['username'] if g.user['role'] == 'admin' else g.user['username']
+            item['team'] = team_name or (item['username'] if g.user['role'] == 'admin' else g.user['username'])
         return _batch_result('created', created, errors, export)
 
 
@@ -680,9 +705,17 @@ def install(app, deps, accounts):
         ws['D1'].comment = Comment(
             legend + '\nOpcional. Use un país autorizado. En blanco se aplica el país predeterminado.'
             '\n国家可选，请使用已授权的国家。留空使用默认国家。', 'SMS Platform')
-        ws['F1'] = legend
-        ws['F1'].font = Font(bold=True, color='2563EB')
-        ws.column_dimensions['F'].width = 68
+        team = request.args.get('team_id',type=int)
+        if g.user['role']=='team_admin':
+            if team and team!=g.user['id']:
+                return jsonify(error='Equipo inválido'),403
+            team=g.user['id']
+        if team is not None and not 0<team<2**31:
+            return jsonify(error='Equipo inválido'),400
+        if not account_stages.template(get_db(),ws,team):
+            ws['F1'] = legend
+            ws['F1'].font = Font(bold=True, color='2563EB')
+            ws.column_dimensions['F'].width = 68
         for col, width in zip('ABCD', (22,18,28,14)):
             ws.column_dimensions[col].width = width
         ws.freeze_panes = 'A2'

@@ -1,6 +1,7 @@
 """Users routes registration and domain helpers."""
 from types import SimpleNamespace
 import business_policy
+from . import stages as account_stages
 import access_policy
 import work_watch
 import sms_numbers
@@ -315,7 +316,8 @@ def install(app, deps):
             else:
                 ud['team_affiliation'] = None
             result.append(ud)
-        return jsonify(users=result, actions=business_policy.user_actions(db,current),
+        can_stage = account_stages.annotate(db,current,result)
+        return jsonify(users=result, stage_management=can_stage, actions=business_policy.user_actions(db,current),
                        agent_countries=_creation_countries(db,current))
 
 
@@ -499,6 +501,8 @@ def install(app, deps):
         category_id = resolve_category_id(data.get('category_id'))
         if category_id is None and not (data.get('category_id') is not None and str(data.get('category_id')).strip() != ''):
             category_id = get_default_category_id()
+        if 'stage_id' in data:
+            lock_users(db,current['id'],team_creator_id)
         if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
             return jsonify({'error': 'El equipo seleccionado no existe'}), 400
         if role in STAFF_ROLES:
@@ -552,6 +556,9 @@ def install(app, deps):
         if group_lead:
             # Start empty. Member assignments always go through the exclusive grant editor.
             access_policy.replace(db, current['id'], new_user_id, team_creator_id, [access_policy.LEAD])
+        denial = account_stages.change(db,team_creator_id,new_user_id,role,data)
+        if denial:
+            return denial
         # A new manager has no personal SMS binding.
         if role == 'team_admin':
             db.execute(
@@ -577,10 +584,17 @@ def install(app, deps):
         else:
             raw_team = str(data.get('team_creator_id', data.get('equipo_id', ''))).strip()
             parent = int(raw_team) if current['role']=='admin' and raw_team.isdecimal() else None
-            lock_users(db, current['id'], user_id, parent)
+            previous_team = None
+            if 'stage_id' in data and current['role']=='admin':
+                prior=db.execute('SELECT team_creator_id FROM users WHERE id=?',(user_id,)).fetchone()
+                previous_team=prior['team_creator_id'] if prior else None
+            lock_users(db, current['id'], user_id, parent, previous_team)
         user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not user:
             return jsonify({'error': 'Usuario no encontrado'}), 404
+        if 'stage_id' in data and current['role']=='admin' and previous_team!=user['team_creator_id']:
+            db.rollback()
+            return jsonify(error='Equipo modificado'),409
         requested = data.get('role',user['role'])
         if 'staff_member' in (requested,user['role']):
             return jsonify(error='Rol restringido'),403
@@ -767,6 +781,9 @@ def install(app, deps):
                                                      allow_legacy=not new_team):
             db.rollback()
             return jsonify(error='Extensión no disponible. Inténtelo de nuevo.'), 409
+        denial=account_stages.change(db,new_team,user_id,requested,data)
+        if denial:
+            return denial
         db.commit()
         return jsonify({'message': 'Usuario actualizado'})
 

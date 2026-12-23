@@ -653,12 +653,12 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 以 UTC 的 rejected_at 为起点，满 60 × 24 小时且仍为 rejected 才进入附件清理范围。独立 worker 按委内瑞拉日调度，删除 OSS 对象后标记 deleted_at，在 staff_review_log 追加 attachment_cleanup 系统操作，不计为人工审核或招聘转化。保留档案摘要、审批流水、证件号和电话的匹配指纹、黑名单。附件预览记入 staff_document_log。此规则不改变历史统计或计费。
 
-## 阶段 3A · 甲方分案与回款（cases v1）
+## 阶段 3A · 甲方分案与回款（cases v2）
 
 ### 安装和访问
 
-- 依赖 staff v2 或以上。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在事务内新增八张表，在 `module_migrations` 登记 cases v1。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
-- `#/case-imports`、`#/account-stages` 与 `/api/cases/*` 共用授权。系统管理员必须选择团队，可跨团队逐一管理。团队管理员仅能操作自己的团队，要求账号启用未归档、`business_access` 归属一致、`case_import === true` 且具备 manage（沿用现有缺省授权）。仅系统管理员能在团队 Permisos 开关，沿用 access_history 审计。关闭后保留所有批次与版本。普通员工、组长、招聘和培训无权访问。
+- 依赖 staff v2 或以上。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在同一事务内新装八张表或将 v1 阶段字典升级至 v2，在 `module_migrations` 保留版本 1 并登记版本 2。升级保留历史阶段 ID、分配记录和原规则版本。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
+- `#/case-imports`、`#/users` 的阶段管理 与 `/api/cases/*` 共用授权。系统管理员必须选择团队，可跨团队逐一管理。团队管理员仅能操作自己的团队，要求账号启用未归档、`business_access` 归属一致、`case_import === true` 且具备 manage（沿用现有缺省授权）。仅系统管理员能在团队 Permisos 开关，沿用 access_history 审计。关闭后保留所有批次与版本。普通员工、组长、招聘和培训无权访问。
 - 所有查询按团队隔离，甲方代码在团队内唯一。甲方停用后拒绝新导入，保留历史。币种和国家在创建时确定，避免旧金额更换口径。导入不写入通讯录、员工档案、发送流水或计费表，也不触发发送。
 
 ### 规则版本
@@ -691,18 +691,22 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 ## 阶段 3B · 账户阶段与业绩奖金试算
 
-沿用 cases v1 权限和既有数据。系统管理员必须指定团队，团队管理员须拥有本队 case_import 与 manage。所有查询限定该团队的一个甲方，金额沿用该甲方币种。日期按 America/Caracas 自然日，含首尾日。指定规则版本必须属于本团队、当前甲方或团队通用且类型相符，可试算未激活版本。未指定时按甲方激活版本、团队通用激活版本顺序选取。无规则返回 rule=null，奖金为零。所有计算使用整数，超出 JS 安全整数的 JSON 值以十进制字符串传输。分析操作不改数据、不派案、不触发短信或外呼、不计费。
+cases v2 沿用原有权限和既有数据。系统管理员必须指定团队，团队管理员须拥有本队 case_import 与 manage。所有查询限定该团队的一个甲方，金额沿用该甲方币种。日期按 America/Caracas 自然日，含首尾日。指定规则版本必须属于本团队、当前甲方或团队通用且类型相符，可试算未激活版本。未指定时按甲方激活版本、团队通用激活版本顺序选取。无规则返回 rule=null，奖金为零。所有计算使用整数，超出 JS 安全整数的 JSON 值以十进制字符串传输。分析操作不改数据、不派案、不触发短信或外呼、不计费。
 
 ### 账户阶段
 
-- 阶段表按本队启用工作账号和当前筛选导出，字典始终覆盖本队全部启用阶段。Excel 导入每批 1–2000 行，以精确用户名定位，忽略姓名、工号和组长参考列。阶段码区分大小写，空白或 SIN_ETAPA（忽略大小写）解除当前阶段。行备注优先于统一备注。按下述同一时间线规则先关闭旧段再开新段，相同阶段跳过，未列账号不变。时间冲突或校验失败时全批回滚。两种导入均要求纯值 XLSX，文件最大 2 MiB，解压后最多 20 MiB。
+- 用户管理按团队导出启用工作账号。字典覆盖本队活跃甲方下全部启用阶段。指定阶段时必须同时填写 Cliente 和 Etapa，按甲方代码与阶段代码组合精确定位。Excel 导入每批 1–2000 行，以精确用户名定位，忽略姓名、工号和组长参考列。阶段码区分大小写，空白或 SIN_ETAPA（忽略大小写）解除当前阶段。行备注优先于统一备注。按下述同一时间线规则先关闭旧段再开新段，相同阶段跳过，未列账号不变。时间冲突或校验失败时全批回滚。两种导入均要求纯值 XLSX，文件最大 2 MiB，解压后最多 20 MiB。
 
-- 团队字典 `case_stages` 按 sort_order、code 升序展示。code 在团队内忽略大小写唯一，建立后不可修改，按原大小写对应奖金 buckets。保留 SIN_ETAPA 表示未配置。停用不改变既有分配，禁止新分配。
+- 甲方阶段字典 `case_stages` 按 sort_order、code 升序展示。代号为 1–32 位 ASCII 字母、数字、点、下划线或连字符，保留 SIN_ETAPA。团队内同一甲方的代号忽略大小写唯一。停用只影响新分配，重新添加同名阶段复用原 ID。历史 v1 阶段的 client_id 为空，保留给历史归属，不提供给新分配。
+- 甲方 Excel 每批 1–500 行，按本团队甲方代码合并，同文件名称、国家、币种须一致。Etapas 按中英文逗号、分号或换行拆分，首个中英文冒号分隔代码与名称，缺省名称为代码，排序从 1 开始。已有甲方保留原资料，仅增补、更新或恢复列出的阶段。停用甲方、国家或币种冲突、任一行错误均整批拒绝。
+- 用户创建和阶段分配同事务提交，编辑不传 stage_id 保持已有分配，传空字符串或 null 表示解除。批量建号按行内 cliente + etapa 优先，两列都空时沿用批次默认阶段。四列旧模板仍可用。
 - `case_account_stages` 记录团队、账号、阶段、分配人、备注与 UTC 半开区间 [started_at, ended_at)。每个团队账号最多一条未关闭记录。仅可批量分配本队启用且未归档的 team_member。每批最多 500 个账号（去重前）。先查团队权限和账号归属，再按用户 ID 顺序加锁，锁内复核权限与账号状态，重复分配跳过，换阶段先结束再新增，传 null 解除。生效日按 VE 零点换算，省略时取当前 UTC，不允许早于最新区间起点或已解除的结束时刻。未来生效的分配到时才计入当前人数。
-- `stage_source=account_stage` 为默认口径。委案按 assigned_date、回款按 paid_date_ve 各自计算 VE 日的 UTC 区间 [lo, hi)。按同队 account_id 匹配 started_at < hi 且 ended_at 为空或大于 lo 的非空区间。仅一个不同阶段时采用其 code。无匹配或同日跨不同阶段均记为 SIN_ETAPA。回款缺账号时，仅当回款与关联委案的员工档案 ID 相同且非空，才继承委案账号，仍按回款日判定阶段。委案或回款仍缺账号时，按档案查本团队与业务日重叠的历史绑定，对每个账号分别判定当天阶段。单账号或多个账号结果一致时采用该结果。缺档案、无绑定、阶段不一致或部分账号未配置均归 SIN_ETAPA。以上回退仅用于只读试算，不回写原始归属。`case_bucket` 改用委案账龄，回款沿用关联分案账龄。bucket 参数按所选口径精确过滤。
+- `stage_source=account_stage` 为默认口径。委案按 assigned_date、回款按 paid_date_ve 各自计算 VE 日的 UTC 区间 [lo, hi)。仅取当前甲方或 client_id 为空的历史阶段，按同队 account_id 匹配 started_at < hi 且 ended_at 为空或大于 lo 的非空区间。仅一个不同阶段时采用其 code。无匹配或同日跨不同阶段均记为 SIN_ETAPA。回款缺账号时，仅当回款与关联委案的员工档案 ID 相同且非空，才继承委案账号，仍按回款日判定阶段。委案或回款仍缺账号时，按档案查本团队与业务日重叠的历史绑定，对每个账号分别判定当天阶段。单账号或多个账号结果一致时采用该结果。缺档案、无绑定、阶段不一致或部分账号未配置均归 SIN_ETAPA。以上回退仅用于只读试算，不回写原始归属。`case_bucket` 改用委案账龄，回款沿用关联分案账龄。bucket 参数按所选口径精确过滤。
 
 ### 业绩与奖金
 
 - GET `/api/cases/performance` 默认本月首日至今天。委案取 assigned_date 范围内 active 的应还及件数。回款独立取 paid_date_ve 范围内 matched 的实收及笔数，即使对应委案在期外也计入。回款账龄取关联分案。按分案、回款各自保存的 staff_profile_id（默认，跨账号合并）或 lead_id 汇总。作废排除，未匹配行、缺少员工或所选归属的记录只计入 unmatched_count 与 unmatched_amount_micros（未归属委案应还与回款实收合计），不计入个人或组长合计。
 - 每个主体、每个阶段或账龄分别计算。回款率基点为实收 micros × 10000 整除委案 micros，分母为零取零。展示实际值，recovery_rate 阶梯匹配最高取 10000，collected_amount 按实际实收 micros 匹配。沿用 simulate 的闭区间阶梯，奖金为实收 micros × rate_bps 整除 10000 再加 flat_bonus_micros，无规则或未命中取零。主体奖金累加各阶段或账龄结果，总奖金累加各主体结果，汇总回款率按汇总金额重新计算。
-- GET `/api/cases/performance/export` 使用相同筛选与试算逻辑。UTF-8 BOM CSV 每个主体一行，buckets 为分阶段或分账龄 JSON，文本前导公式字符加单引号转义。导出不含证件、手机号或原始导入行。
+- bonus_tiers 未提供 mode 时沿用以上旧口径。interval 模式按阶段或账龄及员工档案国家选规则，ve、bo 优先，缺项回退 all。组长同一阶段混合多国仅用 all，指定国家先过滤再汇总。精确国家已有规则但未命中档位时奖金为零。
+- 区间指标为实收金额 micros、金额催回率 bps、有效回款笔数或个数催回率 bps。个数催回率为有效回款笔数 × 10000 整除有效委案笔数。两种比率分母为零取零，汇总后重算，区间试算不截断超过 100% 的比率。上下界使用显式开闭符号，可缺首档下限或末档上限。命中档奖金 micros 为实收 micros × rate_bps 整除 10000，再加有效回款笔数 × per_case_bonus_micros 和 flat_bonus_micros。全程整数试算，不入账。
+- GET `/api/cases/performance/export` 使用相同筛选与试算逻辑。UTF-8 BOM CSV 每个主体一行，含 staff_country 和 count_recovery_rate_bps，buckets 为分阶段或分账龄 JSON，文本前导公式字符加单引号转义。导出不含证件、手机号或原始导入行。

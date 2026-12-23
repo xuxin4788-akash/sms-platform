@@ -4,6 +4,14 @@
     'use strict';
     const labels = window.panelLabels;
     Object.assign(labels, {
+        'Etapas':'阶段种类','Agregar etapa':'新增阶段','+ Agregar etapa':'+ 新增阶段','Quitar':'移除','Restaurar':'恢复',
+        'Mostrar eliminadas':'查看已移除阶段','Importar clientes y etapas':'批量导入甲方与阶段',
+        '2. Complete y suba la plantilla con hasta 500 clientes.':'2. 填写并上传模板，最多 500 行。',
+        'Por intervalos':'按区间计算','JSON clásico':'旧版 JSON','País del empleado':'员工国家',
+        'Indicador':'计算依据','Recuperación (%)':'金额催回率 (%)','Recup. cant. (%)':'个数催回率 (%)','Recup. cant.':'个数催回率',
+        'Agregar regla':'新增规则','Quitar regla':'移除规则','Agregar intervalo':'新增区间','Simulación':'试算',
+        'Mínimo':'下限','Máximo':'上限','Comisión (%)':'提成比例 (%)','Bono por pago':'单件奖金','Bono fijo':'固定奖金',
+        'Número inválido':'数字格式错误','Venezuela':'委内瑞拉','Bolivia':'玻利维亚','Exportar etapas':'导出阶段表','Importar etapas':'导入覆盖阶段',
         'Importar empleados':'导入老员工',
         '1. Descargar plantilla actual':'1. 下载最新模板',
         '2. Complete y suba la plantilla con hasta 500 empleados.':'2. 填写并上传模板，最多 500 名员工。',

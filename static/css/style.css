@@ -2122,8 +2122,14 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 .case-panel :is(td,th) { text-align:left; padding:12px; border-bottom:1px solid #e7edf5; }
 .case-panel th { position:sticky; top:0; background:#f2f6fc; }
 .case-panel .badge { background:#ecf4ff; color:#204783; }
-.stage-panel dialog { margin:auto; width:min(800px,94vw); padding:24px; border:0; border-radius:12px; color:inherit; }
-.stage-panel dialog::backdrop { background:rgb(15 23 42 / 45%); }
-.stage-panel button:disabled { opacity:.55; cursor:default; }
-.stage-panel [data-assign] { border-top:1px solid #dbe4ef; padding-top:18px; margin-top:16px; }
-.stage-panel [data-assign] small { color:#536681; font-weight:400; }
+.case-panel fieldset,.case-panel [data-editor] { width:100%; min-width:0; }
+.case-panel fieldset { padding:14px; margin:10px 0; border:1px solid #dbe4ef; border-radius:10px; }
+.case-panel legend { color:#1d4ed8; padding:0 6px; font-weight:600; }
+.case-panel :is(.stage-row,.interval-row,fieldset) { display:flex; flex-wrap:wrap; gap:10px; align-items:end; }
+.case-panel [data-rows],.case-panel [data-initial] { width:100%; }
+.case-panel .interval-row { background:#f4f8fc; padding:10px; margin-top:8px; border-radius:8px; }
+.case-panel .interval-row input { width:120px; }
+.case-panel .stage-manager { margin:auto; padding:24px; width:min(900px,94vw); border:none; border-radius:12px; }
+.case-panel .stage-manager form { padding:12px 0; border-bottom:1px solid #dbe4ef; }
+.case-panel .stage-manager::backdrop { background:rgb(15 23 42 / 45%); }
+.case-panel [hidden], [data-stage-tools] [hidden] { display:none!important; }

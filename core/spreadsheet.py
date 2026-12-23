@@ -20,7 +20,7 @@ class InvalidSheet(Exception):
         return jsonify(error=self.message, errors=self.errors), self.status
 
 
-def workbook(filename, title, headers, rows, catalog, columns, lists, instructions, last):
+def workbook(filename, title, headers, rows, catalog, columns, lists, instructions, last, *, advisory=False):
     from xlsxwriter import Workbook
 
     output = BytesIO()
@@ -53,7 +53,7 @@ def workbook(filename, title, headers, rows, catalog, columns, lists, instructio
                     col,
                     last - 1,
                     col,
-                    {'validate': 'list', 'source': f"='{catalog}'!${ref}$2:${ref}${end}"},
+                    {'validate': 'list', 'show_error': not advisory, 'source': f"='{catalog}'!${ref}$2:${ref}${end}"},
                 )
         help_sheet.set_column(0, 0, 115)
         for i, line in enumerate(instructions):

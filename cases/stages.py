@@ -18,24 +18,44 @@ class Conflict(Exception):
     pass
 
 
-def dictionary(db, team):
+def dictionary(db, team, client_id=None, include_inactive=True):
+    filters, params = ['s.team_id=?'], [team]
+    if client_id is not None:
+        filters.append('s.client_id=?')
+        params.append(client_id)
+    if not include_inactive:
+        filters.append('s.is_active')
     now = datetime.utcnow()
     return [
         dict(r)
         for r in db.execute(
-            """SELECT s.id,s.code,s.name,s.sort_order,s.is_active,
+            f"""SELECT s.id,s.code,s.name,s.sort_order,s.is_active,
+        s.client_id,c.code AS client_code,c.name AS client_name,c.is_active AS client_active,
         (SELECT count(*) FROM case_account_stages h JOIN users u ON u.id=h.account_id
          WHERE h.team_id=s.team_id AND h.stage_id=s.id AND h.started_at<=?
          AND (h.ended_at IS NULL OR h.ended_at>?) AND u.team_creator_id=s.team_id
          AND u.role='team_member' AND u.is_active=1 AND u.deleted_at IS NULL) AS account_count
-        FROM case_stages s WHERE s.team_id=? ORDER BY s.sort_order,s.code""",
-            (now, now, team),
+        FROM case_stages s LEFT JOIN case_clients c ON c.id=s.client_id AND c.team_id=s.team_id
+        WHERE {' AND '.join(filters)} ORDER BY s.sort_order,s.code,c.code""",
+            (now, now, *params),
         ).fetchall()
     ]
 
 
+def valid_code(code):
+    return isinstance(code, str) and re.fullmatch('[A-Za-z0-9_.-]{1,32}', code) and code.upper() != UNASSIGNED
+
+
+def catalog(db, team):
+    return {
+        (s['client_code'], s['code']): s
+        for s in dictionary(db, team, include_inactive=False)
+        if s['client_active']
+    }
+
+
 def save(db, team, actor, body, old):
-    allowed = {'name', 'sort_order', 'team_id'} | ({'is_active'} if old else {'code'})
+    allowed = {'name', 'sort_order', 'team_id'} | ({'is_active'} if old else {'code', 'client_id'})
     require(set(body) <= allowed)
     name = label(body.get('name', old.get('name')))
     order = body.get('sort_order', old.get('sort_order', 0))
@@ -50,14 +70,30 @@ def save(db, team, actor, body, old):
         )
         return old['id']
     code = body['code']
-    require(
-        isinstance(code, str) and re.fullmatch('[A-Za-z0-9_.-]{1,32}', code) and code.upper() != UNASSIGNED
-    )
+    require(valid_code(code))
+    cid = label(body['client_id'])
+    if not db.execute(
+        "SELECT id FROM case_clients WHERE team_id=? AND id=? AND is_active", (team, cid)
+    ).fetchone():
+        raise PermissionError
+    prior = db.execute(
+        "SELECT id,is_active FROM case_stages WHERE team_id=? AND client_id=? AND lower(code)=lower(?)",
+        (team, cid, code),
+    ).fetchone()
+    if prior:
+        if prior['is_active']:
+            raise Conflict
+        db.execute(
+            """UPDATE case_stages SET code=?, name=?, sort_order=?, is_active=TRUE,updated_at=?
+                       WHERE team_id=? AND id=?""",
+            (code, name, order, now, team, prior['id']),
+        )
+        return prior['id']
     sid = uuid4().hex
     if not db.execute(
-        """INSERT INTO case_stages(id,team_id,code,name,sort_order,created_by,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-        (sid, team, code, name, order, actor, now, now),
+        """INSERT INTO case_stages(id,team_id,client_id,code,name,sort_order,created_by,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+        (sid, team, cid, code, name, order, actor, now, now),
     ).rowcount:
         raise Conflict
     return sid
@@ -70,10 +106,11 @@ def accounts(db, team, args):
     people = active_accounts(db, team)
     rows = db.execute(
         """SELECT u.id AS account_id,u.username,u.full_name,s.id AS stage_id,
-        s.code AS stage_code,s.name AS stage_name,h.started_at
+        s.code AS stage_code,s.name AS stage_name,c.code AS client_code,h.started_at
         FROM users u LEFT JOIN case_account_stages h ON h.team_id=u.team_creator_id AND h.account_id=u.id
         AND h.started_at<=? AND (h.ended_at IS NULL OR h.ended_at>?)
         LEFT JOIN case_stages s ON s.team_id=h.team_id AND s.id=h.stage_id
+        LEFT JOIN case_clients c ON c.id=s.client_id AND c.team_id=s.team_id
         WHERE u.team_creator_id=? AND u.role='team_member' AND u.is_active=1 AND u.deleted_at IS NULL
         ORDER BY u.username,u.id""",
         (now, now, team),
@@ -101,8 +138,9 @@ def history(db, team, account):
     ).fetchone():
         raise PermissionError
     rows = db.execute(
-        """SELECT h.stage_id,s.code,s.name,h.started_at,h.ended_at,h.note,h.assigned_by
+        """SELECT h.stage_id,s.code,s.name,c.code AS client_code,h.started_at,h.ended_at,h.note,h.assigned_by
             FROM case_account_stages h JOIN case_stages s ON s.id=h.stage_id AND s.team_id=h.team_id
+            LEFT JOIN case_clients c ON c.id=s.client_id AND c.team_id=s.team_id
             WHERE h.team_id=? AND h.account_id=? ORDER BY h.started_at DESC,h.created_at DESC,h.id""",
         (team, account),
     ).fetchall()
@@ -134,17 +172,27 @@ def checked_accounts(db, team, body):
     return ids
 
 
-HEADERS = ['Usuario *', 'Nombre', 'Número de empleado', 'Líder', 'Etapa *', 'Nota']
+HEADERS = ['Usuario *', 'Nombre', 'Número de empleado', 'Líder', 'Cliente', 'Etapa *', 'Nota']
 
 
 def export_sheet(db, team, args):
     rows = accounts(db, team, args)
     data = [
-        (r['username'], r['full_name'], r['staff_number'], r['lead_name'], r['stage_code'] or UNASSIGNED, '')
+        (
+            r['username'],
+            r['full_name'],
+            r['staff_number'],
+            r['lead_name'],
+            r['client_code'],
+            r['stage_code'] or UNASSIGNED,
+            '',
+        )
         for r in rows
     ]
-    catalog = [(s['code'], s['name'], s['sort_order']) for s in dictionary(db, team) if s['is_active']]
-    columns = list(zip(('Código', 'Nombre', 'Orden'), *catalog, (UNASSIGNED, 'Sin etapa / 清除阶段', '')))
+    entries = [(cc, code, s['name'], s['sort_order']) for (cc, code), s in catalog(db, team).items()]
+    columns = list(
+        zip(('Cliente', 'Código', 'Nombre', 'Orden'), *entries, ('', UNASSIGNED, 'Sin etapa / 清除阶段', ''))
+    )
     return workbook(
         'etapas_cuentas.xlsx',
         'Cuentas',
@@ -152,9 +200,9 @@ def export_sheet(db, team, args):
         data,
         'Etapas',
         columns,
-        {4: 'A'},
+        {4: 'A', 5: 'B'},
         [
-            'Edite Etapa y vuelva a importar este archivo (máximo 2000 cuentas). No cambie Usuario.',
+            'Edite Cliente y Etapa y vuelva a importar este archivo (máximo 2000 cuentas). No cambie Usuario.',
             'Nombre, número y líder son referencias. Nota es opcional (hasta 500 caracteres).',
             'Una etapa vacía o SIN_ETAPA quita la etapa actual. Use solo códigos activos.',
             'Se reemplaza la etapa conservando el historial. Las cuentas omitidas o sin cambios no se modifican.',
@@ -176,15 +224,10 @@ def resolve(db, team, rows, errors):
             (team,),
         ).fetchall()
     }
-    stages = {
-        r['code']: r['id']
-        for r in db.execute(
-            "SELECT id,code FROM case_stages WHERE team_id=? AND is_active=1", (team,)
-        ).fetchall()
-    }
+    stages = catalog(db, team)
     for row in rows:
         uid, code = members.get(row['username']), row['code']
-        sid = stages.get(code)
+        sid = stages.get((row['client'], code), {}).get('id') if code else None
         if not uid or row.setdefault('id', uid) != uid:
             errors.append(issue(row, 'username', 'Cuenta no disponible / 账户不可用'))
         if (code and not sid) or row.setdefault('stage_id', sid) != sid:
@@ -201,12 +244,18 @@ def plan(db, team, body, upload):
     if day:
         require(date.fromisoformat(day).isoformat() == day)
     rows, errors, seen = [], [], set()
-    for i, values, invalid in read(upload, 2000, HEADERS, required={'Usuario', 'Etapa'}):
+    for i, values, invalid in read(upload, 2000, HEADERS, required={'Usuario', 'Cliente', 'Etapa'}):
         username, code = values['Usuario'], values['Etapa'].strip()
         note = values.get('Nota', '')
         if not note.strip():
             note = default
-        row = dict(row=i, username=username, code='' if code.upper() == UNASSIGNED else code, note=note)
+        row = dict(
+            row=i,
+            username=username,
+            client=values["Cliente"].strip(),
+            code='' if code.upper() == UNASSIGNED else code,
+            note=note,
+        )
         rows.append(row)
         for key in invalid:
             errors.append(issue(row, key, 'Use formato de texto / 请设为文本格式'))
@@ -233,7 +282,8 @@ def assign(db, team, actor, body):
     if sid is not None:
         label(sid)
         if not db.execute(
-            "SELECT 1 FROM case_stages WHERE team_id=? AND id=? AND is_active=1", (team, sid)
+            """SELECT 1 FROM case_stages s JOIN case_clients c ON c.team_id=s.team_id AND c.id=s.client_id WHERE s.team_id=? AND s.id=? AND s.is_active AND c.is_active""",
+            (team, sid),
         ).fetchone():
             raise PermissionError
     note = body.get('note', '')
@@ -318,14 +368,15 @@ def switch(db, team, actor, targets, day):
     )
 
 
-def matcher(db, team, lo, hi):
+def matcher(db, team, lo, hi, client_id=None):
     start, end = ve_day_utc_bounds(lo, hi)
     rows = db.execute(
         """SELECT h.account_id,h.started_at,h.ended_at,s.code FROM case_account_stages h
         JOIN case_stages s ON s.team_id=h.team_id AND s.id=h.stage_id
         WHERE h.team_id=? AND h.started_at<? AND (h.ended_at IS NULL OR h.ended_at>?)
-          AND (h.ended_at IS NULL OR h.ended_at>h.started_at)""",
-        (team, end, start),
+          AND (h.ended_at IS NULL OR h.ended_at>h.started_at)"""
+        + (" AND (s.client_id=? OR s.client_id IS NULL)" if client_id is not None else ""),
+        (team, end, start) + ((client_id,) if client_id is not None else ()),
     ).fetchall()
     spans = defaultdict(list)
     for r in rows:

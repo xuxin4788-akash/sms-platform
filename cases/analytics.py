@@ -62,11 +62,18 @@ def rate(row):
     return row['collected_amount_micros'] * 10000 // assigned if assigned else 0
 
 
+def count_rate(row):
+    return row['collected_count'] * 10000 // row['assigned_count'] if row['assigned_count'] else 0
+
+
 def performance(db, team, cid, args, now):
+    country = args.get('country', '')
+    require(country in ('', 've', 'bo'))
+    countries = defaultdict(set)
     lo, hi = period(args, now)
     source = args.get('stage_source', 'account_stage')
     require(source in ('account_stage', 'case_bucket'))
-    match = stages.matcher(db, team, lo, hi) if source == 'account_stage' else None
+    match = stages.matcher(db, team, lo, hi, client_id=cid) if source == 'account_stage' else None
     group = args.get('group_by', 'staff')
     require(group in ('staff', 'lead'))
     rule, spec = select_rule(db, team, cid, 'bonus_tiers', args.get('rule_version_id'))
@@ -94,11 +101,15 @@ def performance(db, team, cid, args, now):
         if args.get('bucket') and args['bucket'] != bucket:
             continue
         pid = row['staff_profile_id']
+        origin = (staff.get(pid, {}).get('country') or '').lower() or None
+        if country and origin != country:
+            continue
         key = pid if group == 'staff' else row['lead_id']
         if row['state'] not in ('active', 'matched') or not pid or key is None:
             summary['unmatched_count'] += 1
             summary['unmatched_amount_micros'] += row['amount']
             continue
+        countries[key, bucket].add(origin)
         part = groups[key][bucket]
         part[row['metric'] + '_count'] += 1
         part[row['metric'] + '_amount_micros'] += row['amount']
@@ -108,7 +119,21 @@ def performance(db, team, cid, args, now):
         buckets = []
         for bucket, part in sorted(groups[key].items()):
             bps = rate(part)
-            if bucket in spec.get('buckets', {}):
+            origins = countries[key, bucket]
+            origin = next(iter(origins)) if len(origins) == 1 else None
+            if spec.get('mode') == 'interval' and bucket:
+                part['bonus_micros'] = rules.simulate(
+                    spec,
+                    dict(
+                        bucket=bucket,
+                        country=origin,
+                        collected_amount_micros=part['collected_amount_micros'],
+                        recovery_rate_bps=bps,
+                        collected_count=part['collected_count'],
+                        count_recovery_rate_bps=count_rate(part),
+                    ),
+                )
+            elif bucket in spec.get('buckets', {}):
                 part['bonus_micros'] = rules.simulate(
                     spec,
                     dict(
@@ -120,7 +145,15 @@ def performance(db, team, cid, args, now):
             for field, value in part.items():
                 item[field] += value
                 summary[field] += value
-            buckets.append(dict(bucket=bucket, recovery_rate_bps=bps, **part))
+            buckets.append(
+                dict(
+                    bucket=bucket,
+                    staff_country=origin,
+                    count_recovery_rate_bps=count_rate(part),
+                    recovery_rate_bps=bps,
+                    **part
+                )
+            )
         if group == 'staff':
             person = staff.get(key, {})
             item.update(
@@ -128,7 +161,13 @@ def performance(db, team, cid, args, now):
             )
         else:
             item.update(lead_id=key, lead_name=leads.get(key))
+        origins = set().union(*(countries[key, b] for b in groups[key]))
+        item.update(
+            staff_country=next(iter(origins)) if len(origins) == 1 else None,
+            count_recovery_rate_bps=count_rate(item),
+        )
         items.append(dict(**item, buckets=buckets, recovery_rate_bps=rate(item)))
+    summary['count_recovery_rate_bps'] = count_rate(summary)
     summary['recovery_rate_bps'] = rate(summary)
     return dict(
         rule=rule, stage_source=source, group_by=group, date_from=lo, date_to=hi, items=items, summary=summary
@@ -145,6 +184,8 @@ def csv_export(report):
         'lead_name',
         *totals(),
         'recovery_rate_bps',
+        'staff_country',
+        'count_recovery_rate_bps',
         'buckets',
     ]
     writer = csv.writer(buf)

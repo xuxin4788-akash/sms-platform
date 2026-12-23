@@ -57,7 +57,7 @@ def case_staff(db, team):
     return {
         r['id']: dict(r)
         for r in db.execute(
-            """SELECT id,number,full_name FROM staff_profiles
+            """SELECT id,number,full_name,country FROM staff_profiles
            WHERE team_id=? AND stage='confirmed'""",
             (team,),
         ).fetchall()

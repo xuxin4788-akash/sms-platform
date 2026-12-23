@@ -12,7 +12,7 @@ from core.spreadsheet import InvalidSheet
 from core.time_utils import VE_TZ
 from database.locks import lock_users
 from staff.risk import StaffError
-from . import analytics, imports, parser, rules, stages
+from . import clients, analytics, imports, parser, rules, stages
 from .resolver import Resolver
 from .rules import label, require
 
@@ -157,6 +157,13 @@ def install(app, get_db, login_required):
                     require(0 < team <= 2147483647)
                     if role == 'team_admin' and team != uid:
                         raise PermissionError
+                    if (
+                        db.execute(
+                            "SELECT max(version) AS v FROM module_migrations WHERE module='cases'"
+                        ).fetchone()['v']
+                        != 2
+                    ):
+                        return jsonify(error='Módulo no instalado / 模块尚未安装'), 503
                     if write:
                         related = (
                             stages.checked_accounts(db, team, body) if path == 'account-stages/assign' else ()
@@ -164,6 +171,8 @@ def install(app, get_db, login_required):
                         if path == 'account-stages/import':
                             body = stages.plan(db, team, body, request.files.get('file'))
                             related = sorted(r['id'] for r in body['rows'])
+                        if path == 'clients/import':
+                            body = clients.parse(request.files.get('file'))
                         lock_users(db, uid, team, *related)
                         if not db.execute(
                             """SELECT 1 FROM users WHERE id=? AND role=? AND is_active=1
@@ -178,13 +187,6 @@ def install(app, get_db, login_required):
                         team_sql += " AND is_active=1 AND deleted_at IS NULL"
                     if not db.execute(team_sql, (team,)).fetchone():
                         raise PermissionError
-                    if (
-                        db.execute(
-                            "SELECT max(version) AS v FROM module_migrations WHERE module='cases'"
-                        ).fetchone()['v']
-                        != 1
-                    ):
-                        return jsonify(error='Módulo no instalado / 模块尚未安装'), 503
                     result = fn(db, team, body, **kwargs)
                     if write:
                         db.commit()
@@ -217,7 +219,13 @@ def install(app, get_db, login_required):
     @route('stages/<sid>', ('PUT',))
     def case_stages(db, team, body, sid=None):
         if request.method in ('GET', 'HEAD'):
-            return jsonify(stages=stages.dictionary(db, team))
+            cid = request.args.get('client_id')
+            if cid is not None:
+                one(db, team, 'case_clients', cid)
+            include = request.args.get('include_inactive', 'true').lower() not in ('0', 'false')
+            return jsonify(stages=stages.dictionary(db, team, cid, include))
+        if not sid:
+            require('sort_order' in body)
         old = one(db, team, 'case_stages', sid) if sid else {}
         key = stages.save(db, team, g.user['id'], body, old)
         return jsonify(one(db, team, 'case_stages', key)), 200 if sid else 201
@@ -259,6 +267,14 @@ def install(app, get_db, login_required):
             },
         )
 
+    @route('clients/import-template', ('GET',))
+    def case_client_template(db, team, body):
+        return clients.template()
+
+    @route('clients/import')
+    def case_client_import(db, team, body):
+        return jsonify(clients.apply(db, team, g.user['id'], body)), 201
+
     @route('clients', ('GET', 'POST'))
     @route('clients/<cid>', ('PUT',))
     def case_clients(db, team, body, cid=None):
@@ -273,6 +289,7 @@ def install(app, get_db, login_required):
             )
         old = one(db, team, 'case_clients', cid) if cid else {}
         values = {k: label(body.get(k, old.get(k))) for k in ('code', 'name', 'country', 'currency')}
+        require(re.fullmatch('[A-Za-z]{3}', values['currency']))
         values['currency'] = values['currency'].upper()
         require(
             re.fullmatch('[A-Za-z]{2}', values['country']) and re.fullmatch('[A-Z]{3}', values['currency'])
@@ -309,6 +326,11 @@ def install(app, get_db, login_required):
                     )
                 ],
             )
+            initial = body.get('stages', [])
+            require(isinstance(initial, list))
+            for order, stage in enumerate(initial, 1):
+                require(isinstance(stage, dict) and set(stage) <= {'code', 'name', 'sort_order'})
+                stages.save(db, team, g.user['id'], dict({'sort_order': order}, **stage, client_id=cid), {})
         return jsonify(one(db, team, 'case_clients', cid)), 200 if old else 201
 
     @route('rules', ('GET', 'POST'))

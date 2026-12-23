@@ -428,12 +428,20 @@ class Analytics(base.PolicyTest):
             req('stages', who=role, status=403)
             req('account-stages', who=role, status=403)
         req('stages', who='admin', status=400)
-        req('stages', dict(code='x!', name='A'), status=400)
-        req('stages', dict(code='SIN_ETAPA', name='A'), status=400)
-        first = req('stages', dict(code='D0', name='Day', sort_order=10), status=201)['id']
-        second = req('stages', dict(code='S1', name='Late'), status=201)['id']
-        foreign = req('stages', dict(code='D0', name='Other'), who='other', status=201)['id']
-        req('stages', dict(code='d0', name='Conflict'), status=409)
+        req('stages', dict(client_id=cid, sort_order=0, code='x!', name='A'), status=400)
+        req('stages', dict(client_id=cid, sort_order=0, code='SIN_ETAPA', name='A'), status=400)
+        other_cid = req(
+            'clients', dict(code='C', name='C', country='MX', currency='MXN'), who='other', status=201
+        )['id']
+        first = req('stages', dict(client_id=cid, code='D0', name='Day', sort_order=10), status=201)['id']
+        second = req('stages', dict(client_id=cid, code='S1', name='Late', sort_order=0), status=201)['id']
+        foreign = req(
+            'stages',
+            dict(client_id=other_cid, code='D0', name='Other', sort_order=0),
+            who='other',
+            status=201,
+        )['id']
+        req('stages', dict(client_id=cid, code='d0', name='Conflict', sort_order=0), status=409)
         req('stages/' + first, dict(code='Other'), method='PUT', status=400)
         req('stages/' + first, dict(name='New name'), method='PUT')
         u1, u2 = ids['u1'], ids['u2']
@@ -554,6 +562,7 @@ class Analytics(base.PolicyTest):
                 collected_amount_micros=300000000,
                 bonus_micros=3000004,
                 recovery_rate_bps=4000,
+                count_recovery_rate_bps=10000,
                 unmatched_count=2,
                 unmatched_amount_micros=100000000,
             ),
@@ -571,6 +580,34 @@ class Analytics(base.PolicyTest):
         exported = list(csv.DictReader(raw.decode('utf-8-sig').splitlines()))
         self.assertEqual((exported[0]['staff_name'], exported[0]['bonus_micros']), ("'=Ana", '3000004'))
 
+        self.assertEqual(exported[0]['staff_country'], 've')
+        self.assertEqual(exported[0]['count_recovery_rate_bps'], '10000')
+        req('performance' + query + '&country=all', status=400)
+        self.assertFalse(req('performance' + query + '&country=bo')['items'])
+        entries = [
+            dict(
+                country=cc,
+                bucket='M0',
+                metric='count_recovery_rate',
+                tiers=[
+                    dict(
+                        min=10000,
+                        min_op='>=',
+                        max=None,
+                        max_op=None,
+                        rate_bps=0,
+                        flat_bonus_micros=flat,
+                        per_case_bonus_micros=1,
+                    )
+                ],
+            )
+            for cc, flat in [('all', 2), ('ve', 7)]
+        ]
+        activate('bonus_tiers', dict(mode='interval', entries=entries), cid)
+        for group in ['lead', 'staff']:
+            current = req('performance' + query + '&country=ve&group_by=' + group)
+            self.assertEqual(current['summary']['bonus_micros'], 8)
+            self.assertEqual(current['items'][0]['count_recovery_rate_bps'], 10000)
         upload(
             'assignment',
             'Caso,Agente,Fecha asignacion,principal,Tramo\nD,u1,2024-01-15,300,M0\nE,u2,2024-01-20,90,M0\nF,N123,2024-01-20,10,M0',
@@ -622,7 +659,7 @@ class Analytics(base.PolicyTest):
         self.assertEqual(req('performance' + calendar + '&bucket=SIN_ETAPA')['summary']['assigned_count'], 3)
 
         # In February u1 stays in S1. u2 differs, agrees, then expires at VE midnight.
-        late = req('stages', dict(code='M1', name='Late'), status=201)['id']
+        late = req('stages', dict(client_id=cid, code='M1', name='Late', sort_order=0), status=201)['id']
         assign([u2], late, '2024-02-01')
         assign([u2], second, '2024-02-02')
         with a.app.app_context():
@@ -675,6 +712,23 @@ class Analytics(base.PolicyTest):
                 .fetchone()['n'],
                 2,
             )
+
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_profiles SET country='bo' WHERE id='q'")
+            db.commit()
+        for entry in entries:
+            entry['tiers'][0]['min'] = 0
+        activate('bonus_tiers', dict(mode='interval', entries=entries), cid)
+        mixed = (
+            f'performance?client_id={cid}&date_from=2024-02-01&date_to=2024-02-01'
+            '&stage_source=case_bucket&group_by=lead'
+        )
+        result = req(mixed)['items'][0]
+        self.assertIsNone(result['staff_country'])
+        self.assertEqual(result['bonus_micros'], 4)
+        self.assertEqual(req(mixed + '&country=ve')['summary']['bonus_micros'], 8)
+        self.assertEqual(req(mixed + '&country=bo')['summary']['bonus_micros'], 3)
 
 
 class Cleaning(unittest.TestCase):
@@ -773,8 +827,13 @@ class StageFiles(base.PolicyTest):
             if uid != team:
                 self.assertEqual(c.get(url + 'export').status_code, 403)
                 self.assertEqual(c.post(url + 'import').status_code, 403)
+        cid = c.post('/api/cases/clients', json=dict(code='A', name='A', country='MX', currency='MXN')).json[
+            'id'
+        ]
         for code in ['X', 'Y', 'Z']:
-            sid = c.post('/api/cases/stages', json=dict(name=code, code=code)).json['id']
+            sid = c.post(
+                '/api/cases/stages', json=dict(client_id=cid, name=code, code=code, sort_order=0)
+            ).json['id']
         c.put('/api/cases/stages/' + sid, json=dict(is_active=False))
 
         def download(query=''):
@@ -787,16 +846,16 @@ class StageFiles(base.PolicyTest):
         self.assertEqual([r[0] for r in list(wb.active.values)[1:]], ['alice', 'bob'])
         self.assertEqual(wb.active['B2'].value, '=2+3')
         self.assertEqual(wb.active['B2'].data_type, 's')
-        self.assertEqual([r[0] for r in list(wb['Etapas'].values)[1:]], ['X', 'Y', 'SIN_ETAPA'])
+        self.assertEqual([r[1] for r in list(wb['Etapas'].values)[1:]], ['X', 'Y', 'SIN_ETAPA'])
         self.assertTrue(wb.active.data_validations.dataValidation)
         self.assertEqual(download('?q=alice').active.max_row, 2)
 
         def upload(rows, status=200, day='2024-02-01'):
             if isinstance(rows, list):
                 book = Workbook()
-                book.active.append(['Usuario', 'Etapa'])
+                book.active.append(['Usuario', 'Etapa', 'Cliente'])
                 for row in rows:
-                    book.active.append(row)
+                    book.active.append(row + ["A"])
             else:
                 book = rows
             buf = BytesIO()
@@ -810,12 +869,13 @@ class StageFiles(base.PolicyTest):
             return c.get(url + str(first) + '/history').json['history']
 
         for i in (2, 3):
-            wb.active[f'E{i}'] = 'X'
+            wb.active[f'E{i}'] = 'A'
+            wb.active[f'F{i}'] = 'X'
         self.assertEqual(upload(wb, day='2024-01-01')['updated'], 2)
         wb = download()
-        self.assertEqual(wb.active['E2'].value, 'X')
-        wb.active['E2'] = 'Y'
-        wb.active['F2'] = 'special'
+        self.assertEqual(wb.active['F2'].value, 'X')
+        wb.active['F2'] = 'Y'
+        wb.active['G2'] = 'special'
         result = upload(wb)
         self.assertEqual((result['updated'], result['unchanged'], result['cleared']), (1, 1, 0))
         self.assertEqual(upload(wb)['unchanged'], 2)
@@ -834,19 +894,24 @@ class StageFiles(base.PolicyTest):
         self.assertEqual(upload([['bob', 'Y'], ['alice', 'X']], 409, '2024-01-15')['errors'][0]['row'], 3)
         self.assertEqual(history(), old)
         self.assertEqual(upload([['alice', 'sin_etapa']])['cleared'], 1)
-        self.assertEqual(download().active['E3'].value, 'X')
+        self.assertEqual(download().active['F3'].value, 'X')
         self.assertEqual(upload([['bob', '']])['cleared'], 1)
         upload([['bob', 'Y']], 409, '2024-01-30')
 
         # Exercise all five timeline chunks and the smaller SQL insert batches.
         from cases.imports import insert
+
         batch = [[f'agent{i}', 'X'] for i in range(2000)]
         with a.app.app_context():
             db = a.get_db()
-            insert(db, 'users', [
-                dict(username=name, role='team_member', team_creator_id=team, password_hash='x')
-                for name, _ in batch
-            ])
+            insert(
+                db,
+                'users',
+                [
+                    dict(username=name, role='team_member', team_creator_id=team, password_hash='x')
+                    for name, _ in batch
+                ],
+            )
             db.commit()
         self.assertEqual(upload(batch)['updated'], 2000)
         self.assertEqual(upload([[name, ''] for name, _ in batch], day='')['cleared'], 2000)
@@ -871,3 +936,282 @@ class WorkbookLimits(unittest.TestCase):
                 with self.assertRaises(InvalidSheet):
                     read(file, 500, [])
             loader.assert_not_called()
+
+
+class Intervals(unittest.TestCase):
+    def test_integer_boundaries_and_precedence(self):
+        from cases.rules import validate, simulate, MAX
+
+        low = dict(
+            min=None,
+            min_op=None,
+            max=10001,
+            max_op='<',
+            rate_bps=0,
+            flat_bonus_micros=0,
+            per_case_bonus_micros=0,
+        )
+        high = dict(
+            low,
+            min=10001,
+            min_op='>=',
+            max=None,
+            max_op=None,
+            rate_bps=1,
+            flat_bonus_micros=3,
+            per_case_bonus_micros=2,
+        )
+
+        def rule(tiers, metric='amount_recovery_rate'):
+            return dict(mode='interval', entries=[dict(bucket='S', country='ve', metric=metric, tiers=tiers)])
+
+        sample = dict(
+            bucket='S',
+            country='ve',
+            collected_amount_micros=10001,
+            recovery_rate_bps=10001,
+            collected_count=10001,
+            count_recovery_rate_bps=10001,
+        )
+        for metric in ('amount_recovery_rate', 'count_recovery_rate', 'collected_amount', 'collected_count'):
+            spec = validate('bonus_tiers', rule([low, high], metric))
+            self.assertEqual(simulate(spec, sample), 20006)
+        spec['entries'].append(dict(spec['entries'][0], country='all', tiers=[dict(high, rate_bps=0)]))
+        validate('bonus_tiers', spec)
+        self.assertEqual(simulate(spec, sample), 20006)
+        for country in (None, 'bo', 'all'):
+            self.assertEqual(simulate(spec, dict(sample, country=country)), 20005)
+        spec['entries'] *= 2
+        with self.assertRaises(ValueError):
+            validate('bonus_tiers', spec)
+        for tiers in (
+            [low, low],
+            [high, low],
+            [dict(low, max_op='<='), high],
+            [dict(low, max_op=None)],
+            [dict(high, max=10001, max_op='<')],
+            [dict(low, max=None, max_op=None)],
+            [dict(high, rate_bps=True)],
+            [dict(high, flat_bonus_micros=MAX + 1)],
+            [dict(low, extra=1)],
+        ):
+            with self.assertRaises(ValueError):
+                validate('bonus_tiers', rule(tiers))
+        one = rule([dict(high, max=10001, max_op='<=', per_case_bonus_micros=0, flat_bonus_micros=0)])
+        self.assertEqual(simulate(validate('bonus_tiers', one), sample), 1)
+        self.assertEqual(simulate(one, dict(sample, recovery_rate_bps=10002)), 0)
+
+
+class ClientStages(base.PolicyTest):
+    def check_policy(self, a):
+        from openpyxl import Workbook, load_workbook
+        from cases.stages import matcher
+        from datetime import datetime
+
+        def sheet(headers, rows):
+            book = Workbook()
+            book.active.append(headers)
+            for row in rows:
+                book.active.append(row)
+            buf = BytesIO()
+            book.save(buf)
+            buf.seek(0)
+            return dict(file=(buf, 'data.xlsx'))
+
+        with a.app.app_context():
+            db = a.get_db()
+            schema.init(db)
+            team = db.execute("""INSERT INTO users(username,password_hash,role,session_token)
+                VALUES ('testowner','x','team_admin','active') RETURNING id""").fetchone()['id']
+            db.execute(
+                """INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,'{"case_import":true}')""",
+                (team, team),
+            )
+            db.commit()
+        c = a.app.test_client()
+        with c.session_transaction() as sess:
+            sess.update(user_id=team, session_token='active')
+        clients = '/api/cases/clients'
+        stages = '/api/cases/stages'
+        data = dict(
+            code='C', name='Demo', country='MX', currency='MXN', stages=[dict(code='S1', name='First')]
+        )
+        self.assertEqual(c.post(clients, json=dict(data, stages=data['stages'] * 2)).status_code, 409)
+        self.assertFalse(c.get(clients).json['clients'])
+        cid = c.post(clients, json=data).json['id']
+        other = c.post(clients, json=dict(data, code='D')).json['id']
+        stage = c.get(stages + '?client_id=' + cid).json['stages'][0]
+        sid = stage['id']
+        self.assertEqual(c.post(stages, json=dict(code='B', name='No client')).status_code, 400)
+
+        def remove():
+            self.assertEqual(c.put(stages + '/' + sid, json=dict(is_active=False)).status_code, 200)
+            self.assertFalse(c.get(stages + '?client_id=' + cid + '&include_inactive=0').json['stages'])
+
+        remove()
+        self.assertEqual(
+            c.post(stages, json=dict(code='s1', client_id=cid, name='Restored', sort_order=0)).json['id'], sid
+        )
+        remove()
+        t = c.get(clients + '/import-template')
+        self.assertEqual(t.headers['Cache-Control'], 'private, no-store')
+        self.assertEqual(t.headers['X-Content-Type-Options'], 'nosniff')
+        book = load_workbook(BytesIO(t.data))
+        self.assertEqual(book.sheetnames, ['Clientes', 'Catálogos', 'Instrucciones'])
+
+        def upload(rows, status=201, query=''):
+            res = c.post(clients + '/import' + query, data=sheet(list(next(book.active.values)), rows))
+            self.assertEqual(res.status_code, status, res.json)
+            return res.json
+
+        row = ['C', 'Demo', 'mx', 'mxn']
+        extra = ['E', 'Extra', 'VE', 'USD', 'S1']
+        upload([extra], 403, '?team_id=999')
+        for bad in ('S1,s1', 'x:', 'SIN_ETAPA', 'A!'):
+            self.assertEqual(upload([extra, row + [bad]], 400)['errors'][0]['row'], 3)
+        upload([extra, ['C', 'Demo', 'BO', 'USD', 'A']], 409)
+        self.assertEqual(len(c.get(clients).json['clients']), 2)
+        result = upload([row + ['S1:Uno, S2；S3：Tres'], row + ['S4\nS5'], extra])
+        self.assertEqual((result['stages_created'], result['stages_reactivated']), (5, 1))
+        self.assertEqual(upload([row + ['S2:Dos']])['stages_updated'], 1)
+        self.assertEqual(len(c.get(stages + '?client_id=' + cid).json['stages']), 5)
+        users = '/api/users'
+        body = dict(username='single', password='password', stage_id=sid)
+        self.assertEqual(c.post(users, json=dict(body, stage_id='invalid')).status_code, 400)
+        res = c.post(users, json=body)
+        self.assertEqual(res.status_code, 201, res.json)
+
+        def accounts():
+            return {r['username']: r for r in c.get(users).json['users']}
+
+        u = accounts()['single']
+        self.assertEqual(u['stage_client_code'], 'C')
+        uid = u['id']
+        with a.app.app_context():
+            from core.time_utils import VE_TZ
+            from datetime import timezone
+
+            day = datetime.now(timezone.utc).astimezone(VE_TZ).date().isoformat()
+            db = a.get_db()
+            self.assertEqual(matcher(db, team, day, day, cid)(uid, day), 'S1')
+            self.assertEqual(matcher(db, team, day, day, other)(uid, day), 'SIN_ETAPA')
+        path = users + '/' + str(uid)
+        self.assertEqual(c.put(path, json={'full_name': 'Name'}).status_code, 200)
+        self.assertEqual(accounts()['single']['stage_id'], sid)
+        self.assertEqual(c.put(path, json={'stage_id': ''}).status_code, 200)
+        self.assertIsNone(accounts()['single']['stage_id'])
+        self.assertTrue(
+            c.get('/api/cases/account-stages/' + str(uid) + '/history').json['history'][0]['ended_at']
+        )
+        res = c.post(
+            users + '/bulk', json={'stage_id': sid, 'users': [dict(username='bulk', password='password')]}
+        )
+        self.assertEqual(res.status_code, 200, res.json)
+        self.assertEqual(accounts()['bulk']['stage_id'], sid)
+        with a.app.app_context():
+            db = a.get_db()
+            root = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+            db.execute("UPDATE users SET session_token='root' WHERE id=?", (root,))
+            db.commit()
+        admin = a.app.test_client()
+        with admin.session_transaction() as sess:
+            sess.update(user_id=root, session_token='root')
+        res = admin.post(
+            users + '/bulk',
+            json=dict(team_id=team, stage_id=sid, users=[dict(username='bulkadmin', password='password')]),
+        )
+        self.assertEqual(res.status_code, 200, res.json)
+        self.assertEqual(accounts()['bulkadmin']['stage_id'], sid)
+        headers = list(next(load_workbook(BytesIO(c.get(users + '/template').data)).active.values))
+        self.assertEqual(headers[-2:], ['cliente', 'etapa'])
+
+        def batch(headers, rows):
+            return c.post(users + '/bulk-import', data=sheet(headers, rows))
+
+        self.assertEqual(batch(headers[:4], [['oldfmt', 'password']]).status_code, 200)
+        ok = ['xlsx', 'password', '', '', 'C', 'S1']
+        res = batch(headers, [ok, ['bad', 'password', '', '', 'D', 'BAD']])
+        self.assertEqual(res.status_code, 400, res.json)
+        self.assertEqual(res.json['errors'][0]['row'], 3)
+        self.assertNotIn('xlsx', accounts())
+        self.assertEqual(batch(headers, [ok]).status_code, 200)
+        self.assertEqual(accounts()['xlsx']['stage_id'], sid)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE business_access SET settings='{}' WHERE uid=?", (team,))
+            db.commit()
+        self.assertNotIn('stage_id', accounts()['xlsx'])
+        self.assertEqual(c.put(path, json={'stage_id': sid}).status_code, 403)
+        self.assertEqual(
+            c.post(
+                users + '/bulk',
+                json={'stage_id': sid, 'users': [dict(username='noaccess', password='sample123')]},
+            ).status_code,
+            403,
+        )
+        self.assertNotIn('noaccess', accounts())
+
+
+class CasesV2Upgrade(base.PolicyTest):
+    def check_policy(self, a):
+        with a.app.app_context():
+            db = a.get_db()
+            if (
+                db.db_type == 'postgres'
+                and not db.execute("SELECT 1 FROM pg_roles WHERE rolname='sms_runtime'").fetchone()
+            ):
+                db.execute("CREATE ROLE sms_runtime NOLOGIN")
+            owner = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+            db.execute("""CREATE TABLE case_stages(
+                id TEXT PRIMARY KEY,team_id INTEGER NOT NULL REFERENCES users(id),code TEXT NOT NULL,
+                name TEXT NOT NULL,sort_order INTEGER NOT NULL DEFAULT 0,is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_by INTEGER NOT NULL REFERENCES users(id),created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL,
+                UNIQUE(team_id,code),UNIQUE(team_id,id))""")
+            db.execute('CREATE UNIQUE INDEX case_stage_code_ci ON case_stages(team_id,lower(code))')
+            db.execute(
+                """INSERT INTO case_stages VALUES ('old',?,'S1','Early',1,TRUE,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+                (owner, owner),
+            )
+            script = schema.SCRIPT.read_text()
+            for cmd in script[
+                script.index('CREATE TABLE IF NOT EXISTS case_account_stages') : script.index(
+                    'CREATE TABLE IF NOT EXISTS case_rule_versions'
+                )
+            ].split(';'):
+                if cmd.strip():
+                    db.execute(cmd)
+            db.execute(
+                """INSERT INTO case_account_stages
+                VALUES ('historic',?,?,'old',CURRENT_TIMESTAMP,NULL,?,'',CURRENT_TIMESTAMP)""",
+                (owner, owner, owner),
+            )
+            db.execute(
+                "INSERT INTO module_migrations(module,version,applied_at) VALUES('cases',1,CURRENT_TIMESTAMP)"
+            )
+            db.commit()
+            for _ in range(2):
+                schema.init(db, runtime=True)
+                db.commit()
+            versions = db.execute(
+                "SELECT version FROM module_migrations WHERE module='cases' ORDER BY version"
+            ).fetchall()
+            self.assertEqual([r['version'] for r in versions], [1, 2])
+            self.assertEqual(
+                db.execute(
+                    """SELECT count(*) AS n FROM case_stages s JOIN case_account_stages h
+                         ON h.team_id=s.team_id AND h.stage_id=s.id WHERE s.client_id IS NULL AND h.id='historic'"""
+                ).fetchone()['n'],
+                1,
+            )
+            if db.db_type == 'postgres':
+                db.execute(schema.contract())
+                db.execute('DROP INDEX case_stage_client_code_ci')
+                with self.assertRaisesRegex(Exception, 'Invalid account stage indexes'):
+                    db.execute(schema.contract())
+                db.rollback()
+            else:
+                self.assertFalse(db.execute('PRAGMA foreign_key_check(case_account_stages)').fetchall())
+                self.assertIn(
+                    'case_stage_client_code_ci',
+                    [r['name'] for r in db.execute('PRAGMA index_list(case_stages)').fetchall()],
+                )

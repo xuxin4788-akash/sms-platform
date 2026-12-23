@@ -3,10 +3,94 @@ import { escapeHtml, formatDate } from '../core/format.js';
 import { state } from '../core/state.js';
 import { smsText } from '../core/i18n.js';
 
+import {downloadSheet,importDialog} from '../core/spreadsheet.js';
+
 export function createPage({
     loadingHtml, showModal, hideModal, showToast, panelConfirm,
     ROLE_LABELS, ROLE_BADGE, StaffUI, retentionLabel, renderOperations
 }) {
+    let stageManagement=false;
+    function stageCell(u){
+        if(!stageManagement)return '';
+        const title=[u.stage_client_code,u.stage_code].filter(Boolean).join(' · ')||'—';
+        return u.role==='team_member'&&u.team_creator_id?
+            `<td><button class="btn btn-ghost btn-sm" data-history="${u.id}" data-team="${u.team_creator_id}">${escapeHtml(title)}</button></td>`:'<td>—</td>';
+    }
+    async function stageTools(btn,root){
+        const tools=document.createElement('span');
+        tools.dataset.stageTools='';
+        btn.before(tools);
+        const admin=state.user.role==='admin';
+        tools.innerHTML=(admin?'<select aria-label="Equipo" data-stage-team><option value="">Seleccione un equipo</option></select>':'')+
+            '<button class="btn btn-secondary btn-sm" data-export>Exportar etapas</button> <button class="btn btn-secondary btn-sm" data-import>Importar etapas</button>';
+        const select=tools.querySelector('select');
+        const team=()=>admin?select.value:state.user.id;
+        const url=op=>'/api/cases/account-stages/'+op+'?team_id='+team();
+        const download=()=>downloadSheet(url('export'),'etapas_cuentas.xlsx');
+        tools.querySelector('[data-export]').onclick=()=>download().catch(e=>showToast(e.message,'error'));
+        tools.querySelector('[data-import]').onclick=()=>importDialog(root,{
+            title:'Importar etapas',
+            fields:`<button type="button" data-template>Exportar etapas</button>
+                <p>Se reemplazará la etapa de cada cuenta incluida y se conservará el historial. Las demás cuentas no cambiarán.</p>
+                <p>Una etapa vacía o SIN_ETAPA elimina la asignación actual. Máximo 2000 cuentas.</p>
+                <label>Fecha de inicio (VE)<input type="date" name="effective_date"><small>En blanco para aplicar ahora</small></label>
+                <label>Nota<input name="note" maxlength="500"></label>`,
+            template:download,url:url('import'),
+            summary:r=>smsText(`Actualizadas ${r.updated} · Eliminadas ${r.cleared} · Sin cambios ${r.unchanged}`,`覆盖 ${r.updated} · 清空 ${r.cleared} · 未变 ${r.unchanged}`),
+            refresh:()=>renderUsers(root)
+        });
+        if(select){
+            select.onchange=()=>tools.querySelectorAll('button').forEach(b=>b.hidden=!team());
+            select.onchange();
+            try{for(const t of await loadTeams(true))select.add(new Option(t.label,t.id));}
+            catch(e){showToast(e.message,'error');}
+        }
+    }
+    function stageBody(form,body){
+        if(form.dataset.batch!==undefined && form.elements.team_creator_id?.value)
+            body.team_id=form.elements.team_creator_id.value;
+        const field=form.elements.stage_id;
+        if(field && field.value!==field.dataset.initial)body.stage_id=field.value;
+    }
+    function stageFields(form,user={}){
+        if(!stageManagement||!form)return;
+        const holder=document.createElement('div');
+        form.querySelector('[type=submit]').parentElement.before(holder);
+        const parent=form.elements.team_creator_id,role=form.elements.role;
+        let revision=0;
+        async function load(){
+            const id=++revision;
+            holder.replaceChildren();
+            const team=parent?parent.value:state.user.id;
+            if(!team || (role?.tagName==='SELECT'&&role.value!=='team_member'))return;
+            try{
+                const {stages}=await api('/api/cases/stages?team_id='+team+'&include_inactive=false');
+                if(id!==revision||!form.isConnected)return;
+                const active=stages.filter(s=>s.client_active);
+                const current=String(user.team_creator_id)===String(team)&&user.stage_id?user:null;
+                holder.innerHTML='<div class="form-group"><label>Cliente</label><select name="stage_client_id"><option value="">—</option></select></div><div class="form-group"><label>Etapa</label><select name="stage_id"></select></div>';
+                const client=form.elements.stage_client_id, stage=form.elements.stage_id;
+                const clients=new Map(active.map(s=>[s.client_id,s.client_code+' · '+s.client_name]));
+                if(current)clients.set(current.stage_client_id||'legacy',current.stage_client_code||'—');
+                for(const [key,text] of clients)client.add(new Option(text,key));
+                if(current)client.value=current.stage_client_id||'legacy';
+                stage.dataset.initial=current?.stage_id||'';
+                client.onchange=()=>{
+                    stage.replaceChildren(new Option('Sin etapa',''));
+                    for(const s of active.filter(s=>s.client_id===client.value))stage.add(new Option(s.code+' · '+s.name,s.id));
+                };
+                client.onchange();
+                if(current){
+                    if(!active.some(s=>s.id===current.stage_id))stage.add(new Option(current.stage_code,current.stage_id));
+                    stage.value=current.stage_id;
+                }
+            }catch(e){showToast(e.message,'error');}
+        }
+        parent?.addEventListener('change',load);
+        role?.addEventListener('change',load);
+        load();
+    }
+
     async function refillPhones(container) {
         const ids = getSelectedUsers().map(u => u.id);
         if (!ids.length) return showToast(smsText('Seleccione agentes activos','请勾选活跃员工'));
@@ -104,6 +188,19 @@ export function createPage({
             var data = await api('/api/users' + (qs ? '?' + qs : ''));
             if (!isCurrent()) return;
             container.dataset.usersQuery = qs;
+            if(tbody && stageManagement!==!!data.stage_management) return renderUsers(container,true);
+            stageManagement=!!data.stage_management;
+            if (stageManagement) container.onclick=async e=>{
+                const btn=e.target.closest('[data-history]');
+                if (!btn) return;
+                try{
+                    const {history}=await api('/api/cases/account-stages/'+btn.dataset.history+'/history?team_id='+btn.dataset.team);
+                    showModal('Historial de etapas','<div class="table-container"><table><thead><tr><th>Cliente</th><th>Etapa</th><th>Desde</th><th>Hasta</th><th>Nota</th></tr></thead><tbody>'+
+                        history.map(h=>'<tr>'+[h.client_code,h.code+' · '+h.name,formatDate(h.started_at),h.ended_at?formatDate(h.ended_at):'—',h.note].map(v=>'<td>'+escapeHtml(v||'—')+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>');
+                }catch(err){showToast(err.message,'error');}
+            };
+            if(!stageManagement)container.querySelector('[data-stage-tools]')?.remove();
+            if(!stageManagement)container.onclick=null;
             const actions = viewer.userActions = data.actions || {};
             function applyActions() {
                 const btn = container.querySelector('#refill-phones');
@@ -112,6 +209,7 @@ export function createPage({
                     container.querySelector('[data-staff]').hidden = actions.manage === false;
                 }
                 window.trainingPoolEntry(btn);
+                if(stageManagement&&!container.querySelector('[data-stage-tools]')) stageTools(btn,container);
                 btn.style.display = actions.manage === false || actions.voice === false ? 'none' : '';
                 btn.textContent = smsText('Asignar extensiones pendientes','一键补分配分机');
                 btn.onclick = () => refillPhones(container);
@@ -150,7 +248,7 @@ export function createPage({
                         categoryCell = '<span class="text-sm text-secondary" data-ui>Por defecto</span>';
                     }
                 }
-                return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.group_lead ? smsText('Líder de grupo','组长') : u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td><td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + editBtn + roleBtn + deleteBtn + '</td></tr>';
+                return '<tr><td style="width:40px;">' + checkbox + '</td><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + escapeHtml(u.full_name || '-') + '</td><td><span class="badge ' + (ROLE_BADGE[u.role]||'badge-gray') + '">' + escapeHtml(u.group_lead ? smsText('Líder de grupo','组长') : u.role_label || ROLE_LABELS[u.role] || u.role) + '</span></td><td>' + teamCell + '</td>' + stageCell(u) + '<td>' + extCell + '</td><td>' + countryCell + '</td>' + ((myRole === 'admin' || myRole === 'team_admin') ? '<td>' + categoryCell + '</td>' : '') + '<td><span class="badge ' + (u.is_active ? 'badge-green' : 'badge-red') + '">' + (u.is_active ? 'Activo' : 'Desactivado') + '</span></td><td class="text-sm text-secondary">' + formatDate(u.created_at) + '</td><td style="white-space:nowrap;">' + editBtn + roleBtn + deleteBtn + '</td></tr>';
             }).join('');
 
             if (tbody) {
@@ -174,7 +272,7 @@ export function createPage({
             if (myRole === 'team_admin' && actions.staff_onboarding) roleOptions += staffOptions;
             roleOptions += '<option value="group-lead">' + smsText('Líder de grupo','组长') + '</option>';
             var userCols = (myRole === 'admin' || myRole === 'team_admin') ? 11 : 10;
-            container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-secondary btn-sm" id="refill-phones"></button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Archivar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th><th>Extension</th><th>Pais</th>' + (userCols === 11 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
+            container.innerHTML = '<div class="flex-between mb-4"><div><h1 style="font-size:22px;font-weight:700;">' + title + '</h1><p class="text-secondary" style="margin-top:4px;">' + desc + '</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;">' + '<button class="btn btn-secondary btn-sm" onclick="showBulkCreateModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg> Creacion Masiva</button><button class="btn btn-secondary btn-sm" onclick="showBulkPasswordModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg> Clave Masiva</button><button class="btn btn-secondary btn-sm" onclick="exportUsers()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg> Exportar</button><button class="btn btn-secondary btn-sm" id="refill-phones"></button><button class="btn btn-danger btn-sm" id="bulk-delete-btn" onclick="bulkDeleteUsers()" disabled style="opacity:0.5;cursor:not-allowed;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg> Archivar (<span id="bulk-selected-count">0</span>)</button><button class="btn btn-primary btn-sm" onclick="showAddUserModal()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Nuevo</button></div></div><div id="bulk-action-bar" class="card mb-3" style="display:none;padding:10px 16px;background:var(--light-blue);border-color:var(--primary);"></div><div class="card mb-3"><div style="display:flex;gap:12px;align-items:center;padding:12px 16px;flex-wrap:wrap;"><div style="flex:1;min-width:200px;position:relative;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--text-secondary);"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><input type="text" id="user-search" class="form-control" placeholder="Buscar por usuario o nombre..." value="' + escapeHtml(searchVal) + '" style="padding-left:36px;" oninput="debounceRenderUsers()"></div><select id="user-role-filter" class="form-control" style="width:auto;min-width:180px;" onchange="renderUsers(document.getElementById(\'page-content\'))">' + roleOptions + '</select></div></div><div class="card"><div class="table-container"><table><thead><tr><th style="width:40px;"><input type="checkbox" id="user-select-all" onchange="toggleAllUsers(this)" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;"></th><th>Usuario</th><th>Nombre Completo</th><th>Rol</th><th>Equipo</th>' + (stageManagement?'<th>Etapa</th>':'') + '<th>Extension</th><th>Pais</th>' + (userCols === 11 ? '<th>Categoria</th>' : '') + '<th>Estado</th><th>Creado</th><th>Acciones</th></tr></thead><tbody>' + (rows || '<tr><td colspan="' + userCols + '" class="empty-state">Sin usuarios</td></tr>') + '</tbody></table></div></div>';
             applyActions();
             window._users = data.users;
             if (myRole === 'admin') {
@@ -257,6 +355,7 @@ export function createPage({
         toggleApiConfig();
         const team = document.getElementById('user-equipo-select');
         if (team) team.onchange = toggleApiConfig;
+        stageFields(document.getElementById('add-user-role').form);
 
     }
 
@@ -412,6 +511,7 @@ export function createPage({
         }
         var equipoSelect = form.querySelector('select[name="team_creator_id"]');
         if (equipoSelect) { body.team_creator_id = equipoSelect.value ? parseInt(equipoSelect.value) : null; }
+        stageBody(form,body);
         try { await api('/api/users', { method: 'POST', body: body }); hideModal(); showToast('Usuario creado', 'success'); renderUsers(document.getElementById('page-content')); }
         catch (err) { showToast(err.message, 'error'); }
     }
@@ -454,6 +554,7 @@ export function createPage({
             editEquipoHtml = await equipoSelectHtml(u.team_creator_id, staffRole(u.role), u.team_affiliation);
         }
         showModal('Editar Usuario', '<form onsubmit="handleEditUser(event, ' + id + ')"><div class="form-group"><label>Nombre de usuario</label><input type="text" value="' + escapeHtml(u.username) + '" disabled style="background:var(--bg);"></div><div class="form-group"><label>Rol</label><input type="text" value="' + escapeHtml(u.role_label||ROLE_LABELS[u.role]||u.role) + '" disabled style="background:var(--bg);"><small class="text-secondary">El rol no se puede cambiar despues de la creacion</small></div>' + editEquipoHtml + '<div class="form-group"><label>Nombre completo</label><input type="text" name="full_name" value="' + escapeHtml(u.full_name || '') + '"></div>' + countryHtml + categoryHtml + extHtml + '<div class="form-group"><label>Nueva contrasena (dejar vacio para no cambiar)</label><input type="password" name="password" minlength="6"></div><div class="form-group"><label>Estado</label><select name="is_active"><option value="1"' + (u.is_active?' selected':'') + '>Activo</option><option value="0"' + (!u.is_active?' selected':'') + '>Desactivado</option></select></div><div class="modal-footer" style="padding:16px 0 0;"><button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button><button type="submit" class="btn btn-primary">Actualizar</button></div></form>');
+        if(u.role==='team_member')stageFields(document.querySelector('#modal-body form'),u);
     }
 
     async function handleEditUser(event, id) {
@@ -466,6 +567,7 @@ export function createPage({
             if (form.category_id) { body.category_id = form.category_id.value ? parseInt(form.category_id.value) : null; }
             var equipoSelect = form.querySelector('select[name="team_creator_id"]');
             if (equipoSelect) { body.team_creator_id = equipoSelect.value ? parseInt(equipoSelect.value) : null; }
+            stageBody(form,body);
             await api('/api/users/' + id, { method: 'PUT', body: body });
             hideModal(); showToast('Usuario actualizado', 'success'); renderUsers(document.getElementById('page-content'));
         } catch (err) { showToast(err.message, 'error'); }
@@ -581,7 +683,7 @@ export function createPage({
                     '<small class="text-secondary">Si falta la contraseña de una cuenta, se asignara esta contrasena.</small>' +
                 '</div>' +
                 '<div class="form-group"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="bulk-assign-ext" style="width:16px;height:16px;accent-color:var(--primary);"><span>'+smsText('Asignar extensión automáticamente a las cuentas autorizadas','为有话机权限的账户自动分配分机')+'</span></label><small class="text-secondary">'+smsText('Solo se usan extensiones del país de cada fila.','仅从每行对应国家的分机池分配。')+'</small></div>' +
-                '<div style="background:var(--light-blue);padding:10px 12px;border-radius:8px;font-size:13px;color:var(--text-secondary);margin-bottom:12px;">' + defaultPwdMsg + ' Maximo 500 usuarios por carga.</div>' +
+                '<div style="background:var(--light-blue);padding:10px 12px;border-radius:8px;font-size:13px;color:var(--text-secondary);margin-bottom:12px;">' + '<span id="bulk-target-hint">'+defaultPwdMsg+'</span> Maximo 500 usuarios por carga.</div>' +
                 '<div id="bulk-result" style="display:none;margin-bottom:12px;"></div>' +
                 '<div class="modal-footer" style="padding:16px 0 0;">' +
                     '<button type="button" class="btn btn-secondary" onclick="hideModal()">Cancelar</button>' +
@@ -590,6 +692,24 @@ export function createPage({
             '</form>'
         );
         const file = document.getElementById('bulk-import-file');
+        if(myRole==='team_admin')stageFields(file.form);
+        else if(stageManagement){
+            const parent=document.createElement('select');
+            parent.name='team_creator_id';
+            parent.add(new Option(smsText('Crear administradores de equipo','创建团队管理员'),''));
+            const label=document.createElement('label');
+            label.textContent=smsText('Crear miembros en el equipo','在所选团队创建成员');
+            label.append(parent);
+            file.form.prepend(label);
+            const link=file.form.querySelector('a[download]');
+            const hint=document.getElementById('bulk-target-hint');
+            parent.onchange=()=>{
+                link.href='/api/users/template'+(parent.value?'?team_id='+parent.value:'');
+                hint.textContent=parent.value?smsText('Se crearán miembros del equipo seleccionado.','将在所选团队创建成员。'):defaultPwdMsg;
+            };
+            stageFields(file.form);
+            for(const team of await loadTeams(true))parent.add(new Option(team.label,team.id));
+        }
         const text = document.getElementById('bulk-users-text');
         const remove = document.getElementById('bulk-remove-file');
         const submit = document.getElementById('bulk-create-submit');
@@ -710,7 +830,7 @@ export function createPage({
         var assignExtensions = document.getElementById('bulk-assign-ext') ? document.getElementById('bulk-assign-ext').checked : false;
 
         // Al crear Administradores de Equipo el pais es obligatorio (default o por linea).
-        if (state.user.role === 'admin' && !defaultCountry) {
+        if (state.user.role === 'admin' && !form.elements.team_creator_id?.value && !defaultCountry) {
             showToast('Selecciona un pais por defecto para los Administradores de Equipo (o indiquelo por linea)', 'error');
             return;
         }
@@ -750,6 +870,7 @@ export function createPage({
 
         try {
             var body = { users: parsed.users, assign_extensions: assignExtensions && state.user.role === 'team_admin' ? 'eligible' : assignExtensions };
+            stageBody(form,body);
             if (apiConfigId) body.api_config_id = apiConfigId;
             if (defaultCountry) body.country = defaultCountry;
             const category = form.elements.category_id?.value;
@@ -790,6 +911,10 @@ export function createPage({
         if (!fileInput.files || !fileInput.files.length) { showToast('Selecciona un archivo Excel', 'error'); return; }
         var formData = new FormData();
         formData.append('file', fileInput.files[0]);
+        const stage={};
+        stageBody(fileInput.form,stage);
+        if(stage.team_id)formData.append('team_id',stage.team_id);
+        if(stage.stage_id)formData.append('stage_id',stage.stage_id);
         const category = fileInput.form.elements.category_id?.value;
         if (category) formData.append('category_id', category);
         var defaultPwd = document.getElementById('bulk-default-pwd').value.trim();
@@ -800,7 +925,7 @@ export function createPage({
         if (assignExt && assignExt.checked) formData.append('assign_extensions', state.user.role === 'team_admin' ? 'eligible' : 'true');
         var importCountry = document.getElementById('bulk-country');
         // Al importar Administradores de Equipo el pais es obligatorio (default o por fila).
-        if (state.user.role === 'admin' && (!importCountry || !importCountry.value)) {
+        if (state.user.role === 'admin' && !stage.team_id && (!importCountry || !importCountry.value)) {
             showToast('Selecciona un pais por defecto para los Administradores de Equipo (o indiquelo por fila)', 'error');
             return;
         }
@@ -840,7 +965,17 @@ export function createPage({
         } catch (err) {
             resultEl.style.background = '#FEE2E2';
             resultEl.style.color = 'var(--danger)';
-            resultEl.textContent = 'Error: ' + err.message;
+            resultEl.textContent = err.message;
+            if (err.rows?.length) {
+                const list = document.createElement('ul');
+                list.style.cssText = 'max-height:180px;overflow:auto';
+                for (const row of err.rows) {
+                    const item = document.createElement('li');
+                    item.textContent = smsText('Fila ', '行 ') + (row.row ?? row.index + 2) + ' · ' + row.error;
+                    list.append(item);
+                }
+                resultEl.append(list);
+            }
             showToast(err.message, 'error');
         } finally {
             delete submitBtn.dataset.busy;

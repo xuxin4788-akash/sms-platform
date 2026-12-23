@@ -25,7 +25,7 @@ try:
     c.execute(contract())
     from cases.schema import contract as cases_contract
     c.execute(cases_contract())
-    print("分案与回款 v1 权限、规则冻结及去重索引检查通过")
+    print("分案与回款 v2 权限、规则冻结及去重索引检查通过")
     print("档案 v3 全部字段、权限及索引契约通过")
     specs={
       'staff_profiles':'id number full_name team_id lead_id enabled revision created_by created_at country portal_user_id payout_method payout_account payout_confirmed_at resigned_at resign_reason resigned_by portal_access_until',

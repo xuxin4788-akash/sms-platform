@@ -146,8 +146,9 @@ staff/attachments.py 负责提交补偿、授权与审计，staff/storage.py 负
 
 ## 案件导入、账户阶段与业绩试算
 
-- `cases/routes.py` 统一检查团队和 case_import、manage 授权。前端 `#/case-imports` 对应 `static/js/pages/cases.js`，`#/account-stages` 对应 `static/js/pages/account-stages.js`。
+- `cases/routes.py` 统一检查团队和 case_import、manage 授权。前端 `#/case-imports` 对应 `static/js/pages/cases.js`，规则编辑器使用 `static/js/pages/intervals.js`。账户阶段配置、历史及文件操作并入 `#/users`，旧链接按权限重定向。`users/stages.py` 在用户事务内复用 cases 阶段逻辑，不增加用户路由。
+- `cases/clients.py` 实现 GET `/api/cases/clients/import-template` 与 POST `/api/cases/clients/import` 的甲方及阶段增量导入。
 - GET `/api/cases/account-stages/export` 和 POST `/api/cases/account-stages/import` 由 `cases/stages.py` 实现。文件覆盖和手动分配共用同一时间线切换逻辑。
 - `cases/stages.py` 管理 GET/POST `/api/cases/stages`、PUT `/api/cases/stages/<sid>`、GET `/api/cases/account-stages`、GET `/api/cases/account-stages/<account_id>/history` 与 POST `/api/cases/account-stages/assign`。在职员工与组长通过 `staff/attribution.py` 查询。
 - `cases/analytics.py` 提供 GET `/api/cases/performance` 和 `/api/cases/performance/export`，按 VE 业务日匹配账户阶段或采用案件账龄。复用 `cases/rules.py` 的奖金试算，口径见 DATA_SPEC.md。保留 priority_scoring 规则存储与校验，不提供打分或排序页面。
-- cases v1 由 `deploy/install-cases.sql` 显式安装，依赖 staff v2 或以上。表为 case_clients、case_rule_versions、case_import_batches、case_assignments、case_repayments、case_import_issues、case_stages、case_account_stages。后两张表记录团队阶段字典与账户分配历史。运行角色仅有 SELECT、INSERT、UPDATE，契约由 `cases/schema.py` 复用。
+- cases v2 由 `deploy/install-cases.sql` 显式安装，依赖 staff v2 或以上。表为 case_clients、case_rule_versions、case_import_batches、case_assignments、case_repayments、case_import_issues、case_stages、case_account_stages。后两张表记录按团队、甲方隔离的阶段字典与账户分配历史。v1 数据升级保留空 client_id，需先在隔离库演练迁移，旧 v1 代码不接受 v2 契约。运行角色仅有 SELECT、INSERT、UPDATE，契约由 `cases/schema.py` 复用。

@@ -1,3 +1,6 @@
+import {downloadSheet,importDialog} from '../core/spreadsheet.js';
+import {smsText} from '../core/i18n.js';
+import {editor} from './intervals.js';
 import {api} from '../core/api.js';
 import {escapeHtml} from '../core/format.js';
 import {state} from '../core/state.js';
@@ -35,8 +38,8 @@ const staffName=r=>display([r.staff_number,r.staff_name].filter(Boolean).join(' 
 
 function bonusTable(data,download) {
     const lead=data.group_by==='lead', s=data.summary;
-    const metrics=r=>[r.assigned_count,money(r.assigned_amount_micros),r.collected_count,
-        money(r.collected_amount_micros),fixed(r.recovery_rate_bps,2)+'%',money(r.bonus_micros)];
+    const metrics=r=>[display(r.staff_country?.toUpperCase()),r.assigned_count,money(r.assigned_amount_micros),r.collected_count,
+        money(r.collected_amount_micros),fixed(r.recovery_rate_bps,2)+'%',fixed(r.count_recovery_rate_bps,2)+'%',money(r.bonus_micros)];
     const rows=data.items.flatMap(r=>{
         const name=lead?display(r.lead_name):staffName(r);
         return [[`<strong>${name}</strong>`,badge('Total'),...metrics(r)],
@@ -45,7 +48,7 @@ function bonusTable(data,download) {
     rows.push([badge('Total'),'—',...metrics(s)]);
     return `<p><span>Sin vincular</span> ${s.unmatched_count} · <span>Importe sin vincular</span> ${money(s.unmatched_amount_micros)}</p>
         <a href="${esc(download)}" download>Exportar CSV</a>`+
-        table([lead?'Líder':'Gestor',data.stage_source==='account_stage'?'Etapa':'Tramo','Casos','Importe asignado','Pagos','Cobrado','Recuperación','Bono estimado'],rows);
+        table([lead?'Líder':'Gestor',data.stage_source==='account_stage'?'Etapa':'Tramo','País','Casos','Importe asignado','Pagos','Cobrado','Recuperación','Recup. cant.','Bono estimado'],rows);
 }
 
 async function analyticsView(view,tab,clients,rules,team,actions) {
@@ -54,6 +57,7 @@ async function analyticsView(view,tab,clients,rules,team,actions) {
         <label>Cliente<select name="client_id" required>${options(clients)}</select></label>
         <label>Desde<input name="date_from" type="date"></label>
         <label>Hasta<input name="date_to" type="date"></label>
+        <label>País del empleado<select name="country"><option value="">Todos</option><option value="ve">Venezuela</option><option value="bo">Bolivia</option></select></label>
         <label>Agrupar por<select name="group_by"><option value="staff">Gestor</option><option value="lead">Líder</option></select></label>
         <label>Criterio<select name="stage_source"><option value="account_stage">Por etapa de cuenta</option><option value="case_bucket">Por tramo del caso</option></select></label>
         <label>Etapa o tramo<input name="bucket" maxlength="120"></label>
@@ -132,15 +136,80 @@ async function mount(host) {
         if (tab==='performance') {
             await analyticsView(view,tab,clients,(await get('rules')).rules,team.value,actions);
         } else if (tab==='clients') {
+            const {stages}=await get('stages');
+            const list=id=>stages.filter(s=>s.client_id===id&&s.is_active).map(s=>esc(s.code)+' · '+esc(s.name)).join(', ');
+            const row=(s={})=>`<div class="stage-row">
+                <label>Código<input data-code maxlength="32" required value="${esc(s.code)}" ${s.id?'readonly':''}></label>
+                <label>Nombre<input data-name maxlength="100" required value="${esc(s.name)}"></label>
+                <label>Orden<input data-order type="number" required value="${s.sort_order??0}"></label></div>`;
+            const values=el=>({name:el.querySelector('[data-name]').value,sort_order:Number(el.querySelector('[data-order]').value)});
+            const stage=el=>({...values(el),code:el.querySelector('[data-code]').value});
             view.innerHTML=`<form><label>Código<input name="code" required maxlength="120"></label>
                 <label>Cliente<input name="name" required maxlength="120"></label>
                 <label>País<input name="country" placeholder="MX" required pattern="[A-Za-z]{2}"></label>
                 <label>Moneda<input name="currency" placeholder="MXN" required pattern="[A-Za-z]{3}"></label>
-                <button class="selected">Crear cliente</button></form>`+
-                table(['Código','Cliente','País','Moneda','Estado','Acciones'],clients.map(c=>[
-                    esc(c.code),esc(c.name),esc(c.country),esc(c.currency),badge(c.is_active?'Activo':'Inactivo'),
-                    button(c.is_active?'Desactivar':'Activar','toggle',c.id)]));
-            actions.save=async data=>{await post('clients',data); await render(tab);};
+                <button class="selected">Crear cliente</button>
+                <fieldset><legend>Etapas</legend><div data-initial></div>${button('+ Agregar etapa','add')}</fieldset></form>
+                ${button('Importar clientes y etapas','importClients')}`+
+                table(['Código','Cliente','País','Moneda','Estado','Etapas','Acciones'],clients.map(c=>[
+                    esc(c.code),esc(c.name),esc(c.country),esc(c.currency),badge(c.is_active?'Activo':'Inactivo'),list(c.id)||'—',
+                    button('Etapas','manage',c.id)+button(c.is_active?'Desactivar':'Activar','toggle',c.id)]));
+            actions.add=()=>$('[data-initial]').insertAdjacentHTML('beforeend','<div class="stage-row">'+row()+button('Quitar','remove')+'</div>');
+            actions.remove=(_,b)=>b.parentElement.remove();
+            actions.save=async data=>{
+                data.stages=[...view.querySelectorAll('[data-initial] > div')].map(stage);
+                await post('clients',data);await render(tab);
+            };
+            actions.importClients=()=>importDialog(panel,{
+                title:'Importar clientes y etapas',
+                fields:'<button type="button" data-template>1. Descargar plantilla actual</button><p>2. Complete y suba la plantilla con hasta 500 clientes.</p>',
+                template:()=>downloadSheet(base+'clients/import-template'+suffix,'plantilla_clientes_etapas.xlsx'),
+                url:base+'clients/import'+suffix,
+                summary:r=>smsText(`Clientes nuevos: ${r.clients_created}, existentes: ${r.clients_updated}. Etapas nuevas: ${r.stages_created}, restauradas: ${r.stages_reactivated}, actualizadas: ${r.stages_updated}.`,
+                    `新增甲方 ${r.clients_created}，已有甲方 ${r.clients_updated}；新增阶段 ${r.stages_created}，恢复 ${r.stages_reactivated}，更新 ${r.stages_updated}。`),
+                refresh:()=>render(tab)
+            });
+            actions.manage=id=>{
+                const dialog=document.createElement('dialog');
+                dialog.className='stage-manager';
+                panel.append(dialog);
+                dialog.innerHTML=`<h2>${clientName(id)}</h2><label><input type="checkbox" data-removed>Mostrar eliminadas</label>
+                   <div data-list></div><form>${row()}<button class="selected">Agregar etapa</button></form>
+                   <p role="alert"></p><button data-close>Cerrar</button>`;
+                const removed=dialog.querySelector('[data-removed]');
+                function draw(){
+                    dialog.querySelector('[data-list]').innerHTML=stages.filter(s=>s.client_id===id&&(s.is_active||removed.checked)).map(s=>
+                        `<form data-sid="${esc(s.id)}">${row(s)}${s.is_active?'<button>Guardar</button><button type="button" data-disable>Quitar</button>':'<button>Restaurar</button>'}</form>`).join('');
+                }
+                removed.onchange=draw;
+                draw();
+                let saving=false,changed=false;
+                async function save(form,disable=false){
+                    const sid=form.dataset.sid, old=stages.find(s=>s.id===sid);
+                    if(saving)return;
+                    if(disable&&old.account_count&&!confirm(smsText('Se conservan historial y cuentas actuales. No se permiten nuevas asignaciones. ¿Continuar?','保留历史业绩与在用记录，新账号不可再选。继续吗？')))return;
+                    saving=true;
+                    const error=dialog.querySelector('[role=alert]');
+                    error.textContent='';
+                    try{
+                        const result=sid?await post('stages/'+sid,disable?{is_active:false}:{...values(form),is_active:true},'PUT'):
+                            await post('stages',{...stage(form),client_id:id});
+                        const prior=stages.find(s=>s.id===result.id);
+                        if(prior)Object.assign(prior,result);else stages.push({...result,account_count:0});
+                        changed=true;
+                        form.reset();
+                        draw();
+                    }catch(e){error.textContent=e.message;}finally{saving=false;}
+                }
+                dialog.onsubmit=e=>{e.preventDefault();save(e.target);};
+                dialog.onclick=e=>{
+                    if(e.target.closest('[data-disable]'))save(e.target.closest('form'),true);
+                    if(e.target.closest('[data-close]')&&!saving)dialog.close();
+                };
+                dialog.oncancel=e=>{if(saving)e.preventDefault();};
+                dialog.onclose=()=>{dialog.remove();if(changed)run(()=>render(tab));};
+                dialog.showModal();
+            };
             actions.toggle=async id=>{
                 await post('clients/'+id,{is_active:!clients.find(c=>c.id===id).is_active},'PUT');
                 await render(tab);
@@ -150,6 +219,8 @@ async function mount(host) {
             view.innerHTML=`<form><label>Cliente<select name="client_id"><option value="">Todo el equipo</option>${options(clients)}</select></label>
                 <label>Tipo<select name="kind">${Object.keys(templates).map(k=>`<option value="${k}">${kinds[k]}</option>`).join('')}</select></label>
                 <label>Nombre<input name="name" required maxlength="120"></label>
+                <select data-mode hidden><option value="interval">Por intervalos</option><option value="classic">JSON clásico</option></select>
+                <div data-editor hidden></div>
                 <textarea name="spec" translate="no" spellcheck="false" rows="12" required></textarea>
                 <textarea name="sample" translate="no" rows="3" hidden></textarea>
                 ${button('Formatear JSON','format')}<button class="selected">Guardar nueva versión</button>
@@ -158,6 +229,8 @@ async function mount(host) {
                     r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),esc(r.name),
                     r.version,r.is_active?badge('Activo'):'—',button('Ver','view',r.id)+(r.is_active?'':button('Activar','activate',r.id))]));
             const f=$('form').elements;
+            const mode=$('[data-mode]'), root=$('[data-editor]');
+            const ui=editor(root,(await get('stages')).stages,f.client_id,check);
             let timer,revision=0;
             function check() {
                 const n=++revision;
@@ -167,18 +240,33 @@ async function mount(host) {
                     try {
                         const body={kind:f.kind.value,spec:f.spec.value};
                         if (!f.sample.hidden) body.sample=JSON.parse(f.sample.value);
-                        const r=await post('rules/validate',body);
+                        const payload=root.hidden?body:
+                            `{"kind":"bonus_tiers","spec":${ui.spec()},"sample":${ui.sample()}}`;
+                        const r=await post('rules/validate',payload);
                         if (n===revision) $('output').innerHTML= r.bonus_micros==null?'Regla válida':
-                            '<span>Comisión simulada (micros)</span> '+esc(r.bonus_micros);
+                            '<span>Bono estimado</span> '+money(r.bonus_micros);
                     } catch { if (n===revision) $('output').textContent='Revise la regla o la muestra'; }
                 },350);
             }
-            function edit(kind, spec) {
+            function toggleMode(){
+                const visual=!mode.hidden&&mode.value==='interval';
+                root.hidden=!visual;
+                f.spec.hidden=$('[data-action=format]').hidden=visual;
+                f.spec.required=!visual;
+                f.sample.hidden=visual||mode.hidden;
+                check();
+            }
+            mode.onchange=toggleMode;
+            function edit(kind, spec, raw) {
+                mode.hidden=kind!=='bonus_tiers';
+                mode.value=raw&&spec.mode!=='interval'?'classic':'interval';
+                if(!mode.hidden)ui.load(spec.mode==='interval'?raw:null);
+                if(spec.mode==='interval')spec=templates.bonus_tiers;
                 f.kind.value=kind;
                 f.spec.value=pretty(spec);
                 f.sample.hidden=kind!=='bonus_tiers';
                 f.sample.value=pretty({bucket:Object.keys(spec.buckets||{})[0],recovery_rate_bps:500,collected_amount_micros:1000000});
-                check();
+                toggleMode();
             }
             f.kind.onchange=()=>edit(f.kind.value,templates[f.kind.value]);
             f.spec.oninput=f.sample.oninput=check;
@@ -187,10 +275,10 @@ async function mount(host) {
                 const r=rules.find(x=>x.id===id);
                 f.client_id.value=r.client_id||'';
                 f.name.value=r.name;
-                edit(r.kind,JSON.parse(r.spec_json));
+                edit(r.kind,JSON.parse(r.spec_json),r.spec_json);
                 f.spec.focus();
             };
-            actions.save=async data=>{delete data.sample;await post('rules',data);await render(tab);};
+            actions.save=async data=>{delete data.sample;if(!root.hidden)data.spec=ui.spec();await post('rules',data);await render(tab);};
             actions.activate=async id=>{await post('rules/'+id+'/activate');await render(tab);};
             edit('import_mapping',draft?.mapping||templates.import_mapping);
             if (draft) f.client_id.value=draft.cid;
