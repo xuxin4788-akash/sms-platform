@@ -19,13 +19,15 @@ class BlockedApplicant(StaffError):
         super().__init__(409,'No es posible procesar esta solicitud / 当前无法受理此申请')
 
 
-def fingerprint(kind, value):
+def fingerprint(kind, value, *, legacy=False):
     if not isinstance(value, str) or len(value)>64:
         raise StaffError()
     value = unicodedata.normalize('NFKC',value).strip().upper()
     if kind == 'phone':
         value = re.sub(r'[ ().-]', '', value)
-        if not re.fullmatch(r'\+?[0-9]{7,15}',value):
+        # Legacy rosters include local extensions. Keep the same normalization
+        # and keyed lookup as intake, but leave ordinary intake validation strict.
+        if not legacy and not re.fullmatch(r'\+?[0-9]{7,15}',value):
             raise StaffError()
         value = value.lstrip('+')
     else:

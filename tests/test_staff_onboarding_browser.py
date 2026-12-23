@@ -499,6 +499,29 @@ class ReviewBrowser(unittest.TestCase):
             expect(manager.locator('[data-person]')).to_contain_text('Acceso vencido')
             self.assertEqual(former.request.get(host+'/api/auth/me').status,401)
             self.assertEqual(former.request.post(host+'/api/auth/login',data=dict(username='BB-001',password='123456')).status,403)
+            from io import BytesIO
+            from openpyxl import load_workbook
+            manager.click('[data-import]')
+            modal=manager.locator('.sheet-import')
+            with manager.expect_download() as template:
+                modal.locator('[data-template]').click()
+            wb=load_workbook(BytesIO(template.value.path().read_bytes()))
+            wb.active.append(['Legacy','Bolivia','formal','BAD','','554445555'])
+            def send_legacy():
+                data=BytesIO()
+                wb.save(data)
+                modal.locator('[name=file]').set_input_files(dict(name='staff.xlsx',mimeType='application/octet-stream',buffer=data.getvalue()))
+                modal.locator('button[type=submit]').click()
+            send_legacy()
+            expect(modal.locator('[role=alert]')).to_contain_text('Fila 2')
+            wb.active['D2']='BB'
+            send_legacy()
+            expect(modal.locator('[role=status]')).to_contain_text('BB-002')
+            modal.locator('[data-close]').click()
+            expect(manager.locator('[data-results]')).to_contain_text('Legacy')
+            legacy=sign('BB-002','my-profile','123456')
+            expect(legacy.locator('.hire [name=current_password]')).to_be_visible()
+            legacy.close()
             for tab in (lead,worker,former,manager):
                 tab.close()
             # A closed team remains selectable only on its own existing staff accounts.

@@ -241,7 +241,7 @@ def add_cache_headers(response):
     static files under /static/ use 1 hour cache with ETag validation."""
     if request.path in ('/', '/home', '/login', '/panel') or request.path.startswith('/api/'):
         if (request.path.startswith(('/api/staff-portal/','/api/staff/roster','/api/staff/change-requests','/api/staff/lead-roster'))
-                or request.endpoint in ('training_accounts','trainer_passwords','lead_password')
+                or request.endpoint in ('training_accounts','trainer_passwords','lead_password','case_stage_export')
                 or request.path in ('/api/voice/cdr-recording', '/api/agent/voice/cdr-recording')):
             response.headers['Cache-Control'] = 'private, no-store'
             response.headers['X-Content-Type-Options'] = 'nosniff'

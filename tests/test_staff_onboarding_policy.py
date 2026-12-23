@@ -1205,3 +1205,146 @@ class StaffV3Upgrade(base.PolicyTest):
             db.execute("""INSERT INTO staff_lead_codes(lead_id,country,code,next_seq,updated_by,updated_at)
                           SELECT lead_id,'bo','Q',1,updated_by,CURRENT_TIMESTAMP FROM staff_lead_codes""")
             db.commit()
+
+
+class LegacyRoster(base.PolicyTest):
+    def check_policy(self, a):
+        from io import BytesIO
+        from openpyxl import load_workbook
+
+        self.enterContext(patch.dict(os.environ, STAFF_DOCUMENT_KEY=os.urandom(32).hex()))
+        with a.app.app_context():
+            db = a.get_db()
+
+            def user(name, role, team=None):
+                return db.execute(
+                    """INSERT INTO users(username,role,team_creator_id,password_hash,permissions,session_token)
+                    VALUES (?,?,?,'x','["users"]','fixture') RETURNING id""",
+                    (name, role, team),
+                ).fetchone()['id']
+
+            team = user('boss', 'team_admin')
+            other = user('other', 'team_admin')
+            lead = user('chief', 'data_agent', team)
+            outside = user('outside', 'data_agent', other)
+            db.execute(
+                """INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,'{"export":false}')""",
+                (team, team),
+            )
+            db.commit()
+
+        def client(uid):
+            c = a.app.test_client()
+            with c.session_transaction() as s:
+                s.update(user_id=uid, session_token='fixture')
+            return c
+
+        url = '/api/staff/roster/import'
+        template = url + '-template'
+        c = client(team)
+        self.assertEqual(client(lead).get(template).status_code, 403)
+        self.assertEqual(client(lead).post(url).status_code, 403)
+        self.assertEqual(c.get(template + '?team_id=' + str(other)).status_code, 403)
+        self.assertEqual(c.get('/api/staff/roster/export').status_code, 403)
+
+        def download():
+            r = c.get(template)
+            self.assertEqual(r.status_code, 200, r.json)
+            self.assertEqual(r.headers['Cache-Control'], 'private, no-store')
+            self.assertEqual(r.headers['X-Content-Type-Options'], 'nosniff')
+            return load_workbook(BytesIO(r.data))
+
+        self.assertEqual(len(download().active.data_validations.dataValidation), 1)
+        with a.app.app_context():
+            db = a.get_db()
+            for lid, tid in [(lead, team), (outside, other)]:
+                db.execute("INSERT INTO access_grants VALUES (?,?,'group_lead','')", (lid, tid))
+            for lid, cc, code in [(lead, 've', 'A'), (lead, 'bo', 'B'), (outside, 've', 'Z')]:
+                db.execute(
+                    """INSERT INTO staff_lead_codes(lead_id,country,code,updated_by,updated_at)
+                    VALUES (?,?,?,?,CURRENT_TIMESTAMP)""",
+                    (lid, cc, code, team),
+                )
+            db.execute(
+                """INSERT INTO staff_blacklist(id,phone_hash,reason,created_by,created_at)
+                VALUES ('bl',?,'test',?,CURRENT_TIMESTAMP)""",
+                (risk.fingerprint('phone', '554444444'), team),
+            )
+            db.commit()
+        book = download()
+        self.assertEqual(len(book.active.data_validations.dataValidation), 3)
+        self.assertEqual(list(book['Catálogos'].values)[1][1:3], ('chief', 'A'))
+        self.assertNotIn('outside', str(list(book['Catálogos'].values)))
+
+        def upload(rows, status):
+            wb = download()
+            for row in rows:
+                wb.active.append(row)
+            buf = BytesIO()
+            wb.save(buf)
+            buf.seek(0)
+            r = c.post(url, data={'file': (buf, 'a.xlsx')})
+            self.assertEqual(r.status_code, status, r.json)
+            return r.json
+
+        auto = ['Ana', 'Venezuela', 'chief', 'A', '', '551111111']
+        manual = ['Luis', 've', 'chief', 'a', 'a-010', '552222222', 'AB123', 'a@demo.com', '00123']
+        bo = ['Eva', 'Bolivia', 'chief', 'B', '', '553333333']
+        bad = upload(
+            [
+                auto,
+                [],
+                auto[:2] + ['outside'] + auto[3:],
+                auto[:3] + ['B'] + auto[4:],
+                auto[:4] + ['B-002', 123.5],
+                manual,
+                manual,
+                bo + ['xx', 'bad', 'a'],
+                bo[:5] + [10**15],
+            ],
+            400,
+        )
+        self.assertEqual({e['row'] for e in bad['errors']}, {4, 5, 6, 8, 9, 10})
+        upload([auto] * 501, 400)
+        upload([manual, bo[:5] + ['554444444']], 409)
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertEqual(db.execute('SELECT count(*) n FROM staff_profiles').fetchone()['n'], 0)
+        with patch('staff.importer.accounts.create_account', side_effect=[None, risk.StaffError(409)]):
+            upload([auto, manual], 409)
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertEqual(
+                db.execute("SELECT next_seq FROM staff_lead_codes WHERE code='A'").fetchone()['next_seq'], 1
+            )
+            self.assertEqual(db.execute('SELECT count(*) n FROM staff_profiles').fetchone()['n'], 0)
+        with patch.dict(os.environ, STAFF_DOCUMENT_KEY=''):
+            upload([manual], 503)
+        result = upload([auto, manual, bo], 201)
+        self.assertEqual([r['number'] for r in result['items']], ['A-011', 'A-010', 'B-001'])
+        self.assertEqual(result['imported_count'], 3)
+        upload([auto[:4] + ['A-500', auto[5]], manual], 409)
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertEqual(
+                db.execute("SELECT next_seq FROM staff_lead_codes WHERE code='A'").fetchone()['next_seq'], 12
+            )
+            rows = db.execute(
+                """SELECT p.id,p.payout_account,u.must_change_password,u.team_creator_id,u.password_hash
+                FROM staff_profiles p JOIN users u ON u.id=p.portal_user_id WHERE u.role='staff_member'"""
+            ).fetchall()
+            self.assertEqual(len({r['password_hash'] for r in rows}), 3)
+            self.assertTrue(all(r['must_change_password'] and r['team_creator_id'] == team for r in rows))
+            pid = next(r['id'] for r in rows if r['payout_account'] == '00123')
+            value = db.execute(
+                "SELECT ciphertext FROM staff_documents WHERE profile_id=?", (pid,)
+            ).fetchone()['ciphertext']
+            self.assertEqual(crypto.decrypt(crypto.cipher(), pid, 'identity', value), b'AB123')
+            self.assertEqual(
+                db.execute("SELECT count(*) n FROM staff_review_log WHERE action='legacy_import'").fetchone()[
+                    'n'
+                ],
+                3,
+            )
+        r = a.app.test_client().post('/api/auth/login', json=dict(username='A-010', password='123456'))
+        self.assertEqual(r.status_code, 200)

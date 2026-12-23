@@ -104,6 +104,7 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 ## 入职 staff v3 后端接口
 
+- `staff/importer.py` 处理 GET `/api/staff/roster/import-template` 和 POST `/api/staff/roster/import` 的实时字典、发号和批量入职。与阶段表共用 `core/spreadsheet.py` 和 `static/js/core/spreadsheet.js` 读写及展示行级错误。
 - staff/accounts.py 与 auth/routes.py 处理个人账号、首登改密及离职宽限期。staff/portal.py 管理 /api/staff-portal/me、password、payout、change-requests、change-requests/<rid>/cancel，以及 /api/staff 下的 roster、roster/export、roster/<pid>、portal、reset-password、resign、revoke-access、lead-roster、change-requests 及审批。static/js/staff/roster.js 注册三个独立角色视图，activity.js 生成授权范围内的报表预筛链接。
 
 
@@ -146,6 +147,7 @@ staff/attachments.py 负责提交补偿、授权与审计，staff/storage.py 负
 ## 案件导入、账户阶段与业绩试算
 
 - `cases/routes.py` 统一检查团队和 case_import、manage 授权。前端 `#/case-imports` 对应 `static/js/pages/cases.js`，`#/account-stages` 对应 `static/js/pages/account-stages.js`。
+- GET `/api/cases/account-stages/export` 和 POST `/api/cases/account-stages/import` 由 `cases/stages.py` 实现。文件覆盖和手动分配共用同一时间线切换逻辑。
 - `cases/stages.py` 管理 GET/POST `/api/cases/stages`、PUT `/api/cases/stages/<sid>`、GET `/api/cases/account-stages`、GET `/api/cases/account-stages/<account_id>/history` 与 POST `/api/cases/account-stages/assign`。在职员工与组长通过 `staff/attribution.py` 查询。
 - `cases/analytics.py` 提供 GET `/api/cases/performance` 和 `/api/cases/performance/export`，按 VE 业务日匹配账户阶段或采用案件账龄。复用 `cases/rules.py` 的奖金试算，口径见 DATA_SPEC.md。保留 priority_scoring 规则存储与校验，不提供打分或排序页面。
 - cases v1 由 `deploy/install-cases.sql` 显式安装，依赖 staff v2 或以上。表为 case_clients、case_rule_versions、case_import_batches、case_assignments、case_repayments、case_import_issues、case_stages、case_account_stages。后两张表记录团队阶段字典与账户分配历史。运行角色仅有 SELECT、INSERT、UPDATE，契约由 `cases/schema.py` 复用。

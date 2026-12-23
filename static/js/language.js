@@ -3,6 +3,23 @@
 (() => {
     'use strict';
     const labels = window.panelLabels;
+    Object.assign(labels, {
+        'Importar empleados':'导入老员工',
+        '1. Descargar plantilla actual':'1. 下载最新模板',
+        '2. Complete y suba la plantilla con hasta 500 empleados.':'2. 填写并上传模板，最多 500 名员工。',
+        'Empleados importados':'已导入员工',
+        'Contraseña inicial 123456. Cambio obligatorio al iniciar sesión.':'初始密码 123456，首次登录必须修改。',
+        'Exportar Excel':'导出阶段表',
+        'Importar Excel':'批量导入覆盖',
+        'Importar':'导入',
+        'Importando… Espere a que termine la operación.':'正在导入，请等待操作完成。',
+        'Fila':'行',
+        'No se pudo descargar el archivo.':'文件下载失败。',
+        'Se reemplazará la etapa de cada cuenta incluida y se conservará el historial. Las demás cuentas no cambiarán.':
+            '导入将自动覆盖文件中工作账户的当前系统阶段并保留历史记录，未列出账户不受影响。',
+        'Una etapa vacía o SIN_ETAPA elimina la asignación actual. Máximo 2000 cuentas.':
+            '阶段留空或填写 SIN_ETAPA 将清空当前阶段。最多 2000 个账户。'
+    });
     const key = 'panel.language';
     const originals = new WeakMap();
     const controls = document.querySelectorAll('.language-picker');

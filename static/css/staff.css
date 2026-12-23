@@ -56,3 +56,8 @@ dialog.hire::backdrop{background:#11193692}
 .roster-scroll button{font-size:13px;padding:6px 9px}
 .roster .change-card{margin:14px 0;padding:18px;border-radius:12px;border:1px solid var(--line);background:white;overflow-wrap:anywhere}
 .roster .change-card label{margin:12px 0}
+dialog.sheet-import {width:min(36rem,92vw);max-height:85vh;overflow:auto}
+dialog.sheet-import form:not([hidden]) {display:grid;gap:1rem;margin-block:1rem}
+dialog.sheet-import form[hidden] {display:none}
+dialog.sheet-import [role=status],dialog.sheet-import [role=alert] {white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto}
+dialog.sheet-import [role=alert] {color:#b42318}

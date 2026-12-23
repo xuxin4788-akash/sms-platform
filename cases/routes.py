@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from flask import Response, g, jsonify, request
 import business_policy
+from core.spreadsheet import InvalidSheet
 from core.time_utils import VE_TZ
 from database.locks import lock_users
 from staff.risk import StaffError
@@ -150,7 +151,8 @@ def install(app, get_db, login_required):
                     raw = body.get('team_id', request.args.get('team_id', uid if role == 'team_admin' else 0))
                     require(type(raw) in (str, int) and re.fullmatch('[0-9]{1,10}', str(raw)))
                     team = int(raw)
-                    if any(t != str(team) for t in request.args.getlist('team_id')):
+                    team_args = request.args.getlist('team_id') + request.form.getlist('team_id')
+                    if any(t != str(team) for t in team_args):
                         raise PermissionError
                     require(0 < team <= 2147483647)
                     if role == 'team_admin' and team != uid:
@@ -159,6 +161,9 @@ def install(app, get_db, login_required):
                         related = (
                             stages.checked_accounts(db, team, body) if path == 'account-stages/assign' else ()
                         )
+                        if path == 'account-stages/import':
+                            body = stages.plan(db, team, body, request.files.get('file'))
+                            related = sorted(r['id'] for r in body['rows'])
                         lock_users(db, uid, team, *related)
                         if not db.execute(
                             """SELECT 1 FROM users WHERE id=? AND role=? AND is_active=1
@@ -184,6 +189,8 @@ def install(app, get_db, login_required):
                     if write:
                         db.commit()
                     return result
+                except InvalidSheet as exc:
+                    return exc.response()
                 except PermissionError:
                     return jsonify(error='Acceso denegado / 无权访问'), 403
                 except (Conflict, stages.Conflict):
@@ -223,6 +230,14 @@ def install(app, get_db, login_required):
     def case_stage_history(db, team, body, account_id):
         require(0 < account_id < 2**31)
         return jsonify(history=stages.history(db, team, account_id))
+
+    @route('account-stages/export', ('GET',))
+    def case_stage_export(db, team, body):
+        return stages.export_sheet(db, team, request.args)
+
+    @route('account-stages/import')
+    def case_stage_import(db, team, body):
+        return jsonify(stages.import_sheet(db, team, g.user['id'], body))
 
     @route('account-stages/assign')
     def case_stage_assign(db, team, body):

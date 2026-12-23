@@ -5,6 +5,7 @@ from datetime import date, datetime
 import re
 from uuid import uuid4
 
+from core.spreadsheet import InvalidSheet, read, workbook
 from core.time_utils import ve_day_utc_bounds
 from staff.attribution import active_accounts, case_bindings
 from .imports import insert
@@ -133,6 +134,98 @@ def checked_accounts(db, team, body):
     return ids
 
 
+HEADERS = ['Usuario *', 'Nombre', 'Número de empleado', 'Líder', 'Etapa *', 'Nota']
+
+
+def export_sheet(db, team, args):
+    rows = accounts(db, team, args)
+    data = [
+        (r['username'], r['full_name'], r['staff_number'], r['lead_name'], r['stage_code'] or UNASSIGNED, '')
+        for r in rows
+    ]
+    catalog = [(s['code'], s['name'], s['sort_order']) for s in dictionary(db, team) if s['is_active']]
+    columns = list(zip(('Código', 'Nombre', 'Orden'), *catalog, (UNASSIGNED, 'Sin etapa / 清除阶段', '')))
+    return workbook(
+        'etapas_cuentas.xlsx',
+        'Cuentas',
+        HEADERS,
+        data,
+        'Etapas',
+        columns,
+        {4: 'A'},
+        [
+            'Edite Etapa y vuelva a importar este archivo (máximo 2000 cuentas). No cambie Usuario.',
+            'Nombre, número y líder son referencias. Nota es opcional (hasta 500 caracteres).',
+            'Una etapa vacía o SIN_ETAPA quita la etapa actual. Use solo códigos activos.',
+            'Se reemplaza la etapa conservando el historial. Las cuentas omitidas o sin cambios no se modifican.',
+        ],
+        max(2001, len(rows) + 501),
+    )
+
+
+def issue(row, field, error):
+    return dict(row=row['row'], username=row['username'], field=field, error=error)
+
+
+def resolve(db, team, rows, errors):
+    members = {
+        r['username']: r['id']
+        for r in db.execute(
+            """SELECT id,username FROM users WHERE team_creator_id=? AND role='team_member'
+           AND is_active=1 AND deleted_at IS NULL""",
+            (team,),
+        ).fetchall()
+    }
+    stages = {
+        r['code']: r['id']
+        for r in db.execute(
+            "SELECT id,code FROM case_stages WHERE team_id=? AND is_active=1", (team,)
+        ).fetchall()
+    }
+    for row in rows:
+        uid, code = members.get(row['username']), row['code']
+        sid = stages.get(code)
+        if not uid or row.setdefault('id', uid) != uid:
+            errors.append(issue(row, 'username', 'Cuenta no disponible / 账户不可用'))
+        if (code and not sid) or row.setdefault('stage_id', sid) != sid:
+            errors.append(issue(row, 'stage', 'Etapa inexistente o inactiva / 阶段不存在或已停用'))
+    if errors:
+        raise InvalidSheet(errors)
+
+
+def plan(db, team, body, upload):
+    day = body.get('effective_date') or None
+    require(day is None or isinstance(day, str))
+    default = body.get('note', '')
+    require(isinstance(default, str) and len(default) <= 500 and '\x00' not in default)
+    if day:
+        require(date.fromisoformat(day).isoformat() == day)
+    rows, errors, seen = [], [], set()
+    for i, values, invalid in read(upload, 2000, HEADERS, required={'Usuario', 'Etapa'}):
+        username, code = values['Usuario'], values['Etapa'].strip()
+        note = values.get('Nota', '')
+        if not note.strip():
+            note = default
+        row = dict(row=i, username=username, code='' if code.upper() == UNASSIGNED else code, note=note)
+        rows.append(row)
+        for key in invalid:
+            errors.append(issue(row, key, 'Use formato de texto / 请设为文本格式'))
+        if not username or username in seen:
+            errors.append(issue(row, 'username', 'Usuario vacío o repetido / 账号为空或重复'))
+        seen.add(username)
+        if len(note) > 500 or '\x00' in note:
+            errors.append(issue(row, 'note', 'Nota no válida / 备注无效'))
+    resolve(db, team, rows, errors)
+    return dict(rows=rows, effective_date=day)
+
+
+def import_sheet(db, team, actor, body):
+    rows = body['rows']
+    resolve(db, team, rows, [])
+    targets = {r['id']: r for r in rows}
+    return dict(ok=True, total_rows=len(rows), **switch(db, team, actor, targets, body['effective_date']))
+
+
 def assign(db, team, actor, body):
     # The route already locked team, actor and every requested account in ID order.
     ids = account_ids(body)
@@ -145,8 +238,16 @@ def assign(db, team, actor, body):
             raise PermissionError
     note = body.get('note', '')
     require(isinstance(note, str) and len(note) <= 500 and '\x00' not in note)
+    targets = {uid: dict(stage_id=sid, note=note) for uid in ids}
+    result = switch(db, team, actor, targets, body.get('effective_date'))
+    return dict(changed=result['updated'] + result['cleared'], effective_at=result['effective_at'])
+
+
+def switch(db, team, actor, targets, day):
+    ids = sorted(targets)
+    errors = []
+    cleared = 0
     now = at = datetime.utcnow()
-    day = body.get('effective_date')
     if day is not None:
         require(date.fromisoformat(day).isoformat() == day)
         at = datetime.fromisoformat(ve_day_utc_bounds(day, None)[0])
@@ -168,9 +269,16 @@ def assign(db, team, actor, body):
         if len(rows) != len(part):
             raise PermissionError
         for row in rows:
+            target = targets[row['id']]
+            sid, note = target['stage_id'], target['note']
             lower = row['started_at'] or row['last_end']
             if lower and at < datetime.fromisoformat(str(lower)):
-                raise Conflict
+                if 'row' not in target:
+                    raise Conflict
+                errors.append(
+                    issue(target, 'effective_date', 'Fecha anterior al historial / 生效日期早于已有记录')
+                )
+                continue
             if row['stage_id'] == sid:
                 continue
             if row['current_id']:
@@ -188,6 +296,10 @@ def assign(db, team, actor, body):
                         created_at=now,
                     )
                 )
+            else:
+                cleared += 1
+    if errors:
+        raise InvalidSheet(errors, 409)
     for offset in range(0, len(closing), 400):
         part = closing[offset : offset + 400]
         marks = ','.join('?' for _ in part)
@@ -201,7 +313,9 @@ def assign(db, team, actor, body):
         ):
             raise Conflict
     insert(db, 'case_account_stages', new)
-    return dict(changed=len(new) if sid else len(closing), effective_at=str(at))
+    return dict(
+        updated=len(new), cleared=cleared, unchanged=len(ids) - len(new) - cleared, effective_at=str(at)
+    )
 
 
 def matcher(db, team, lo, hi):

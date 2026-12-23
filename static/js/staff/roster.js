@@ -1,3 +1,4 @@
+import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {api} from '../core/api.js';
 import {state,language} from '../core/state.js';
 import {escapeHtml,formatDate} from '../core/format.js';
@@ -242,7 +243,7 @@ export async function mount(container,page){
             select('pending','Solicitudes',{all:'Todos',yes:'Pendiente'})}
         <label>Buscar<input type="search" name="q"></label><button class="primary">Consultar</button>
         <button type="button" data-reset>Restablecer</button>
-        ${lead?'':'<button type="button" data-export hidden>Exportar nómina</button>'}</div></form>
+        ${lead?'':'<button type="button" data-import hidden>Importar empleados</button><button type="button" data-export hidden>Exportar nómina</button>'}</div></form>
         <p role="alert"></p><div data-results></div>`;
     const form=root.querySelector('form'),area=root.querySelector('[data-results]'),error=root.querySelector('[role=alert]');
     const fields=form.elements,download=form.querySelector('[data-export]');
@@ -274,7 +275,8 @@ export async function mount(container,page){
         params.set('page',n);
         form.querySelector('[data-filters]').hidden=queue;
         form.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',(b.dataset.tab==='queue')===queue));
-        if(download)download.hidden=true;
+        const upload=form.querySelector('[data-import]');
+        if(download)download.hidden=upload.hidden=true;
         area.replaceChildren();
         error.textContent='';
         try{
@@ -295,6 +297,18 @@ export async function mount(container,page){
                     return;
                 }
                 params.set('team_id',data.team_id);
+                upload.hidden=false;
+                upload.onclick=()=>importDialog(root,{
+                    title:'Importar empleados',
+                    fields:`<button type="button" data-template>1. Descargar plantilla actual</button>
+                        <p>2. Complete y suba la plantilla con hasta 500 empleados.</p>`,
+                    template:()=>downloadSheet(staff+'roster/import-template?team_id='+data.team_id,'plantilla_empleados.xlsx'),
+                    url:staff+'roster/import?team_id='+data.team_id,
+                    summary:r=>[t('Empleados importados')+' · '+r.imported_count,
+                        t('Contraseña inicial 123456. Cambio obligatorio al iniciar sesión.'),
+                        ...r.items.map(p=>p.number+' · '+p.full_name)].join('\n'),
+                    refresh:()=>{reset();return load();}
+                });
                 download.hidden=!data.can_export;
                 download.onclick=async()=>{
                     download.disabled=true;

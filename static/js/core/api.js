@@ -35,6 +35,7 @@ export async function api(url, options = {}) {
     if (!res.ok) {
         var detail = (data && data.error) || (data && data.message) || 'Error en la solicitud';
         const error = new Error('HTTP ' + res.status + ': ' + detail);
+        if (Array.isArray(data?.errors)) error.rows = data.errors;
         if (headers.get('X-Report-Refresh')) error.syncState = res.headers.get('X-Report-Sync');
         throw error;
     }

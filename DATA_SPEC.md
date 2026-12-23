@@ -618,6 +618,8 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 ### 员工入职 staff v3
 
+- 老员工导入沿用花名册管理权限，模板无须导出权限，按当前团队实时列出有效组长和各国代号。每批 1–500 行，先保留手填工号并只向前推进对应序列，再按文件行序自动发号。全局风险校验、正式档案、证件加密、个人账号与 legacy_import 审核记录在同一事务提交。非空 Binance ID 按文本保留前导零，首次登录必须改密。任一行失败时整批回滚，含序号。
+
 - 由数据库所有者显式运行 `deploy/install-staff.sql`。在事务内登记 staff v3，给 users 增加 must_change_password，给 staff_invite_links、staff_profiles、staff_lead_codes 增加 country（旧记录默认 ve）。staff_profiles 增加 portal_user_id、收款与离职字段。staff_portal_user 部分唯一索引约束一人一号。staff_profile_change_requests 保存变更前值、申请值及审批轨迹，staff_change_one_pending 限每人一条待审。sms_runtime 无 CREATE，新表仅授 SELECT、INSERT、UPDATE。运行时仅核验契约。迁移前排查重名自定义角色 staff_member，须备份并验证可恢复性，旧 v2 镜像的版本契约不接受 v3。
 - 招聘链接和手工建档选择国家。委内瑞拉 ve 为默认值，居住地限 24 州，玻利维亚 bo 限 9 省。公开申请只继承链接国家。新录证件仅接受 [A-Za-z0-9]{4,48}，空格、标点直接拒绝。保留 v2 的历史指纹归一化和密钥域。
 - 人事初审 hr_review 无工号。培训员在 training_review 核对资料后 training_confirm 发 TR-XXXX，进入 in_training。training_pass 在同一事务释放全部在训绑定，由招聘人确定团队，清空 lead_id 并进入 lead_review。本队团队管理员或系统管理员选择本队有效组长，lead_approve 在一次事务内发正式工号、开个人账号并确认入职，取消终审。淘汰和退回培训必填原因。历史 final_review 仍可由相同角色确认。
@@ -692,6 +694,8 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 沿用 cases v1 权限和既有数据。系统管理员必须指定团队，团队管理员须拥有本队 case_import 与 manage。所有查询限定该团队的一个甲方，金额沿用该甲方币种。日期按 America/Caracas 自然日，含首尾日。指定规则版本必须属于本团队、当前甲方或团队通用且类型相符，可试算未激活版本。未指定时按甲方激活版本、团队通用激活版本顺序选取。无规则返回 rule=null，奖金为零。所有计算使用整数，超出 JS 安全整数的 JSON 值以十进制字符串传输。分析操作不改数据、不派案、不触发短信或外呼、不计费。
 
 ### 账户阶段
+
+- 阶段表按本队启用工作账号和当前筛选导出，字典始终覆盖本队全部启用阶段。Excel 导入每批 1–2000 行，以精确用户名定位，忽略姓名、工号和组长参考列。阶段码区分大小写，空白或 SIN_ETAPA（忽略大小写）解除当前阶段。行备注优先于统一备注。按下述同一时间线规则先关闭旧段再开新段，相同阶段跳过，未列账号不变。时间冲突或校验失败时全批回滚。两种导入均要求纯值 XLSX，文件最大 2 MiB，解压后最多 20 MiB。
 
 - 团队字典 `case_stages` 按 sort_order、code 升序展示。code 在团队内忽略大小写唯一，建立后不可修改，按原大小写对应奖金 buckets。保留 SIN_ETAPA 表示未配置。停用不改变既有分配，禁止新分配。
 - `case_account_stages` 记录团队、账号、阶段、分配人、备注与 UTC 半开区间 [started_at, ended_at)。每个团队账号最多一条未关闭记录。仅可批量分配本队启用且未归档的 team_member。每批最多 500 个账号（去重前）。先查团队权限和账号归属，再按用户 ID 顺序加锁，锁内复核权限与账号状态，重复分配跳过，换阶段先结束再新增，传 null 解除。生效日按 VE 零点换算，省略时取当前 UTC，不允许早于最新区间起点或已解除的结束时刻。未来生效的分配到时才计入当前人数。

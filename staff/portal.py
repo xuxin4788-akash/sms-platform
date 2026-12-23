@@ -336,6 +336,46 @@ def install(app,get_db,login_required,permissions):
         p.portal_user_id,p.portal_access_until,u.must_change_password,p.payout_account,c.id AS pending,
         l.username AS lead_name"""
 
+    @app.get('/api/staff/roster/import-template')
+    @app.post('/api/staff/roster/import')
+    @login_required
+    def roster_import():
+        from core.spreadsheet import InvalidSheet
+        from . import importer
+
+        db = get_db()
+
+        def selected():
+            user = current_user(db)
+            if user['role'] not in ('admin', 'team_admin'):
+                raise StaffError(403)
+            choices = teams(db, user, permissions)
+            ids = [v for source in (request.args, request.form)
+                   for key in ('team_id', 'team') for v in source.getlist(key)]
+            if not choices or len(set(ids)) > 1:
+                raise StaffError(403)
+            value = ids[0] if ids else str(choices[0]['id'])
+            if value not in {str(t['id']) for t in choices}:
+                raise StaffError(403)
+            return int(value)
+
+        team = selected()
+
+        def recheck():
+            if selected() != team:
+                raise StaffError(403)
+
+        if request.method != 'POST':
+            return importer.template(db, team)
+        try:
+            result = importer.import_people(db, team, g.user['id'], request.files.get('file'), recheck)
+            db.commit()
+            return jsonify(result), 201
+        except InvalidSheet as exc:
+            return exc.response()
+        finally:
+            db.rollback()
+
     @app.get('/api/staff/roster/export')
     @login_required
     def roster_export():

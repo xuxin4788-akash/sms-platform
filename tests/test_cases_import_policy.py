@@ -738,3 +738,136 @@ class Cleaning(unittest.TestCase):
             with self.assertRaises(ValueError):
                 for _ in parser.records(data, 'bad.csv', {}):
                     pass
+
+
+class StageFiles(base.PolicyTest):
+    def check_policy(self, a):
+        from openpyxl import load_workbook, Workbook
+
+        with a.app.app_context():
+            db = a.get_db()
+            schema.init(db)
+
+            def user(name, team=None):
+                return db.execute(
+                    """INSERT INTO users(username,role,team_creator_id,password_hash,session_token,full_name)
+                    VALUES (?,?,?,'x','fixture','=2+3') RETURNING id""",
+                    (name, 'team_member' if team else 'team_admin', team),
+                ).fetchone()['id']
+
+            team = user('boss')
+            other = user('other')
+            user('outside', other)
+            first = user('alice', team)
+            user('bob', team)
+            db.execute(
+                """INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,'{"case_import":true}')""",
+                (team, team),
+            )
+            db.commit()
+        c = a.app.test_client()
+        url = '/api/cases/account-stages/'
+        for uid in (first, other, team):
+            with c.session_transaction() as s:
+                s.update(user_id=uid, session_token='fixture')
+            if uid != team:
+                self.assertEqual(c.get(url + 'export').status_code, 403)
+                self.assertEqual(c.post(url + 'import').status_code, 403)
+        for code in ['X', 'Y', 'Z']:
+            sid = c.post('/api/cases/stages', json=dict(name=code, code=code)).json['id']
+        c.put('/api/cases/stages/' + sid, json=dict(is_active=False))
+
+        def download(query=''):
+            r = c.get(url + 'export' + query)
+            self.assertEqual(r.headers['Cache-Control'], 'private, no-store')
+            self.assertEqual(r.headers['X-Content-Type-Options'], 'nosniff')
+            return load_workbook(BytesIO(r.data))
+
+        wb = download()
+        self.assertEqual([r[0] for r in list(wb.active.values)[1:]], ['alice', 'bob'])
+        self.assertEqual(wb.active['B2'].value, '=2+3')
+        self.assertEqual(wb.active['B2'].data_type, 's')
+        self.assertEqual([r[0] for r in list(wb['Etapas'].values)[1:]], ['X', 'Y', 'SIN_ETAPA'])
+        self.assertTrue(wb.active.data_validations.dataValidation)
+        self.assertEqual(download('?q=alice').active.max_row, 2)
+
+        def upload(rows, status=200, day='2024-02-01'):
+            if isinstance(rows, list):
+                book = Workbook()
+                book.active.append(['Usuario', 'Etapa'])
+                for row in rows:
+                    book.active.append(row)
+            else:
+                book = rows
+            buf = BytesIO()
+            book.save(buf)
+            buf.seek(0)
+            r = c.post(url + 'import', data=dict(file=(buf, 'data.xlsx'), note='default', effective_date=day))
+            self.assertEqual(r.status_code, status, r.json)
+            return r.json
+
+        def history():
+            return c.get(url + str(first) + '/history').json['history']
+
+        for i in (2, 3):
+            wb.active[f'E{i}'] = 'X'
+        self.assertEqual(upload(wb, day='2024-01-01')['updated'], 2)
+        wb = download()
+        self.assertEqual(wb.active['E2'].value, 'X')
+        wb.active['E2'] = 'Y'
+        wb.active['F2'] = 'special'
+        result = upload(wb)
+        self.assertEqual((result['updated'], result['unchanged'], result['cleared']), (1, 1, 0))
+        self.assertEqual(upload(wb)['unchanged'], 2)
+        upload([['alice', 'X']] * 2001, 400)
+        upload([['alice', 'X']], 400, '2024-02-31')
+        upload([['alice', '=2+3']], 400)
+        old = history()
+        self.assertEqual([r['note'] for r in old], ['special', 'default'])
+        self.assertEqual(old[1]['ended_at'], '2024-02-01 04:00:00')
+        with patch('cases.routes.lock_users') as locks:
+            bad = upload(
+                [['alice', 'X'], ['outside', 'X'], ['unknown', 'Z'], ['bob', 'NO'], ['bob', 'X']], 400
+            )
+            self.assertEqual({e['row'] for e in bad['errors']}, {3, 4, 5, 6})
+            locks.assert_not_called()
+        self.assertEqual(upload([['bob', 'Y'], ['alice', 'X']], 409, '2024-01-15')['errors'][0]['row'], 3)
+        self.assertEqual(history(), old)
+        self.assertEqual(upload([['alice', 'sin_etapa']])['cleared'], 1)
+        self.assertEqual(download().active['E3'].value, 'X')
+        self.assertEqual(upload([['bob', '']])['cleared'], 1)
+        upload([['bob', 'Y']], 409, '2024-01-30')
+
+        # Exercise all five timeline chunks and the smaller SQL insert batches.
+        from cases.imports import insert
+        batch = [[f'agent{i}', 'X'] for i in range(2000)]
+        with a.app.app_context():
+            db = a.get_db()
+            insert(db, 'users', [
+                dict(username=name, role='team_member', team_creator_id=team, password_hash='x')
+                for name, _ in batch
+            ])
+            db.commit()
+        self.assertEqual(upload(batch)['updated'], 2000)
+        self.assertEqual(upload([[name, ''] for name, _ in batch], day='')['cleared'], 2000)
+
+
+class WorkbookLimits(unittest.TestCase):
+    def test_reject_oversized_inputs_before_loading(self):
+        from zipfile import ZIP_DEFLATED, ZipFile
+        from werkzeug.datastructures import FileStorage
+        from core.spreadsheet import read, LIMIT, InvalidSheet
+
+        large = BytesIO()
+        with ZipFile(large, 'w', ZIP_DEFLATED) as archive:
+            archive.writestr('data.xml', b' ' * (10 * LIMIT + 1))
+        large.seek(0)
+        with patch('openpyxl.load_workbook') as loader:
+            for file in (
+                FileStorage(large, 'large.xlsx'),
+                FileStorage(BytesIO(b' ' * (LIMIT + 1)), 'a.xlsx'),
+                FileStorage(BytesIO(b'x'), 'x.csv'),
+            ):
+                with self.assertRaises(InvalidSheet):
+                    read(file, 500, [])
+            loader.assert_not_called()

@@ -1,6 +1,7 @@
+import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {api} from '../core/api.js';
 import {escapeHtml,formatDate} from '../core/format.js';
-import {state} from '../core/state.js';
+import {state,language} from '../core/state.js';
 
 const esc=v=>escapeHtml(String(v??'')).replaceAll('"','&quot;');
 const opt=(id,text)=>`<option translate="no" value="${esc(id)}">${esc(text)}</option>`;
@@ -77,6 +78,8 @@ async function mount(host) {
         view.innerHTML=`<form data-filter>
             <label>Etapa<select name="filter"><option value="">Todas</option><option value="SIN_ETAPA">Sin etapa</option>${stageOptions(stages)}</select></label>
             <label>Buscar<input type="search" name="q"></label></form>
+            <div class="hire-actions"><button data-export>Exportar Excel</button>
+            <button data-import>Importar Excel</button></div>
             <div data-rows></div>
             <form data-assign>
             <label>Nueva etapa<select required name="stage_id"><option value="">—</option>${stageOptions(stages.filter(s=>s.is_active))}
@@ -99,6 +102,21 @@ async function mount(host) {
                     `<button data-history="${a.account_id}">Historial</button>`]));
             submit.disabled=true;
         }
+        view.querySelector('[data-export]').onclick=()=>run(()=>{
+            const params=new URLSearchParams({team_id:team.value,q:filter.elements.q.value,stage_id:filter.elements.filter.value});
+            return downloadSheet('/api/cases/account-stages/export?'+params,'etapas_cuentas.xlsx');
+        });
+        view.querySelector('[data-import]').onclick=()=>importDialog(panel,{
+            title:'Importar Excel',
+            fields:`<p>Se reemplazará la etapa de cada cuenta incluida y se conservará el historial. Las demás cuentas no cambiarán.</p>
+                <p>Una etapa vacía o SIN_ETAPA elimina la asignación actual. Máximo 2000 cuentas.</p>
+                <label>Fecha de inicio (VE)<input type="date" name="effective_date"><small>En blanco para aplicar ahora</small></label>
+                <label>Nota<input name="note" maxlength="500"></label>`,
+            url:'/api/cases/account-stages/import?team_id='+team.value,
+            summary:r=>language()==='zh'?`覆盖 ${r.updated} · 清空 ${r.cleared} · 未变 ${r.unchanged}`:
+                `Actualizadas ${r.updated} · Eliminadas ${r.cleared} · Sin cambios ${r.unchanged}`,
+            refresh:render
+        });
         filter.onsubmit=e=>e.preventDefault();
         filter.oninput=list;
         target.onchange=e=>{
