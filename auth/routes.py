@@ -94,7 +94,7 @@ def install(app, deps):
                 if request.endpoint not in ('get_me','portal_password'):
                     if user['must_change_password']:
                         return jsonify(error='Cambie la contraseña',code='password_change_required'),403
-                    if request.endpoint not in ('portal_me','portal_payout','portal_request','portal_cancel','staff_attachment'):
+                    if request.endpoint not in ('portal_payroll','portal_me','portal_payout','portal_request','portal_cancel','staff_attachment'):
                         return jsonify(error='Acceso restringido'),403
             if user['role']=='team_member':
                 issued = session.get('login_ms')

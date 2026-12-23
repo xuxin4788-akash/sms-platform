@@ -2133,3 +2133,21 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 .case-panel .stage-manager form { padding:12px 0; border-bottom:1px solid #dbe4ef; }
 .case-panel .stage-manager::backdrop { background:rgb(15 23 42 / 45%); }
 .case-panel [hidden], [data-stage-tools] [hidden] { display:none!important; }
+
+.payroll [data-kpis] {display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:16px 0}
+.payroll [data-kpis] section {display:grid;gap:6px;padding:18px;border-radius:12px;background:#fff;border:1px solid #dbe4ef;color:#536683}
+.payroll [data-kpis] strong {font-size:22px;color:#183b74;overflow-wrap:anywhere}
+.payroll [data-kpis] section:first-child {background:#153a75;color:#daebff}
+.payroll [data-kpis] section:first-child strong {color:#fff}
+.payroll [data-filter],.payroll [data-actions] {margin:14px 0}
+.payroll [data-filter] label:has([type=checkbox]) {display:flex;align-items:center}
+.payroll .badge.paid {background:#e1f8ee;color:#08724f}
+.payroll .badge.draft {background:#fff4dc;color:#885607}
+.payroll .pay-warn,.payroll [role=alert],.pay-dialog [role=alert] {display:block;color:#b73324}
+.payroll .case-scroll td,.pay-dialog td {white-space:nowrap}
+.pay-dialog.case-panel {position:fixed;inset:0;width:min(1050px,95vw);max-height:90vh;padding:22px;border:none;border-radius:15px;overflow:auto;margin:auto;background:white}
+.pay-dialog::backdrop {background:rgb(15 23 42 / 48%)}
+.pay-dialog .case-scroll {width:100%;max-height:44vh}
+.pay-dialog output {color:#164eaa;font-size:19px;font-weight:bold}
+.pay-dialog summary {cursor:pointer;color:#1558be}
+.pay-dialog button:disabled,.payroll button:disabled {opacity:.5;cursor:default}

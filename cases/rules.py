@@ -146,7 +146,7 @@ def intervals(spec):
             integer(tier['flat_bonus_micros'])
 
 
-def interval_bonus(spec, sample):
+def interval_tier(spec, sample):
     require(isinstance(sample, dict) and set(sample) <= {'bucket', 'country', *METRICS.values()})
     country = sample.get('country')
     require(country in (None, 'all', 've', 'bo'))
@@ -156,13 +156,21 @@ def interval_bonus(spec, sample):
     options = {e['country']: e for e in spec['entries'] if e['bucket'] == bucket}
     entry = options.get(country, options.get('all'))
     if not entry:
-        return 0
+        return None
     value = sample.get(METRICS[entry['metric']], 0)
     for t in entry['tiers']:
         if t['min'] is not None and (value < t['min'] or value == t['min'] and t['min_op'] == '>'):
             continue
         if t['max'] is not None and (value > t['max'] or value == t['max'] and t['max_op'] == '<'):
             continue
+        return entry['metric'], t
+    return None
+
+
+def interval_bonus(spec, sample):
+    match = interval_tier(spec, sample)
+    if match:
+        _, t = match
         return integer(
             sample.get('collected_amount_micros', 0) * t['rate_bps'] // 10000
             + sample.get('collected_count', 0) * t['per_case_bonus_micros']

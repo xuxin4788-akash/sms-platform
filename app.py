@@ -38,6 +38,7 @@ from voice import api as voice_api
 from sms import api as sms_api
 from staff import api as staff_api
 from cases import routes as case_routes
+from payroll import routes as payroll_routes
 from staff import schema as staff_schema
 import work_watch
 from users import api as users_api
@@ -240,7 +241,7 @@ def add_cache_headers(response):
     """Add cache headers: HTML must not be cached (so asset version bumps take effect);
     static files under /static/ use 1 hour cache with ETag validation."""
     if request.path in ('/', '/home', '/login', '/panel') or request.path.startswith('/api/'):
-        if (request.path.startswith(('/api/staff-portal/','/api/staff/roster','/api/staff/change-requests','/api/staff/lead-roster'))
+        if (request.path.startswith(('/api/payroll/','/api/staff-portal/','/api/staff/roster','/api/staff/change-requests','/api/staff/lead-roster'))
                 or request.endpoint in ('training_accounts','trainer_passwords','lead_password','case_stage_export','case_client_template')
                 or request.path in ('/api/voice/cdr-recording', '/api/agent/voice/cdr-recording')):
             response.headers['Cache-Control'] = 'private, no-store'
@@ -704,6 +705,7 @@ _publish_names(_reports, """
 
 staff_api.install(app, get_db, login_required, admin_required, lock_user_row, _resolve_user_permissions)
 case_routes.install(app, get_db, login_required)
+payroll_routes.install(app, get_db, login_required)
 work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
 business_policy.install(SimpleNamespace(
     app=app, get_db=get_db, admin_required=admin_required, manager_required=manager_required,

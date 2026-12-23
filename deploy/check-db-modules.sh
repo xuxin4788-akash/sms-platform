@@ -25,6 +25,9 @@ try:
     c.execute(contract())
     from cases.schema import contract as cases_contract
     c.execute(cases_contract())
+    from payroll.schema import contract as payroll_contract
+    c.execute(payroll_contract())
+    print("工资结算 v1 字段、外键、索引与最小权限检查通过")
     print("分案与回款 v2 权限、规则冻结及去重索引检查通过")
     print("档案 v3 全部字段、权限及索引契约通过")
     specs={

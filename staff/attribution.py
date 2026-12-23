@@ -77,3 +77,36 @@ def active_accounts(db, team):
             (team,),
         ).fetchall()
     }
+
+
+def payroll_people(db, team=None, portal_user=None):
+    """Only payroll fields. Former employees remain eligible for earned pay."""
+    if portal_user is None and team is None:
+        raise ValueError('missing scope')
+    scope = 'p.team_id=?' if portal_user is None else 'p.portal_user_id=?'
+    if portal_user is not None:
+        scope += """ AND NOT EXISTS (SELECT 1 FROM staff_blacklist b WHERE b.lifted_at IS NULL
+            AND (b.phone_hash=p.phone_hash OR b.identity_hash=p.identity_hash OR b.source_profile_id=p.id))"""
+    return {
+        r['id']: dict(r)
+        for r in db.execute(
+            """SELECT p.id,p.team_id,p.number,p.full_name,p.country,p.lead_id,p.payout_account,
+                  p.enabled,p.resigned_at
+           FROM staff_profiles p WHERE p.stage='confirmed' AND """ + scope,
+            (team if portal_user is None else portal_user,),
+        ).fetchall()
+    }
+
+
+def payroll_bindings(db, team, start, end):
+    rows = db.execute(
+        """SELECT b.profile_id,b.account_id,b.started_at,b.ended_at,u.username
+           FROM staff_bindings b JOIN staff_profiles p ON p.id=b.profile_id
+           JOIN users u ON u.id=b.account_id AND u.team_creator_id=p.team_id
+           WHERE p.team_id=? AND p.stage='confirmed' AND b.started_at<?
+           AND (p.confirmed_at IS NULL OR b.started_at>=p.confirmed_at)
+           AND (b.ended_at IS NULL OR (b.ended_at>? AND b.ended_at>b.started_at))
+           ORDER BY b.started_at DESC,b.id DESC""",
+        (team, end, start),
+    ).fetchall()
+    return rows

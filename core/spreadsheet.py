@@ -53,11 +53,19 @@ def workbook(filename, title, headers, rows, catalog, columns, lists, instructio
                     col,
                     last - 1,
                     col,
-                    {'validate': 'list', 'show_error': not advisory, 'source': f"='{catalog}'!${ref}$2:${ref}${end}"},
+                    {
+                        'validate': 'list',
+                        'show_error': not advisory,
+                        'source': f"='{catalog}'!${ref}$2:${ref}${end}",
+                    },
                 )
         help_sheet.set_column(0, 0, 115)
         for i, line in enumerate(instructions):
             help_sheet.write_string(i, 0, line)
+    return attachment(output, filename)
+
+
+def attachment(output, filename):
     output.seek(0)
     result = send_file(output, mimetype=MIME, as_attachment=True, download_name=filename)
     result.headers['Cache-Control'] = 'private, no-store'

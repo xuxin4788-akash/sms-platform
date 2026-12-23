@@ -91,7 +91,7 @@ with ExitStack() as stack:
         pass
     else:
         stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
-    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms','settings','staff','cases'):
+    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms','settings','staff','cases','payroll'):
         package = importlib.import_module(name)
         for item in pkgutil.walk_packages(package.__path__, name+'.'):
             importlib.import_module(item.name)
