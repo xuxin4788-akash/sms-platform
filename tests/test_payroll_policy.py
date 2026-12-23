@@ -50,6 +50,12 @@ class Contract(base.PolicyTest):
                     {r['tablename'] for r in tables},
                     {'payroll_daily_rates', 'payroll_unbind_rulings', 'payroll_adjustments'},
                 )
+                for table in ('payroll_periods', 'payroll_entries', 'payroll_daily_items'):
+                    with self.subTest(legacy=table):
+                        db.execute(f'CREATE TABLE {table} (id INTEGER)')
+                        with self.assertRaisesRegex(Exception, 'owner.*legacy payroll v1'):
+                            db.execute(schema.contract())
+                        db.rollback()
                 for privilege in ('DELETE', 'TRUNCATE', 'CREATE', 'REFERENCES', 'TRIGGER', 'SELECT'):
                     db.execute(
                         f"GRANT {privilege} ON "
@@ -264,6 +270,10 @@ class Payroll(base.PolicyTest):
         req('rates', dict(stage_id='s', country='ve', daily_base_micros=9, effective_from='2026-01-06'))
         self.assertEqual(req(path + week)['entry']['net_total_micros'], 33)
         req('rates', dict(stage_id='s', country='ve', daily_base_micros=7, effective_from='2026-01-06'))
+        self.assertEqual(req(path + week)['entry']['deduction_excess_micros'], 0)
+        extra = req('adjustments', dict(change, kind='deduction', amount_micros=40))['id']
+        entry = req(path + week)['entry']
+        self.assertEqual((entry['net_total_micros'], entry['deduction_excess_micros']), (0, 8))
         file = req('export' + week)
         self.assertEqual(file.headers['Cache-Control'], 'private, no-store')
         self.assertIn('2026-W02', file.headers['Content-Disposition'])
@@ -272,6 +282,10 @@ class Payroll(base.PolicyTest):
         self.assertEqual(book.active['F2'].value, '00123456')
         self.assertEqual(book.active['E2'].data_type, 's')
         self.assertEqual(book.worksheets[-1].max_row, 15)
+        for sheet in book.worksheets[:2]:
+            self.assertEqual(sheet['N1'].value, 'Descuento excedente')
+        self.assertEqual(book.active['N2'].value, '0.000008')
+        req('adjustments/' + extra + '/void', {})
         tpl = load_workbook(BytesIO(req('rates/template').data))
         ws = tpl.active
         self.assertEqual(ws.max_row, 2)

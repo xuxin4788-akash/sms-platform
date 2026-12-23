@@ -19,7 +19,7 @@
         'Base acumulada':'底薪累计','Bonos diarios':'日奖金累计','Adicional':'补贴','Descuento':'扣款','Neto':'实发',
         'Detalle diario':'逐日明细',
         'Desvinculación':'解绑裁定','Sin descuento · 100%':'不扣 100%','Medio día · 50%':'扣一半 50%',
-        'Descuento total · 0%':'扣全部 0%','Cliente · Etapa':'甲方 · 阶段',
+        'Descuento excedente':'扣款超出','Descuento total · 0%':'扣全部 0%','Cliente · Etapa':'甲方 · 阶段',
         'Personas':'人数','Base':'底薪','Bono':'奖金','Período':'周期','Código, nombre o Binance ID':'工号、姓名或 Binance ID','Cancelado':'已取消',
         'Etapas':'阶段种类','Agregar etapa':'新增阶段','+ Agregar etapa':'+ 新增阶段','Quitar':'移除','Restaurar':'恢复',
         'Mostrar eliminadas':'查看已移除阶段','Importar clientes y etapas':'批量导入甲方与阶段',

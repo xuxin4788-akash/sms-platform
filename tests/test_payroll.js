@@ -1,0 +1,32 @@
+const test=require('node:test'), assert=require('node:assert/strict');
+const source=require('node:fs').readFileSync(__dirname+'/../static/js/pages/payroll.js','utf8');
+const page=import('data:text/javascript;base64,'+Buffer.from(source.replace(/^import .*$/gm,'')).toString('base64'));
+const base={lead_id:7,lead_name:'Ana',country:'ve',number:'A01',full_name:'José',binance_id:'001',
+    base_total_micros:4,bonus_total_micros:2,allowance_total_micros:1,deduction_total_micros:2,
+    net_total_micros:5,pending_unbind_count:1};
+const data={hints:{unmatched_count:8},entries:[base,
+    {...base,number:'B02',country:'bo',net_total_micros:12,pending_unbind_count:0},
+    {...base,number:'C03',lead_id:null,binance_id:null,net_total_micros:'9007199254740993'}]};
+
+test('payroll filters by team report fields without mutating the source',async()=>{
+    const {filterReport}=await page;
+    for(const filter of [{q:' a01 '},{q:' JOSÉ ',country:'ve',lead_id:'7'},{q:'001',pending_unbind:'1'}]){
+        const result=filterReport(data,filter);
+        assert.deepEqual(result.entries,[base]);
+        assert.equal(result.summary.bo_bob.count,0);
+        assert.equal(result.hints.unmatched_count,8);
+    }
+    assert.equal(filterReport(data,{lead_id:'0'}).entries[0].number,'C03');
+    assert.equal(data.entries.length,3);
+});
+
+test('payroll groups by lead and currency and sums micros exactly',async()=>{
+    const {filterReport}=await page;
+    const {groups,summary:{ve_usdt:ve,bo_bob:bo}}=filterReport(data,{});
+    assert.equal(groups.length,3);
+    assert.deepEqual(groups.map(g=>[g.currency,g.net_total_micros]),
+        [['USDT',5n],['BOB',12n],['USDT',9007199254740993n]]);
+    assert.equal(ve.net_total_micros,9007199254740998n);
+    assert.equal(ve.pending_unbind_count,2);
+    assert.equal(bo.net_total_micros,12n);
+});

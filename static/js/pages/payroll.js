@@ -29,7 +29,9 @@ const post=(url,body={})=>api(url,{method:'POST',body});
 const choice=(v,choices)=>Object.entries(choices).map(([k,t])=>`<option value="${k}" ${v===k?'selected':''} ${k==='pending'?'disabled':''}>${t}</option>`).join('');
 const fields=['base_total_micros','bonus_total_micros','allowance_total_micros','deduction_total_micros','net_total_micros'];
 const titles=['Base acumulada','Bonos diarios','Adicional','Descuento','Neto'];
-const totals=e=>fields.map((key,i)=>i===4?`<strong>${money(e[key])} ${e.currency}</strong>`:money(e[key]));
+const excess=e=>e.deduction_excess_micros>0?
+    `<div class="text-danger"><span>Descuento excedente</span> · ${money(e.deduction_excess_micros)} ${e.currency}</div>`:'';
+const totals=e=>fields.map((key,i)=>i===4?`<strong>${money(e[key])} ${e.currency}</strong>`+excess(e):money(e[key]));
 const error=root=>root.querySelector('[role=alert]');
 function dialog(root,title,body,submit,saveButton=true){
     const d=document.createElement('dialog');
@@ -78,7 +80,7 @@ function picker(root,load){
     cycle.onchange=()=>load(true);
     period.onchange=()=>load(false);
     for(const [i,key] of ['current','previous'].entries()){
-        form.querySelector('[data-op='+key+']').onclick=()=>{period.selectedIndex=i;load(false);};
+        form.querySelector('[data-op='+key+']').onclick=()=>{if(period.selectedIndex!==i){period.selectedIndex=i;load(false);}};
     }
     return {
         cycle:()=>cycle.value,
@@ -178,6 +180,33 @@ function detailDialog(root,data,url,refresh,today){
     };
 }
 
+// Keep all money exact even when the API sends large micros as decimal strings.
+export function filterReport(data,{country,lead_id,q='',pending_unbind}){
+    const query=q.trim().toLowerCase();
+    const entries=[], groups=new Map();
+    const empty=cc=>({
+        country:cc,currency:cc==='ve'?'USDT':'BOB',count:0,pending_unbind_count:0,missing_binance:0,
+        ...Object.fromEntries(fields.map(k=>[k,0n]))
+    });
+    const byCountry={ve:empty('ve'),bo:empty('bo')};
+    for(const e of data.entries){
+        const cc=e.country, lead=String(e.lead_id||0);
+        if(country&&cc!==country||lead_id&&lead!==lead_id)continue;
+        if(pending_unbind==='1'&&!e.pending_unbind_count)continue;
+        if(query&&![e.number,e.full_name,e.binance_id].some(v=>String(v??'').toLowerCase().includes(query)))continue;
+        entries.push(e);
+        const key=lead+'/'+cc;
+        if(!groups.has(key))groups.set(key,{...empty(cc),lead_id:e.lead_id,lead_name:e.lead_name});
+        for(const t of [groups.get(key),byCountry[cc]]){
+            t.count++;
+            if(!e.binance_id)t.missing_binance++;
+            t.pending_unbind_count+=e.pending_unbind_count;
+            for(const k of fields)t[k]+=BigInt(e[k]);
+        }
+    }
+    return {...data,entries,groups:[...groups.values()],summary:{ve_usdt:byCountry.ve,bo_bob:byCountry.bo}};
+}
+
 async function mount(host){
     const viewer=state.user;
     const teams=viewer.role==='admin'?(await api('/api/teams')).teams:[viewer];
@@ -195,8 +224,10 @@ async function mount(host){
     const pickerUI=picker(root,load);
     const url=p=>'/api/payroll/'+p+'?team_id='+team.value+'&'+pickerUI.query();
     const filtered=p=>url(p)+'&'+new URLSearchParams(new FormData(filters));
-    let grouped=false,revision=0,today,report;
+    let grouped=false,revision=0,today,source,report;
     function draw(){
+        if(!source)return;
+        report=filterReport(source,Object.fromEntries(new FormData(filters)));
         const card=(name,value,href)=>`<section>${href?`<a href="${href}">${name}</a>`:`<span>${name}</span>`}<strong>${value}</strong></section>`;
         const {ve_usdt:v,bo_bob:b}=report.summary;
         $('[data-kpis]').innerHTML=card('Neto VE',money(v.net_total_micros)+' USDT')+
@@ -219,7 +250,7 @@ async function mount(host){
         $('[data-op=export]').hidden=true;
         $('[data-grid]').replaceChildren();
         $('[data-kpis]').replaceChildren();
-        report=null;
+        source=report=null;
         $('[data-op=rates]').disabled=true;
         if(!team.value)return;
         try{
@@ -229,9 +260,9 @@ async function mount(host){
                 pickerUI.show(res.periods);
                 today=res.today;
             }
-            const data=await api(filtered('report'));
+            const data=await api(url('report'));
             if(rev!==revision||!root.isConnected)return;
-            report=data;
+            source=data;
             $('[data-op=rates]').disabled=false;
             const lead=filters.elements.lead_id, value=lead.value;
             lead.innerHTML=options({'':'Todos',...data.leaders});
@@ -279,16 +310,14 @@ async function mount(host){
             }
         }catch(e){error(root).textContent=e.message;}
     };
-    let timer;
     team.onchange=()=>{
-        clearTimeout(timer);
         filters.reset();
         filters.elements.lead_id.innerHTML=option('','Todos');
         $('[data-main]').hidden=true;
         load(true);
     };
     filters.onsubmit=e=>e.preventDefault();
-    filters.oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>load(),220);};
+    filters.oninput=draw;
     await load(true);
 }
 export function createPage(){return {handlers:{},mount};}

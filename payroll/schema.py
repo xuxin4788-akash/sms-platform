@@ -15,6 +15,14 @@ def init(db, *, runtime=False):
         db.executescript(sql)
         db.commit()
         return
+    # Test/bootstrap installs bypass the owner's full privilege contract.
+    if db.db_type == 'postgres':
+        db.execute(contract().split('DO $contract$')[0])
+    elif db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name IN ('payroll_periods','payroll_entries','payroll_daily_items')"
+    ).fetchone():
+        raise ValueError('Database owner must first clean up legacy payroll v1 tables')
     for module, v in [('staff', 3), ('cases', 2)]:
         if (
             db.execute(

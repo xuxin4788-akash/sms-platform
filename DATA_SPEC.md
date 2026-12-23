@@ -716,7 +716,7 @@ cases v2 沿用原有权限和既有数据。系统管理员必须指定团队�
 
 ### 存储与访问
 
-- 本模块提供实时查询，不做结算或转账。依赖 staff v3 和 cases v2。由数据库所有者显式执行 `deploy/install-payroll.sql`，以单事务登记 module_migrations('payroll',1)，只新增日薪标准、解绑裁定、调整三张表。重复安装保留记录。sms_runtime 对三表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
+- 本模块提供实时查询，不做结算或转账。依赖 staff v3 和 cases v2。由数据库所有者显式执行 `deploy/install-payroll.sql`，以单事务登记 module_migrations('payroll',1)，只新增日薪标准、解绑裁定、调整三张表。重复安装保留记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对三表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
 - admin 指定团队，team_admin 须为本队活跃管理员且有 case_import、manage。写操作按用户 ID 升序锁操作人与团队并复验会话和授权。团队导出（含日薪模板）还要求 export。员工端要求有效 staff_member、完成首登改密、未拉黑并在 staff 允许的访问期限内，仅展示本人，隐藏作废项、调整 ID 和内部操作人。响应禁止缓存。
 - 每个 stage=confirmed 的员工每个 VE 日显示一行，包括无业务日及离职员工。时间戳存 naive UTC，业务日使用 America/Caracas。按周为 ISO 周一至周日（YYYY-Www），按半月为 1–15 日和 16 日至月末（YYYY-MM-H1/H2）。提供含本期在内的最近 26 期，也支持指定对齐起止日期，最多 16 天。周期只用于筛选，不创建周期实体或工资快照。同一天在两种查询中读取相同的绑定、裁定、调整和业务数据。**历史显示会随生效标准、激活规则、档案、绑定、阶段、委案、回款、裁定和调整变化。** 如需保留某次查询结果，可导出当次工作簿。
 
@@ -731,4 +731,4 @@ cases v2 沿用原有权限和既有数据。系统管理员必须指定团队�
 - 按 VE 日、甲方、员工、账户阶段逐组计算后累加。包括有历史业务的停用甲方。委案按 assigned_date 和 active，金额优先 total_due_micros 再取 principal_micros。回款按 paid_date_ve 和 matched，以付款笔数、实际回款额为准。阶段沿用 cases v2 的同人委案账号回退、绑定重叠、甲方隔离与 SIN_ETAPA 兜底。金额和笔数催回率各自为回款 × 10000 整除委案，分母 0 时为 0。
 - 选择当前激活的甲方 bonus_tiers，缺省回退团队通用规则。只有 interval 规则计入工资，按阶段和员工国家精确命中固定 bonus_micros，未命中为 0。逐日分别判档后累加；案件绩效报表按整个区间判档，仅供参考。未匹配提示按本队期间内非作废且未 matched 或无员工档案的回款计数。已匹配但阶段为 SIN_ETAPA 的回款单独提示。两个提示均不随员工筛选缩小。
 - payroll_adjustments 按团队、档案及 VE 日期登记 allowance 补贴或 deduction 扣款，日期不晚于 VE 今日，正整数 micros，原因去首尾空白后 1–200 字。按员工国家记录币种、创建人和时间。作废记录保留作废人和时间，重复作废返回 409。只累计未作废项。
-- 期间实发 = max(0, 底薪合计 + 奖金合计 + 补贴合计 − 扣款合计)。全程整数 micros，1 单位 = 1000000 micros，溢出返回 400。委内瑞拉按 USDT、玻利维亚按 BOB，不做汇率换算。团队和组长按国家分币种汇总，绝不跨币种相加。导出使用同一筛选条件，VE_USDT、BO_BOB、Resumen_Lideres、Detalle_diario 四页均写入纯文本，保留 Binance ID 前导零。
+- 期间实发 = max(0, 底薪合计 + 奖金合计 + 补贴合计 − 扣款合计)。员工期间超额扣款 deduction_excess_micros = max(0, 扣款合计 − 底薪合计 − 奖金合计 − 补贴合计)，在员工行、详情和两张分币种员工表提示，不再从实发中扣减。管理页按团队和周期加载一次，员工筛选与分币种汇总在本地完成，切换团队、周期或写入后刷新。全程整数 micros，1 单位 = 1000000 micros，溢出返回 400。委内瑞拉按 USDT、玻利维亚按 BOB，不做汇率换算。团队和组长按国家分币种汇总，绝不跨币种相加。导出使用同一筛选条件，VE_USDT、BO_BOB、Resumen_Lideres、Detalle_diario 四页均写入纯文本，保留 Binance ID 前导零。

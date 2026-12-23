@@ -57,6 +57,13 @@ INSERT INTO module_migrations(module,version,applied_at) VALUES ('payroll',1,CUR
 REVOKE ALL ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments FROM PUBLIC, sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments TO sms_runtime;
 -- BEGIN PAYROLL CONTRACT
+DO $legacy$
+BEGIN
+ IF EXISTS (SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname=current_schema()
+            AND tablename IN ('payroll_periods','payroll_entries','payroll_daily_items'))
+ THEN RAISE EXCEPTION 'Database owner must first clean up legacy payroll v1 tables / 请数据库所有者先清理旧版 payroll v1 表';
+ END IF;
+END $legacy$;
 DO $contract$
 DECLARE r record; obj regclass; priv text;
 BEGIN

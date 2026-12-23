@@ -261,6 +261,7 @@ def ledger(db, team, period, person=None, *, portal=False):
         base, bonus, allowance, deduction = (
             integer(sum(d[k + '_micros'] for d in days)) for k in ('base', 'bonus', 'allowance', 'deduction')
         )
+        balance = integer(base + bonus + allowance) - deduction
         entry = dict(
             number=p['number'],
             full_name=p['full_name'],
@@ -274,7 +275,8 @@ def ledger(db, team, period, person=None, *, portal=False):
             bonus_total_micros=bonus,
             allowance_total_micros=allowance,
             deduction_total_micros=deduction,
-            net_total_micros=max(0, integer(base + bonus + allowance) - deduction),
+            net_total_micros=max(0, balance),
+            deduction_excess_micros=max(0, -balance),
             pending_unbind_count=sum(d['unbind_ruling'] == 'pending' for d in days),
         )
         if not portal:

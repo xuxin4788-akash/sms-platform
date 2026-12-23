@@ -91,6 +91,9 @@ def sheet(data):
                 else ['Código', 'Nombre', 'Binance ID', 'Días', 'Desvinculaciones pendientes']
             )
             labels += ['Base', 'Bono', 'Adicional', 'Descuento', 'Neto']
+            if not grouped:
+                fields.append('deduction_excess_micros')
+                labels.append('Descuento excedente')
             for j, h in enumerate(labels):
                 ws.write_string(0, j, h, title)
             ws.set_column(0, len(fields) - 1, 22, text)
@@ -101,7 +104,7 @@ def sheet(data):
                 i += 1
                 for j, k in enumerate(fields):
                     val = row[k]
-                    if k in AMOUNTS:
+                    if k.endswith('_micros'):
                         val = amount(val)
                     if k == 'payable_days_halves':
                         val = f'{val//2}.{val%2*5}'
