@@ -40,8 +40,8 @@ class CodeRelease(unittest.TestCase):
             ['--prepare', '--allow-active-staff'],
             ['--check-evidence', '--allow-any-time'],
             ['--check-evidence', '--allow-active-staff'],
-            ['--execute', '--allow-any-time'],
-            ['--execute', '--allow-active-staff'],
+            ['--execute', '--allow-any'],
+            ['--execute', '--allow-active'],
         ):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 m.parse_args(args)
@@ -131,9 +131,9 @@ class CodeRelease(unittest.TestCase):
 
     def test_evidence_rechecks_files_script_image_and_backup(self):
         m = self.m
-        d = m.t.D = self.out / (m.PREFIX+'abcdefgh')
+        d = m.t.D = self.out / 'code-13c7759-oow3ask7'
         d.mkdir(mode=0o700)
-        m.t.NEW = 'sha256:'+'1'*64
+        m.t.NEW = 'sha256:4278211d51541d6dbadbbd91a186f79bc878f4f970a534c177be71cd5ed91fb1'
         config = {'.env':b'fixture'}
         m.validate_logs = Mock(return_value=dict(js=36,python_total=209,passwords=4,chromium=18))
         m.verify_image = Mock()
@@ -150,6 +150,20 @@ class CodeRelease(unittest.TestCase):
         write()
         m.evidence(config,b'mx')
         self.assertEqual(m.verify_image.call_count,2)
+        saved['script'] = 'cad4b2c1ef3727f5dfbf9f6baa6f3c3d1b72b4a04ba19758f95f3a345ac733b4'
+        write()
+        original = m.RECEIPT.read_bytes()
+        m.evidence(config,b'mx')
+        self.assertEqual(m.RECEIPT.read_bytes(),original)
+        write(image='sha256:'+'a'*64)
+        with self.assertRaisesRegex(RuntimeError,'已复核批次'):
+            m.evidence(config,b'mx')
+        other = self.out / (m.PREFIX+'12345678')
+        d.rename(other)
+        write(directory=other.name)
+        with self.assertRaisesRegex(RuntimeError,'已复核批次'):
+            m.evidence(config,b'mx')
+        other.rename(d)
         for key in ('target','script','rollback','EVIDENCE_OK','tests','directory'):
             write(**{key:'wrong'})
             with self.subTest(key=key), self.assertRaises(RuntimeError):
@@ -287,3 +301,71 @@ class CodeRelease(unittest.TestCase):
         for bad in (cases+cases, cases.split('\n',1)[1], cases.replace(' ... ok',' ... skipped')):
             with self.assertRaises(RuntimeError):
                 self.m.validate_passwords(bad+summary)
+
+    def test_execution_policy_is_explicit_and_bounded(self):
+        m = self.m
+        now = m.datetime(2026, 12, 23, 20, tzinfo=m.timezone.utc)  # 16:00 Caracas
+        with patch.object(m.time, 'time', return_value=now.timestamp()) as clock:
+            for flags in ([], ['--allow-active-staff']):
+                with self.assertRaises(SystemExit):
+                    m.execution_policy(m.parse_args(['--execute', *flags]), now)
+            m.execution_policy(m.parse_args(['--execute', '--allow-any-time']), now)
+            self.assertTrue(m.t.require_quiet)
+            args = m.parse_args(['--execute', '--allow-any-time', '--allow-active-staff'])
+            m.execution_policy(args, now)
+            m.h.print.assert_called_with('豁免固定窗口', True, '豁免员工在线', True)
+            self.assertFalse(m.t.require_quiet)
+            clock.return_value += 7200 - 300
+            with self.assertRaises(RuntimeError):
+                m.h.window(300)
+            morning = now.replace(hour=5)
+            clock.return_value = morning.timestamp()
+            m.execution_policy(m.parse_args(['--execute']), morning)
+            self.assertTrue(m.t.require_quiet)
+            self.assertEqual(m.h.END, morning.replace(hour=11).timestamp())
+            clock.return_value = m.h.END - 1500
+            with self.assertRaises(RuntimeError):
+                m.execution_policy(m.parse_args(['--execute', '--allow-active-staff']), morning)
+
+    def test_double_override_keeps_queues_and_mail(self):
+        m = self.m
+        args = m.parse_args(['--execute', '--allow-any-time', '--allow-active-staff'])
+        m.execution_policy(args, m.datetime.now(m.timezone.utc))
+        m.h.snapshot = Mock(return_value=b'paused')
+        for counts in (b'9|3|1|0', b'9|3|0|1', b'bad'):
+            m.h.sql = Mock(return_value=counts)
+            with self.assertRaisesRegex(RuntimeError, '短信队列'):
+                m.t.guarded_snapshot()
+        m.h.sql.return_value = b'9|3|0|0'
+        self.assertEqual(m.t.guarded_snapshot(), b'paused')
+        m.h.snapshot.assert_called_once_with(False)
+        m.h.snapshot.side_effect = RuntimeError('mail')
+        with self.assertRaisesRegex(RuntimeError, 'mail'):
+            m.t.guarded_snapshot()
+        with patch.dict(os.environ, {'TMUX': ''}), self.assertRaisesRegex(RuntimeError, 'tmux'):
+            m.execute(args, Mock())
+
+    def test_double_override_execute_reuses_evidence_without_preparing(self):
+        m = self.m
+        args = m.parse_args(['--execute', '--allow-any-time', '--allow-active-staff'])
+        m.t.D = self.out
+        m.h.run = Mock(return_value=b'/dev/pts/9')
+        m.h.lock = Mock()
+        m.h.verify = Mock(return_value=(0, 0))
+        m.t.health = Mock()
+        m.t.config = Mock(return_value={})
+        m.mx_digest = Mock(return_value=b'mx')
+        m.prepare = Mock(side_effect=AssertionError('must not rebuild'))
+        for name in ('workspace', 'bind_old', 'evidence', 'gate', 'keep_backup', 'dbcheck', 'switch'):
+            setattr(m, name, Mock())
+        with patch.dict(os.environ, {'TMUX':'fixture', 'TMUX_PANE':'%9'}), patch.object(
+                m.sys, 'stdin', Mock()), patch.object(os, 'ttyname', return_value='/dev/pts/9'):
+            m.execute(args, Mock())
+        self.assertEqual(m.h.lock.call_count, 2)
+        m.evidence.assert_called_once_with({}, b'mx')
+        m.keep_backup.assert_called_once()
+        m.h.verify.assert_called_once_with(m.BASE)
+        m.dbcheck.assert_called_once()
+        self.assertEqual(m.gate.call_count, 2)
+        m.switch.assert_called_once()
+        m.prepare.assert_not_called()
