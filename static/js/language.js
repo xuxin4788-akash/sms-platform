@@ -4,6 +4,12 @@
     'use strict';
     const labels = window.panelLabels;
     Object.assign(labels, {
+        'Bono TL':'组长绩效提成','Bono TL (%)':'组长提成比例 (%)','Fijo por tramo':'按档固定金额','Porcentaje':'按比例',
+        'Premios y puntos':'排名奖与积分','Salario de líderes':'组长薪资配置','Bono Rank':'排名奖','Editar día':'编辑当日',
+        'Presente':'出勤','Libre':'休息','Falta':'旷工','Asistencia':'出勤状态','Sin premio':'无排名奖','Quitar premio':'取消排名奖',
+        'Top1 · Externo':'Top1 外部第一','Top2 · Interno':'Top2 内部第一','Primer puesto':'第一名候选','ACTA':'警告信',
+        'Puntos':'积分','Meta del período':'周期积分基数','Salario por puntos':'积分工资','Total líder':'组长应发合计',
+        'Meta diaria':'每日积分基数','Base del período':'周期底薪','Sin configurar':'未配置','Asignaciones':'委案数',
         'Nómina y bonos':'工资与奖金','Mi detalle de salarios y bonos':'我的工资与奖金明细','Nómina por empleado':'员工工资奖金总表',
         'Ciclo':'周期类型','Semanal':'按周','Quincenal':'按半月','Período actual':'本期','Período anterior':'上期',
         'Bases diarias':'日底薪标准','Base diaria':'日底薪',

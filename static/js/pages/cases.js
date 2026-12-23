@@ -28,6 +28,7 @@ const tabs = {clients:'Clientes',rules:'Reglas',upload:'Importar',history:'Lotes
 
 // Format integers directly, including BIGINT strings outside Number's safe range.
 function fixed(value, digits) {
+    if(BigInt(value)<0n)return '-'+fixed(-BigInt(value),digits);
     const raw=BigInt(value).toString().padStart(digits+1,'0');
     const decimals=raw.slice(-digits).replace(/0+$/,'').padEnd(2,'0');
     return raw.slice(0,-digits)+'.'+decimals;

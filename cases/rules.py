@@ -97,13 +97,27 @@ METRICS = dict(
 BONUS_CURRENCY = {'ve': 'USDT', 'bo': 'BOB'}
 
 
+def signed(value):
+    require(type(value) is int and -MAX <= value <= MAX)
+    return value
+
+
 def intervals(spec):
     require(set(spec) == {'mode', 'entries'})
     entries = spec['entries']
     require(isinstance(entries, list) and 1 <= len(entries) <= 200)
     seen = set()
     for entry in entries:
-        require(isinstance(entry, dict) and set(entry) == {'bucket', 'country', 'metric', 'tiers'})
+        require(
+            isinstance(entry, dict)
+            and set(entry) - {'tl_mode', 'tl_rate_bps'} == {'bucket', 'country', 'metric', 'tiers'}
+        )
+        mode = entry.get('tl_mode', 'fixed')
+        require(mode in ('percent', 'fixed'))
+        if mode == 'percent':
+            integer(entry.get('tl_rate_bps'), 10000)
+        else:
+            require('tl_rate_bps' not in entry)
         key = label(entry['bucket']), entry['country']
         require(key[0] == entry['bucket'] and key[1] in ('ve', 'bo') and key not in seen)
         seen.add(key)
@@ -114,7 +128,7 @@ def intervals(spec):
         for tier in tiers:
             require(
                 isinstance(tier, dict)
-                and set(tier) == {'min', 'min_op', 'max', 'max_op', 'bonus_micros'}
+                and set(tier) - {'tl_bonus_micros'} == {'min', 'min_op', 'max', 'max_op', 'bonus_micros'}
             )
             lo, hi = tier['min'], tier['max']
             left, right = tier['min_op'], tier['max_op']
@@ -135,7 +149,10 @@ def intervals(spec):
                     and (end < lo or (end == lo and (previous['max_op'] == '<' or left == '>')))
                 )
             previous = tier
-            integer(tier['bonus_micros'])
+            signed(tier['bonus_micros'])
+            if 'tl_bonus_micros' in tier:
+                require(mode == 'fixed')
+                signed(tier['tl_bonus_micros'])
 
 
 def interval_tier(spec, sample):
@@ -161,7 +178,7 @@ def interval_tier(spec, sample):
 
 def interval_bonus(spec, sample):
     match = interval_tier(spec, sample)
-    return integer(match[1]['bonus_micros']) if match else 0
+    return signed(match[1]['bonus_micros']) if match else 0
 
 
 def validate(kind, spec):

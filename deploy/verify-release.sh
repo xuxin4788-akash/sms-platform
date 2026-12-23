@@ -69,7 +69,7 @@ with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as conn:
         cur.execute(cases_contract())
         from payroll.schema import contract as payroll_contract
         cur.execute(payroll_contract())
-        print('工资逐日明细账 v1 契约通过')
+        print('工资逐日明细账 v2 契约通过')
         print("分案与回款 v2 权限、规则冻结及去重索引检查通过")
         print("员工档案 v3 版本、字段、权限及唯一约束通过")
         import extension_keys

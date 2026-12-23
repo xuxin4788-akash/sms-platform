@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import re
 from calendar import monthrange
 from cases import analytics, stages, rules
-from cases.rules import integer, require
+from cases.rules import integer, require, signed
 from core.time_utils import VE_TZ, ve_day_utc_bounds
 from staff.attribution import payroll_people, payroll_bindings
 
@@ -108,11 +108,13 @@ def calculate_bonus(client, rule, spec, cc, bucket, part):
         currency=CURRENCY[cc],
         client_currency=client['currency'],
         tier=tier,
-        bonus_micros=integer(tier['bonus_micros']),
+        bonus_micros=signed(tier['bonus_micros']),
     )
 
 
-def bonuses(db, team, lo, hi, people, hints):
+def bonuses(db, team, lo, hi, people, hints, marks):
+    percentages = {}
+    performance = defaultdict(list)
     result = defaultdict(lambda: defaultdict(list))
     for client in db.execute(
         "SELECT id,code,currency FROM case_clients WHERE team_id=? ORDER BY code", (team,)
@@ -142,14 +144,68 @@ def bonuses(db, team, lo, hi, people, hints):
             part = groups[pid, r['day'], key]
             part[r['metric'] + '_count'] += 1
             part[r['metric'] + '_amount_micros'] += r['amount']
-        if groups:
+        if groups or marks:
             rule, spec = analytics.select_rule(db, team, cid, 'bonus_tiers', None)
+            entries = (
+                {(e['bucket'], e['country']): e for e in spec.get('entries', [])}
+                if spec.get('mode') == 'interval'
+                else {}
+            )
+            for (bucket, cc), entry in entries.items():
+                if entry.get('tl_mode') == 'percent':
+                    percentages[client['code'], bucket, cc] = entry['tl_rate_bps']
+            best = {}
             for (pid, d, key), part in sorted(groups.items()):
-                details = result[pid][d]
-                hit = calculate_bonus(client, rule, spec, people[pid]['country'], key, part)
+                cc = people[pid]['country']
+                entry = entries.get((key, cc), {})
+                metrics = dict(
+                    **part,
+                    recovery_rate_bps=analytics.rate(part),
+                    count_recovery_rate_bps=analytics.count_rate(part),
+                )
+                metric = entry.get('metric', 'collected_amount')
+                row = dict(
+                    **metrics,
+                    client_code=client['code'],
+                    client_currency=client['currency'],
+                    stage=key,
+                    metric=metric,
+                    candidate=False,
+                )
+                performance[pid, d].append(row)
+                if marks.get((pid, d), {}).get('attendance', 'present') != 'present':
+                    continue
+                if key != stages.UNASSIGNED:
+                    best.setdefault((d, key), []).append(row)
+                hit = calculate_bonus(client, rule, spec, cc, key, part)
                 if hit:
-                    details.append(hit)
-    return result
+                    result[pid][d].append(hit)
+            for rows in best.values():
+                # Never compare counts, money and percentages against each other.
+                metrics_used = {r['metric'] for r in rows}
+                metric = next(iter(metrics_used)) if len(metrics_used) == 1 else 'collected_amount'
+                field = rules.METRICS[metric]
+                highest = max(r[field] for r in rows)
+                for row in rows:
+                    row['rank_metric'] = metric
+                    row['candidate'] = row[field] == highest
+    return result, performance, percentages
+
+
+def commission(day, cc, percentages):
+    # Pool contributions at the same rate before flooring. Rank is paid once.
+    bases = defaultdict(int)
+    fixed = 0
+    for hit in day['bonus_detail']:
+        rate = percentages.get((hit['client_code'], hit['stage'], cc))
+        if rate is None:
+            fixed += hit['tier'].get('tl_bonus_micros', 0)
+        else:
+            bases[rate] += hit['bonus_micros']
+    rate = percentages.get((day['client_code'], day['stage_code'], cc))
+    if rate is not None:
+        bases[rate] += day['rank_bonus_micros']
+    return signed(fixed + sum(value * rate // 10000 for rate, value in bases.items()))
 
 
 def spans(rows, key):
@@ -180,6 +236,7 @@ def daily(day, cc, bindings, history, rates, decision, details, bounds):
     return dict(
         work_date_ve=day,
         bound=int(bool(active)),
+        account_count=len({b['account_id'] for b in active}),
         account_username=', '.join(dict.fromkeys(b['username'] for b in active)),
         stage_id=sid,
         stage_code=stage['code'] if stage else '',
@@ -189,7 +246,7 @@ def daily(day, cc, bindings, history, rates, decision, details, bounds):
         unbind_ruling=ruling,
         rate_micros=rate,
         base_micros=rate * factor // 2,
-        bonus_micros=integer(sum(h['bonus_micros'] for h in details)),
+        bonus_micros=signed(sum(h['bonus_micros'] for h in details)),
         bonus_detail=details,
         factor=factor,
     )
@@ -220,12 +277,20 @@ def ledger(db, team, period, person=None, *, portal=False):
         (team, hi),
     ).fetchall():
         rates[r['stage_id'], r['country']].append((r['effective_from'], r['daily_base_micros']))
-    earned = bonuses(db, team, lo, hi, people, hints)
+    settings = {
+        (r['stage_id'], r['country']): dict(r)
+        for r in db.execute('SELECT * FROM payroll_stage_settings WHERE team_id=?', (team,)).fetchall()
+    }
     scope = ' WHERE team_id=? AND work_date_ve BETWEEN ? AND ?'
     params = (team, lo, hi)
     if person:
         scope += ' AND profile_id=?'
         params += (person['id'],)
+    marks = {
+        (r['profile_id'], r['work_date_ve']): dict(r)
+        for r in db.execute('SELECT * FROM payroll_daily_marks' + scope, params).fetchall()
+    }
+    earned, performance, percentages = bonuses(db, team, lo, hi, people, hints, marks)
     rulings = {
         (r['profile_id'], r['work_date_ve']): r['ruling']
         for r in db.execute('SELECT * FROM payroll_unbind_rulings' + scope, params).fetchall()
@@ -249,6 +314,22 @@ def ledger(db, team, period, person=None, *, portal=False):
             item = daily(
                 day, cc, bindings[pid], history, rates, rulings.get((pid, day)), earned[pid][day], bounds[day]
             )
+            mark = marks.get((pid, day), {})
+            config = settings.get((item['stage_id'], cc), {})
+            item.update(
+                attendance=mark.get('attendance', 'present'),
+                acta_halves=mark.get('acta_halves', 0),
+                rank_type=mark.get('rank_type', ''),
+                rank_bonus_micros=mark.get('rank_bonus_micros', 0),
+                performance=performance[pid, day],
+                points_hundredths=config.get('points_weight_hundredths', 0),
+                top1_micros=config.get('top1_micros', 0),
+                top2_micros=config.get('top2_micros', 0),
+            )
+            item['rank_candidate'] = any(r['candidate'] for r in item['performance'])
+            if item['attendance'] != 'present':
+                item.update(base_micros=0, bonus_micros=0, factor=0, points_hundredths=0)
+            item['tl_bonus_micros'] = commission(item, cc, percentages) if p['lead_id'] else 0
             item['adjustments'] = changes[pid, day]
             for kind in ('allowance', 'deduction'):
                 item[kind + '_micros'] = 0
@@ -259,9 +340,10 @@ def ledger(db, team, period, person=None, *, portal=False):
                 item[field] = integer(item[field] + change['amount_micros'])
             days.append(item)
         base, bonus, allowance, deduction = (
-            integer(sum(d[k + '_micros'] for d in days)) for k in ('base', 'bonus', 'allowance', 'deduction')
+            signed(sum(d[k + '_micros'] for d in days)) for k in ('base', 'bonus', 'allowance', 'deduction')
         )
-        balance = integer(base + bonus + allowance) - deduction
+        rank = integer(sum(d['rank_bonus_micros'] for d in days))
+        balance = signed(signed(base + bonus + rank + allowance) - deduction)
         entry = dict(
             number=p['number'],
             full_name=p['full_name'],
@@ -273,6 +355,7 @@ def ledger(db, team, period, person=None, *, portal=False):
             payable_days_halves=sum(d['factor'] for d in days),
             base_total_micros=base,
             bonus_total_micros=bonus,
+            rank_total_micros=rank,
             allowance_total_micros=allowance,
             deduction_total_micros=deduction,
             net_total_micros=max(0, balance),
@@ -280,11 +363,34 @@ def ledger(db, team, period, person=None, *, portal=False):
             pending_unbind_count=sum(d['unbind_ruling'] == 'pending' for d in days),
         )
         if not portal:
-            entry.update(profile_id=pid, lead_id=p['lead_id'])
+            entry.update(
+                profile_id=pid,
+                lead_id=p['lead_id'],
+                acta_halves=sum(d['acta_halves'] for d in days),
+                actual_points_hundredths=sum(d['points_hundredths'] for d in days),
+                tl_bonus_micros=signed(sum(d['tl_bonus_micros'] for d in days)),
+            )
         else:
-            for day in days:
-                day.pop('stage_id', None)
-                for hit in day['bonus_detail']:
-                    hit.pop('rule_id', None)
+            # Allowlist the personal receipt. Never serialize rule or management metadata.
+            entry.pop('lead_name')
+            days = [
+                {
+                    k: d[k]
+                    for k in (
+                        'work_date_ve',
+                        'attendance',
+                        'base_micros',
+                        'bonus_micros',
+                        'rank_type',
+                        'rank_bonus_micros',
+                        'allowance_micros',
+                        'deduction_micros',
+                        'adjustments',
+                        'unbound_today',
+                        'unbind_ruling',
+                    )
+                }
+                for d in days
+            ]
         entries.append(dict(entry=entry, items=days))
     return entries, hints

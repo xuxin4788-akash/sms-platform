@@ -53,9 +53,48 @@ CREATE INDEX IF NOT EXISTS payroll_adjustments_team ON payroll_adjustments(team_
 CREATE INDEX IF NOT EXISTS payroll_adjustments_profile ON payroll_adjustments(profile_id, work_date_ve);
 INSERT INTO module_migrations(module,version,applied_at) VALUES ('payroll',1,CURRENT_TIMESTAMP)
  ON CONFLICT(module,version) DO NOTHING;
+-- BEGIN PAYROLL V2
+CREATE TABLE IF NOT EXISTS payroll_daily_marks (
+    team_id INTEGER NOT NULL REFERENCES users(id),
+    profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
+    work_date_ve TEXT NOT NULL,
+    attendance TEXT NOT NULL DEFAULT 'present' CHECK(attendance IN ('present','off','absent')),
+    rank_type TEXT NOT NULL DEFAULT '' CHECK(rank_type IN ('','top1','top2')),
+    rank_bonus_micros BIGINT NOT NULL DEFAULT 0 CHECK(rank_bonus_micros>=0 AND (rank_type<>'' OR rank_bonus_micros=0)),
+    acta_halves INTEGER NOT NULL DEFAULT 0 CHECK(acta_halves>=0),
+    updated_by INTEGER NOT NULL REFERENCES users(id),
+    updated_at TIMESTAMP NOT NULL,
+    UNIQUE(team_id, profile_id, work_date_ve)
+);
+CREATE TABLE IF NOT EXISTS payroll_stage_settings (
+    team_id INTEGER NOT NULL REFERENCES users(id),
+    stage_id TEXT NOT NULL,
+    country TEXT NOT NULL CHECK(country IN ('ve','bo')),
+    top1_micros BIGINT NOT NULL DEFAULT 0 CHECK(top1_micros>=0),
+    top2_micros BIGINT NOT NULL DEFAULT 0 CHECK(top2_micros>=0),
+    points_weight_hundredths INTEGER NOT NULL DEFAULT 0 CHECK(points_weight_hundredths>=0),
+    updated_by INTEGER NOT NULL REFERENCES users(id),
+    updated_at TIMESTAMP NOT NULL,
+    UNIQUE(team_id, stage_id, country),
+    FOREIGN KEY(team_id, stage_id) REFERENCES case_stages(team_id, id)
+);
+CREATE TABLE IF NOT EXISTS payroll_lead_configs (
+    team_id INTEGER NOT NULL REFERENCES users(id),
+    lead_id INTEGER NOT NULL REFERENCES users(id),
+    country TEXT NOT NULL CHECK(country IN ('ve','bo')),
+    cycle_type TEXT NOT NULL CHECK(cycle_type IN ('weekly','semimonthly')),
+    effective_from TEXT NOT NULL,
+    daily_points_target_hundredths INTEGER NOT NULL CHECK(daily_points_target_hundredths>0),
+    period_base_micros BIGINT NOT NULL CHECK(period_base_micros>=0),
+    updated_by INTEGER NOT NULL REFERENCES users(id),
+    updated_at TIMESTAMP NOT NULL,
+    UNIQUE(team_id, lead_id, country, cycle_type, effective_from)
+);
+INSERT INTO module_migrations(module,version,applied_at) VALUES ('payroll',2,CURRENT_TIMESTAMP)
+ ON CONFLICT(module,version) DO NOTHING;
 -- END PAYROLL
-REVOKE ALL ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments FROM PUBLIC, sms_runtime;
-GRANT SELECT, INSERT, UPDATE ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments TO sms_runtime;
+REVOKE ALL ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments, payroll_daily_marks, payroll_stage_settings, payroll_lead_configs FROM PUBLIC, sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments, payroll_daily_marks, payroll_stage_settings, payroll_lead_configs TO sms_runtime;
 -- BEGIN PAYROLL CONTRACT
 DO $legacy$
 BEGIN
@@ -69,11 +108,52 @@ DECLARE r record; obj regclass; priv text;
 BEGIN
  IF (SELECT max(version) FROM module_migrations WHERE module='staff') IS DISTINCT FROM 3
  OR (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 2
- OR (SELECT max(version) FROM module_migrations WHERE module='payroll') IS DISTINCT FROM 1
+ OR (SELECT max(version) FROM module_migrations WHERE module='payroll') IS DISTINCT FROM 2
  THEN RAISE EXCEPTION 'Invalid payroll dependencies or version'; END IF;
  IF has_schema_privilege('sms_runtime',current_schema(),'CREATE') OR has_database_privilege('sms_runtime',current_database(),'CREATE')
  THEN RAISE EXCEPTION 'Excess runtime privileges'; END IF;
  FOR r IN SELECT * FROM (VALUES
+ ('payroll_daily_marks',
+    ARRAY['team_id:integer!',
+          'profile_id:text!',
+          'work_date_ve:text!',
+          'attendance:text!',
+          'rank_type:text!',
+          'rank_bonus_micros:bigint!',
+          'acta_halves:integer!',
+          'updated_by:integer!',
+          'updated_at:timestamp without time zone!'],
+    ARRAY['FOREIGN KEY (team_id) REFERENCES users(id)',
+          'FOREIGN KEY (profile_id) REFERENCES staff_profiles(id)',
+          'FOREIGN KEY (updated_by) REFERENCES users(id)',
+          'UNIQUE (team_id, profile_id, work_date_ve)']),
+ ('payroll_stage_settings',
+    ARRAY['team_id:integer!',
+          'stage_id:text!',
+          'country:text!',
+          'top1_micros:bigint!',
+          'top2_micros:bigint!',
+          'points_weight_hundredths:integer!',
+          'updated_by:integer!',
+          'updated_at:timestamp without time zone!'],
+    ARRAY['FOREIGN KEY (team_id) REFERENCES users(id)',
+          'FOREIGN KEY (updated_by) REFERENCES users(id)',
+          'UNIQUE (team_id, stage_id, country)',
+          'FOREIGN KEY (team_id, stage_id) REFERENCES case_stages(team_id, id)']),
+ ('payroll_lead_configs',
+    ARRAY['team_id:integer!',
+          'lead_id:integer!',
+          'country:text!',
+          'cycle_type:text!',
+          'effective_from:text!',
+          'daily_points_target_hundredths:integer!',
+          'period_base_micros:bigint!',
+          'updated_by:integer!',
+          'updated_at:timestamp without time zone!'],
+    ARRAY['FOREIGN KEY (team_id) REFERENCES users(id)',
+          'FOREIGN KEY (lead_id) REFERENCES users(id)',
+          'FOREIGN KEY (updated_by) REFERENCES users(id)',
+          'UNIQUE (team_id, lead_id, country, cycle_type, effective_from)']),
  ('payroll_daily_rates',
     ARRAY[
       'id:text!',

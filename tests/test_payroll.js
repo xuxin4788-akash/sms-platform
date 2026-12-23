@@ -30,3 +30,13 @@ test('payroll groups by lead and currency and sums micros exactly',async()=>{
     assert.equal(ve.pending_unbind_count,2);
     assert.equal(bo.net_total_micros,12n);
 });
+
+test('filtered points salary uses exact period denominator and signed TL',async()=>{
+    const {filterReport}=await page;
+    const report={entries:[{...base,rank_total_micros:9,tl_bonus_micros:-12,actual_points_hundredths:150}],
+        groups:[{lead_id:7,country:'ve',period_points_target_hundredths:700,period_base_micros:700}]};
+    const [group]=filterReport(report,{country:'ve'}).groups;
+    assert.equal(group.points_salary_micros,150n);
+    assert.equal(group.lead_total_micros,138n);
+    assert.equal(group.rank_total_micros,9n);
+});

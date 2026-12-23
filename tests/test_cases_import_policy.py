@@ -992,6 +992,8 @@ class Intervals(unittest.TestCase):
         self.assertEqual(simulate(spec, dict(sample, country='bo')), 0)
         spec['entries'].append(dict(spec['entries'][0], country='bo', tiers=[dict(high, bonus_micros=MAX)]))
         self.assertEqual(simulate(validate('bonus_tiers', spec), dict(sample, country='bo')), MAX)
+        spec['entries'][1]['tiers'][0]['bonus_micros'] = -MAX
+        self.assertEqual(simulate(validate('bonus_tiers', spec), dict(sample, country='bo')), -MAX)
         spec['entries'] *= 2
         with self.assertRaises(ValueError):
             validate('bonus_tiers', spec)
@@ -1006,7 +1008,7 @@ class Intervals(unittest.TestCase):
             [dict(high, per_case_bonus_micros=1)],
             [dict(high, flat_bonus_micros=1)],
             [dict(high, bonus_micros=True)],
-            [dict(high, bonus_micros=-1)],
+            [dict(high, bonus_micros=-(2**63))],
             [dict(high, bonus_micros=MAX + 1)],
             [dict(low, extra=1)],
         ):

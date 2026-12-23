@@ -1,4 +1,4 @@
-"""Live ledger v1. Only rates, unbind decisions and adjustments are persisted."""
+"""Live ledger v2. Owner installation preserves all v1 records."""
 
 from pathlib import Path
 

@@ -11,6 +11,7 @@ from cases.analytics import portable
 from cases.rules import require, integer, label
 from database.locks import lock_users
 from staff.accounts import eligible
+from staff.directory import leaders
 from staff.attribution import payroll_people
 from core.spreadsheet import InvalidSheet
 from . import calc, reports, rates as bases
@@ -19,7 +20,7 @@ from . import calc, reports, rates as bases
 def version(db):
     return (
         db.execute("SELECT max(version) AS v FROM module_migrations WHERE module='payroll'").fetchone()['v']
-        == 1
+        == 2
     )
 
 
@@ -170,8 +171,136 @@ def install(app, get_db, login_required):
     def days(db, team, data, profile_id):
         person = employee(db, team, profile_id)
         period = selection()
-        records, _ = calc.ledger(db, team, period, person)
-        return dict(period=period, **records[0])
+        # Rank candidates must see the whole team's comparison set.
+        records, _ = calc.ledger(db, team, period)
+        return dict(period=period, **next(r for r in records if r['entry']['profile_id'] == person['id']))
+
+    @route('marks', ('PUT',))
+    def mark(db, team, data):
+        person = employee(db, team, data['profile_id'])
+        pid = person['id']
+        day = data['work_date_ve']
+        require(calc.calendar_day(day) <= calc.today())
+        require(
+            set(data)
+            <= {
+                'team_id',
+                'profile_id',
+                'work_date_ve',
+                'attendance',
+                'rank_type',
+                'rank_bonus_micros',
+                'acta_halves',
+            }
+        )
+        old = db.execute(
+            'SELECT * FROM payroll_daily_marks WHERE team_id=? AND profile_id=? AND work_date_ve=?',
+            (team, pid, day),
+        ).fetchone()
+        prior = dict(old) if old else {}
+        attendance = data.get('attendance', prior.get('attendance', 'present'))
+        rank = data.get('rank_type', prior.get('rank_type', ''))
+        require(attendance in ('present', 'off', 'absent') and rank in ('', 'top1', 'top2'))
+        halves = integer(data.get('acta_halves', prior.get('acta_halves', 0)), 2**31 - 1)
+        bonus = 0
+        if rank:
+            records, _ = calc.ledger(db, team, dict(date_from=day, date_to=day), person)
+            item = records[0]['items'][0]
+            bonus = item[rank + '_micros'] if 'rank_type' in data else prior['rank_bonus_micros']
+        bonus = integer(data.get('rank_bonus_micros', bonus))
+        require(rank or not bonus)
+        db.execute(
+            '''INSERT INTO payroll_daily_marks(team_id,profile_id,work_date_ve,attendance,rank_type,
+            rank_bonus_micros,acta_halves,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(team_id,profile_id,work_date_ve) DO UPDATE SET attendance=excluded.attendance,
+            rank_type=excluded.rank_type,rank_bonus_micros=excluded.rank_bonus_micros,
+            acta_halves=excluded.acta_halves,updated_by=excluded.updated_by,updated_at=excluded.updated_at''',
+            (team, pid, day, attendance, rank, bonus, halves, g.user['id'], datetime.utcnow()),
+        )
+        for cycle in ('weekly', 'semimonthly'):
+            calc.ledger(db, team, calc.period(cycle, calc.calendar_day(day)), person)
+        return dict(ok=True)
+
+    @route('stage-settings', ('GET', 'PUT'))
+    def stage_settings(db, team, data):
+        if request.method == 'PUT':
+            sid, cc = label(data['stage_id']), data['country']
+            require(cc in calc.CURRENCY)
+            if not db.execute(
+                '''SELECT 1 FROM case_stages s JOIN case_clients c ON c.id=s.client_id
+                  AND c.team_id=s.team_id WHERE s.team_id=? AND s.id=? AND s.is_active AND c.is_active''',
+                (team, sid),
+            ).fetchone():
+                raise PermissionError
+            db.execute(
+                '''INSERT INTO payroll_stage_settings(team_id,stage_id,country,top1_micros,top2_micros,
+               points_weight_hundredths,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(team_id,stage_id,country) DO UPDATE SET top1_micros=excluded.top1_micros,
+               top2_micros=excluded.top2_micros,points_weight_hundredths=excluded.points_weight_hundredths,
+               updated_by=excluded.updated_by,updated_at=excluded.updated_at''',
+                (
+                    team,
+                    sid,
+                    cc,
+                    integer(data['top1_micros']),
+                    integer(data['top2_micros']),
+                    integer(data['points_weight_hundredths'], 2**31 - 1),
+                    g.user['id'],
+                    datetime.utcnow(),
+                ),
+            )
+        return dict(
+            settings=[
+                dict(r)
+                for r in db.execute(
+                    '''SELECT stage_id,country,top1_micros,top2_micros,
+                points_weight_hundredths FROM payroll_stage_settings WHERE team_id=?''',
+                    (team,),
+                ).fetchall()
+            ]
+        )
+
+    @route('lead-configs', ('GET', 'PUT'))
+    def lead_configs(db, team, data):
+        if request.method == 'PUT':
+            lid = integer(data['lead_id'], 2**31 - 1)
+            cc, cycle, day = data['country'], data['cycle_type'], data['effective_from']
+            calc.calendar_day(day)
+            require(cc in calc.CURRENCY and cycle in ('weekly', 'semimonthly'))
+            target = integer(data['daily_points_target_hundredths'], 2**31 - 1)
+            require(target > 0)
+            if lid not in {r['id'] for r in leaders(db, team)}:
+                raise PermissionError
+            db.execute(
+                '''INSERT INTO payroll_lead_configs(team_id,lead_id,country,cycle_type,effective_from,
+                daily_points_target_hundredths,period_base_micros,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(team_id,lead_id,country,cycle_type,effective_from) DO UPDATE SET
+                daily_points_target_hundredths=excluded.daily_points_target_hundredths,
+                period_base_micros=excluded.period_base_micros,updated_by=excluded.updated_by,updated_at=excluded.updated_at''',
+                (
+                    team,
+                    lid,
+                    cc,
+                    cycle,
+                    day,
+                    target,
+                    integer(data['period_base_micros']),
+                    g.user['id'],
+                    datetime.utcnow(),
+                ),
+            )
+        return dict(
+            leaders={str(r["id"]): r["username"] for r in leaders(db, team)},
+            configs=[
+                dict(r)
+                for r in db.execute(
+                    '''SELECT lead_id,country,cycle_type,effective_from,
+            daily_points_target_hundredths,period_base_micros FROM payroll_lead_configs
+            WHERE team_id=? ORDER BY effective_from DESC''',
+                    (team,),
+                ).fetchall()
+            ],
+        )
 
     @route('rulings', ('PUT',))
     def rule_day(db, team, data):

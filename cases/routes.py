@@ -20,7 +20,7 @@ from .rules import label, require
 def safe_numbers(row):
     # JSON.parse must not round a BIGINT to the nearest JS Number.
     return {
-        k: str(v) if k.endswith('_micros') and v is not None and v > 2**53 - 1 else v for k, v in row.items()
+        k: str(v) if k.endswith('_micros') and v is not None and abs(v) > 2**53 - 1 else v for k, v in row.items()
     }
 
 

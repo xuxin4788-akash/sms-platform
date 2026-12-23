@@ -7,6 +7,7 @@ export function units(input,digits) {
     return n.toString();
 }
 export function decimal(value,digits){
+    if(BigInt(value)<0n)return '-'+decimal(-BigInt(value),digits);
     const raw=BigInt(value).toString().padStart(digits+1,'0');
     if(!digits)return raw;
     return (raw.slice(0,-digits)+'.'+raw.slice(-digits)).replace(/0+$/,'').replace(/\.$/,'');
@@ -14,25 +15,31 @@ export function decimal(value,digits){
 const metrics={collected_amount:'Cobrado',amount_recovery_rate:'Recuperación (%)',collected_count:'Pagos',count_recovery_rate:'Recup. cant. (%)'};
 const scale=m=>m==='collected_amount'?6:m==='collected_count'?0:2;
 const quote=JSON.stringify;
+function signed(input){
+    const s=String(input).trim();
+    return s.startsWith('-')?String(-BigInt(units(s.slice(1),6))):units(s,6);
+}
 export function serialize(entries){
-    const blocks=entries.map(({bucket,country,metric,tiers})=>{
+    const blocks=entries.map(({bucket,country,metric,tiers,tl_mode,tl_rate})=>{
         if(!['ve','bo'].includes(country))throw Error('País del empleado');
         const rows=tiers.map(t=>{
             const bound=key=>t[key]===''?`"${key}":null,"${key}_op":null`:
                 `"${key}":${units(t[key],scale(metric))},"${key}_op":${quote(t[key+'_op'])}`;
-            return `{${bound('min')},${bound('max')},"bonus_micros":${units(t.bonus,6)}}`;
+            const fixed=tl_mode==='fixed'&&t.tl_bonus!==''&&t.tl_bonus!=null?`,"tl_bonus_micros":${signed(t.tl_bonus)}`:'';
+            return `{${bound('min')},${bound('max')},"bonus_micros":${signed(t.bonus)}${fixed}}`;
         });
-        return `{"bucket":${quote(bucket.trim())},"country":${quote(country)},"metric":${quote(metric)},"tiers":[${rows}]}`;
+        const tl=tl_mode==='percent'?`,"tl_mode":"percent","tl_rate_bps":${units(tl_rate,2)}`:tl_mode==='fixed'?',"tl_mode":"fixed"':'';
+        return `{"bucket":${quote(bucket.trim())},"country":${quote(country)},"metric":${quote(metric)}${tl},"tiers":[${rows}]}`;
     });
     return `{"mode":"interval","entries":[${blocks}]}`;
 }
 export function deserialize(text){
     // Quote numeric tokens without touching digits or escaped quotes in labels.
-    const spec=JSON.parse(text.replace(/"(?:[^"\\]|\\.)*"|\d+/g,v=>v.startsWith('"')?v:quote(v)));
-    return spec.entries.map(e=>({...e,tiers:e.tiers.map(t=>({
+    const spec=JSON.parse(text.replace(/"(?:[^"\\]|\\.)*"|-?\d+/g,v=>v.startsWith('"')?v:quote(v)));
+    return spec.entries.map(({tl_rate_bps,...e})=>({...e,...(tl_rate_bps!=null?{tl_rate:decimal(tl_rate_bps,2)}:{}),tiers:e.tiers.map(t=>({
         min:t.min===null?'':decimal(t.min,scale(e.metric)),min_op:t.min_op||'>=',
         max:t.max===null?'':decimal(t.max,scale(e.metric)),max_op:t.max_op||'<',
-        bonus:decimal(t.bonus_micros,6)
+        bonus:decimal(t.bonus_micros,6),...(t.tl_bonus_micros!=null?{tl_bonus:decimal(t.tl_bonus_micros,6)}:{})
     }))}));
 }
 
@@ -58,17 +65,25 @@ export function editor(root,stages,client,check){
         row.className='interval-row';
         row.innerHTML=`<label>Desde<select data-key="min_op"><option>&gt;=</option><option>&gt;</option></select></label>
             ${number('min','Mínimo','')}<label>Hasta<select data-key="max_op"><option>&lt;</option><option>&lt;=</option></select></label>
-            ${number('max','Máximo','')}${number('bonus','Bono')}${button('remove-tier','Quitar')}`;
+            ${number('max','Máximo','')}${number('bonus','Bono')}${number('tl_bonus','Bono TL','')}${button('remove-tier','Quitar')}`;
         el.querySelector('[data-rows]').append(row);
         for(const [k,v] of Object.entries(values))field(row,k).value=v;
+        sync(el);
+    }
+    function sync(el){
+        const percent=field(el,'tl_mode').value==='percent';
+        field(el,'tl_rate').closest('label').hidden=!percent;
+        el.querySelectorAll('[data-key=tl_bonus]').forEach(f=>f.closest('label').hidden=percent);
     }
     function block(e){
         const el=document.createElement('fieldset');
         el.innerHTML=context+`<label>Indicador<select data-key="metric">${choices(metrics)}</select></label>
+            <label>Bono TL<select data-key="tl_mode"><option value="fixed">Fijo por tramo</option><option value="percent">Porcentaje</option></select></label>
+            ${number('tl_rate','Bono TL (%)')}
             ${button('remove','Quitar regla')}<div data-rows></div>${button('tier','Agregar intervalo')}`;
         blocks.append(el);
         if(e){
-            for(const key of ['bucket','country','metric'])field(el,key).value=e[key];
+            for(const key of ['bucket','country','metric','tl_mode','tl_rate'])if(e[key]!=null)field(el,key).value=e[key];
             e.tiers.forEach(t=>tier(el,t));
         }else tier(el,{min:'0'});
     }
@@ -84,7 +99,10 @@ export function editor(root,stages,client,check){
         }
         check();
     };
-    root.oninput=check;
+    root.oninput=e=>{
+        if(e.target.dataset.key==='tl_mode')sync(e.target.closest('fieldset'));
+        check();
+    };
     function values(el){
         return Object.fromEntries([...el.querySelectorAll('[data-key]')].map(f=>[f.dataset.key,f.value]));
     }

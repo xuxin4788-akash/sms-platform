@@ -27,11 +27,11 @@ const table=(heads,rows)=>`<div class="case-scroll"><table><thead><tr>${heads.ma
     <tbody>${rows.map(r=>'<tr>'+r.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')}</tbody></table></div>`;
 const post=(url,body={})=>api(url,{method:'POST',body});
 const choice=(v,choices)=>Object.entries(choices).map(([k,t])=>`<option value="${k}" ${v===k?'selected':''} ${k==='pending'?'disabled':''}>${t}</option>`).join('');
-const fields=['base_total_micros','bonus_total_micros','allowance_total_micros','deduction_total_micros','net_total_micros'];
-const titles=['Base acumulada','Bonos diarios','Adicional','Descuento','Neto'];
+const fields=['base_total_micros','bonus_total_micros','rank_total_micros','allowance_total_micros','deduction_total_micros','net_total_micros'];
+const titles=['Base acumulada','Bonos diarios','Bono Rank','Adicional','Descuento','Neto'];
 const excess=e=>e.deduction_excess_micros>0?
     `<div class="text-danger"><span>Descuento excedente</span> · ${money(e.deduction_excess_micros)} ${e.currency}</div>`:'';
-const totals=e=>fields.map((key,i)=>i===4?`<strong>${money(e[key])} ${e.currency}</strong>`+excess(e):money(e[key]));
+const totals=e=>fields.map((key,i)=>key==='net_total_micros'?`<strong>${money(e[key])} ${e.currency}</strong>`+excess(e):money(e[key]));
 const error=root=>root.querySelector('[role=alert]');
 function dialog(root,title,body,submit,saveButton=true){
     const d=document.createElement('dialog');
@@ -93,18 +93,37 @@ function picker(root,load){
     };
 }
 
-function dailyView({entry:e,items},manage=false){
+const attendance={present:'Presente',off:'Libre',absent:'Falta'};
+const ranks={'':'Sin premio',top1:'Top1 · Externo',top2:'Top2 · Interno'};
+const performanceCell=(d,fn)=>d.performance.map(r=>`<div>${stageTitle(r.client_code,r.stage)} · ${fn(r)}</div>`).join('')||'—';
+function dailyView({entry:e,items},manage=false,today){
     const rows=items.map(d=>{
         const decision=manage?`<select data-day="${d.work_date_ve}">${choice(d.unbind_ruling,rulings)}</select>`:
             `<span>${rulings[d.unbind_ruling]}</span>`;
         const changes=d.adjustments.map(a=>`<div>${a.kind==='allowance'?'+':'−'}${money(a.amount_micros)} ${esc(a.currency)}
             <span translate="no">${esc(a.reason)}</span> ${manage?btn('void-'+a.id,'Anular'):''}</div>`).join('');
-        return [esc(d.work_date_ve),esc(d.account_username)||'—',stageTitle(d.client_code,d.stage_code),
-            money(d.rate_micros),d.unbound_today?esc(d.unbind_time_ve)+' '+decision:'—',
-            money(d.base_micros),money(d.bonus_micros)+hits(d),changes||'—'];
+        const basic=[esc(d.work_date_ve),attendance[d.attendance],money(d.base_micros),
+            d.unbound_today?(manage?esc(d.unbind_time_ve)+' ':'')+decision:'—',
+            money(d.bonus_micros)+(manage?hits(d):''),`<span>${ranks[d.rank_type]}</span> · ${money(d.rank_bonus_micros)}`,changes||'—'];
+        if(!manage)return basic;
+        const controls=d.work_date_ve<=today?btn('mark-'+d.work_date_ve,'Editar día')+
+            ['top1','top2',''].map(k=>btn('rank-'+d.work_date_ve+'-'+k,k?ranks[k]:'Quitar premio')).join(''):'';
+        return [...basic,days(d.acta_halves),money(d.tl_bonus_micros),controls,
+            esc(d.account_username)||'—',stageTitle(d.client_code,d.stage_code),money(d.rate_micros),
+            performanceCell(d,r=>r.assigned_count),performanceCell(d,r=>r.collected_count),
+            performanceCell(d,r=>decimal(r.recovery_rate_bps,2)+'%'),
+            performanceCell(d,r=>money(r.collected_amount_micros)+' '+esc(r.client_currency)+(r.candidate?' <strong>Primer puesto</strong> · <span>'+metrics[r.rank_metric]+'</span>':''))];
     });
+    const heads=['Fecha','Asistencia','Base','Desvinculación','Bono','Bono Rank','Ajustes'];
+    if(manage)heads.push('ACTA','Bono TL','Acciones','Cuenta','Cliente · Etapa','Base diaria','Asignaciones','Pagos','Recuperación (%)','Cobrado');
     return `<p>${esc(e.number)} · ${esc(e.full_name)} · Binance ID ${esc(e.binance_id)||'—'} · ${esc(e.currency)}</p>`+
-        table(titles,[totals(e)])+table(['Fecha','Cuenta','Cliente · Etapa','Base diaria','Desvinculación','Base','Bono','Ajustes'],rows);
+        table(titles,[totals(e)])+table(heads,rows);
+}
+
+// Serialize validated integer tokens without rounding large micros in Number.
+function saveExact(path,body,values){
+    const tokens=Object.entries(values).map(([k,v])=>JSON.stringify(k)+':'+units(v,6));
+    return api(path,{method:'PUT',body:JSON.stringify(body).slice(0,-1)+','+tokens.join(',')+'}'});
 }
 
 export async function personal(root){
@@ -136,7 +155,7 @@ function detailDialog(root,data,url,refresh,today){
         label('Motivo','<input name="reason" required maxlength="200" pattern=".*\\S.*">')+
         '<button type="submit" class="selected">Agregar ajuste</button>':'';
     const form=dialog(root,esc(data.period.period_key)+' · '+data.entry.currency,
-        '<div data-days>'+dailyView(data,true)+'</div>'+add,null,false);
+        '<div data-days>'+dailyView(data,true,today)+'</div>'+add,null,false);
     const d=form.closest('dialog'), content=form.querySelector('[data-days]');
     d.oncancel=e=>{if(form.inert)e.preventDefault();};
     d.querySelector('[data-op=close]').onclick=()=>{if(!form.inert)d.close();};
@@ -149,7 +168,7 @@ function detailDialog(root,data,url,refresh,today){
             await refresh();
             const next=await api(url('employees/'+encodeURIComponent(pid)+'/days'));
             data=next;
-            content.innerHTML=dailyView(next,true);
+            content.innerHTML=dailyView(next,true,today);
         }catch(e){error(d).textContent=e.message;}
         finally{form.inert=false;}
     }
@@ -164,6 +183,26 @@ function detailDialog(root,data,url,refresh,today){
     };
     form.onclick=e=>{
         const key=e.target.closest('[data-op]')?.dataset.op;
+        if(key?.startsWith('rank-')){
+            const work_date_ve=key.slice(5,15), rank_type=key.slice(16);
+            mutate(()=>api(url('marks'),{method:'PUT',body:{profile_id:pid,work_date_ve,rank_type}}));
+        }
+        if(key?.startsWith('mark-')){
+            const day=data.items.find(d=>d.work_date_ve===key.slice(5));
+            const edit=dialog(root,day.work_date_ve+' · '+data.entry.currency,
+                select('attendance','Asistencia',attendance)+select('rank_type','Bono Rank',ranks)+
+                amount('bonus','Importe',day.rank_bonus_micros)+
+                label('ACTA',`<input type="number" required min="0" step="0.5" name="acta" value="${days(day.acta_halves)}">`)+
+                '<span>Cuentas</span> '+day.account_count,async v=>{
+                    await saveExact(url('marks'),{profile_id:pid,work_date_ve:day.work_date_ve,attendance:v.attendance,
+                        rank_type:v.rank_type,acta_halves:Number(v.acta)*2},{rank_bonus_micros:v.bonus});
+                    await mutate(async()=>{});
+                });
+            edit.elements.attendance.value=day.attendance;
+            const rank=edit.elements.rank_type;
+            rank.value=day.rank_type;
+            rank.onchange=()=>edit.elements.bonus.value=money(day[rank.value+'_micros']||0);
+        }
         if(key?.startsWith('void-')&&confirm(language()==='zh'?'确认作废这笔调整？':'¿Anular este ajuste?')){
             mutate(()=>post(url('adjustments/'+key.slice(5)+'/void')));
         }
@@ -189,6 +228,7 @@ export function filterReport(data,{country,lead_id,q='',pending_unbind}){
         ...Object.fromEntries(fields.map(k=>[k,0n]))
     });
     const byCountry={ve:empty('ve'),bo:empty('bo')};
+    const configs=new Map((data.groups||[]).map(g=>[(g.lead_id||0)+'/'+g.country,g]));
     for(const e of data.entries){
         const cc=e.country, lead=String(e.lead_id||0);
         if(country&&cc!==country||lead_id&&lead!==lead_id)continue;
@@ -197,12 +237,22 @@ export function filterReport(data,{country,lead_id,q='',pending_unbind}){
         entries.push(e);
         const key=lead+'/'+cc;
         if(!groups.has(key))groups.set(key,{...empty(cc),lead_id:e.lead_id,lead_name:e.lead_name});
-        for(const t of [groups.get(key),byCountry[cc]]){
+        const group=groups.get(key);
+        for(const k of ['actual_points_hundredths','tl_bonus_micros','acta_halves'])
+            group[k]=(group[k]||0n)+BigInt(e[k]??0);
+        for(const t of [group,byCountry[cc]]){
             t.count++;
             if(!e.binance_id)t.missing_binance++;
             t.pending_unbind_count+=e.pending_unbind_count;
-            for(const k of fields)t[k]+=BigInt(e[k]);
+            for(const k of fields)t[k]+=BigInt(e[k]??0);
         }
+    }
+    for(const [key,g] of groups){
+        const config=configs.get(key);
+        const target=BigInt(config?.period_points_target_hundredths??0);
+        g.period_points_target_hundredths=target;
+        g.points_salary_micros=target?BigInt(config.period_base_micros)*g.actual_points_hundredths/target:0n;
+        g.lead_total_micros=g.points_salary_micros+g.tl_bonus_micros;
     }
     return {...data,entries,groups:[...groups.values()],summary:{ve_usdt:byCountry.ve,bo_bob:byCountry.bo}};
 }
@@ -213,7 +263,7 @@ async function mount(host){
     if(state.currentPage!=='payroll'||viewer!==state.user)return;
     host.innerHTML=`<section class="case-panel payroll"><header><h1>Nómina y bonos</h1>
         <select aria-label="Equipo" data-team ${teams.length<=1?'hidden':''}>${teams.map(t=>option(t.id,t.label||t.username)).join('')}</select>
-        ${btn('rates','Bases diarias')}${btn('export','Exportar .xlsx')}</header>
+        ${btn('rates','Bases diarias')}${btn('settings','Premios y puntos')}${btn('configs','Salario de líderes')}${btn('export','Exportar .xlsx')}</header>
         <article>${periodControls()}</article><p role="alert"></p><div data-kpis></div>
         <article data-main hidden><nav>${btn('employees','Nómina por empleado',true)}${btn('groups','Por líder y país')}</nav>
         <form data-filter><input type="search" placeholder="Código, nombre o Binance ID" name="q">
@@ -238,11 +288,14 @@ async function mount(host){
         $('[data-op=groups]').classList.toggle('selected',grouped);
         $('[data-op=employees]').classList.toggle('selected',!grouped);
         $('[data-grid]').innerHTML=grouped?
-            table(['Líder','País','Personas',...titles],report.groups.map(e=>[esc(e.lead_name),countries[e.country],e.count,...totals(e)])):
-            table(['Código','Nombre','Líder','País','Binance ID','Días',...titles,'Desvinculaciones pendientes',''],
+            table(['Líder','País','Personas',...titles,'ACTA','Puntos','Meta del período','Salario por puntos','Bono TL','Total líder'],
+                report.groups.map(e=>[esc(e.lead_name),countries[e.country],e.count,...totals(e),days(e.acta_halves),
+                    decimal(e.actual_points_hundredths,2),e.period_points_target_hundredths?decimal(e.period_points_target_hundredths,2):'Sin configurar',
+                    money(e.points_salary_micros),money(e.tl_bonus_micros),money(e.lead_total_micros)+' '+e.currency])):
+            table(['Código','Nombre','Líder','País','Binance ID','Días',...titles,'ACTA','Desvinculaciones pendientes',''],
                 report.entries.map((e,i)=>[esc(e.number),esc(e.full_name)+(e.resigned?'<small> · <span>Exempleado</span></small>':''),
                     esc(e.lead_name),countries[e.country],e.binance_id?`<button type="button" data-copy>${esc(e.binance_id)}</button>`:'—',
-                    days(e.payable_days_halves),...totals(e),e.pending_unbind_count,btn('details-'+i,'Detalle diario')]));
+                    days(e.payable_days_halves),...totals(e),days(e.acta_halves),e.pending_unbind_count,btn('details-'+i,'Detalle diario')]));
     }
     async function load(reset=false){
         const rev=++revision;
@@ -294,6 +347,39 @@ async function mount(host){
             refresh:async()=>{form.closest('dialog').close();await load();}
         });
     }
+    async function configure(lead){
+        const rev=revision, path=url(lead?'lead-configs':'stage-settings');
+        const data=await api(path);
+        const stages=lead?[]:(await api('/api/cases/stages?team_id='+team.value)).stages;
+        if(rev!==revision||!root.isConnected)return;
+        const points=label(lead?'Meta diaria':'Puntos', '<input name="points" type="number" min="0" step="0.01" required value="0">');
+        const catalog=Object.fromEntries(stages.filter(s=>s.is_active&&s.client_active).map(s=>[s.id,s.client_code+' · '+s.code]));
+        const leaders=data.leaders||{};
+        const controls=select('country','País',countries)+points;
+        const body=lead?select('lead_id','Líder',leaders)+select('cycle_type','Ciclo',cycles)+
+            label('Desde',`<input type="date" required name="effective_from" value="${today}">`)+controls+
+            amount('base','Base del período')+table(['Líder','País','Ciclo','Desde','Meta diaria','Base del período'],
+                data.configs.map(r=>[esc(leaders[r.lead_id]||source.leaders[r.lead_id]||'—'),countries[r.country],cycles[r.cycle_type],r.effective_from,
+                    decimal(r.daily_points_target_hundredths,2),money(r.period_base_micros)])):
+            select('stage_id','Cliente · Etapa',catalog)+controls+amount('first','Top1 · Externo')+amount('second','Top2 · Interno');
+        const f=dialog(root,lead?'Salario de líderes':'Premios y puntos',body,async v=>{
+            const {country,stage_id,cycle_type,effective_from}=v;
+            const n=Number(units(v.points,2));
+            if(lead)await saveExact(path,{country,cycle_type,effective_from,lead_id:Number(v.lead_id),daily_points_target_hundredths:n},
+                {period_base_micros:v.base});
+            else await saveExact(path,{country,stage_id,points_weight_hundredths:n},{top1_micros:v.first,top2_micros:v.second});
+            await load();
+        });
+        if(lead){f.elements.points.min='0.01';f.elements.cycle_type.value=pickerUI.cycle();return;}
+        const sync=()=>{
+            const r=data.settings.find(r=>r.stage_id===f.elements.stage_id.value&&r.country===f.elements.country.value);
+            f.elements.points.value=decimal(r?.points_weight_hundredths??0,2);
+            f.elements.first.value=money(r?.top1_micros??0);
+            f.elements.second.value=money(r?.top2_micros??0);
+        };
+        f.elements.country.onchange=f.elements.stage_id.onchange=sync;
+        sync();
+    }
     root.onclick=async ev=>{
         const button=ev.target.closest('button');
         if(!button||button.closest('dialog,form'))return;
@@ -301,6 +387,7 @@ async function mount(host){
         try{
             if(button.hasAttribute('data-copy'))await navigator.clipboard.writeText(button.textContent);
             if(report&&(k==='groups'||k==='employees')){grouped=k==='groups';draw();}
+            if(report&&(k==='configs'||k==='settings'))await configure(k==='configs');
             if(k==='rates')await configRates();
             if(k==='export')await downloadSheet(filtered('export'),'nomina_'+report.period.period_key+'.xlsx');
             if(k?.startsWith('details-')){

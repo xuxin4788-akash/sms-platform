@@ -48,7 +48,14 @@ class Contract(base.PolicyTest):
                 ).fetchall()
                 self.assertEqual(
                     {r['tablename'] for r in tables},
-                    {'payroll_daily_rates', 'payroll_unbind_rulings', 'payroll_adjustments'},
+                    {
+                        'payroll_daily_rates',
+                        'payroll_unbind_rulings',
+                        'payroll_adjustments',
+                        'payroll_daily_marks',
+                        'payroll_stage_settings',
+                        'payroll_lead_configs',
+                    },
                 )
                 for table in ('payroll_periods', 'payroll_entries', 'payroll_daily_items'):
                     with self.subTest(legacy=table):
@@ -72,7 +79,7 @@ class Contract(base.PolicyTest):
                     db.rollback()
 
 
-def seed(a):
+def seed(a, *, incentives=False):
     import json
 
     with a.app.app_context():
@@ -97,6 +104,7 @@ def seed(a):
                 (name, role, pw, ids.get('boss') if role != 'team_admin' else None),
             ).fetchone()['id']
         t = ids['boss']
+        db.execute("INSERT INTO access_grants VALUES (?,?,'group_lead','')", (ids['lead'], t))
         db.execute(
             """INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,'{"case_import":true}')""",
             (t, t),
@@ -151,6 +159,15 @@ def seed(a):
                 for country, bonus in [('ve', 10), ('bo', 13)]
             ],
         )
+        if incentives:
+            from cases.rules import validate
+
+            ve, bo = spec['entries']
+            ve.update(tl_mode='fixed')
+            ve['tiers'][0].update(bonus_micros=-12, tl_bonus_micros=-3)
+            bo.update(tl_mode='percent', tl_rate_bps=1000)
+            bo['tiers'][0].update(bonus_micros=-13)
+            validate('bonus_tiers', spec)
         db.execute(
             """INSERT INTO case_rule_versions VALUES ('rule',?,'client','bonus_tiers',1,'bonus',?,TRUE,?,CURRENT_TIMESTAMP)""",
             (t, json.dumps(spec), t),
@@ -283,8 +300,8 @@ class Payroll(base.PolicyTest):
         self.assertEqual(book.active['E2'].data_type, 's')
         self.assertEqual(book.worksheets[-1].max_row, 15)
         for sheet in book.worksheets[:2]:
-            self.assertEqual(sheet['N1'].value, 'Descuento excedente')
-        self.assertEqual(book.active['N2'].value, '0.000008')
+            self.assertEqual(sheet['O1'].value, 'Descuento excedente')
+        self.assertEqual(book.active['O2'].value, '0.000008')
         req('adjustments/' + extra + '/void', {})
         tpl = load_workbook(BytesIO(req('rates/template').data))
         ws = tpl.active
@@ -339,7 +356,7 @@ class Payroll(base.PolicyTest):
         )
         self.assertNotIn('ruled_by', own['items'][1])
         self.assertNotIn('stage_id', own['items'][1])
-        self.assertNotIn('rule_id', own['items'][1]['bonus_detail'][0])
+        self.assertNotIn('bonus_detail', own['items'][1])
         update(
             "UPDATE staff_profiles SET enabled=0,resigned_at=?,portal_access_until=? WHERE id='ve'",
             datetime.utcnow(),
@@ -359,3 +376,162 @@ class Payroll(base.PolicyTest):
             ids['admin'],
         )
         req(portal, status=403)
+
+
+class PayrollUpgrade(base.PolicyTest):
+    def check_policy(self, a):
+        with a.app.app_context():
+            db = a.get_db()
+            if (
+                db.db_type == 'postgres'
+                and not db.execute("SELECT 1 FROM pg_roles WHERE rolname='sms_runtime'").fetchone()
+            ):
+                db.execute("CREATE ROLE sms_runtime NOLOGIN")
+                db.commit()
+            cases.init(db, runtime=True)
+            v1 = schema.SCRIPT.read_text().split('-- BEGIN PAYROLL\n')[1].split('-- BEGIN PAYROLL V2')[0]
+            for stmt in v1.split(';'):
+                if stmt.strip():
+                    db.execute(stmt)
+            uid = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+            db.execute(
+                """INSERT INTO staff_profiles(id,number,full_name,team_id,enabled,created_by,created_at,country)
+                VALUES ('p','V-01','Ana',?,1,?,CURRENT_TIMESTAMP,'ve')""",
+                (uid, uid),
+            )
+            db.execute(
+                """INSERT INTO payroll_adjustments(id,team_id,profile_id,work_date_ve,kind,amount_micros,
+                country,currency,reason,created_by,created_at)
+                VALUES ('old',?,'p','2026-01-01','deduction',33,'ve','USDT','example',?,CURRENT_TIMESTAMP)""",
+                (uid, uid),
+            )
+            db.commit()
+            for version in (1, 2, 2):
+                if version == 2:
+                    schema.init(db, runtime=True)
+                self.assertEqual(
+                    db.execute(
+                        "SELECT max(version) v FROM module_migrations WHERE module='payroll'"
+                    ).fetchone()['v'],
+                    version,
+                )
+                self.assertEqual(
+                    db.execute("SELECT amount_micros FROM payroll_adjustments WHERE id='old'").fetchone()[
+                        'amount_micros'
+                    ],
+                    33,
+                )
+
+
+class Incentives(base.PolicyTest):
+    def check_policy(self, a):
+        from openpyxl import load_workbook
+
+        ids = seed(a, incentives=True)
+        c = a.app.test_client()
+        with c.session_transaction() as s:
+            s.update(user_id=ids['boss'], session_token='pay')
+        week = '?cycle=weekly&period=2026-W02'
+
+        def put(path, body, status=200):
+            res = c.put('/api/payroll/' + path, json=body)
+            self.assertEqual(res.status_code, status, res.data)
+
+        def get(path):
+            res = c.get('/api/payroll/' + path + week)
+            self.assertEqual(res.status_code, 200, res.data)
+            return res.json
+
+        def day(cc):
+            return get('employees/' + cc + '/days')['items'][0]
+
+        def groups():
+            return {g['country']: g for g in get('report')['groups']}
+
+        for country in ('ve', 'bo'):
+            put(
+                'stage-settings',
+                dict(
+                    stage_id='s',
+                    country=country,
+                    top1_micros=33,
+                    top2_micros=15,
+                    points_weight_hundredths=150,
+                ),
+            )
+        self.assertTrue(groups()['bo']['missing_config'])
+        config = dict(
+            lead_id=ids['lead'],
+            country='bo',
+            cycle_type='weekly',
+            effective_from='2026-01-05',
+            daily_points_target_hundredths=100,
+            period_base_micros=700,
+        )
+        put('lead-configs', dict(config, lead_id=ids['other']), 403)
+        put('lead-configs', config)
+        put('lead-configs', dict(config, effective_from='2026-01-12', period_base_micros=1))
+        mark = dict(profile_id='bo', work_date_ve='2026-01-05')
+        self.assertTrue(day('bo')['rank_candidate'])
+        self.assertEqual(day('bo')['tl_bonus_micros'], -2)
+        put('marks', dict(mark, rank_type='top1', acta_halves=3))
+        self.assertEqual(day('bo')['tl_bonus_micros'], 2)
+        g = groups()['bo']
+        self.assertEqual(
+            (
+                g['actual_points_hundredths'],
+                g['period_points_target_hundredths'],
+                g['points_salary_micros'],
+                g['lead_total_micros'],
+            ),
+            (1050, 700, 1050, 1050),
+        )
+        put('marks', dict(mark, rank_type='top2'))
+        self.assertEqual(day('bo')['rank_bonus_micros'], 15)
+        put('marks', dict(mark, rank_type='top1,top2'), 400)
+        put('marks', dict(mark, rank_type='top1', rank_bonus_micros=39))
+        self.assertEqual(day('bo')['rank_bonus_micros'], 39)
+        put('marks', dict(mark, rank_type=''))
+        self.assertEqual(day('bo')['rank_bonus_micros'], 0)
+        self.assertEqual(groups()['bo']['acta_halves'], 3)
+        ve = get('employees/ve/days')['entry']
+        self.assertEqual(
+            (ve['bonus_total_micros'], ve['tl_bonus_micros'], ve['deduction_excess_micros']), (-24, -6, 24)
+        )
+        with c.session_transaction() as s:
+            s.update(user_id=ids['admin'], session_token='pay')
+        x = c.get('/api/payroll/export' + week + '&team_id=' + str(ids['boss']))
+        wb = load_workbook(BytesIO(x.data))
+        self.assertIn('Bono TL', [v.value for v in wb['Resumen_Lideres'][1]])
+        self.assertIn('-0.000012', [v.value for row in wb['Detalle_diario'] for v in row])
+        with c.session_transaction() as s:
+            s.update(user_id=ids['boss'], session_token='pay')
+        c.post(
+            '/api/payroll/rates',
+            json=dict(stage_id='s', country='bo', daily_base_micros=5, effective_from='2026-01-01'),
+        )
+        self.assertEqual(day('bo')['base_micros'], 5)
+        for state in ('absent', 'off'):
+            put('marks', dict(mark, attendance=state))
+            d = day('bo')
+            self.assertEqual(
+                (d['bonus_micros'], d['base_micros'], d['tl_bonus_micros'], d['points_hundredths']),
+                (0, 0, 0, 0),
+            )
+        put('lead-configs', dict(config, daily_points_target_hundredths=200))
+        self.assertEqual(groups()['bo']['points_salary_micros'], 450)
+        with c.session_transaction() as s:
+            s.update(user_id=ids['bo'], session_token='pay')
+        receipt = c.get('/api/staff-portal/payroll' + week)
+        self.assertEqual(receipt.status_code, 200)
+        for secret in (
+            'tl_bonus',
+            'acta_halves',
+            'profile_id',
+            'stage_id',
+            'lead_id',
+            'updated_by',
+            'rule_id',
+        ):
+            self.assertNotIn(secret, receipt.text)
+        put('marks', mark, 403)

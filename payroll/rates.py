@@ -26,7 +26,7 @@ HEADERS = (
 
 
 def amount(n):
-    return f'{n//1000000}.{n%1000000:06}'
+    return ('-' if n < 0 else '') + f'{abs(n)//1000000}.{abs(n)%1000000:06}'
 
 
 def save(db, team, actor, sid, cc, day, value):

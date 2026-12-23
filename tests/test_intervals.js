@@ -21,3 +21,12 @@ test('interval country and large amounts survive a visual round trip',async()=>{
     rows[0].tiers[0].bonus='1.0000001';
     assert.throws(()=>serialize(rows));
 });
+test('signed fixed TL and percent rules round-trip without losing micros',async()=>{
+    const {serialize,deserialize,decimal}=await tools;
+    const tier={min:'0',min_op:'>=',max:'',max_op:'<',bonus:'-9223372036854.775807'};
+    const rows=[{bucket:'D0',metric:'collected_count',country:'ve',tl_mode:'fixed',tiers:[{...tier,tl_bonus:'-0.000001'}]},
+        {bucket:'D0',metric:'collected_count',country:'bo',tl_mode:'percent',tl_rate:'10',tiers:[tier]}];
+    assert.deepEqual(deserialize(serialize(rows)),rows);
+    assert.equal(decimal(-1,6),'-0.000001');
+    assert.equal(JSON.parse(serialize(rows)).entries[1].tl_rate_bps,1000);
+});

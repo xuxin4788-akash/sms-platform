@@ -1,14 +1,15 @@
 """Read models and literal text payroll exports."""
 
 from io import BytesIO
-from cases.rules import require, integer
+from cases.rules import require, integer, signed
 from core.spreadsheet import attachment
-from .calc import CURRENCY, ledger
+from .calc import CURRENCY, ledger, calendar_day
 from .rates import amount
 
 AMOUNTS = (
     'base_total_micros',
     'bonus_total_micros',
+    'rank_total_micros',
     'allowance_total_micros',
     'deduction_total_micros',
     'net_total_micros',
@@ -56,7 +57,29 @@ def report(db, team, period, args, export, *, include_days=False):
             t['count'] += 1
             t['missing_binance'] += int(not e['binance_id'])
             for k in (*AMOUNTS, 'pending_unbind_count'):
-                t[k] = integer(t[k] + e[k])
+                t[k] = signed(t[k] + e[k])
+        for k in ('actual_points_hundredths', 'tl_bonus_micros', 'acta_halves'):
+            group[k] = signed(group.get(k, 0) + e[k])
+    days = (calendar_day(period['date_to']) - calendar_day(period['date_from'])).days + 1
+    configs = {}
+    for r in db.execute(
+        '''SELECT * FROM payroll_lead_configs WHERE team_id=? AND cycle_type=?
+                     AND effective_from<=? ORDER BY effective_from DESC''',
+        (team, period['cycle'], period['date_to']),
+    ).fetchall():
+        configs.setdefault((r['lead_id'], r['country']), r)
+    for group in groups.values():
+        config = configs.get((group['lead_id'], group['country']))
+        target = config['daily_points_target_hundredths'] * days if config else 0
+        base = config['period_base_micros'] if config else 0
+        salary = integer(base * group['actual_points_hundredths'] // target) if target else 0
+        group.update(
+            period_points_target_hundredths=target,
+            period_base_micros=base,
+            missing_config=not config,
+            points_salary_micros=salary,
+            lead_total_micros=signed(salary + group['tl_bonus_micros']),
+        )
     return dict(
         period=period,
         entries=rows,
@@ -90,10 +113,33 @@ def sheet(data):
                 if grouped
                 else ['Código', 'Nombre', 'Binance ID', 'Días', 'Desvinculaciones pendientes']
             )
-            labels += ['Base', 'Bono', 'Adicional', 'Descuento', 'Neto']
+            labels += ['Base', 'Bono', 'Bono Rank', 'Adicional', 'Descuento', 'Neto']
             if not grouped:
                 fields.append('deduction_excess_micros')
                 labels.append('Descuento excedente')
+            fields.append('acta_halves')
+            labels.append('ACTA')
+            if grouped:
+                fields.extend(
+                    [
+                        'actual_points_hundredths',
+                        'period_points_target_hundredths',
+                        'points_salary_micros',
+                        'tl_bonus_micros',
+                        'lead_total_micros',
+                        'missing_config',
+                    ]
+                )
+                labels.extend(
+                    [
+                        'Puntos',
+                        'Meta del período',
+                        'Salario por puntos',
+                        'Bono TL',
+                        'Total líder',
+                        'Configuración',
+                    ]
+                )
             for j, h in enumerate(labels):
                 ws.write_string(0, j, h, title)
             ws.set_column(0, len(fields) - 1, 22, text)
@@ -106,7 +152,11 @@ def sheet(data):
                     val = row[k]
                     if k.endswith('_micros'):
                         val = amount(val)
-                    if k == 'payable_days_halves':
+                    if k.endswith('_hundredths'):
+                        val = f'{val//100}.{val%100:02}'
+                    if k == 'missing_config':
+                        val = 'Sin configurar' if val else 'OK'
+                    if k.endswith('_halves'):
                         val = f'{val//2}.{val%2*5}'
                     ws.write_string(i, j, str(val), text)
         daily = book.add_worksheet('Detalle_diario')
@@ -128,6 +178,15 @@ def sheet(data):
             'Adicional',
             'Descuento',
             'Ajustes',
+            'Asistencia',
+            'Asignaciones',
+            'Pagos',
+            'Recuperación (%)',
+            'Cobrado',
+            'Posición',
+            'Bono Rank',
+            'Bono TL',
+            'ACTA',
         ]
         daily.set_column(0, len(headers) - 1, 22, text)
         for j, h in enumerate(headers):
@@ -136,6 +195,11 @@ def sheet(data):
         for e in data['entries']:
             for d in e['items']:
                 i += 1
+                parts = d['performance']
+
+                def detail(fn):
+                    return ' | '.join(f"{p['client_code']} · {p['stage']} {fn(p)}" for p in parts) or '0'
+
                 values = [
                     e['number'],
                     e['full_name'],
@@ -159,6 +223,15 @@ def sheet(data):
                         + a['reason']
                         for a in d['adjustments']
                     ),
+                    d['attendance'],
+                    detail(lambda r: r['assigned_count']),
+                    detail(lambda r: r['collected_count']),
+                    detail(lambda r: f"{r['recovery_rate_bps']//100}.{r['recovery_rate_bps']%100:02}%"),
+                    detail(lambda r: amount(r['collected_amount_micros']) + ' ' + r['client_currency']),
+                    d['rank_type'],
+                    amount(d['rank_bonus_micros']),
+                    amount(d['tl_bonus_micros']),
+                    str(d['acta_halves'] / 2),
                 ]
                 for j, v in enumerate(values):
                     if daily.write_string(i, j, str(v or ''), text) != 0:

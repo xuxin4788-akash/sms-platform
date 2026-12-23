@@ -153,9 +153,9 @@ staff/attachments.py 负责提交补偿、授权与审计，staff/storage.py 负
 - `cases/analytics.py` 提供 GET `/api/cases/performance` 和 `/api/cases/performance/export`，按 VE 业务日匹配账户阶段或采用案件账龄。复用 `cases/rules.py` 的奖金试算。区间规则按国家和阶段匹配固定档位，VE 按 USDT、BO 按 BOB 分开汇总，混合国家组长需先筛国家，口径见 DATA_SPEC.md。保留 priority_scoring 规则存储与校验，不提供打分或排序页面。
 - cases v2 由 `deploy/install-cases.sql` 显式安装，依赖 staff v2 或以上。表为 case_clients、case_rule_versions、case_import_batches、case_assignments、case_repayments、case_import_issues、case_stages、case_account_stages。后两张表记录按团队、甲方隔离的阶段字典与账户分配历史。v1 数据升级保留空 client_id，需先在隔离库演练迁移，旧 v1 代码不接受 v2 契约。运行角色仅有 SELECT、INSERT、UPDATE，契约由 `cases/schema.py` 复用。
 
-## payroll v1 · 工资与奖金逐日明细账
+## payroll v2 · 工资与奖金逐日明细账
 
-- `deploy/install-payroll.sql` 由数据库所有者安装，依赖 staff v3 与 cases v2。三张表为 payroll_daily_rates（日薪标准）、payroll_unbind_rulings（按人日裁定）、payroll_adjustments（补贴与扣款，保留作废记录）。`payroll/schema.py` 与 `deploy/check-db-modules.sh` 复用契约。
-- app.py 注册 payroll/routes.py。管理端 `#/payroll` 使用 `/api/payroll` 下的 GET periods、report、employees/<profile_id>/days、export，PUT rulings，POST adjustments、adjustments/<id>/void。GET/POST rates，GET rates/template，POST rates/import 由 payroll/rates.py 复用 core/spreadsheet 完成模板和整批校验。
+- `deploy/install-payroll.sql` 由数据库所有者安装，依赖 staff v3 与 cases v2。保留 payroll_daily_rates（日薪标准）、payroll_unbind_rulings（按人日裁定）、payroll_adjustments（补贴与扣款，保留作废记录）。新增 payroll_daily_marks、payroll_stage_settings、payroll_lead_configs。`payroll/schema.py` 与 `deploy/check-db-modules.sh` 复用契约。
+- app.py 注册 payroll/routes.py。管理端 `#/payroll` 使用 `/api/payroll` 下的 GET periods、report、employees/<profile_id>/days、export，PUT rulings、marks，GET/PUT stage-settings、lead-configs，POST adjustments、adjustments/<id>/void。GET/POST rates，GET rates/template，POST rates/import 由 payroll/rates.py 复用 core/spreadsheet 完成模板和整批校验。
 - 员工在 `#/my-profile` 使用 GET `/api/staff-portal/payroll` 查看本人可选周期、汇总、逐日明细和调整原因。auth、staff.accounts 与 staff.attribution 约束会话、访问期限、黑名单及档案归属。
 - payroll/calc.py 从 staff.attribution 获取档案和正式绑定，复用 cases.analytics、cases.stages.matcher 和 cases.rules.interval_tier 逐日计算。payroll/reports.py 提供按员工、组长和国家分币种汇总及四页 Excel 导出。周与半月仅为查询筛选，规则变动会影响历史显示。无工资结算状态、快照或后台发放任务。口径见 DATA_SPEC.md。

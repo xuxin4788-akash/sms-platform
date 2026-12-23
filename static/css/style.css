@@ -2154,3 +2154,4 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 .pay-dialog output {color:#164eaa;font-size:19px;font-weight:bold}
 .pay-dialog summary {cursor:pointer;color:#1558be}
 .pay-dialog button:disabled,.payroll button:disabled {opacity:.5;cursor:default}
+.case-panel label[hidden] {display:none}
