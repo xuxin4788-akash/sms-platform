@@ -72,7 +72,7 @@ def install(app, deps):
                 return jsonify({'error': 'Sesion expirada'}), 401
             user = dict(user_row)
             if user['role'] not in ('admin','staff_member') and (user['role'] in STAFF_ROLES or request.endpoint in {
-                    'staff_candidates','staff_review','staff_links','staff_summary','staff_targets'}):
+                    'staff_candidates','staff_review','staff_links','staff_summary','staff_targets','staff_codes'}):
                 team = user['id'] if user['role']=='team_admin' else user['team_creator_id']
                 if not business_policy.onboarding_enabled(get_db(),team):
                     if user['role'] in STAFF_ROLES:

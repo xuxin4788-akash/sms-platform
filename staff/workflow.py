@@ -128,7 +128,7 @@ def issue(db,lead=None,country='ve'):
     row = db.execute('SELECT code,next_seq FROM staff_lead_codes WHERE lead_id=? AND country=?'+suffix,
                      (lead,country)).fetchone()
     if not row:
-        raise StaffError(409,'Solicite al administrador el código de líder para este país / 请联系管理员配置该国家的组长代号')
+        raise StaffError(409,'Configure el código de líder para este país / 请先配置该国家的组长代号')
     seq = row['next_seq']
     while seq < 2147483647:
         number = f"{row['code']}-{seq:03d}"

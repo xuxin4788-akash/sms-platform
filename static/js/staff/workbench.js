@@ -127,11 +127,78 @@ function changePassword(root,button){
     dialog.showModal();
 }
 
+export const canEditCodes=user=>user.role==='admin'||(user.role==='team_admin'&&user.staff_onboarding===true);
+
+export async function codeEditor(area,fixedTeam){
+    const viewer=state.user;
+    if(!canEditCodes(viewer))return;
+    const locked=viewer.role==='team_admin'?viewer.id:fixedTeam;
+    const valid=()=>area.isConnected&&state.user===viewer;
+    area.innerHTML='<p role="alert"></p>';
+    const error=area.firstChild;
+    try{
+        const teams=locked==null?(await request('targets')).teams:[];
+        if(!valid())return;
+        area.insertAdjacentHTML('beforeend',`<form class="hire-actions">
+            ${locked==null?`<label>Equipo<select name="team" required>${options(teams)}</select></label>`:''}
+            <label>Líder<select name="lead_id" required></select></label>${countryField}
+            <label>Código<input name="code" pattern="[A-Za-z0-9]{1,2}" required></label>
+            <label>Próximo número<input type="number" name="next_seq" min="1" value="1" required></label>
+            <button>Guardar</button></form><p role="status"></p><div data-codes></div>`);
+        const form=area.querySelector('form'),list=area.querySelector('[data-codes]'),notice=area.querySelector('[role=status]');
+        const {team,lead_id,country,code,next_seq}=form.elements;
+        let codes=[],revision=0;
+        function select(){
+            const prior=codes.find(c=>c.lead_id===Number(lead_id.value)&&c.country===country.value);
+            next_seq.value=prior?.next_seq||1;
+            code.value=prior?.code||'';
+        }
+        lead_id.onchange=country.onchange=select;
+        async function load(selected=''){
+            const id=locked??team.value,seq=++revision;
+            error.textContent=notice.textContent='';
+            lead_id.replaceChildren();
+            list.replaceChildren();
+            select();
+            if(!id)return;
+            try{
+                const [result,{leads}]=await Promise.all([request('lead-codes'),request('targets?team_id='+id)]);
+                if(!valid()||seq!==revision)return;
+                codes=result.codes;
+                lead_id.innerHTML=options(leads);
+                lead_id.value=selected;
+                select();
+                list.innerHTML=leads.map(l=>codes.filter(c=>c.lead_id===l.id).map(c=>
+                    `<p>${plain(l.username)} · ${c.country.toUpperCase()} · ${plain(c.code)} · ${c.next_seq}</p>`).join('')).join('');
+            }catch(err){if(valid()&&seq===revision)error.textContent=err.message;}
+        }
+        form.onsubmit=async e=>{
+            e.preventDefault();
+            if(form.inert||!valid())return;
+            form.inert=true;
+            error.textContent=notice.textContent='';
+            try{
+                const selected=lead_id.value;
+                await request('lead-codes',{code:code.value,country:country.value,lead_id:Number(selected),next_seq:Number(next_seq.value)});
+                if(!valid())return;
+                await load(selected);
+                notice.textContent='Guardado';
+            }catch(err){error.textContent=err.message;}
+            finally{form.inert=false;}
+        };
+        if(team){
+            team.onchange=()=>load();
+            if(teams.length)team.value=teams[0].id;
+        }
+        await load();
+    }catch(err){error.textContent=err.message;}
+}
+
 export function mount(root){
     const viewer=state.user, admin=viewer.role==='admin', hr=viewer.role==='hr_recruiter', trainer=viewer.role==='trainer';
     const menu=admin?['queue','links','entry','summary','codes','blocks','directory']:
         hr?['queue','links','entry','summary']:trainer?['queue','history',...(viewer.group_lead && viewer.permissions.includes('agent-report')?['directory']:[])]:
-        viewer.role==='team_admin'?['queue','summary','directory']:['queue','directory'];
+        viewer.role==='team_admin'?['queue','summary',...(canEditCodes(viewer)?['codes']:[]),'directory']:['queue','directory'];
     root.innerHTML=`<div class="hire"><h1>Ingreso de personal</h1>
         ${hr?'<button data-password>Cambiar contraseña</button><span aria-live="polite"></span>':''}<div class="hire-actions">
         ${menu.map(k=>`<button data-tab="${k}">${trainer&&k==='directory'?'Personal y cuentas':k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>
@@ -245,39 +312,7 @@ export function mount(root){
                 function bindRevoke(){handle('[data-revoke]',async d=>{await request('links',{revoke:d.revoke});refresh();});}
                 bindRevoke();
             }
-            if(tab==='codes'){
-                const [{codes},{teams}]=await Promise.all([request('lead-codes'),request('targets')]);
-                area.innerHTML=`<form class="hire-actions"><label>Equipo<select name="team" required>${options(teams)}</select></label>
-                    <label>Líder<select name="lead_id" required></select></label>${countryField}
-                    <label>Código<input name="code" pattern="[A-Za-z0-9]{1,2}" required></label>
-                    <label>Próximo número<input type="number" name="next_seq" min="1" value="1" required></label>
-                    <button>Guardar</button></form><div data-codes></div>`;
-                const {team,lead_id,country,code,next_seq}=get('form').elements;
-                lead_id.onchange=country.onchange=()=>{
-                    const prior=codes.find(c=>c.lead_id===Number(lead_id.value)&&c.country===country.value);
-                    next_seq.value=prior?.next_seq||1;
-                    code.value=prior?.code||'';
-                };
-                team.onchange=async()=>{
-                    const id=team.value;
-                    lead_id.replaceChildren();
-                    get('[data-codes]').replaceChildren();
-                    lead_id.onchange();
-                    if(!id)return;
-                    try {
-                        const {leads}=await request('targets?team_id='+id);
-                        if(id!==team.value)return;
-                        lead_id.innerHTML=options(leads);
-                        get('[data-codes]').innerHTML=leads.map(l=>codes.filter(c=>c.lead_id===l.id).map(c=>
-                            `<p>${plain(l.username)} · ${c.country.toUpperCase()} · ${plain(c.code)} · ${c.next_seq}</p>`).join('')).join('');
-                    }catch(err){error.textContent=err.message;}
-                };
-                handle('form',async d=>{await request('lead-codes',{code:d.code,country:d.country,lead_id:Number(d.lead_id),next_seq:Number(d.next_seq)});refresh();});
-                if(teams.length){
-                    team.value=String(teams[0].id);
-                    await team.onchange();
-                }
-            }
+            if(tab==='codes')await codeEditor(area);
             if(tab==='blocks'){
                 const {entries}=await request('blacklist');
                 area.innerHTML=`<form class="hire-actions"><label>Telefono<input name="phone"></label>

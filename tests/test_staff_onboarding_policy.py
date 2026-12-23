@@ -436,6 +436,72 @@ class Schema(unittest.TestCase):
             conn.execute('UPDATE staff_profiles SET recruiter_id=1')
 
 
+class LeadCodes(base.PolicyTest):
+    def check_policy(self,a):
+        with a.app.app_context():
+            db=a.get_db()
+            root=db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+            def user(name,role,team=None):
+                return db.execute("""INSERT INTO users(username,role,password_hash,team_creator_id,permissions)
+                    VALUES (?,?,'x',?,'["users"]') RETURNING id""",(name,role,team)).fetchone()['id']
+            team=user('boss','team_admin')
+            other=user('other','team_admin')
+            lead=user('leader','data_agent',team)
+            outside=user('outside','data_agent',other)
+            for owner,uid in ((team,lead),(other,outside)):
+                a.access_policy.replace(db,owner,uid,owner,[a.access_policy.LEAD])
+            blocked=[lead]+[user(role,role,team) for role in ('hr_recruiter','trainer','team_member')]
+            db.execute("UPDATE users SET session_token='fixture'")
+            db.commit()
+
+        def client(uid):
+            c=a.app.test_client()
+            with c.session_transaction() as s:
+                s.update(user_id=uid,session_token='fixture')
+            return c
+
+        admin,boss=client(root),client(team)
+        def toggle(value):
+            path=f'/api/users/{team}/policy'
+            previous=admin.get(path).json['previous']
+            self.assertEqual(admin.put(path,json=dict(previous=previous,changes=dict(staff_onboarding=value))).status_code,200)
+
+        ve=dict(lead_id=lead,country='ve',code='x',next_seq=10)
+        def forbidden(c):
+            self.assertEqual(c.get(K).status_code,403)
+            self.assertEqual(c.post(K,json=ve).status_code,403)
+
+        forbidden(boss)
+        self.assertEqual(admin.post(K,json=dict(lead_id=outside,code='Z')).status_code,200)
+        toggle(True)
+        for uid in blocked:
+            forbidden(client(uid))
+        for row in (ve,dict(lead_id=lead,country='bo',code='b2')):
+            self.assertEqual(boss.post(K,json=row).status_code,200)
+        codes=boss.get(K+'?team_id='+str(other)).json['codes']
+        self.assertEqual({(r['lead_id'],r['country'],r['code']) for r in codes},
+                         {(lead,'ve','X'),(lead,'bo','B2')})
+        self.assertEqual(len(admin.get(K).json['codes']),3)
+        for uid in (outside,root,other):
+            self.assertEqual(boss.post(K,json=dict(ve,lead_id=uid)).status_code,403)
+        for code in ('Z','B2'):
+            conflict=boss.post(K,json=dict(ve,code=code))
+            self.assertEqual(conflict.status_code,409)
+            self.assertEqual(conflict.json,dict(error='Código no disponible / 代号已被占用'))
+        self.assertEqual(boss.post(K,json=dict(ve,next_seq=9)).status_code,409)
+        from staff import workflow
+        lock=workflow.actor_lock
+        def revoke(db,*args):
+            lock(db,*args)
+            db.execute("UPDATE users SET permissions='[]' WHERE id=?",(team,))
+        with patch.object(workflow,'actor_lock',revoke):
+            self.assertEqual(boss.post(K,json=dict(ve,next_seq=12)).status_code,403)
+        toggle(False)
+        forbidden(boss)
+        self.assertEqual(admin.post(K,json=dict(ve,next_seq=11)).status_code,200)
+        self.assertEqual(len(admin.get(K).json['codes']),3)
+
+
 class TenantIsolation(base.PolicyTest):
     def check_policy(self, a):
         from staff_test_storage import candidate
@@ -1076,6 +1142,8 @@ class EmployeePortal(base.PolicyTest):
             self.assertNotIn(uid,[r['id'] for r in call(who,'/api/records/filters')['accounts']])
             self.assertNotIn(number,str(call(who,'/api/users')))
         enter(second)
+        call('staff',K,status=403)
+        call('staff',K,dict(lead_id=ids['lead'],code='Q'),403)
         call('staff',P+'/change-requests',dict(confirmed=True,changes=dict(payout_account='1')),409)
         info=call('staff',P+'/me')
         self.assertEqual((info['team_name'],info['lead_name'],info['has_portrait']),('boss','lead',True))

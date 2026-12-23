@@ -1,3 +1,4 @@
+import {canEditCodes,codeEditor} from './workbench.js';
 import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {api} from '../core/api.js';
 import {state,language} from '../core/state.js';
@@ -232,6 +233,7 @@ export async function mount(container,page){
         ${!lead&&state.user.role==='admin'?'<label>Equipo<select name="team_id"></select></label>':''}
         ${lead?'':`<button type="button" data-tab="list"><span>Nómina</span></button>
         <button type="button" data-tab="queue"><span>Solicitudes de cambio</span> <b data-badge>0</b></button>
+        ${canEditCodes(state.user)?'<button type="button" data-lead-codes disabled>Códigos de líderes</button>':''}
         <button type="button" data-work>Cuentas de trabajo</button>`}</div>
         <div data-summary></div>
         <div data-filters class="hire-actions">
@@ -276,6 +278,8 @@ export async function mount(container,page){
         form.querySelector('[data-filters]').hidden=queue;
         form.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',(b.dataset.tab==='queue')===queue));
         const upload=form.querySelector('[data-import]');
+        const codes=form.querySelector('[data-lead-codes]');
+        if(codes)codes.disabled=true;
         if(download)download.hidden=upload.hidden=true;
         area.replaceChildren();
         error.textContent='';
@@ -288,6 +292,13 @@ export async function mount(container,page){
                 if(team_id)team_id.replaceChildren(...data.teams.map(r=>new Option(r.username,r.id,false,r.id===data.team_id)));
                 lead_id.replaceChildren(new Option(t('Todos'),'all'),new Option(t('Sin asignar'),'unassigned'),...leads.map(r=>new Option(r.username,r.id)));
                 lead_id.value=params.get('lead_id')||'all';
+                if(codes&&data.team_id){
+                    codes.disabled=false;
+                    codes.onclick=()=>{
+                        const dialog=popup(root,'<h2>Códigos de líderes</h2><section data-editor></section>');
+                        codeEditor(dialog.querySelector('[data-editor]'),data.team_id);
+                    };
+                }
                 summary(data);
                 if(queue){
                     const {requests}=await api(staff+'change-requests?team_id='+data.team_id);
