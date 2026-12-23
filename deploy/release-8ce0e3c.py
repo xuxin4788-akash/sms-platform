@@ -24,6 +24,7 @@ ROOT = Path('/opt/sms-platform')
 BACKUP = ROOT.parent / 'sms-platform-backup'
 PREFIX = 'code-8ce0e3c-'
 RECEIPT = BACKUP / 'code-8ce0e3c.json'
+MX_SOURCE = Path('/etc/sms-platform/ses-mx-credentials')
 QA = 'sms-local:staff-browser-qa'
 TENANT_PIN = '4016c520d7ee5aba364c9b0f3898ac76d6ac970ed465d087a79d568c6b9290a5'
 GUARD_PIN = 'b44baeccd6ed10dd00dfa60d27ed6754f8fc91d4e1e1872d0575434c2a7326a7'
@@ -89,7 +90,7 @@ def workspace():
 
 def mx_digest():
     # Compare the current bind source with the running mount as well as the receipt.
-    src = Path('/etc/sms-platform/ses-mx-credentials')
+    src = MX_SOURCE
     h.check(src.is_file() and not src.is_symlink() and src.stat().st_size, 'MX 凭据源异常')
     digest = h.run('docker', 'exec', h.APP, 'sha256sum', t.MX)
     h.check(digest.split()[0].decode() == h.sha(src.read_bytes()), 'MX 凭据源与挂载不符')
@@ -204,7 +205,7 @@ def bind_old():
     OLD = t.OLD = image
 
 
-def manifest():
+def target_files():
     files = {}
     with tarfile.open(fileobj=io.BytesIO(h.git('archive', TARGET))) as archive:
         for item in archive:
@@ -213,6 +214,11 @@ def manifest():
             h.check(item.isfile(), '目标存在特殊文件')
             files[item.name] = h.sha(archive.extractfile(item).read())
     files['ses_feedback.py'] = t.SES
+    return files
+
+
+def manifest():
+    files = target_files()
     # Build context uses the target .dockerignore. No host working tree files.
     return ''.join(
         f'{digest}  {name}\n'
@@ -287,6 +293,29 @@ def validate_passwords(passwords):
             h.check(passwords.count(case) == 1, '缺少或重复改密专项 ' + case)
 
 
+def validate_python(logs):
+    lines = logs.rstrip().splitlines()
+    # test_cli_policy simulates SES failure. Only its exact zero-scan
+    # diagnostic is permitted, never a unittest failure or a nonzero count.
+    failures = re.findall(r'(?m)^FAILED\b.*$', logs)
+    h.check(not failures or (failures == ['FAILED 0'] and
+            '(test_cli_policy.Maintenance.test_mail_maintenance_no_delivery) ... ok' in logs),
+            'Python 失败标记异常')
+    skips = sorted(x.split(' ... skipped ')[1] for x in lines if ' ... skipped ' in x)
+    expected = ['PostgreSQL snapshot only', 'requires PostgreSQL']
+    if len(skips) == 3:
+        expected.append('checkout test requires git')
+    h.check(
+        skips == sorted(map(repr, expected))
+        and not re.search(r'(?m)^(?:FAIL|ERROR): |^test\w+ .* \.\.\. (?:FAIL|ERROR)$', logs)
+        and '(test_payroll_policy.FixedBonus.test_country_locked_commissions_and_legacy_reads) ... ok' in logs
+        and lines[-1] == f'OK (skipped={len(expected)})'
+        and re.findall(r'(?m)^Ran (\d+) tests ', logs) == ['212'],
+        'Python 回归或跳过项异常',
+    )
+    return expected
+
+
 def validate_logs(logs, browser, passwords):
     lines = logs.rstrip().splitlines()
     h.check(
@@ -303,18 +332,7 @@ def validate_logs(logs, browser, passwords):
         and 'dragging from dialog to backdrop never dismisses a form or a viewer' in logs,
         'JS / modal / training pool',
     )
-    skips = sorted(x.split(' ... skipped ')[1] for x in lines if ' ... skipped ' in x)
-    expected = ['PostgreSQL snapshot only', 'requires PostgreSQL']
-    if len(skips) == 3:
-        expected.append('checkout test requires git')
-    h.check(
-        skips == sorted(map(repr, expected))
-        and not re.search(r'(?m)^FAILED\b|^test\w+ .* \.\.\. (?:FAIL|ERROR)$', logs)
-        and '(test_payroll_policy.FixedBonus.test_country_locked_commissions_and_legacy_reads) ... ok' in logs
-        and lines[-1] == f'OK (skipped={len(expected)})'
-        and re.findall(r'(?m)^Ran (\d+) tests ', logs) == ['212'],
-        'Python 回归或跳过项异常',
-    )
+    expected = validate_python(logs)
     for case in (
         'MobileValidation.test_country_formats',
         'IdentityAndEmployeeNumbers.test_identity',
@@ -450,6 +468,104 @@ def evidence(config, mx):
     # Never rewrite the signed-off receipt or trust its script field generically.
     expected = receipt(config, mx)
     h.check(saved == expected, '证据或受保护文件变化')
+    h.print('EVIDENCE_OK=1', TARGET, t.NEW, t.D)
+
+
+# Only this pre-receipt run has independently reported unittest timings.
+RECOVERY = PREFIX + 'wqkeeg0w'
+RUN_SUMMARIES = {
+    'tests.log': 'Ran 212 tests in 154.139s',
+    'passwords.log': 'Ran 4 tests in 287.039s',
+    'browser.log': 'Ran 18 tests in 167.923s',
+}
+
+
+def recovered_image(build, tag):
+    # A mutable tag alone cannot identify the image used by the old runner.
+    image = h.run('docker', 'image', 'inspect', '-f', '{{.Id}}', tag).decode().strip()
+    h.check(re.fullmatch(r'sha256:[0-9a-f]{64}', image) and image != OLD, '候选镜像异常')
+    # Docker may use either the config or the manifest/index digest as
+    # the local ID. Accept only unambiguous output from one export step.
+    outputs = re.findall(
+        r'(?m)^#(\d+) (writing image|exporting config|exporting manifest(?: list)?) (sha256:[0-9a-f]{64})\b',
+        build,
+    )
+    names = re.findall(r'(?m)^#(\d+) naming to (?:docker.io/library/)?(\S+)', build)
+    legacy = re.findall(r'(?m)^Successfully built ([0-9a-f]{12,64})$', build)
+    tagged = re.findall(r'(?m)^Successfully tagged (\S+)', build)
+    if legacy or tagged:
+        h.check(not outputs and not names and tagged == [tag] and len(legacy) == 1
+                and image[7:].startswith(legacy[0])
+                and h.run('docker', 'image', 'inspect', '-f', '{{.Id}}', legacy[0]).decode().strip() == image,
+                '旧版构建日志不能唯一关联候选镜像，请重新预检')
+    else:
+        ids = {kind: digest for _, kind, digest in outputs}
+        h.check(len(ids) == len(outputs) and image in ids.values() and len(names) == 1
+                and names[0][1] == tag and all(step == names[0][0] for step, _, _ in outputs),
+                '构建日志不能唯一关联候选镜像，请重新预检')
+    return image
+
+
+def recovery_inputs():
+    t.check_private(t.D, 0o700)
+    h.check(t.D.name == RECOVERY and not os.path.lexists(RECEIPT), '非指定批次或已有凭据')
+    h.check({p.name for p in t.D.iterdir()} == {
+        'src', 'before.dump', 'before.dump.sha256', 'manifest.sha256', 'build.log',
+        'syntax.log', *RUN_SUMMARIES,
+    }, '预检目录内容异常')
+    src = t.D / 'src'
+    t.check_private(src, 0o700)
+    latest = 0
+    for name in ('build.log', 'manifest.sha256', 'syntax.log', *RUN_SUMMARIES):
+        path = t.D / name
+        t.check_private(path, 0o600)
+        st = path.stat()
+        h.check(st.st_nlink == 1 and st.st_size and latest <= st.st_mtime_ns
+                and (name == 'manifest.sha256' or st.st_ctime_ns == st.st_mtime_ns)
+                and st.st_mtime <= time.time(),
+                '预检日志顺序或文件属性异常')
+        latest = st.st_mtime_ns
+        if name in RUN_SUMMARIES:
+            h.check(path.read_text().splitlines().count(RUN_SUMMARIES[name]) == 1, '回归批次不符')
+    start = (t.D / 'build.log').stat().st_mtime_ns
+    for path in (Path('.env'), Path('docker-compose.override.yml'), Path('ses_feedback.py'),
+                 MX_SOURCE, BACKUP / 'code-13c7759.json'):
+        h.check(path.stat().st_ctime_ns <= start, '预检后受保护配置变化')
+    # Chromium and node --check used the extracted source, not the image.
+    expected = target_files()
+    for path in src.rglob('*'):
+        h.check(not path.is_symlink() and path.stat().st_ctime_ns <= start, '预检源码路径或时间异常')
+        if not path.is_dir():
+            h.check(path.is_file() and path.stat().st_nlink == 1 and
+                    expected.pop(path.relative_to(src).as_posix(), None) == h.sha(path.read_bytes()),
+                    '预检源码变化')
+    h.check(not expected, '预检源码缺失')
+    return recovered_image((t.D / 'build.log').read_text(), tags()[0])
+
+
+def recover(config, mx):
+    h.mark('核验原预检批次')
+    t.D = BACKUP / RECOVERY
+    t.NEW = recovery_inputs()
+    with tempfile.TemporaryDirectory(dir=BACKUP) as tmp:
+        # Reuse the normal age, service, lock, path and SHA checks. Require
+        # both retained inodes to still be the latest verified backup pair.
+        keep_backup(Path(tmp))
+        for name in ('before.dump', 'before.dump.sha256'):
+            t.check_private(t.D / name, 0o600)
+            h.check((t.D / name).samefile(Path(tmp) / name), '原预检备份已变化，请重新预检')
+    saved = receipt(config, mx)
+    workspace()
+    bind_old()
+    t.health(OLD, mx)
+    h.check(t.config() == config and mx_digest() == mx, '恢复期间配置变化')
+    h.check(recovery_inputs() == t.NEW and saved == receipt(config, mx), '恢复期间证据变化')
+    # Publish without replacing an existing receipt, even in a race.
+    with tempfile.TemporaryDirectory(dir=BACKUP) as tmp:
+        staged = Path(tmp) / 'receipt'
+        h.atomic(staged, json.dumps(saved, sort_keys=True).encode())
+        t.check_private(staged, 0o600)
+        os.link(staged, RECEIPT)
     h.print('EVIDENCE_OK=1', TARGET, t.NEW, t.D)
 
 
@@ -830,6 +946,9 @@ def execute(args, timing):
     original = t.config()
     mx = mx_digest()
     t.health(OLD, mx)
+    if args.recover_evidence:
+        recover(original, mx)
+        return
     evidence(original, mx)
     if args.check_evidence:
         return
@@ -852,6 +971,7 @@ def parse_args(argv):
     mode = parser.add_mutually_exclusive_group(required=True)
     for option in ('--prepare', '--check-evidence', '--execute'):
         mode.add_argument(option, action='store_true')
+    mode.add_argument('--recover-evidence', choices=[RECOVERY], help='仅复核指定的未签发预检批次')
     parser.add_argument('--allow-any-time', action='store_true', help='仅本次豁免固定维护窗口')
     parser.add_argument('--allow-active-staff', action='store_true', help='仅本次豁免员工会话和心跳')
     args = parser.parse_args(argv)

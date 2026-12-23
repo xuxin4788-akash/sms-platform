@@ -403,3 +403,118 @@ class CodeRelease(unittest.TestCase):
         self.assertEqual(m.gate.call_count, 2)
         m.switch.assert_called_once()
         m.prepare.assert_not_called()
+
+    def test_cli_failed_zero_only_with_successful_fixture(self):
+        m = self.m
+        case = '(test_cli_policy.Maintenance.test_mail_maintenance_no_delivery) ... ok'
+        log = '\n'.join([case, 'HEALTHY 0', 'FAILED 0',
+                '(test_payroll_policy.FixedBonus.test_country_locked_commissions_and_legacy_reads) ... ok',
+                "a ... skipped 'PostgreSQL snapshot only'", "b ... skipped 'requires PostgreSQL'",
+                "c ... skipped 'checkout test requires git'", 'Ran 212 tests in 154.139s', '', 'OK (skipped=3)'])
+        self.assertEqual(len(m.validate_python(log)), 3)
+        m.validate_python(log.replace('FAILED 0\n', ''))
+        for bad in ('FAILED', 'FAILED 1', 'FAILED 00', 'FAILED 0 extra', 'FAILED (errors=1)',
+                    'FAILED 0\nFAILED 0', 'FAILED 0\nFAILED (failures=1)', 'ERROR: test_x',
+                    'FAIL: test_x', 'test_x (x.test_x) ... ERROR'):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                m.validate_python(log.replace('FAILED 0', bad))
+        for key in (case, 'requires PostgreSQL', '212', 'OK (skipped=3)'):
+            with self.assertRaises(RuntimeError):
+                m.validate_python(log.replace(key, 'unexpected'))
+
+    def test_recovery_args(self):
+        m = self.m
+        for args in ([], ['../' + m.RECOVERY], [m.PREFIX + 'abcdefgh'], [m.RECOVERY, '--execute'],
+                     [m.RECOVERY, '--prepare'], [m.RECOVERY, '--allow-active-staff'],
+                     [m.RECOVERY, '--allow-any-time']):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                m.parse_args(['--recover-evidence', *args])
+
+    def test_build_log_binds_id_and_tag(self):
+        m = self.m
+        image = 'sha256:' + 'a'*64
+        m.h.run = Mock(return_value=image.encode())
+        tag = 'sms-local:' + m.RECOVERY
+        log = f'#7 writing image {image} done\n#7 naming to docker.io/library/{tag} done\n'
+        self.assertEqual(m.recovered_image(log, tag), image)
+        self.assertEqual(m.recovered_image(log.replace('writing image', 'exporting config'), tag), image)
+        self.assertEqual(m.recovered_image('Successfully built aaaaaaaaaaaa\nSuccessfully tagged '+tag, tag), image)
+        multi = '#7 exporting config sha256:'+'b'*64+' done\n'+log.replace('writing image','exporting manifest list')
+        self.assertEqual(m.recovered_image(multi, tag), image)
+        for bad in ('', log+log, multi.replace('#7 naming', '#8 naming'), log.replace(tag, 'wrong'), log.replace(image, 'sha256:'+'b'*64)):
+            with self.assertRaises(RuntimeError):
+                m.recovered_image(bad, tag)
+
+    def recovery_fixture(self):
+        m = self.m
+        os.chdir(self.out)
+        m.OLD = m.t.OLD = OLD
+        m.MX_SOURCE = self.out/'mx'
+        for p in (m.MX_SOURCE, Path('.env'), Path('docker-compose.override.yml'),
+                  Path('ses_feedback.py'), self.out/'code-13c7759.json'):
+            m.h.atomic(p,b'config')
+        daily = self.out/'daily'
+        daily.mkdir()
+        dump = daily/'test.dump'
+        m.h.atomic(dump,b'dump')
+        m.h.atomic(daily/'test.dump.sha256',m.h.run('sha256sum',dump))
+        m.h.lock, m.h.idle, m.t.deployment_locks = Mock(), Mock(), Mock()
+        m.h.system = Mock(return_value=b'success')
+        d = m.t.D = self.out/m.RECOVERY
+        d.mkdir(mode=0o700)
+        m.keep_backup(d)
+        (d/'src').mkdir(mode=0o700)
+        (d/'src/app.py').write_bytes(b'app')
+        m.target_files = Mock(side_effect=lambda: {'app.py': m.h.sha(b'app')})
+        for name, value in {'build.log':'build', 'manifest.sha256':'manifest',
+                            'syntax.log':'\n'.join(m.changed_js()), **m.RUN_SUMMARIES}.items():
+            with (d/name).open('x') as f:
+                os.fchmod(f.fileno(),0o600)
+                f.write(value+'\n')
+        m.recovered_image = Mock(return_value='sha256:'+'a'*64)
+        m.validate_logs = Mock(return_value={'python_total':212})
+        m.verify_image = Mock()
+        m.workspace, m.bind_old, m.t.health = Mock(), Mock(), Mock()
+        m.t.config = Mock(return_value={})
+        m.mx_digest = Mock(return_value=b'mx')
+        m.switch = m.prepare = m.h.sql = Mock(side_effect=AssertionError('live action'))
+        return d
+
+    def test_recover_without_rebuild_or_live_sql(self):
+        m = self.m
+        d = self.recovery_fixture()
+        args = m.parse_args(['--recover-evidence', d.name])
+        m.execute(args, Mock())
+        m.t.deployment_locks.assert_called_once()
+        self.assertEqual(m.verify_image.call_count, 2)
+        self.assertEqual(m.validate_logs.call_count, 2)
+        m.evidence({}, b'mx')
+        before = m.RECEIPT.read_bytes()
+        with self.assertRaises(RuntimeError):
+            m.execute(args, Mock())
+        self.assertEqual(before, m.RECEIPT.read_bytes())
+
+    def test_recovery_rejects_drift(self):
+        m = self.m
+        d = self.recovery_fixture()
+        for fn in (m.verify_image, m.validate_logs):
+            fn.side_effect = RuntimeError('rejected')
+            with self.assertRaisesRegex(RuntimeError,'rejected'):
+                m.recover({},b'mx')
+            fn.side_effect = None
+        m.recovered_image.side_effect = ['sha256:'+'a'*64,'sha256:'+'b'*64]
+        with self.assertRaisesRegex(RuntimeError,'恢复期间'):
+            m.recover({},b'mx')
+        m.recovered_image.side_effect = None
+        (d/'before.dump').unlink()
+        m.h.atomic(d/'before.dump', b'dump')
+        with self.assertRaisesRegex(RuntimeError,'备份'):
+            m.recover({},b'mx')
+        (d/'browser.log').write_text('Ran 18 tests in 111.000s\n')
+        with self.assertRaisesRegex(RuntimeError,'批次'):
+            m.recover({},b'mx')
+        (d/'tests.log').unlink()
+        (d/'tests.log').symlink_to(d/'browser.log')
+        with self.assertRaisesRegex(RuntimeError,'权限'):
+            m.recover({},b'mx')
+        self.assertFalse(m.RECEIPT.exists())
