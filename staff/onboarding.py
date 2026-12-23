@@ -113,6 +113,7 @@ def install(app,get_db,login_required,admin_required,permissions):
                 return jsonify(error='Servicio no disponible'),503
             return jsonify(error='No es posible procesar esta solicitud / 当前无法受理此申请'),(429 if exc.status==429 else 400)
 
+    @app.get('/api/staff/invite-links')
     @app.route('/api/staff/links',methods=['GET','POST'])
     @login_required
     def staff_links():
@@ -121,8 +122,10 @@ def install(app,get_db,login_required,admin_required,permissions):
             raise StaffError(403)
         where,args = ('1=1',()) if user['role']=='admin' else ('recruiter_id=?',(user['id'],))
         if request.method=='GET':
-            rows = db.execute(f"""SELECT id,country,recruiter_id,label,source,max_uses,used_count,expires_at,revoked_at,created_at
-                FROM staff_invite_links WHERE {where} ORDER BY created_at DESC""",args).fetchall()
+            rows = db.execute(f"""SELECT l.id,l.country,l.recruiter_id,l.label,l.source,l.max_uses,
+                l.used_count,l.expires_at,l.revoked_at,l.created_at,{flow.RECRUITER_NAME} AS recruiter_name
+                FROM staff_invite_links l LEFT JOIN users r ON r.id=l.recruiter_id
+                WHERE {where} ORDER BY l.created_at DESC""",args).fetchall()
             return jsonify(links=[dict(r) for r in rows])
         data = body()
         now = datetime.utcnow()
@@ -174,9 +177,12 @@ def install(app,get_db,login_required,admin_required,permissions):
             rows = db.execute("""SELECT profile_id,action,from_stage,to_stage,occurred_at
                 FROM staff_review_log WHERE actor=? ORDER BY occurred_at DESC""",(user['id'],)).fetchall()
             return jsonify(history=[dict(r) for r in rows])
-        cols = 'id,country,full_name,training_number,stage,revision,team_id,lead_id,created_at'
+        if not pid and 'recruiter_id' in request.args:
+            where = f'({where}) AND recruiter_id=?'
+            args = (*args,integer({'id':request.args.get('recruiter_id',type=int)},'id'))
+        cols = 'id,recruiter_id,country,full_name,training_number,stage,revision,team_id,lead_id,created_at'
         if role in ('hr_recruiter','admin'):
-            cols+=',number,recruiter_id,notes,reject_reason,'+','.join(application.COLUMNS)
+            cols+=',number,notes,reject_reason,'+','.join(application.COLUMNS)
         elif role=='trainer':
             cols+=',residence_state,power_backup,power_backup_other,'+','.join(application.QUESTIONS)
         else:
@@ -203,9 +209,11 @@ def install(app,get_db,login_required,admin_required,permissions):
 
         selected = ','.join('p.'+c for c in cols.split(','))
         sql = f"""SELECT {selected},COALESCE(NULLIF(p.source,''),l.source,'') AS source,
-                       COALESCE(l.label,'') AS referral_label
+                       COALESCE(l.label,'') AS referral_label,l.label AS invite_label,
+                       {flow.RECRUITER_NAME} AS recruiter_name
                   FROM (SELECT {cols},source,invite_link_id FROM staff_profiles WHERE ({where})) p
-                  LEFT JOIN staff_invite_links l ON l.id=p.invite_link_id"""
+                  LEFT JOIN staff_invite_links l ON l.id=p.invite_link_id AND l.recruiter_id=p.recruiter_id
+                  LEFT JOIN users r ON r.id=p.recruiter_id"""
         if not pid:
             rows = db.execute(sql+' ORDER BY p.created_at DESC',args).fetchall()
             alerts = risk.alerts(db,rows) if manager else {}
@@ -415,21 +423,23 @@ def install(app,get_db,login_required,admin_required,permissions):
             where += ' AND created_at<?'
             args += (hi,)
 
-        def empty(uid):
-            return dict(recruiter_id=uid,counts=dict.fromkeys(flow.STAGES,0),total=0,trained=0)
+        def empty(uid,name):
+            return dict(recruiter_id=uid,recruiter_name=name,counts=dict.fromkeys(flow.STAGES,0),total=0,trained=0)
 
         result = {}
-        if g.user['role']=='hr_recruiter':
-            result[g.user['id']] = empty(g.user['id'])
-        elif g.user['role']=='team_admin':
-            for row in db.execute("""SELECT id FROM users WHERE role='hr_recruiter'
-                    AND team_creator_id=? AND deleted_at IS NULL""",(g.user['id'],)).fetchall():
-                result[row['id']] = empty(row['id'])
-        for r in db.execute(f"""SELECT recruiter_id,stage,count(*) AS n,count(training_number) AS trained
+        role = g.user['role']
+        if role!='admin':
+            scope = 'r.id=?' if role=='hr_recruiter' else (
+                "r.role='hr_recruiter' AND r.team_creator_id=? AND r.deleted_at IS NULL")
+            for row in db.execute(f"""SELECT r.id,{flow.RECRUITER_NAME} AS name FROM users r
+                    WHERE {scope}""",(g.user['id'],)).fetchall():
+                result[row['id']] = empty(row['id'],row['name'])
+        for r in db.execute(f"""SELECT f.*,{flow.RECRUITER_NAME} AS recruiter_name FROM (
+                    SELECT recruiter_id,stage,count(*) AS n,count(training_number) AS trained
                     FROM staff_profiles WHERE recruiter_id IS NOT NULL AND {where}
-                    GROUP BY recruiter_id,stage""",args).fetchall():
+                    GROUP BY recruiter_id,stage) f LEFT JOIN users r ON r.id=f.recruiter_id""",args).fetchall():
             uid = r['recruiter_id']
-            item = result.setdefault(uid,empty(uid))
+            item = result.setdefault(uid,empty(uid,r['recruiter_name']))
             item['counts'][r['stage']] = r['n']
             item['total'] += r['n']
             item['trained'] += r['trained']

@@ -61,6 +61,9 @@ def has_activity(db,uid):
         OR EXISTS (SELECT 1 FROM staff_review_log WHERE actor=?)""",(uid,uid,uid)).fetchone())
 
 
+RECRUITER_NAME = "COALESCE(NULLIF(TRIM(r.full_name),''),r.username)"
+
+
 def scope(db, user, permissions):
     role, uid = user['role'],user['id']
     if role=='admin':

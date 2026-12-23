@@ -5,6 +5,7 @@
     const labels = window.panelLabels;
     Object.assign(labels, {
         'Revise la coincidencia antes de aprobar o vincular cuentas.':'审批或绑定账户前请先核查命中记录。',
+        'Reclutador':'招聘 RH','Todos los reclutadores':'全部 RH',
         'Alerta de lista negra':'黑名单警报',
         'Documento de identidad':'身份证件',
         'Celular VE no válido. Use 412, 414, 416, 422, 424 o 426 y siete dígitos no todos iguales.':'委内手机号须以 412、414、416、422、424 或 426 开头，后七位数字不能全相同。',

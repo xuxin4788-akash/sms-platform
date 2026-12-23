@@ -245,6 +245,9 @@ def filters(team,lead=False):
                 where.append(choices[value])
                 if value=='expired':
                     params.append(datetime.utcnow())
+        if args.get('recruiter_id','all')!='all':
+            where.append('r.id=?')
+            params.append(integer({'id':args.get('recruiter_id',type=int)},'id'))
         owner = args.get('lead_id','all')
         if owner=='unassigned':
             where.append('p.lead_id IS NULL')
@@ -436,11 +439,12 @@ def install(app,get_db,login_required,permissions):
 
     joins = """ FROM staff_profiles p LEFT JOIN users u ON u.id=p.portal_user_id
         LEFT JOIN users l ON l.id=p.lead_id AND l.team_creator_id=p.team_id
+        LEFT JOIN users r ON r.id=p.recruiter_id AND r.team_creator_id=p.team_id
         LEFT JOIN staff_profile_change_requests c ON c.profile_id=p.id AND c.team_id=p.team_id AND c.status='pending'
         WHERE """
-    columns = """SELECT p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,
+    columns = f"""SELECT p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,
         p.portal_user_id,p.portal_access_until,u.must_change_password,p.payout_account,c.id AS pending,
-        l.username AS lead_name"""
+        l.username AS lead_name,r.id AS recruiter_id,{workflow.RECRUITER_NAME} AS recruiter_name"""
 
     @app.get('/api/staff/roster/import-template')
     @app.post('/api/staff/roster/import')
@@ -496,12 +500,12 @@ def install(app,get_db,login_required,permissions):
         with Workbook(stream,{'in_memory':True,'strings_to_formulas':False,'strings_to_urls':False}) as book:
             sheet = book.add_worksheet('Nómina')
             sheet.freeze_panes(1,0)
-            sheet.set_column(0,7,23)
-            sheet.write_row(0,0,['Número','Nombre','País','Líder','Estado','Acceso hasta','Binance ID','Teléfono'],
+            sheet.set_column(0,8,23)
+            sheet.write_row(0,0,['Número','Nombre','País','Líder','Estado','Acceso hasta','Binance ID','Teléfono','Reclutador'],
                             book.add_format({'bold':True,'bg_color':'#DDEEFF'}))
             for i,p in enumerate(rows,1):
                 values = (p['number'],p['full_name'],p['country'].upper(),p['lead_name'],
-                          'Activo' if p['enabled'] else 'Baja',last_day(p),p['payout_account'],p['contact_phone'])
+                          'Activo' if p['enabled'] else 'Baja',last_day(p),p['payout_account'],p['contact_phone'],p['recruiter_name'])
                 for j,value in enumerate(values):
                     # Force literal text even for formula prefixes, URLs and leading zeros.
                     sheet.write_string(i,j,value or '')
@@ -528,7 +532,12 @@ def install(app,get_db,login_required,permissions):
         profiles = db.execute('SELECT p.id,p.country,p.contact_phone,p.phone_hash,p.identity_hash'+sql,args).fetchall()
         alerts = risk.alerts(db,profiles)
         summary['blacklist_count'] = sum(bool(a) for a in alerts.values())
+        recruiters = db.execute(f"""SELECT r.id,{workflow.RECRUITER_NAME} AS name FROM users r
+            WHERE r.team_creator_id=? AND r.role='hr_recruiter' AND (r.deleted_at IS NULL OR EXISTS (
+                SELECT 1 FROM staff_profiles p WHERE p.team_id=r.team_creator_id AND p.stage='confirmed'
+                AND p.recruiter_id=r.id)) ORDER BY name,r.id""",(team,)).fetchall()
         return jsonify(team_id=team,teams=choices,leads=leaders(db,team),page=page,page_size=size,
+                       recruiters=[dict(r) for r in recruiters],
                        team_summary=team_summary,filtered_total=summary['total'],can_export=can_export(db,team),
                        profiles=[dict(r,blacklist_alert=alerts.get(r['id']),expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
 
@@ -538,7 +547,10 @@ def install(app,get_db,login_required,permissions):
         db = get_db()
         if request.method=='GET':
             p = managed(db,pid)
-            return jsonify(**view(p),**history(db,p),blacklist_alert=risk.alerts(db,[p])[pid],notes=p['notes'],revision=p['revision'],lead_id=p['lead_id'],
+            recruiter = db.execute(f"""SELECT r.id AS recruiter_id,{workflow.RECRUITER_NAME} AS recruiter_name
+                FROM users r WHERE r.id=? AND r.team_creator_id=?""",(p['recruiter_id'],p['team_id'])).fetchone()
+            owner = dict(recruiter) if recruiter else dict(recruiter_id=None,recruiter_name=None)
+            return jsonify(**owner,**view(p),**history(db,p),blacklist_alert=risk.alerts(db,[p])[pid],notes=p['notes'],revision=p['revision'],lead_id=p['lead_id'],
                            portal_user_id=p['portal_user_id'],expired=accounts.expired(p),resign_reason=p['resign_reason'],
                            requests=requests_for(db,"c.profile_id=? AND c.status='pending'",(pid,)))
         data = payload()

@@ -23,8 +23,23 @@ function linkTitle({source,label}){
     const origin=source==='Recomendado'?'<span>Recomendado</span>':plain(source);
     return [source && origin,label && plain(label)].filter(Boolean).join(' · ')||'—';
 }
-const channel=p=>p.source||p.referral_label
-    ? `<small data-channel>${linkTitle({source:p.source,label:p.referral_label})}</small>`:'';
+const recruiter=p=>p.recruiter_id ? `${plain(p.recruiter_name)} (ID ${esc(p.recruiter_id)})`:'—';
+function channel(p){
+    const label=p.invite_label||p.referral_label;
+    return `<small data-recruiter-name><span>Reclutador</span> · ${plain(p.recruiter_name)}</small>
+        ${p.source||label?`<small data-channel>${linkTitle({source:p.source,label})}</small>`:''}`;
+}
+function recruiterFilter(rows){
+    const owners=new Map(rows.filter(p=>p.recruiter_id).map(p=>[p.recruiter_id,p.recruiter_name]));
+    return `<label><span>Reclutador</span><select data-recruiter><option value="">Todos los reclutadores</option>
+        ${Array.from(owners,([id,name])=>`<option translate="no" value="${esc(id)}">${esc(name)} (ID ${esc(id)})</option>`).join('')}</select></label>`;
+}
+function filterResults(area){
+    const select=area.querySelector('[data-recruiter]');
+    if(select)select.onchange=()=>area.querySelectorAll('[data-owner]').forEach(row=>{
+        row.hidden=!!select.value&&row.dataset.owner!==select.value;
+    });
+}
 const stamp=v=>v?formatDate(v):'—';
 const request=(path,body)=>api('/api/staff/'+path,body?{method:'POST',body}:{});
 const options=rows=>'<option value="">—</option>'+rows.map(r=>`<option value="${r.id}" translate="no">${esc(r.username)}</option>`).join('');
@@ -216,6 +231,7 @@ export function mount(root){
     const error=root.querySelector('[role=alert]');
     window.trainingPoolEntry(root.querySelector('[data-tab]'));
     if(hr) root.querySelector('[data-password]').onclick=e=>changePassword(root,e.currentTarget);
+    let owner='';
     let selected=hr?'hr_review':trainer?'training_review':admin?'':'lead_review';
     const valid=()=>root.isConnected&&viewer===state.user;
     async function open(tab,notice){
@@ -248,13 +264,21 @@ export function mount(root){
                 const available=Object.keys(stages).filter(k=>admin||hr||(trainer?['training_review','in_training'].includes(k):['hr_review','lead_review','final_review'].includes(k)));
                 area.innerHTML=`${warningBar(candidates.filter(p=>p.blacklist_alert).length)}<div class="hire-row"><select data-stage><option value="">Todas las etapas</option>
                     ${available.map(k=>`<option value="${k}">${stages[k]}</option>`).join('')}</select>
+                    ${hr?'':recruiterFilter(candidates)}
                     <button data-refresh>Actualizar</button></div><div class="hire-list"></div>`;
                 const stage=get('[data-stage]');
+                const rh=get('[data-recruiter]');
+                if(rh){
+                    rh.value=owner;
+                    if(rh.selectedIndex<0)rh.value='';
+                    rh.onchange=()=>stage.onchange();
+                }
                 stage.value=selected;
                 get('[data-refresh]').onclick=()=>open(tab);
                 stage.onchange=()=>{
                     selected=stage.value;
-                    const rows=candidates.filter(p=>!selected||p.stage===selected);
+                    owner=rh?.value||'';
+                    const rows=candidates.filter(p=>(!selected||p.stage===selected)&&(!owner||String(p.recruiter_id)===owner));
                     get('.hire-list').innerHTML=rows.map(p=>`<button class="person" data-person="${p.id}">
                         <strong>${plain(p.full_name)}</strong>${warning(p.blacklist_alert)}${channel(p)}<span>${stages[p.stage]}</span>
                         ${plain(p.training_number||'')}<small>${stamp(p.created_at)}</small>${flags(p)}</button>`).join('')||'Sin solicitudes';
@@ -275,10 +299,12 @@ export function mount(root){
                 handle('form',async d=>{
                     const query=new URLSearchParams(Object.entries(d).filter(([,v])=>v));
                     const {recruiters}=await request('recruiter-summary?'+query);
-                    get('[data-results]').innerHTML=recruiters.map(r=>`<section><strong>ID ${r.recruiter_id}</strong>
+                    get('[data-results]').innerHTML=(hr?'':recruiterFilter(recruiters))+(recruiters.map(r=>
+                        `<section data-owner="${esc(r.recruiter_id)}"><strong>${recruiter(r)}</strong>
                         <p><span>Postulaciones</span> ${r.total} · <span>Capacitados</span> ${r.trained} (${(100*r.training_rate).toFixed(1)}%)
                         · <span>Contratados</span> ${r.confirmed} (${(100*r.conversion_rate).toFixed(1)}%) · <span>Descartados</span> ${r.rejected}</p>
-                        ${Object.entries(r.counts).map(([k,v])=>`<span>${stages[k]}</span> ${v}`).join(' · ')}</section>`).join('')||'Sin solicitudes';
+                        ${Object.entries(r.counts).map(([k,v])=>`<span>${stages[k]}</span> ${v}`).join(' · ')}</section>`).join('')||'Sin solicitudes');
+                    filterResults(area);
                 });
                 get('form').requestSubmit();
             }
@@ -295,8 +321,10 @@ export function mount(root){
                     ${countryField}<label>Usos máximos<input name="max_uses" type="number" min="0" value="1" required></label>
                     <label>Horas de validez<input name="hours" type="number" min="1" max="48" value="24" required></label>
                     <button class="primary">Crear enlace</button></form><p data-link></p>
-                    ${links.map(l=>`<p>${linkTitle(l)} · ${l.country.toUpperCase()} · ID ${l.recruiter_id} · ${l.used_count}/${l.max_uses||'∞'} · ${stamp(l.expires_at)}
+                    ${hr?'':recruiterFilter(links)}
+                    ${links.map(l=>`<p data-owner="${esc(l.recruiter_id)}">${linkTitle(l)} · ${l.country.toUpperCase()} · ${recruiter(l)} · ${l.used_count}/${l.max_uses||'∞'} · ${stamp(l.expires_at)}
                     ${l.revoked_at?'<span>Revocado</span>':`<button data-revoke="${l.id}">Revocar</button>`}</p>`).join('')}`;
+                filterResults(area);
                 const {source,label}=get('form').elements;
                 source.onchange=()=>{
                     const referred=source.value==='Recomendado';

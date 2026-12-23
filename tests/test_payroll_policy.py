@@ -545,6 +545,8 @@ class Incentives(base.PolicyTest):
         receipt = c.get('/api/staff-portal/payroll' + week)
         self.assertEqual(receipt.status_code, 200)
         for secret in (
+            'recruiter_id',
+            'recruiter_name',
             'tl_bonus',
             'acta_halves',
             'profile_id',

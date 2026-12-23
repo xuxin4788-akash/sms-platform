@@ -219,6 +219,7 @@ async function detail(root,id,leads,refresh){
     if(!root.isConnected)return;
     const active=p.binding_history.filter(b=>!b.ended_at);
     const d=popup(root,`<section><h2>${plain(p.number)} · ${plain(p.full_name)} · ${countries[p.country]}</h2>
+        <p data-recruiter-name><span>Reclutador</span> · ${plain(p.recruiter_name)}</p>
         ${warning(p.blacklist_alert)}${activity(p)}
         <button data-files>Ver adjuntos</button> ${state.user.role==='admin'?'<button data-documents>Documentos</button>':''}
         ${p.requests.map(reviewCard).join('')}
@@ -259,12 +260,12 @@ async function detail(root,id,leads,refresh){
 const counters={active:'Activos',resigned:'Baja',pending:'Solicitudes de cambio',payout_empty:'Sin Binance ID',portal_missing:'Sin cuenta personal'};
 function table(profiles,lead){
     if(!profiles.length)return '<p>Sin resultados</p>';
-    const columns=['Número de empleado','Nombre','País',...lead?[]:['Líder'],'Telefono','Estado',
+    const columns=['Número de empleado','Nombre','País',...lead?[]:['Líder','Reclutador'],'Telefono','Estado',
         ...lead?[]:['Binance ID','Acceso personal','Solicitudes','Acciones']];
     return `<div class="roster-scroll"><table><thead><tr>${columns.map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>
         ${profiles.map(p=>`<tr data-person="${esc(p.id)}">
             <td>${plain(p.number)}</td><td>${plain(p.full_name)}${lead?'':warning(p.blacklist_alert)}</td><td>${countries[p.country]}</td>
-            ${lead?'':`<td>${plain(p.lead_name)}</td>`}
+            ${lead?'':`<td>${plain(p.lead_name)}</td><td>${plain(p.recruiter_name)}</td>`}
             <td>${plain(p.contact_phone)} ${lead&&p.contact_phone?'<button data-copy>Copiar teléfono</button>':''}</td>
             <td>${p.enabled?'En plantilla':'Baja'}</td>
             ${lead?'':`<td>${plain(p.payout_account)} ${p.payout_account?'<button data-copy>Copiar</button>':''}</td>
@@ -291,6 +292,7 @@ export async function mount(container,page){
         ${select('status','Estado',{all:'Todos',active:'En plantilla',resigned:'Baja'},'active')}
         ${lead?'':select('country','País',{all:'Todos',...countries})+
             '<label>Líder<select name="lead_id"></select></label>'+
+            '<label><span>Reclutador</span><select name="recruiter_id"></select></label>'+
             select('payout','Binance ID',{all:'Todos',filled:'Registrado',empty:'Sin registrar'})+
             select('portal','Acceso personal',{all:'Todos',created:'Creado',missing:'Sin crear',must_change:'Cambio obligatorio',expired:'Acceso vencido'})+
             select('pending','Solicitudes',{all:'Todos',yes:'Pendiente'})}
@@ -302,7 +304,7 @@ export async function mount(container,page){
     const fields=form.elements,download=form.querySelector('[data-export]');
     let generation=0,queue=false;
     function reset(status='active'){
-        for(const k of ['country','lead_id','payout','portal','pending'])if(fields[k])fields[k].value='all';
+        for(const k of ['country','lead_id','recruiter_id','payout','portal','pending'])if(fields[k])fields[k].value='all';
         fields.status.value=status;
         fields.q.value='';
     }
@@ -344,6 +346,13 @@ export async function mount(container,page){
                 if(team_id)team_id.replaceChildren(...data.teams.map(r=>new Option(r.username,r.id,false,r.id===data.team_id)));
                 lead_id.replaceChildren(new Option(t('Todos'),'all'),new Option(t('Sin asignar'),'unassigned'),...leads.map(r=>new Option(r.username,r.id)));
                 lead_id.value=params.get('lead_id')||'all';
+                const rh=fields.recruiter_id;
+                rh.replaceChildren(new Option(t('Todos los reclutadores'),'all'),...data.recruiters.map(r=>{
+                    const option=new Option(`${r.name} (ID ${r.id})`,r.id);
+                    option.translate=false;
+                    return option;
+                }));
+                rh.value=params.get('recruiter_id')||'all';
                 if(codes&&data.team_id){
                     codes.disabled=false;
                     codes.onclick=()=>{

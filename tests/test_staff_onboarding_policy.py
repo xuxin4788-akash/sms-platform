@@ -35,6 +35,7 @@ class Onboarding(base.PolicyTest):
             team = ids['boss']
             db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
                        (team,team,'{"staff_onboarding":true}'))
+            db.execute("UPDATE users SET full_name='  Ana RH  ' WHERE username='hr'")
             for name in ('one','two'):
                 rights = [a.access_policy.LEAD]
                 if name=='one':
@@ -147,6 +148,9 @@ class Onboarding(base.PolicyTest):
             db.execute("UPDATE staff_invite_links SET source='Legacy' WHERE source='Recomendado'")
             db.commit()
         self.assertIn(('Legacy','Ana'),[(r['source'],r['label']) for r in call('hr',L)['links']])
+        self.assertEqual({r['recruiter_name'] for r in call('hr',L)['links']},{'Ana RH'})
+        self.assertEqual(call('hr',S+'/invite-links'),call('hr',L))
+        call('teach',S+'/invite-links',status=403)
         key,url = link()
         self.assertEqual(call(None,url),{'ok':True,'country':'ve'})
         self.assertNotIn('token',call('hr',L)['links'][0])
@@ -201,6 +205,8 @@ class Onboarding(base.PolicyTest):
             queue = next(r for r in call(who,C)['candidates'] if r['id']==pid)
             for item in (queue,call(who,C+'/'+pid)):
                 self.assertEqual((item['source'],item['referral_label']),('Recomendado','Ana'))
+                self.assertEqual((item['recruiter_id'],item['recruiter_name'],item['invite_label']),
+                                 (ids['hr'],'Ana RH','Ana'))
                 if who not in ('hr','root'):
                     self.assertFalse({'email','identity','contact_phone','invite_link_id'} & item.keys())
         check_channel('root')
@@ -342,6 +348,8 @@ class Onboarding(base.PolicyTest):
         self.assertEqual(call('hr',H+'?date_from=2024-02-29')['recruiters'][0]['total'],5)
         self.assertEqual(call('hr',H+'?date_to=2024-02-29')['recruiters'][0]['total'],3)
         empty = call('hr2',day)['recruiters'][0]
+        self.assertEqual(cohort['recruiter_name'],'Ana RH')
+        self.assertEqual(empty['recruiter_name'],'hr2')
         self.assertEqual((empty['total'],empty['training_rate'],empty['conversion_rate']),(0,0,0))
 
         # Distinct invitations, same identity, different phones and no direct cross-owner access.
@@ -606,6 +614,11 @@ class TenantIsolation(base.PolicyTest):
         self.assertEqual(admin.put('/api/users/%s'%ids['ta'],json=dict(team_creator_id=ids['beta'])).status_code,409)
         apply(url2)
         second = hb.get(C).json['candidates'][0]['id']
+        owner = hb.get(C).json['candidates'][0]['recruiter_id']
+        query = '?recruiter_id='+str(owner)
+        self.assertEqual(hr.get(C+query).json['candidates'],[])
+        self.assertEqual([p['id'] for p in admin.get(C+query).json['candidates']],[second])
+        self.assertEqual([r['id'] for r in alpha.get(S+'/roster'+query).json['recruiters']],[ids['legacy']])
         review(hb,second,1,'hr_approve')
         for client in (hb,tb):
             self.assertEqual(client.get(C+'/'+second).json['history'],[])
@@ -1105,6 +1118,20 @@ class EmployeePortal(base.PolicyTest):
                 ON l.profile_id=d.profile_id AND l.field=d.field WHERE d.profile_id=? AND d.field='identity'
                 AND l.operation='save' AND l.actor=?""",(legacy['id'],team)).fetchone()
             self.assertEqual(crypto.decrypt(crypto.cipher(),legacy['id'],'identity',row['ciphertext']),b'V1234567')
+        self.assertIsNone(legacy['recruiter_name'])
+        self.assertIsNone(call('boss',R+'/'+legacy['id'])['recruiter_id'])
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE users SET full_name='  =RH  ' WHERE id=?",(ids['hr'],))
+            db.commit()
+        by_hr = '?recruiter_id='+str(ids['hr'])
+        roster = call('boss',R+by_hr+'&country=ve')
+        self.assertEqual(roster['recruiters'],[dict(id=ids['hr'],name='=RH')])
+        self.assertEqual(roster['filtered_total'],2)
+        for item in [*roster['profiles'],call('boss',path)]:
+            self.assertEqual((item['recruiter_id'],item['recruiter_name']),(ids['hr'],'=RH'))
+        self.assertEqual(call('boss',R+'?recruiter_id='+str(ids['other']))['profiles'],[])
+        call('boss',R+'?recruiter_id=bad',status=400)
         supplement=R+'/'+legacy['id']+'/portal'
         call('other',supplement,{},403)
         call('boss',supplement,{})
@@ -1158,6 +1185,8 @@ class EmployeePortal(base.PolicyTest):
         call('staff',K,dict(lead_id=ids['lead'],code='Q'),403)
         call('staff',P+'/change-requests',dict(confirmed=True,changes=dict(payout_account='1')),409)
         info=call('staff',P+'/me')
+        for field in ('recruiter_id','recruiter_name'):
+            self.assertNotIn(field,str(info))
         self.assertEqual((info['team_name'],info['lead_name'],info['has_portrait']),('boss','lead',True))
         call('staff',P+'/payout',dict(confirmed=True,payout_account=''))
         call('staff',P+'/payout',dict(confirmed=True,payout_account='0009'))
@@ -1206,14 +1235,21 @@ class EmployeePortal(base.PolicyTest):
         self.assertEqual(call('boss',path)['notes'],'Memo')
         from openpyxl import load_workbook
         from io import BytesIO
-        res=clients['boss'].get(export+'?country=ve&q=001234')
+        for query,expected in [('?q=LEG-025',2), (by_hr+'&q=LEG-025',1)]:
+            book=load_workbook(BytesIO(clients['boss'].get(export+query).data))
+            self.assertEqual(book.active.max_row,expected)
+            if expected==2:
+                self.assertIn(book.active['I2'].value,(None,''))
+            book.close()
+        res=clients['boss'].get(export+by_hr+'&country=ve&q=001234')
         self.assertEqual(res.headers['Cache-Control'],'private, no-store')
         self.assertEqual(res.headers['X-Content-Type-Options'],'nosniff')
         book=load_workbook(BytesIO(res.data))
         sheet=book.active
-        self.assertEqual((sheet.max_row,sheet.max_column),(2,8))
+        self.assertEqual((sheet.max_row,sheet.max_column),(2,9))
+        self.assertEqual((sheet['I2'].value,sheet['I2'].data_type),('=RH','s'))
         self.assertEqual((sheet['B2'].value,sheet['B2'].data_type,sheet['G2'].value),('=2+3','s','001234'))
-        self.assertEqual(list(sheet.values)[0],('Número','Nombre','País','Líder','Estado','Acceso hasta','Binance ID','Teléfono'))
+        self.assertEqual(list(sheet.values)[0],('Número','Nombre','País','Líder','Estado','Acceso hasta','Binance ID','Teléfono','Reclutador'))
         book.close()
         call('boss',path,dict(revision=call('boss',path)['revision'],full_name='New Name'),method='PUT')
         call('boss',path+'/revoke-access',{},409)
