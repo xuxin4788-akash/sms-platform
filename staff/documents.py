@@ -4,7 +4,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from cryptography.exceptions import InvalidTag
-from . import crypto
+from . import crypto, risk
 from flask import g, jsonify, request
 
 PHOTOS = {'portrait', 'front', 'back'}
@@ -37,8 +37,7 @@ def install(app, get_db, admin_required, lock):
                 return invalid
             number = request.form.get('identity','')
             if number:
-                if not re.fullmatch(r'[A-Za-z0-9]{4,48}',number):
-                    return invalid
+                number = risk.normalize_identity(number)
                 changes['identity'] = number.encode()
             try:
                 for key, upload in request.files.items():
@@ -108,7 +107,6 @@ def install(app, get_db, admin_required, lock):
                     # Fail closed if an operator has accidentally replaced the key.
                     decrypt(fields[0])
                 if 'identity' in changes:
-                    from . import risk
                     risk.check_profile(db,person)
                     digest = risk.fingerprint('identity',number)
                     risk.check(db,person['phone_hash'],digest,person['country'],person['contact_phone'])

@@ -104,10 +104,7 @@ def validate(data, current=None):
         phone = required(risk.normalize_phone(nation,data.get('contact_phone',data.get('phone'))),64)
         fields.update(contact_phone=phone,phone_hash=risk.fingerprint('phone',phone))
     if creating or 'identity' in data:
-        value = data.get('identity')
-        # Same portable alphabet as the encrypted document restore validator.
-        if not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9]{4,48}',value):
-            raise StaffError()
+        value = risk.normalize_identity(data.get('identity'))
         fields['identity_hash'] = risk.fingerprint('identity',value)
     return fields
 
@@ -121,7 +118,7 @@ def save_identity(db,pid,value,actor):
                 crypto.decrypt(key,pid,'identity',prior['ciphertext'])
             except (InvalidTag,ValueError):
                 raise StaffError(503) from None
-    encrypted = crypto.encrypt(key,pid,'identity',value.strip().encode())
+    encrypted = crypto.encrypt(key,pid,'identity',risk.normalize_identity(value).encode())
     db.execute("""INSERT INTO staff_documents(profile_id,field,ciphertext,version)
         VALUES (?,'identity',?,?) ON CONFLICT(profile_id,field) DO UPDATE
         SET ciphertext=excluded.ciphertext,version=excluded.version""",(pid,encrypted,uuid4().hex))

@@ -17,6 +17,11 @@ export const power = ['Mini UPS','Powerbank','Estación de Energía','Planta El�
 const uploads = {front:'Foto de Cédula de Identidad',portrait:'Foto del empleado',resume:'CV / Hoja de Vida'};
 const images = 'image/jpeg,image/png,image/webp';
 
+export function cleanIdentity(value){
+    const cleaned=value.normalize('NFKC').replace(/[\s.,-]/gu,'');
+    return [...value].length<=64 && /^[A-Za-z0-9]{4,48}$/.test(cleaned)?cleaned:null;
+}
+
 export function applicationForm(form,send,admin=false) {
     const input = (name,attrs='')=>`<label><span>${names[name]}</span><input required name="${name}" ${attrs}></label>`;
     form.innerHTML = `<section><h2>01 · Datos personales</h2><div class="hire-grid">
@@ -25,8 +30,8 @@ export function applicationForm(form,send,admin=false) {
         ${input('email','type="email" maxlength="254" pattern=".+@.+[.].+"')}
         ${input('first_names','maxlength="100"')}${input('last_names','maxlength="100"')}
         ${input('age','type="number" min="18" max="80"')}
-        <div>${input('identity','autocomplete="off" pattern="[A-Za-z0-9]{4,48}" maxlength="48"')}
-        <small>Solo letras y números, sin espacios ni símbolos (ej. V12345678)</small></div>
+        <div>${input('identity','autocomplete="off" maxlength="64"')}
+        <small>Use 4 a 48 letras o dígitos. Se eliminan espacios, puntos, comas y guiones.</small></div>
         ${input('contact_phone','type="tel" maxlength="64"')}
         <label><span>Estado de Residencia</span><select name="residence_state" required>
         <option value="">Selecciona un estado</option>${regions(form.dataset.country).map(s=>`<option translate="no" value="${s}">${s}</option>`).join('')}</select></label>
@@ -74,7 +79,8 @@ export function applicationForm(form,send,admin=false) {
             error.textContent='Celular VE no válido. Use 412, 414, 416, 422, 424 o 426 y siete dígitos no todos iguales.';
             return;
         }
-        if(!/^\+?[0-9]{7,15}$/.test(phone)||!(/^[A-Za-z0-9]{4,48}$/).test(form.elements.identity.value)){
+        const identity=cleanIdentity(form.elements.identity.value);
+        if(!/^\+?[0-9]{7,15}$/.test(phone)||!identity){
             error.textContent='Revisa el teléfono y la cédula.'; return;
         }
         for(const key of Object.keys(uploads)){
@@ -86,7 +92,9 @@ export function applicationForm(form,send,admin=false) {
         }
         button.disabled=true;
         try {
-            await send(new FormData(form));
+            const body=new FormData(form);
+            body.set('identity',identity);
+            await send(body);
             form.reset();
             form.replaceChildren();
             form.hidden=true;

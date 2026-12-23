@@ -1,3 +1,4 @@
+import { cleanIdentity } from './application.js';
 import { api } from '../core/api.js';
 import { state } from '../core/state.js';
 import { smsText } from '../core/i18n.js';
@@ -52,8 +53,8 @@ export async function openStaffDocuments(parent, profile, viewer) {
             line.style.marginBottom='12px';
             const saved=info.fields.includes(key);
             line.innerHTML=`<label style="display:block">${title} · <small></small>
-                <input class="form-control" name="${key}" ${key==='identity'?'type="text" maxlength="48" pattern="[A-Za-z0-9]{4,48}" autocomplete="off" spellcheck="false"':'type="file" accept="image/jpeg,image/png,image/webp"'}></label>`;
-            if(key==='identity') line.insertAdjacentHTML('beforeend','<small>Solo letras y números, sin espacios ni símbolos (ej. V12345678)</small>');
+                <input class="form-control" name="${key}" ${key==='identity'?'type="text" maxlength="64" autocomplete="off" spellcheck="false"':'type="file" accept="image/jpeg,image/png,image/webp"'}></label>`;
+            if(key==='identity') line.insertAdjacentHTML('beforeend','<small>Use 4 a 48 letras o dígitos. Se eliminan espacios, puntos, comas y guiones.</small>');
             line.querySelector('small').textContent=saved?(key==='identity'?info.masked:t('Guardado','已保存')):t('Pendiente','待补充');
             if (saved) {
                 const view=document.createElement('button');
@@ -91,7 +92,14 @@ export async function openStaffDocuments(parent, profile, viewer) {
             const body=new FormData();
             for (const input of form.querySelectorAll('input')) {
                 if (input.type==='file' && input.files.length) body.set(input.name,input.files[0]);
-                if (input.type==='text' && input.value.trim()) body.set(input.name,input.value.trim());
+                if (input.name==='identity' && input.value) {
+                    const identity=cleanIdentity(input.value);
+                    if (!identity) {
+                        status.textContent=t('Documento inválido: use 4 a 48 letras o dígitos','身份证号需为 4-48 位字母或数字');
+                        return;
+                    }
+                    body.set(input.name,identity);
+                }
             }
             if (!Array.from(body.keys()).length) {status.textContent=t('Sin cambios','未填写新资料');return;}
             body.set('version',info.version);

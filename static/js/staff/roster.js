@@ -3,7 +3,7 @@ import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {api} from '../core/api.js';
 import {state,language} from '../core/state.js';
 import {escapeHtml,formatDate} from '../core/format.js';
-import {names,questions,regions,power} from './application.js';
+import {names,questions,regions,power,cleanIdentity} from './application.js';
 import {preview} from './preview.js';
 import {activity} from './activity.js';
 
@@ -109,7 +109,7 @@ function completionForm(p){
         <input required type="file" name="${key}" accept="image/jpeg,image/png,image/webp"></label>`:'';
     return `<section><h2 class="flag">Completa tu ficha personal al iniciar sesión por primera vez</h2>
         <form data-complete ${payout?'data-pay':''} autocomplete="off"><div class="hire-grid">
-        ${need('identity')?`<label><span>${names.identity}</span><input required name="identity" pattern="[A-Za-z0-9]{4,48}" maxlength="48"></label>`:''}
+        ${need('identity')?`<label><span>${names.identity}</span><input required name="identity" maxlength="64"></label>`:''}
         ${photo('front','Foto de Cédula de Identidad')}${photo('portrait','Foto del empleado')}
         ${need('email')?'<label>Email<input required type="email" name="email" maxlength="254"></label>':''}
         ${need('residence_state')?`<label><span>${names.residence_state}</span><select required name="residence_state">
@@ -137,6 +137,11 @@ function bindCompletion(root,form){
     bind(form,async data=>{
         if(data.payout_account!==data.repeat_payout)throw Error(t('Los ID de Binance no coinciden.'));
         const body=new FormData(form);
+        if(body.has('identity')){
+            const identity=cleanIdentity(body.get('identity'));
+            if(!identity)throw Error(t('Use 4 a 48 letras o dígitos. Se eliminan espacios, puntos, comas y guiones.'));
+            body.set('identity',identity);
+        }
         body.delete('repeat_payout');
         if(other&&!other.checked&&!body.has('power_backup'))throw Error(t('Selecciona un método de respaldo eléctrico.'));
         await post(portal+'complete-profile',body);

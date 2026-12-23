@@ -19,6 +19,20 @@ class BlockedApplicant(StaffError):
         super().__init__(409,'No es posible procesar esta solicitud / 当前无法受理此申请')
 
 
+class InvalidIdentity(StaffError):
+    def __init__(self):
+        super().__init__(400, 'Documento inválido: use 4 a 48 letras o dígitos / 身份证号需为 4-48 位字母或数字')
+
+
+def normalize_identity(value):
+    if not isinstance(value, str) or len(value) > 64:
+        raise InvalidIdentity()
+    cleaned = re.sub(r'[\s.,-]', '', unicodedata.normalize('NFKC', value))
+    if not re.fullmatch(r'[A-Za-z0-9]{4,48}', cleaned):
+        raise InvalidIdentity()
+    return cleaned
+
+
 def fingerprint(kind, value, *, legacy=False):
     if not isinstance(value, str) or len(value)>64:
         raise StaffError()
@@ -31,7 +45,7 @@ def fingerprint(kind, value, *, legacy=False):
             raise StaffError()
         value = value.lstrip('+')
     else:
-        value = re.sub(r'[ ./-]', '', value)
+        value = re.sub(r'[\s.,/-]', '', value)
         if not re.fullmatch('[A-Z0-9]{4,48}', value):
             raise StaffError()
     try:

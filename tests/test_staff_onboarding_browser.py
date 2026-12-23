@@ -239,9 +239,8 @@ class ReviewBrowser(unittest.TestCase):
                     public.check(f'[name={k}][value="{v}"]')
                 else:
                     public.fill('[name='+k+']',str(v))
-            public.fill('[name=identity]','V 12345678')
-            self.assertFalse(public.locator('[name=identity]').evaluate('el=>el.checkValidity()'))
-            public.fill('[name=identity]',candidate()['identity'])
+            public.fill('[name=identity]','Ｖ－９９，１１２．２３３')
+            self.assertTrue(public.locator('[name=identity]').evaluate('el=>el.checkValidity()'))
             for field in ('front','portrait'):
                 public.set_input_files('[name='+field+']',dict(name='test.jpg',mimeType='image/jpeg',buffer=image()))
             public.set_input_files('[name=resume]',dict(name='cv.pdf',mimeType='application/pdf',buffer=b'x'*2097153))
@@ -572,7 +571,7 @@ class ReviewBrowser(unittest.TestCase):
             expect(legacy.locator('.hire.roster')).not_to_contain_text('Binance ID')
             expect(legacy.locator('[name=payout_account]')).to_have_count(0)
             form.locator('[name=email]').fill('legacy@example.org')
-            form.locator('[name=identity]').fill('BO99887')
+            form.locator('[name=identity]').fill('BO-99,887')
             form.locator('button').click()
             expect(form).to_have_count(0)
             expect(legacy.locator('[data-edit] [name=email]')).to_have_value('legacy@example.org')

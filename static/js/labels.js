@@ -30,7 +30,7 @@ window.panelLabels = {
   "Próximo número": "下一序号",
   "Venezuela": "委内瑞拉",
   "Bolivia": "玻利维亚",
-  "Solo letras y números, sin espacios ni símbolos (ej. V12345678)": "仅允许字母和数字，不可包含空格或符号（例：V12345678）",
+  "Use 4 a 48 letras o dígitos. Se eliminan espacios, puntos, comas y guiones.": "请输入 4–48 位字母或数字，空格、点号、逗号及连字符会自动去除。",
   "Envía tus documentos solo por este formulario HTTPS. Se transmiten cifrados. No compartas el enlace.": "请仅通过本 HTTPS 表单提交证件，传输过程已加密。请勿转发链接。",
   "Historial de actividad": "员工历史操作记录",
   "Ver todas las cuentas": "查看全部关联账户",

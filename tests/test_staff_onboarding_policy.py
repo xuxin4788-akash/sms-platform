@@ -176,7 +176,7 @@ class Onboarding(base.PolicyTest):
         self.assertEqual(call('hr',C)['candidates'],[])
         call('hr',C,dict(full_name='Old',phone='+584241112222'),400)
         phone_id = call('root',B,dict(phone='4241112222',reason='phone check'),201)['id']
-        self.assertCountEqual(race(lambda i:call(None,url,applicant(),None)),[201,400])
+        self.assertCountEqual(race(lambda i:call(None,url,applicant(identity='V-12.345.678'),None)),[201,400])
         invalid = call(None,url,applicant(),400)
         key,url = link()
         call('hr',L,dict(revoke=key))
@@ -1056,7 +1056,7 @@ class EmployeePortal(base.PolicyTest):
             data=dict(candidate(),identity='V900'+str(seq),contact_phone='422100000'+str(seq),
                       residence_state='La Paz' if cc=='bo' else 'Lara')
             client=a.app.test_client()
-            for bad in ['V 1234','V-1234','12345 ']:
+            for bad in ['V/1234','V-12','12345!']:
                 self.assertEqual(client.post(url,data=multipart(dict(data,identity=bad))).status_code,400)
             self.assertEqual(client.post(url,data=multipart(data)).status_code,201)
             pid=call('hr',C)['candidates'][0]['id']
@@ -1092,7 +1092,7 @@ class EmployeePortal(base.PolicyTest):
         R=S+'/roster'
         P='/api/staff-portal'
         path=R+'/'+pid
-        manual = dict(team=team,number='LEG-025',full_name='Legacy',lead_id=None,identity='V1234567')
+        manual = dict(team=team,number='LEG-025',full_name='Legacy',lead_id=None,identity='Ｖ－１．２３４，５６７')
         call('boss',S+'/profiles',dict(manual,phone='04240000000'),400)
         call('boss',S+'/profiles',dict(manual,phone='+58 (0)412 7654321'))
         with a.app.app_context():
@@ -1368,8 +1368,8 @@ class LegacyRoster(base.PolicyTest):
             return r.json
 
         auto = ['Ana', 'Venezuela', 'chief', 'A', '', '0424-1234567']
-        manual = ['Luis', 've', 'chief', 'a', 'a-010', '4123456789', ' A.B-1 23 ', 'a@demo.com', '00123']
-        bo = ['Eva', 'Bolivia', 'chief', 'B', '', '553333333']
+        manual = ['Luis', 've', 'CHIEF', '', 10, '4123456789', ' A，B-1 23 ', 'a@demo.com', '00 12 3']
+        bo = ['Eva', 'Bolivia', 'ChIeF', 'b', 'b001', '553333333']
         bad = upload(
             [
                 auto,
@@ -1385,6 +1385,17 @@ class LegacyRoster(base.PolicyTest):
             400,
         )
         self.assertEqual({e['row'] for e in bad['errors']}, {4, 5, 6, 8, 9, 10})
+        messages = ' '.join(e['error'] for e in bad['errors'])
+        for msg in ('Líder no encontrado: outside','El código para chief (VE) debe ser A',
+                    '工号前缀应为 A-', '表内工号重复','身份证号需为','邮箱格式无效','Binance ID 须为'):
+            self.assertIn(msg,messages)
+        self.assertIn('序号',upload([auto[:4]+['1000000000',auto[5]]],400)['errors'][0]['error'])
+        self.assertIn('证件重复',str(upload([auto+['12.345.678'],bo+['12,345,678']],400)))
+        with patch('staff.importer.catalog', return_value=({'chief': lead}, {})):
+            missing_code = upload([auto[:3]+['']+auto[4:]],400)
+            self.assertIn('El líder no tiene código para este país',missing_code['errors'][0]['error'])
+        duplicate = upload([manual,auto[:4]+['a-010',auto[5]]],400)
+        self.assertIn('Número repetido: A-010',duplicate['errors'][0]['error'])
         upload([auto] * 501, 400)
         upload([auto[:5]+['04240000000']],400)
         with a.app.app_context():
@@ -1403,6 +1414,7 @@ class LegacyRoster(base.PolicyTest):
         result = upload([auto, manual, bo], 201)
         self.assertEqual([r['number'] for r in result['items']], ['A-011', 'A-010', 'B-001'])
         self.assertEqual(result['imported_count'], 3)
+        self.assertEqual(result['items'][1]['lead_name'],'chief')
         alert_id = result['items'][1]['id']
         expected = dict(fields=['phone'],reason='test')
         self.assertEqual(result['blacklist_alerts'],[dict(row=3,id=alert_id,**expected)])
@@ -1470,7 +1482,7 @@ class LegacyRoster(base.PolicyTest):
         self.assertEqual(missing(ve),common|{'identity','email','payout_account'})
         self.assertEqual(missing(bo_user),common|{'identity','email'})
         self.assertEqual(c.post(complete).status_code,403)
-        form = dict(email='eva@example.org',residence_state='Beni',power_backup='Mini UPS',identity='BO9999')
+        form = dict(email='eva@example.org',residence_state='Beni',power_backup='Mini UPS',identity='BO－９，９９９')
         self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),payout_account='001')).status_code,400)
         with patch('staff.storage.backend',side_effect=risk.StaffError(503)):
             self.assertEqual(bo_user.post(complete,data=dict(form,**photos())).status_code,503)
@@ -1480,7 +1492,7 @@ class LegacyRoster(base.PolicyTest):
             db.execute("""INSERT INTO staff_blacklist(id,identity_hash,full_name,reason,created_by,created_at)
                 VALUES ('blocked',?,'Test','test',?,'2026-01-01')""",(risk.fingerprint('identity','BO9999'),team))
             db.commit()
-        for identity,status in [('AB123',409),('A-B123',400)]:
+        for identity,status in [('AB123',409),('A-B123',409),('A/B123',400)]:
             self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),identity=identity)).status_code,status)
         self.assertFalse(store.objects)
         response = bo_user.post(complete,data=dict(form,**photos()))

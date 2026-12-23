@@ -621,7 +621,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - 老员工导入沿用花名册管理权限，模板无须导出权限，按当前团队实时列出有效组长和各国代号。每批 1–500 行，先保留手填工号并只向前推进对应序列，再按文件行序自动发号。全局风险校验、正式档案、证件加密、个人账号与 legacy_import 审核记录在同一事务提交。非空 Binance ID 按文本保留前导零，首次登录必须改密。任一行失败时整批回滚，含序号。
 
 - 由数据库所有者显式运行 `deploy/install-staff.sql`。在事务内登记 staff v3，给 users 增加 must_change_password，给 staff_invite_links、staff_profiles、staff_lead_codes 增加 country（旧记录默认 ve）。staff_profiles 增加 portal_user_id、收款与离职字段。staff_portal_user 部分唯一索引约束一人一号。staff_profile_change_requests 保存变更前值、申请值及审批轨迹，staff_change_one_pending 限每人一条待审。sms_runtime 无 CREATE，新表仅授 SELECT、INSERT、UPDATE。运行时仅核验契约。迁移前排查重名自定义角色 staff_member，须备份并验证可恢复性，旧 v2 镜像的版本契约不接受 v3。
-- 招聘链接和手工建档选择国家。委内瑞拉 ve 为默认值，居住地限 24 州，玻利维亚 bo 限 9 省。公开申请只继承链接国家。新录证件仅接受 [A-Za-z0-9]{4,48}。仅老员工表格导入先移除空格、点号和连字符，再校验、查重和加密。保留 v2 的历史指纹归一化和密钥域。
+- 招聘链接和手工建档选择国家。委内瑞拉 ve 为默认值，居住地限 24 州，玻利维亚 bo 限 9 省。公开申请只继承链接国家。新录身份证号限 64 字符，NFKC 规范化并移除空白、点号、逗号和连字符后须匹配 [A-Za-z0-9]{4,48}。指纹和密文均使用归整后的值，不回填历史记录。保留 v2 的历史指纹归一化和密钥域。
 - 人事初审 hr_review 无工号。培训员在 training_review 核对资料后 training_confirm 发 TR-XXXX，进入 in_training。training_pass 在同一事务释放全部在训绑定，由招聘人确定团队，清空 lead_id 并进入 lead_review。本队团队管理员或系统管理员选择本队有效组长，lead_approve 在一次事务内发正式工号、开个人账号并确认入职，取消终审。淘汰和退回培训必填原因。历史 final_review 仍可由相同角色确认。
 - 仅系统管理员按 (lead_id, country) 设置全球唯一代号。新代号为 1–2 位大写 ASCII 字母或数字，旧代码保留至 8 位。正式工号 X-YYY 按国家独立行锁计数，从 1 或指定的更高起点起，至少三位补零，超过 999 顺延。修改代号保留序号下界，忽略中间空缺并跳过重名登录名。离职永久占号。配置代号时扫描历史最大号，手工补录命中本队有效代号的高序号时同步推进计数器。日常发号锁定计数器，按精确工号及有效登录名逐号检查冲突。
 - 审核与花名册详情仅展示同团队工作账号绑定历史，按委内瑞拉自然日汇总。员工历史操作记录链接跳至 `#/agent-report?accounts=…&start=…&end=…&team=…&staff=…`，日期固定、成员预筛，只有系统管理员可指定团队。查询依旧需要综合报表授权，链接不扩权。按日预筛不会裁剪日内分钟。

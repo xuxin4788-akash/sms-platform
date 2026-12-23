@@ -107,7 +107,7 @@ def install(app,get_db,login_required,admin_required,permissions):
             return public(db,token)
         except StaffError as exc:
             db.rollback()
-            if isinstance(exc,risk.InvalidMobile):
+            if isinstance(exc,(risk.InvalidMobile,risk.InvalidIdentity)):
                 return jsonify(error=exc.message),400
             if exc.status==503:
                 return jsonify(error='Servicio no disponible'),503

@@ -99,8 +99,8 @@ def install(app, get_db, login_required, lock, permissions):
                 number = data['number']
                 if not isinstance(number,str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,39}',number.strip()):
                     return invalid
-                if 'identity' in extra and (not isinstance(data['identity'],str) or not re.fullmatch('[A-Za-z0-9]{4,48}',data['identity'])):
-                    return invalid
+                if 'identity' in extra:
+                    data['identity'] = risk.normalize_identity(data['identity'])
                 if 'phone' in extra:
                     data['phone'] = risk.normalize_phone('ve',data['phone'])
                 phone = risk.fingerprint('phone',data['phone']) if 'phone' in extra else None

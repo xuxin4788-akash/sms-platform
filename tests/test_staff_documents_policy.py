@@ -52,6 +52,7 @@ class StaffDocuments(base.PolicyTest):
                     self.assertEqual(send(action,who,field='identity').status_code,403)
             self.assertEqual(root.post(url,data={'action':'summary'}).status_code,403)
             number='000TEST123456'
+            self.assertEqual(send('save',identity='V-1/23',version='').status_code,400)
             self.assertEqual(send('save',identity=number,version='',front=(io.BytesIO(b'bad'),'x.png')).status_code,400)
             self.assertEqual(send('summary').json['fields'],[])
             out=io.BytesIO()
@@ -62,7 +63,7 @@ class StaffDocuments(base.PolicyTest):
             self.assertEqual(summary.json['masked'],'••••56')
             self.assertNotIn(number,summary.get_data(as_text=True))
             self.assertEqual(send('save',identity='XYZ123',version='').status_code,409)
-            self.assertEqual(send('save',identity='XYZ123',version=summary.json['version']).status_code,200)
+            self.assertEqual(send('save',identity='ＸＹＺ－１，２．３',version=summary.json['version']).status_code,200)
             view=send('view',field='identity')
             self.assertEqual(view.json['value'],'XYZ123')
             self.assertIn('no-store',view.headers['Cache-Control'])
@@ -79,6 +80,9 @@ class StaffDocuments(base.PolicyTest):
                 self.assertNotIn('XYZ123',clients[who].get('/api/staff').get_data(as_text=True))
             with a.app.app_context():
                 db=a.get_db()
+                from staff import risk
+                self.assertEqual(db.execute('SELECT identity_hash FROM staff_profiles WHERE identity_hash IS NOT NULL').fetchone()['identity_hash'],
+                                 risk.fingerprint('identity','XYZ123'))
                 rows=db.execute('SELECT ciphertext FROM staff_documents').fetchall()
                 self.assertEqual(len(rows),4)
                 self.assertTrue(all('XYZ123' not in r['ciphertext'] for r in rows))

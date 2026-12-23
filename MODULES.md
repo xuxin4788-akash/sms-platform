@@ -132,7 +132,7 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 - 公开申请和人事代录均要求 `first_names`、`last_names`、`email`、`age`（整数 18–80）、`contact_phone`、`identity`、`residence_state`。手机号兼容旧键 `phone`，不得同时提交两种键名。按链接或手工录入的 country 选择 staff/application.py 的 STATES 或 PROVINCES。服务端生成 full_name 和 UTC created_at。
 - `avail_9_to_6`、`has_stable_internet`、`has_android`、`has_computer` 必须分别提交整数 0 或 1。审核列表和详情的 `qualification_flags` 返回回答 0 的键名。旧档案空值不触发告警。
 - `power_backup` 提交不重复的 JSON 数组，允许 Mini UPS、Powerbank、Estación de Energía、Planta Eléctrica、Ninguno。Otro 填入 `power_backup_other`，仅选 Otro 时数组传 []。Ninguno 必须单选且其他说明为空。
-- staff.risk 统一校验 VE 手机并存为 +58 加十位号码，查询同时兼容本地十位和前导 0 的指纹。BO 保持原规则。老员工模板导入先清理证件中的空格、点号与连字符。
+- staff.risk 统一校验 VE 手机并存为 +58 加十位号码，查询同时兼容本地十位和前导 0 的指纹。BO 保持原规则。身份证号在申请、补齐、手工建档、证件维护和导入时统一清理空白、点号、逗号与连字符。老员工导入按组长名忽略大小写匹配，空代号按国家补齐，数字或省略横线的工号先规范为代号加横线和至少三位序号，再检查重复。Binance ID 去除空白并保留前导零。
 - 公开申请、老员工导入和首登补齐命中有效名单时记录 blacklist_hit。仅系统管理员和授权团队管理员在各自可见的花名册、审批列表和详情获得 blacklist_alert，包含 fields 和最新脱敏 reason，未命中为 null。导入结果 blacklist_alerts 附行号和档案 ID。申请人和员工个人端不返回警报。审批通过与新绑号仍要核查并解除限制。
 - 手机与证件号分别计算 HMAC。提交失败不消耗邀请次数，仍计入防滥用限流。证件号使用独立证件密钥 AES-GCM 加密，绑定档案 ID 和 identity 字段。申请接口不回传原文、密文或指纹。
 - 安装脚本兼容 v1 和早期 v2。运行账户只检查契约，缺字段须由维护账户执行迁移。

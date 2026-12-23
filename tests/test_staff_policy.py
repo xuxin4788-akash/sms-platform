@@ -138,3 +138,28 @@ class MobileValidation(unittest.TestCase):
             with self.assertRaises(InvalidMobile):
                 normalize_phone('ve',raw)
         self.assertEqual(normalize_phone('bo','554444444'),'554444444')
+
+
+class IdentityAndEmployeeNumbers(unittest.TestCase):
+    def test_identity(self):
+        from staff.risk import normalize_identity, StaffError
+        for raw in ('12.345.678','12,345,678','１２，３４５．６７８','12\t345\u3000678'):
+            self.assertEqual(normalize_identity(raw),'12345678')
+        self.assertEqual(normalize_identity('V-12.345.678'),'V12345678')
+        self.assertEqual(normalize_identity('v 00－01'),'v0001')
+        for raw in (None,12345,'-1.2,3','12/345','a'*49,' '*61+'1234'):
+            with self.assertRaises(StaffError) as err:
+                normalize_identity(raw)
+            self.assertEqual(err.exception.status,400)
+            self.assertIn('Documento inválido',err.exception.message)
+
+    def test_employee_numbers(self):
+        from staff.importer import employee_number
+        from staff.risk import StaffError
+        for value in ('2','002','JH002','JH-2','JH-0002'):
+            self.assertEqual(employee_number('JH',value),'JH-002')
+        self.assertEqual(employee_number('J','J31'),'J-031')
+        self.assertEqual(employee_number('JH','31'),'JH-031')
+        for value in ('0','JH-000','JH--1','BAD-2','1000000000'):
+            with self.assertRaises(StaffError):
+                employee_number('JH',value)
