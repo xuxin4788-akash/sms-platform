@@ -526,7 +526,7 @@ class ReviewBrowser(unittest.TestCase):
             expect(admin.locator('.review-history')).to_contain_text('培训开始时间')
             admin.select_option('.topbar .language-picker','es')
             admin.click('[data-personnel=staff-roster]')
-            admin.select_option('.hire [name=team_id]',str(team))
+            admin.select_option('.hire.roster [name=team_id]',str(team))
             admin.click('[data-manage]')
             admin.fill('[data-edit] [name=training_issued_at]','2025-01-01T08:00')
             admin.fill('[data-edit] [name=confirmed_at]','2025-01-02T09:15')
