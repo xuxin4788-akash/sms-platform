@@ -55,94 +55,227 @@ export function deserialize(text){
     }))}));
 }
 
+export const orderError='Las metas deben ser estrictamente crecientes';
+const pasteError='Pegue de 1 a 100 filas de 2 o 3 columnas';
+export function stairs(rows,metric){
+    let last=-1n;
+    return rows.map(({min,bonus,tl_bonus},i)=>{
+        const n=BigInt(units(min,scale(metric)));
+        if(n<=last)throw Error(orderError);
+        last=n;
+        return {min,min_op:'>=',max:rows[i+1]?.min??'',max_op:'<',bonus,...(tl_bonus!=null?{tl_bonus}:{})};
+    });
+}
+export function isStaircase(tiers,metric){
+    try{
+        return stairs(tiers,metric).every((t,i)=>tiers[i].min_op==='>='&&
+            tiers[i].max===t.max&&(!t.max||tiers[i].max_op==='<'));
+    }catch{return false;}
+}
+export function parseExcel(text,metric,country){
+    const lines=text.split(/\r\n?|\n/).filter(line=>line.trim());
+    if(!lines.length||lines.length>100)throw Error(pasteError);
+    const rows=lines.map(line=>{
+        const cols=line.split('\t').map(v=>v.trim().replace(/%$/,'').trim());
+        if(cols.length<2||cols.length>3)throw Error(pasteError);
+        const [min,bonus,tl_bonus='']=cols;
+        signed(bonus);
+        if(tl_bonus) signed(tl_bonus);
+        return {min,bonus,...(country==='ve'&&tl_bonus?{tl_bonus}:{})};
+    });
+    return stairs(rows,metric);
+}
+
 export function editor(root,stages,client,check){
     const countries={ve:'Venezuela · USDT',bo:'Bolivia · BOB'};
     const choices=opts=>Object.entries(opts).map(([key,v])=>`<option value="${key}">${v}</option>`).join('');
-    const number=(key,title,value='0')=>`<label>${title}<input data-key="${key}" inputmode="decimal" value="${value}"></label>`;
-    const context=`<label>Etapa o tramo<input data-key="bucket" list="active-stages" maxlength="120"></label>
-        <label>País del empleado<select data-key="country">${choices(countries)}</select></label>`;
+    const input=key=>`<input data-key="${key}" inputmode="decimal" autocomplete="off">`;
     const button=(action,text)=>`<button type="button" data-edit="${action}">${text}</button>`;
-    root.innerHTML=`<datalist id="active-stages"></datalist><div data-blocks></div>${button('add','Agregar regla')}
-      <fieldset data-trial><legend>Simulación</legend>${context}${number('amount','Cobrado')}${number('recovery','Recuperación (%)')}
-      ${number('count','Pagos')}${number('ratio','Recup. cant. (%)')}</fieldset>`;
+    const field=(el,key)=>el.querySelector(`[data-key="${key}"]`);
+    const value=(el,key)=>field(el,key).value.trim();
+    root.innerHTML=`<datalist id="active-stages"></datalist><div data-blocks></div>
+        ${button('add','Agregar regla')}
+        <div data-trial><strong>Simulación</strong><select aria-label="Regla"></select>
+        <label><span></span>${input('sample')}</label></div>`;
     const blocks=root.querySelector('[data-blocks]'),trial=root.querySelector('[data-trial]');
+    const chooser=trial.querySelector('select');
+    field(trial,'sample').value='0';
     function catalog(){
         root.querySelector('datalist').replaceChildren(...stages.filter(s=>s.client_id===client.value&&s.is_active&&s.client_active)
             .map(s=>new Option(s.name,s.code)));
     }
-    client.addEventListener('change',catalog);
-    const field=(el,key)=>el.querySelector(`[data-key="${key}"]`);
+    function context(el){
+        return Object.fromEntries(['bucket','country','metric'].map(k=>[k,value(el,k)]));
+    }
+    function trialLabel(){
+        const el=blocks.children[chooser.selectedIndex];
+        trial.hidden=!el;
+        if(el)trial.querySelector('span').textContent=metrics[value(el,'metric')];
+    }
+    function titles(){
+        const selected=chooser.selectedIndex;
+        chooser.replaceChildren(...[...blocks.children].map(el=>{
+            el.querySelector('[data-edit=remove]').disabled=blocks.children.length===1;
+            const {bucket,country}=context(el);
+            const title=[client.selectedOptions[0]?.text,bucket||'—',window.panelText(countries[country])].join(' · ');
+            el.querySelector('strong').textContent=title;
+            return new Option(title);
+        }));
+        chooser.selectedIndex=Math.max(0,Math.min(selected,blocks.children.length-1));
+        trialLabel();
+    }
+    client.addEventListener('change',()=>{catalog();titles();});
     function tier(el,values={}){
-        const row=document.createElement('div');
-        row.className='interval-row';
-        row.innerHTML=`<label>Desde<select data-key="min_op"><option>&gt;=</option><option>&gt;</option></select></label>
-            ${number('min','Mínimo','')}<label>Hasta<select data-key="max_op"><option>&lt;</option><option>&lt;=</option></select></label>
-            ${number('max','Máximo','')}${number('bonus','Bono')}${number('tl_bonus','Bono TL','')}${button('remove-tier','Quitar')}`;
-        el.querySelector('[data-rows]').append(row);
-        for(const [k,v] of Object.entries(values))field(row,k).value=v;
-        sync(el);
+        const row=document.createElement('tr');
+        row.innerHTML=`<td><div class="bounds"><select aria-label="Desde" data-key="min_op"><option>&gt;=</option><option>&gt;</option></select>
+          ${input('min')}<small translate="no"></small>
+          <select aria-label="Hasta" data-key="max_op"><option>&lt;</option><option>&lt;=</option></select>${input('max')}</div></td>
+          <td>${input('bonus')}</td><td><div>${input('tl_bonus')}<span data-percent>10%</span>
+          <button type="button" aria-label="Quitar" data-edit="remove-tier">×</button></div></td>`;
+        for(const k of ['min','min_op','max','max_op','bonus','tl_bonus']){
+            const f=field(row,k);
+            if(['min','max','bonus','tl_bonus'].includes(k))
+                f.setAttribute('aria-label',({min:'Meta',max:'Máximo',bonus:'Bonus/Fine',tl_bonus:'TL'})[k]);
+            if(values[k]!=null)f.value=values[k];
+            else if(k==='bonus')f.value='0';
+        }
+        el.querySelector('tbody').append(row);
+        return row;
     }
     function sync(el){
-        const percent=field(el,'country').value==='bo';
-        el.querySelector('[data-percent]').hidden=!percent;
-        el.querySelectorAll('[data-key=tl_bonus]').forEach(f=>f.closest('label').hidden=percent);
+        const bo=value(el,'country')==='bo', advanced=el.classList.contains('custom');
+        const rows=[...el.querySelectorAll('tbody tr')];
+        rows.forEach((row,i)=>{
+            const min=value(row,'min'),max=rows[i+1]?value(rows[i+1],'min'):'+∞';
+            row.querySelector('small').textContent=min&&max?`[${min}, ${max})`:'—';
+            field(row,'tl_bonus').hidden=bo;
+            row.querySelector('[data-percent]').hidden=!bo;
+            for(const key of ['bonus','tl_bonus'])field(row,key).classList.toggle('fine',Number(value(row,key))<0);
+            row.querySelector('button').disabled=rows.length===1;
+        });
+        el.querySelector('[data-edit=tier]').disabled=rows.length>=100;
+        el.querySelector('[data-edit=bounds]').textContent=advanced?'Usar metas':'Editar límites';
+        el.querySelector('[data-warning]').textContent='';
     }
-    function block(e){
-        const el=document.createElement('fieldset');
-        el.innerHTML=context+`<label>Indicador<select data-key="metric">${choices(metrics)}</select></label>
-            <span data-percent>Bono TL: 10% del bono del empleado</span>
-            ${button('duplicate','Duplicar')}
-            ${button('remove','Quitar regla')}<div data-rows></div>${button('tier','Agregar intervalo')}`;
-        blocks.append(el);
-        if(e){
-            for(const key of ['bucket','country','metric'])if(e[key]!=null)field(el,key).value=e[key];
-            e.tiers.forEach(t=>tier(el,t));
-        }else tier(el,{min:'0'});
+    function replace(el,tiers,custom){
+        el.classList.toggle('custom',custom);
+        el.querySelector('tbody').replaceChildren();
+        tiers.forEach(t=>tier(el,t));
         sync(el);
+    }
+    function block(e={bucket:'',country:'ve',metric:'collected_amount',tiers:[{min:'0',max:'',min_op:'>='}]}){
+        const el=document.createElement('fieldset');
+        el.className='bonus-card';
+        el.innerHTML=`<div class="bonus-bar"><strong translate="no"></strong>
+            <label>Indicador<select data-key="metric">${choices(metrics)}</select></label>
+            ${button('duplicate','Duplicar')}${button('paste','Pegar Excel')}${button('remove','Quitar regla')}</div>
+            <div class="bonus-context"><label>Etapa o tramo<input data-key="bucket" list="active-stages" maxlength="120"></label>
+            <label>País del empleado<select data-key="country">${choices(countries)}</select></label>
+            ${button('bounds','Editar límites')}</div>
+            <div class="bonus-grid"><table><thead><tr><th>Meta</th><th>Bonus/Fine</th><th>TL</th></tr></thead>
+            <tbody data-rows></tbody></table></div>
+            ${button('tier','+ Agregar tramo')}<span data-warning aria-live="polite"></span>`;
+        blocks.append(el);
+        for(const k of ['bucket','country','metric'])field(el,k).value=e[k];
+        replace(el,e.tiers,!isStaircase(e.tiers,e.metric));
         return el;
     }
+    function raw(el){
+        return [...el.querySelectorAll('tbody tr')].map(row=>Object.fromEntries(
+            [...row.querySelectorAll('[data-key]')].map(f=>[f.dataset.key,f.value.trim()])));
+    }
+    function read(el){
+        const e=context(el),rows=raw(el);
+        return {...e,tiers:el.classList.contains('custom')?rows:stairs(rows,e.metric)};
+    }
+    function applyPaste(el,text){
+        const rows=parseExcel(text,value(el,'metric'),value(el,'country'));
+        if(!confirm(window.panelText('¿Reemplazar los tramos de este bloque?')))return false;
+        replace(el,rows,false);
+        chooser.selectedIndex=[...blocks.children].indexOf(el);
+        trialLabel();
+        check();
+        return true;
+    }
+    function pasteDialog(el){
+        const d=document.createElement('dialog');
+        d.className='stage-manager';
+        d.innerHTML=`<h3>Pegar Excel</h3><p>Meta ⇥ Bonus/Fine ⇥ TL (opcional)</p>
+            <textarea rows="7" autofocus translate="no"></textarea><p role="alert"></p>
+            <button type="button">Cancelar</button><button type="button" class="selected">Aplicar</button>`;
+        el.append(d);
+        d.onclose=()=>d.remove();
+        d.querySelector('button').onclick=()=>d.close();
+        d.querySelector('.selected').onclick=()=>{
+            try{if(applyPaste(el,d.querySelector('textarea').value))d.close();}
+            catch(err){d.querySelector('p[role]').textContent=err.message;}
+        };
+        d.showModal();
+    }
+    blocks.onpaste=e=>{
+        if(!e.target.matches('td input'))return;
+        const text=e.clipboardData.getData('text/plain');
+        if(!text.includes('\t'))return;
+        e.preventDefault();
+        const el=e.target.closest('fieldset');
+        try{applyPaste(el,text);}catch(err){el.querySelector('[data-warning]').textContent=err.message;}
+    };
     root.onclick=e=>{
         const b=e.target.closest('[data-edit]');
         if(!b)return;
         const el=b.closest('fieldset');
-        switch(b.dataset.edit){
-            case 'add':block();break;
-            case 'duplicate':{
-                const copy=block(read(el));
-                el.after(copy);
-                field(copy,'bucket').focus();
-                field(copy,'bucket').select();
-                break;
+        try{
+            switch(b.dataset.edit){
+                case 'add':block();break;
+                case 'duplicate':{
+                    const copy=block(read(el));
+                    el.after(copy);
+                    field(copy,'bucket').select();
+                    break;
+                }
+                case 'remove':el.remove();break;
+                case 'paste':return pasteDialog(el);
+                case 'bounds':{
+                    const {tiers,metric}=read(el);
+                    const custom=el.classList.contains('custom');
+                    if(custom&&!isStaircase(tiers,metric))throw Error('Los límites no forman una escalera continua');
+                    replace(el,tiers,!custom);
+                    break;
+                }
+                case 'tier':field(tier(el),'min').focus();sync(el);break;
+                case 'remove-tier':b.closest('tr').remove();sync(el);break;
             }
-            case 'remove':el.remove();break;
-            case 'tier':tier(el);break;
-            case 'remove-tier':b.closest('.interval-row').remove();break;
-        }
-        check();
+            titles();
+            check();
+        }catch(err){el.querySelector('[data-warning]').textContent=err.message;}
     };
     root.oninput=e=>{
-        if(e.target.dataset.key==='country'&&blocks.contains(e.target))sync(e.target.closest('fieldset'));
+        if(e.target.closest('dialog'))return;
+        const el=e.target.closest('fieldset');
+        if(el){
+            sync(el);
+            if(['country','bucket','metric'].includes(e.target.dataset.key))titles();
+            chooser.selectedIndex=[...blocks.children].indexOf(el);
+        }
+        trialLabel();
         check();
     };
-    function values(el){
-        return Object.fromEntries([...el.querySelectorAll('[data-key]')].map(f=>[f.dataset.key,f.value]));
-    }
-    function read(el){
-        return {...values(el),tiers:[...el.querySelectorAll('.interval-row')].map(values)};
-    }
     return {
-        entries:()=>[...blocks.children].map(read),
+        entries:()=>[...blocks.children].map(context),
         load(text){
             catalog();
             blocks.replaceChildren();
             if(text)deserialize(text).forEach(block);else block();
-            field(trial,'bucket').value=field(blocks,'bucket').value;
-            field(trial,'country').value=field(blocks,'country').value;
+            chooser.selectedIndex=0;
+            titles();
         },
         spec:()=>serialize([...blocks.children].map(read)),
         sample(){
-            const v=values(trial);
-            return `{"bucket":${quote(v.bucket||field(blocks,'bucket').value)},"country":${quote(v.country)},"collected_amount_micros":${units(v.amount,6)},"recovery_rate_bps":${units(v.recovery,2)},"collected_count":${units(v.count,0)},"count_recovery_rate_bps":${units(v.ratio,2)}}`;
+            const {bucket,country,metric}=context(blocks.children[chooser.selectedIndex]);
+            const key={collected_amount:'collected_amount_micros',amount_recovery_rate:'recovery_rate_bps',
+                collected_count:'collected_count',count_recovery_rate:'count_recovery_rate_bps'}[metric];
+            const n=units(value(trial,'sample'),scale(metric));
+            return `{"bucket":${quote(bucket)},"country":${quote(country)},${quote(key)}:${n}}`;
         }
     };
 }

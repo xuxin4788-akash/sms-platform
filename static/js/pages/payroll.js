@@ -263,7 +263,7 @@ async function mount(host){
     if(state.currentPage!=='payroll'||viewer!==state.user)return;
     host.innerHTML=`<section class="case-panel payroll"><header><h1>Nómina y bonos</h1>
         <select aria-label="Equipo" data-team ${teams.length<=1?'hidden':''}>${teams.map(t=>option(t.id,t.label||t.username)).join('')}</select>
-        ${btn('rates','Bases diarias')}${btn('settings','Premios y puntos')}${btn('configs','Salario de líderes')}${btn('export','Exportar .xlsx')}</header>
+        ${btn('bonus-rules','Reglas de bonos')}${btn('rates','Bases diarias')}${btn('settings','Premios y puntos')}${btn('configs','Salario de líderes')}${btn('export','Exportar .xlsx')}</header>
         <article>${periodControls()}</article><p role="alert"></p><div data-kpis></div>
         <article data-main hidden><nav>${btn('employees','Nómina por empleado',true)}${btn('groups','Por líder y país')}</nav>
         <form data-filter><input type="search" placeholder="Código, nombre o Binance ID" name="q">
@@ -388,6 +388,7 @@ async function mount(host){
             if(button.hasAttribute('data-copy'))await navigator.clipboard.writeText(button.textContent);
             if(report&&(k==='groups'||k==='employees')){grouped=k==='groups';draw();}
             if(report&&(k==='configs'||k==='settings'))await configure(k==='configs');
+            if(k==='bonus-rules')location.hash='#/case-imports?tab=rules&team='+team.value;
             if(k==='rates')await configRates();
             if(k==='export')await downloadSheet(filtered('export'),'nomina_'+report.period.period_key+'.xlsx');
             if(k?.startsWith('details-')){

@@ -2126,10 +2126,35 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 .case-panel fieldset,.case-panel [data-editor] { width:100%; min-width:0; }
 .case-panel fieldset { padding:14px; margin:10px 0; border:1px solid #dbe4ef; border-radius:10px; }
 .case-panel legend { color:#1d4ed8; padding:0 6px; font-weight:600; }
-.case-panel :is(.stage-row,.interval-row,fieldset) { display:flex; flex-wrap:wrap; gap:10px; align-items:end; }
+.case-panel :is(.stage-row,fieldset) { display:flex; flex-wrap:wrap; gap:10px; align-items:end; }
 .case-panel [data-rows],.case-panel [data-initial] { width:100%; }
-.case-panel .interval-row { background:#f4f8fc; padding:10px; margin-top:8px; border-radius:8px; }
-.case-panel .interval-row input { width:120px; }
+.case-panel fieldset.bonus-card { display:block; padding:0; border-color:#cbd9ed; overflow:hidden; }
+.bonus-bar,.bonus-context,.case-panel [data-trial] { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:10px 14px; }
+.bonus-bar { background:#234983; color:white; }
+.bonus-bar strong { flex:1 1 200px; overflow-wrap:anywhere; }
+.case-panel :is(.bonus-bar,.bonus-context,[data-trial]) label { display:flex; align-items:center; flex-wrap:wrap; }
+.case-panel .bonus-card :is(button,input,select),.case-panel [data-trial] :is(input,select) { padding:6px 9px; min-width:0; font-size:14px; }
+.case-panel .bonus-bar :is(button,select) { color:#173766; border-color:transparent; }
+.case-panel .bonus-bar button { background:#e9f1ff; }
+.case-panel .bonus-bar button:hover { background:white; }
+.case-panel .bonus-context button { margin-left:auto; }
+.bonus-grid { overflow:auto; max-height:440px; }
+.case-panel .bonus-grid :is(th,td) { padding:5px 14px; font-variant-numeric:tabular-nums; }
+.case-panel .bonus-grid th { padding-block:9px; }
+.bonus-grid td>div { display:flex; gap:8px; align-items:center; }
+.bonus-grid input { width:clamp(96px,12vw,165px); }
+.bonus-grid small { color:#76849b; }
+.bonus-grid [data-percent] { color:#28528c; font-weight:600; }
+.case-panel .bonus-grid [data-edit=remove-tier] { margin-left:auto; border:0; color:#64748b; font-size:18px; padding:3px 8px; }
+.case-panel .bonus-grid [data-edit=remove-tier]:enabled:hover { background:#fee2e2; color:#991b1b; }
+.bonus-grid button:disabled { opacity:.35; cursor:default; }
+.case-panel .bonus-card:not(.custom) .bounds :is(select,[data-key=max]),.bonus-card.custom small { display:none; }
+.case-panel .bonus-grid input.fine { color:#b42318; font-weight:700; background:#fff6f5; }
+.case-panel .bonus-card [data-edit=tier] { margin:9px 14px; color:#1d4ed8; }
+.bonus-card [data-warning] { color:#b42318; font-size:14px; }
+.case-panel [data-trial] { margin-top:12px; background:#eef8f8; border-radius:8px; color:#135c65; }
+.case-panel [data-trial] input { width:125px; }
+.case-panel [data-trial] select { max-width:min(100%,330px); }
 .case-panel .stage-manager { margin:auto; padding:24px; width:min(900px,94vw); border:none; border-radius:12px; }
 .case-panel .stage-manager form { padding:12px 0; border-bottom:1px solid #dbe4ef; }
 .case-panel .stage-manager::backdrop { background:rgb(15 23 42 / 45%); }

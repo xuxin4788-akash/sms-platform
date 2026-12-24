@@ -49,3 +49,42 @@ test('country overrides copied TL fields and duplicate keys require an explicit 
     assert.ok(!conflicts([ve],'D',owners));
     assert.ok(!conflicts([bo],'C',owners));
 });
+
+test('Excel thresholds become adjacent exact half-open tiers in both currencies',async()=>{
+    const {parseExcel,isStaircase,serialize,deserialize}=await tools;
+    const metric='amount_recovery_rate';
+    const tiers=parseExcel(' 0 %\t -1.000001 \t-0.1\r\n15.01%\t2\t0\r\n18\t3\t1\n',metric,'ve');
+    const bo=parseExcel('0\t-1\n15.01%\t2\t10%',metric,'bo');
+    const text=serialize([{bucket:'S',country:'ve',metric,tiers},{bucket:'S',country:'bo',metric,tiers:bo}]);
+    const [a,b]=JSON.parse(text).entries;
+    assert.deepEqual(a.tiers.map(r=>[r.min,r.min_op,r.max,r.max_op]),[
+        [0,'>=',1501,'<'],[1501,'>=',1800,'<'],[1800,'>=',null,null]]);
+    assert.equal(a.tiers[0].bonus_micros,-1000001);
+    assert.equal(a.tiers[0].tl_bonus_micros,-100000);
+    assert.equal(b.tl_rate_bps,1000);
+    assert.ok(b.tiers.every(t=>!('tl_bonus_micros' in t)));
+    assert.ok(isStaircase(deserialize(text)[0].tiers,metric));
+    assert.equal(serialize(deserialize(text)),text);
+    assert.throws(()=>serialize([a,a]),/No se permiten/);
+});
+
+test('invalid pastes and out-of-order thresholds fail without sorting or rounding',async()=>{
+    const {parseExcel}=await tools;
+    for(const text of ['','1','1\t2\t3\t4','2\t1\n1\t2','1\t1\n1.00\t2','1\tbad','1\t2\tbad',
+        '0.0000001\t2',Array.from({length:101},(_,i)=>i+'\t1').join('\n')]){
+        assert.throws(()=>parseExcel(text,'collected_amount','ve'));
+    }
+});
+
+test('custom bounds, gaps and open endpoints remain editable without conversion',async()=>{
+    const {isStaircase,serialize,deserialize}=await tools;
+    const metric='collected_count';
+    const tiers=[{min:'',min_op:'>=',max:'3',max_op:'<=',bonus:'-4'},
+        {min:'3',min_op:'>',max:'8',max_op:'<',bonus:'1'}];
+    const text=serialize([{bucket:'T',country:'ve',metric,tiers}]);
+    assert.equal(serialize(deserialize(text)),text);
+    assert.equal(isStaircase(tiers,metric),false);
+    const start={min:'0',min_op:'>=',max:'2',max_op:'<'};
+    assert.equal(isStaircase([start,{min:'3',min_op:'>=',max:''}],metric),false);
+    assert.equal(isStaircase([start],metric),false);
+});

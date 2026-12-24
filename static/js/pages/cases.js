@@ -1,6 +1,6 @@
 import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {smsText} from '../core/i18n.js';
-import {editor,conflicts,duplicateMessage,fingerprint} from './intervals.js';
+import {editor,conflicts,duplicateMessage,fingerprint,orderError} from './intervals.js';
 import {api} from '../core/api.js';
 import {escapeHtml} from '../core/format.js';
 import {state} from '../core/state.js';
@@ -11,7 +11,7 @@ const templates = {
     priority_scoring:{dpd_weights:{M0:1},amount_weights:{small:1,medium:2,large:3},no_touch_days_bonus:0,promise_overdue_bonus:0},
     bonus_tiers:{metric:'recovery_rate',buckets:{M0:[{min:0,max:10000,rate_bps:200,flat_bonus_micros:0}]}}
 };
-const kinds = {import_mapping:'Mapa de columnas',priority_scoring:'Prioridad',bonus_tiers:'Comisiones',
+const kinds = {import_mapping:'Mapa de columnas',priority_scoring:'Prioridad',bonus_tiers:'Reglas de bonos',
     repayment:'Pagos',assignment:'Asignaciones'};
 const results = {unmatched_staff:'Sin gestor',unmatched_case:'Sin caso',invalid_row:'Fila inválida',
     active:'Asignado',matched:'Vinculado',duplicate:'Duplicado',committed:'Importado',voided:'Anulado'};
@@ -103,12 +103,16 @@ async function analyticsView(view,tab,clients,rules,team,actions) {
 }
 
 async function mount(host) {
+    const route=new URLSearchParams(location.hash.split('?')[1]);
+    const shortcut=route.get('tab')==='rules';
+    if(shortcut)history.replaceState(history.state,'','#/case-imports');
     const teams = state.user.role==='admin' ? (await api('/api/teams')).teams : [state.user];
     host.innerHTML = `<section class="case-panel"><header><h1>Importación de cartera</h1>
         <select aria-label="Equipo" ${teams.length<=1?'hidden':''}>${options(teams.map(t=>({id:t.id,name:t.label||t.username})))}</select></header>
         <nav>${Object.entries(tabs).map(([key,t])=>button(t,'tab',key)).join('')}</nav>
         <p role="alert"></p><article></article></section>`;
     const panel=host.querySelector('.case-panel'), team=panel.querySelector('select'), alert=panel.querySelector('[role=alert]');
+    if(shortcut&&teams.some(t=>String(t.id)===route.get('team')))team.value=route.get('team');
     let active='clients', busy=false;
     async function run(fn) {
         if (busy) return;
@@ -233,10 +237,9 @@ async function mount(host) {
             view.innerHTML=`<form><label>Cliente<select name="client_id"><option value="">Todo el equipo</option>${options(clients)}</select></label>
                 <label>Tipo<select name="kind">${Object.keys(templates).map(k=>`<option value="${k}">${kinds[k]}</option>`).join('')}</select></label>
                 <label>Nombre<input name="name" required maxlength="120"></label>
-                <select data-mode hidden><option value="interval">Por intervalos</option><option value="classic">JSON clásico</option></select>
+                <strong data-classic hidden>JSON clásico</strong>
                 <div data-editor hidden></div>
                 <textarea name="spec" translate="no" spellcheck="false" rows="12" required></textarea>
-                <textarea name="sample" translate="no" rows="3" hidden></textarea>
                 ${button('Formatear JSON','format')}<button class="selected">Guardar nueva versión</button>
                 <output aria-live="polite"></output></form>`+
                 table(['Cliente','Tipo','Nombre','Versión','Estado','Acciones'],rules.map(r=>[
@@ -244,7 +247,7 @@ async function mount(host) {
                     r.version,r.is_active?badge('Activo'):'—',button('Ver','view',r.id)+
                     (intervals.has(r.id)?button('Copiar','copy',r.id):'')+(r.is_active?'':button('Activar','activate',r.id))]));
             const f=$('form').elements;
-            const mode=$('[data-mode]'), root=$('[data-editor]');
+            const classic=$('[data-classic]'), root=$('[data-editor]');
             const ui=editor(root,(await get('stages')).stages,f.client_id,check);
             let timer,revision=0;
             function predecessor(){
@@ -252,16 +255,7 @@ async function mount(host) {
             }
             function duplicate(){
                 if(f.kind.value!=='bonus_tiers')return false;
-                let entries;
-                if(root.hidden){
-                    try {
-                        const spec=JSON.parse(f.spec.value);
-                        if(spec.mode!=='interval'||!Array.isArray(spec.entries))return false;
-                        entries=spec.entries;
-                    }catch{return false;}
-                }else entries=ui.entries();
-                return entries.every(e=>typeof e?.bucket==='string')&&
-                    conflicts(entries,f.client_id.value,latest,predecessor(),source);
+                return !root.hidden&&conflicts(ui.entries(),f.client_id.value,latest,predecessor(),source);
             }
             function check() {
                 const n=++revision;
@@ -269,6 +263,10 @@ async function mount(host) {
                 if(alert.dataset.duplicate){
                     alert.textContent='';
                     delete alert.dataset.duplicate;
+                }
+                if(!classic.hidden||(!root.hidden&&ui.entries().some(e=>!e.bucket))){
+                    $('output').textContent='';
+                    return;
                 }
                 const conflict=duplicate();
                 $('output').style.color=conflict?'var(--danger, #b42318)':'';
@@ -280,34 +278,32 @@ async function mount(host) {
                 timer=setTimeout(async()=>{
                     try {
                         const body={kind:f.kind.value,spec:f.spec.value};
-                        if (!f.sample.hidden) body.sample=JSON.parse(f.sample.value);
                         const payload=root.hidden?body:
                             `{"kind":"bonus_tiers","spec":${ui.spec()},"sample":${ui.sample()}}`;
                         const r=await post('rules/validate',payload);
                         if (n===revision) $('output').innerHTML= r.bonus_micros==null?'Regla válida':
                             '<span>Bono estimado</span> '+money(r.bonus_micros)+' '+esc(r.bonus_currency);
-                    } catch { if (n===revision) $('output').textContent='Revise la regla o la muestra'; }
+                    } catch(err) {
+                        if(n===revision)$('output').textContent=err.message===orderError
+                            ?err.message:'Revise la regla o la muestra';
+                    }
                 },350);
             }
-            function toggleMode(){
-                const visual=!mode.hidden&&mode.value==='interval';
-                root.hidden=!visual;
-                f.spec.hidden=$('[data-action=format]').hidden=visual;
-                f.spec.required=!visual;
-                f.sample.hidden=visual||mode.hidden;
-                check();
-            }
-            mode.onchange=toggleMode;
             function edit(kind, spec, raw) {
-                mode.hidden=kind!=='bonus_tiers';
-                mode.value=raw&&spec.mode!=='interval'?'classic':'interval';
-                if(!mode.hidden)ui.load(spec.mode==='interval'?raw:null);
-                if(spec.mode==='interval')spec=templates.bonus_tiers;
+                const bonus=kind==='bonus_tiers';
+                const visual=bonus&&(!raw||spec.mode==='interval');
+                classic.hidden=!(bonus&&!visual);
+                root.hidden=!visual;
+                f.spec.hidden=visual;
+                f.spec.required=!visual;
+                f.spec.readOnly=!classic.hidden;
+                $('[data-action=format]').hidden=bonus;
+                $('form > button.selected').hidden=!classic.hidden;
                 f.kind.value=kind;
-                f.spec.value=pretty(spec);
-                f.sample.hidden=kind!=='bonus_tiers';
-                f.sample.value=pretty({bucket:Object.keys(spec.buckets||{})[0],recovery_rate_bps:500,collected_amount_micros:1000000});
-                toggleMode();
+                f.spec.value=visual?'':raw||pretty(spec);
+                if(visual)ui.load(raw);
+                (visual?$('[data-trial]'):$('form')).append($('output'));
+                check();
             }
             f.client_id.onchange=check;
             f.kind.onchange=()=>{
@@ -315,7 +311,7 @@ async function mount(host) {
                 source=new Set();
                 edit(f.kind.value,templates[f.kind.value]);
             };
-            f.spec.oninput=f.sample.oninput=check;
+            f.spec.oninput=check;
             actions.format=()=>{f.spec.value=pretty(JSON.parse(f.spec.value));check();};
             function openRule(id,copy){
                 const r=rules.find(x=>x.id===id);
@@ -333,15 +329,17 @@ async function mount(host) {
                     alert.dataset.duplicate='1';
                     throw Error(smsText(duplicateMessage,'同甲方、同阶段、同员工国家不可保存两套规则，请修改甲方、阶段或员工国家中的至少一项'));
                 }
-                delete data.sample;
+                if(!classic.hidden)return;
                 if(!root.hidden)data.spec=ui.spec();
                 if(predecessor())data.previous_version_id=predecessor();
                 await post('rules',data);
                 await render(tab);
             };
             actions.activate=async id=>{await post('rules/'+id+'/activate');await render(tab);};
-            edit('import_mapping',draft?.mapping||templates.import_mapping);
-            if (draft) f.client_id.value=draft.cid;
+            if(draft){
+                f.client_id.value=draft.cid;
+                edit('import_mapping',draft.mapping);
+            }else edit('bonus_tiers',templates.bonus_tiers);
         } else if (tab==='upload') {
             const {rules}=await get('rules');
             view.innerHTML=`<form><label>Cliente<select required name="client_id">${options(clients.filter(c=>c.is_active))}</select></label>
@@ -425,7 +423,7 @@ async function mount(host) {
     }
     panel.querySelector('nav').onclick=e=>{if(e.target.dataset.id) run(()=>render(e.target.dataset.id));};
     team.onchange=()=>run(()=>render(active));
-    await run(()=>render('clients'));
+    await run(()=>render(shortcut?'rules':'clients'));
 }
 
 export function createPage(){ return {handlers:{},mount}; }
