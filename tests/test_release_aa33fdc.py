@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / 'deploy/release-e3d31e1.py'
+SCRIPT = ROOT / 'deploy/release-aa33fdc.py'
 OLD = 'sha256:a033f88aa9a047fd3b38311843961482d215c8749ed8a1d2838ba94303208129'
 
 
@@ -49,8 +49,10 @@ class StaffRelease(unittest.TestCase):
     def test_scope(self):
         m = self.m
         self.assertEqual(m.BASE, '49145d4b60a70dc3d2719c307429ad4918649d07')
-        self.assertEqual(m.TARGET, 'e3d31e19328d66b7e5cd18a85dc410796d4a0d39')
-        self.assertEqual(m.RECEIPT.name, 'staff-v4-e3d31e1.json')
+        self.assertEqual(m.TARGET, 'aa33fdc5bd8640b3b6363dd777dec369d74bc3f5')
+        self.assertEqual(m.RECEIPT.name, 'staff-v4-aa33fdc.json')
+        self.assertEqual(m.PREFIX, f'staff-v4-{m.TARGET[:7]}-')
+        self.assertEqual(m.XLSX_BASE, '1d816eab5e7cd86ba2ca5aed759831159a059d32')
         self.assertEqual(len(m.changed_js()), 8)
         self.assertIn(b'  staff/handover.py\n', m.manifest())
         self.assertIn(b'  deploy/install-staff.sql\n', m.manifest())
@@ -170,6 +172,7 @@ class StaffRelease(unittest.TestCase):
         git = m.h.git
         guard = m.h.ref(m.TARGET, 'deploy/staff-guard.py')
         for key, extra, reason in (
+            ('--name-status', b'M\tstatic/js/core/spreadsheet.js\n', 'XLSX'),
             ('*.sql', b'deploy/unexpected.sql\n', 'SQL'),
             ('--diff-filter=D', b'gone.py\n', '删除'),
             ('static/', b'static/js/new.js\0', '静态'),

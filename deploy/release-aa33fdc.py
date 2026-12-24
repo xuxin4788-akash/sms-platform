@@ -21,14 +21,20 @@ import time
 import types
 
 BASE = '49145d4b60a70dc3d2719c307429ad4918649d07'
-TARGET = 'e3d31e19328d66b7e5cd18a85dc410796d4a0d39'
+TARGET = 'aa33fdc5bd8640b3b6363dd777dec369d74bc3f5'
+XLSX_BASE = '1d816eab5e7cd86ba2ca5aed759831159a059d32'
+XLSX_FILES = {
+    'staff/portal.py', 'staff/shift_api.py',
+    'tests/test_staff_policy.py', 'tests/test_staff_onboarding_policy.py',
+    'tests/test_staff_onboarding_browser.py',
+}
 BASE_IMAGE = 'sha256:a033f88aa9a047fd3b38311843961482d215c8749ed8a1d2838ba94303208129'
 STAFF_PIN = 'ba9bc395f3dff2dcfd5fd777772ed7c682c846ee895b59b4870312bff3e6d042'
 OLD = None  # Bound once per run to the verified production receipt and running trio.
 ROOT = Path('/opt/sms-platform')
 BACKUP = ROOT.parent / 'sms-platform-backup'
-PREFIX = 'staff-v4-e3d31e1-'
-RECEIPT = BACKUP / 'staff-v4-e3d31e1.json'
+PREFIX = 'staff-v4-aa33fdc-'
+RECEIPT = BACKUP / 'staff-v4-aa33fdc.json'
 MX_SOURCE = Path('/etc/sms-platform/ses-mx-credentials')
 QA = 'sms-local:staff-browser-qa'
 TENANT_PIN = '4016c520d7ee5aba364c9b0f3898ac76d6ac970ed465d087a79d568c6b9290a5'
@@ -69,6 +75,10 @@ def load():
 
 
 def validate_scope(guard):
+    # Only the two XLSX exports and their regressions may change in this follow-up.
+    h.check(h.git('rev-parse', TARGET + '^').strip() == XLSX_BASE.encode(), 'XLSX 修复基线不符')
+    delta = h.git('diff', '--name-status', '--no-renames', XLSX_BASE, TARGET).decode().splitlines()
+    h.check(set(delta) == {'M\t' + path for path in XLSX_FILES}, 'XLSX 修复文件清单不符')
     h.check(h.sha(installer('staff')) == STAFF_PIN, 'staff 升级 SQL 摘要异常')
     h.git(
         'diff',
@@ -494,7 +504,7 @@ def receipt(config, mx):
 
 def seal(payload, *, create=False):
     # Separate root-only local trust anchor, outside the evidence bundle.
-    key = BACKUP / '.staff-v4-e3d31e1.key'
+    key = BACKUP / '.staff-v4-aa33fdc.key'
     if create and not os.path.lexists(key):
         with key.open('xb') as f:
             os.fchmod(f.fileno(), 0o600)
