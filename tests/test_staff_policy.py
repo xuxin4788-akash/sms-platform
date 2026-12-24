@@ -275,6 +275,8 @@ class Handovers(base.PolicyTest):
             db.execute("""INSERT INTO business_access(uid,team_id,settings)
                 VALUES (?,?,'{"work_watch":true,"export":false}')""",(team,team))
             ms=int(cutoff.replace(tzinfo=timezone.utc).timestamp()*1000)
+            db.execute("INSERT INTO work_watch VALUES (?,?,'break',?,?,'lunch')",(accounts[0],team,ms-60000,ms-60000))
+            self.assertEqual(handover.checkins(db,team,cutoff)[accounts[0]],'09:29:00')
             db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')",(accounts[2],team,ms,ms))
             db.execute("INSERT INTO work_watch VALUES (?,?,'working',?,?,'')",(accounts[3],team,ms+1,ms+1))
             db.commit()

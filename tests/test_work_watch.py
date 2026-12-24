@@ -53,7 +53,7 @@ class WorkWatchTest(base.PolicyTest):
             self.assertEqual(client(i).get(board).status_code,403)
         self.assertEqual(reader.get(board+'?member='+str(peer)).status_code,403)
         self.assertEqual(supervisor.post(shift,json={'phase':'working'}).status_code,403)
-        with patch.object(work_watch,'now_ms',return_value=1800000000000) as clock:
+        with patch.object(work_watch,'now_ms',return_value=work_watch.epoch('2027-01-15 16:00:00')) as clock:
             change('working')
             change('working',409)
             clock.return_value+=60000
@@ -116,7 +116,7 @@ class WorkWatchTest(base.PolicyTest):
                     VALUES('mex','mx','infin8linx','example.invalid','test','secret',TRUE)
                     ON CONFLICT(country) DO UPDATE SET provider='infin8linx',api_domain='example.invalid',
                     voice_appid='test',voice_accesskey='secret',is_active=1""")
-                db.execute("INSERT INTO infinity_progress VALUES(?, 'mx','2027-01-15 00:00:00','2027-01-15 08:20:00')",(source,))
+                db.execute("INSERT INTO infinity_progress VALUES(?, 'mx','2027-01-15 00:00:00','2027-01-15 16:20:00')",(source,))
                 db.commit()
             with patch.object(a.business_policy,'voice_bindings',return_value={uid:(1,'mx')}):
                 tick()
@@ -125,7 +125,7 @@ class WorkWatchTest(base.PolicyTest):
                     db=a.get_db()
                     db.execute("UPDATE infinity_progress SET through_utc='2027-01-16 00:00:00' WHERE source=?",(source,))
                     db.execute("""INSERT INTO infinity_cdr(source,call_key,country,started_at,extension,answered,seconds,raw_json,binding,account_id,team_id)
-                        VALUES(?,'one','mx','2027-01-15 08:22:00','51',1,60,'{"direction":2}','matched',?,?)""",(source,uid,team))
+                        VALUES(?,'one','mx','2027-01-15 16:22:00','51',1,60,'{"direction":2}','matched',?,?)""",(source,uid,team))
                     db.commit()
                 tick()
                 self.assertEqual(stats()['warnings'],0)
@@ -171,7 +171,7 @@ class MonitorLifecycle(base.PolicyTest):
             with a.app.app_context():
                 work_watch.scan(a.get_db(),a._real_infin8linx_rows,a._parse_cdr_datetime)
         base_url='/api/work/watch'
-        with patch.object(work_watch,'now_ms',return_value=1800000000000) as clock:
+        with patch.object(work_watch,'now_ms',return_value=work_watch.epoch('2027-01-15 16:00:00')) as clock:
             first,second,partial=map(login,['first','second','partial'])
             staff=login('watcher')
             self.assertEqual(staff.post('/api/work/shift',json={'phase':'working','uid':5}).status_code,400)
@@ -309,7 +309,7 @@ class TieredInactivity(base.PolicyTest):
 class ThreeMinuteSource(base.PolicyTest):
     def check_policy(self,a):
         from scripts.idle_intervals import intervals
-        start=1800000000000
+        start=work_watch.epoch('2027-01-15 15:44:00')
         with a.app.app_context(), patch.object(work_watch,'now_ms',return_value=start) as clock:
             db=a.get_db()
             def add(name,role,team=None):
@@ -351,13 +351,19 @@ class ThreeMinuteSource(base.PolicyTest):
             self.assertEqual(data,rows(720000))
             verify(3)
             self.assertEqual(client.post('/api/contacts',json={'name':'test','phone':'+525511112222'}).status_code,201)
-            self.assertEqual(len(rows(960000)),5)
+            clock.return_value=work_watch.epoch('2027-01-15 15:59:00')  # 11:59 Caracas
+            denied=client.post('/api/work/shift',json={'phase':'lunch'})
+            self.assertEqual(denied.status_code,400)
+            self.assertEqual(denied.json['error'],
+                'El almuerzo solo está disponible a partir de las 12:00 (hora VE) / 午休仅在委内瑞拉时间 12:00 后开放')
+            self.assertEqual(client.get('/api/work/shift').json['phase'],'working')
+            self.assertEqual(len(rows(960000)),5)  # 12:00 Caracas
             phase('lunch')
             self.assertEqual(len(rows(1800000)),5)
             self.assertEqual(rows(1800000)[-1][-1],'verified')
             self.assertEqual(db.execute('SELECT count(*) AS n FROM work_inbox').fetchone()['n'],0)
             db.execute("""INSERT INTO infinity_cdr(source,call_key,country,started_at,extension,answered,seconds,raw_json,binding,account_id,team_id)
-                VALUES('mock','call','mx','2027-01-15 08:04:00','51',1,120,'{"direction":2}','matched',?,?)""",(uid,team))
+                VALUES('mock','call','mx','2027-01-15 15:48:00','51',1,120,'{"direction":2}','matched',?,?)""",(uid,team))
             self.assertEqual([r[3]-start for r in rows(1800000)],[0,360000,540000,720000])
             verify(4)
             other=add('newboss','team_admin')

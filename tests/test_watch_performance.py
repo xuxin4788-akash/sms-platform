@@ -42,7 +42,7 @@ class CoalescedPresence(base.PolicyTest):
                 work_watch.scan(a.get_db(),a._real_infin8linx_rows,a._parse_cdr_datetime)
         def status():
             return reader.get('/api/agent/report?kind=overview&day=2027-01-15').json['rows'][0]
-        start=1800000000000
+        start=work_watch.epoch('2027-01-15 16:00:00')
         badge='/api/work/watch?badge=1'
         with patch.dict(os.environ,WATCH_STATE_DIR=cache.name),patch.object(work_watch,'now_ms',return_value=start) as clock:
             shift('working')

@@ -219,7 +219,7 @@ def journal(db, user, team, export):
     from xlsxwriter import Workbook
 
     stream = BytesIO()
-    with Workbook(stream, {'in_memory': True}) as book:
+    with Workbook(stream, {'in_memory': True, 'strings_to_formulas': False, 'strings_to_urls': False}) as book:
         sheet = book.add_worksheet('Relevos')
         keys = 'time_ve leader number full_name username event_type actor checked_in password_rotated note'.split()
         for j, title in enumerate(

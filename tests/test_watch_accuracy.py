@@ -15,7 +15,7 @@ class WatchAccuracyTest(base.PolicyTest):
     def check_policy(self, a):
         from scripts.idle_intervals import intervals
 
-        start = 1800000000000  # 2027-01-15 08:00:00 UTC (04:00 VE)
+        start = work_watch.epoch('2027-01-15 16:00:00')  # 12:00 VE
         with a.app.app_context():
             db = a.get_db()
 

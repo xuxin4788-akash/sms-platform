@@ -18,7 +18,7 @@ class WatchBrowser(unittest.TestCase):
         from unittest.mock import patch
         from datetime import datetime, timedelta, timezone
         day = datetime.now(timezone.utc) - timedelta(hours=4)
-        clock=patch.object(a.work_watch,'now_ms',return_value=int(day.replace(hour=14).timestamp()*1000))
+        clock=patch.object(a.work_watch,'now_ms',return_value=int(day.replace(hour=16).timestamp()*1000))
         clock.start()
         self.addCleanup(clock.stop)
         self.addCleanup(V.teardown_db)
@@ -58,6 +58,7 @@ class WatchBrowser(unittest.TestCase):
             worker.click('#work-watch')
             worker.locator('.watch-dialog section button').first.wait_for()
             self.assertEqual(worker.locator('.watch-dialog section button').count(),1)
+            self.assertTrue(worker.locator('[data-lunch]').is_enabled())
             self.assertFalse(worker.locator('.watch-list').count())
             with a.app.app_context():
                 db=a.get_db()
@@ -146,4 +147,16 @@ class WatchBrowser(unittest.TestCase):
             self.assertEqual(sum(p.evaluate('pulses') for p in pages),3)
             pages[1].evaluate("WorkWatch.mount({role:'team_member',work_watch:true,id:9})")
             self.assertEqual(pages[1].evaluate('pulses'),2)
+            page=pages[1]
+            page.evaluate('''() => {
+                window.setTimeout=(fn,ms)=>{if(ms===60000)window.noon=fn};
+                WorkWatch.mount({role:'team_member',work_watch:true,id:9,
+                    server_ms:Date.parse('2027-01-15T15:59:00Z'),watch_end:Date.parse('2027-01-15T22:00:00Z')});
+            }''')
+            page.click('#work-watch')
+            lunch=page.locator('[data-lunch]')
+            self.assertTrue(lunch.is_disabled())
+            self.assertIn('12:00 VE 后开放',lunch.inner_text())
+            page.evaluate('noon()')
+            self.assertTrue(lunch.is_enabled())
             browser.close()

@@ -87,7 +87,7 @@ class TeamClock(base.PolicyTest):
                 work_watch.scan(a.get_db(),a._real_infin8linx_rows,a._parse_cdr_datetime)
         with patch.object(work_watch,'now_ms') as clock:
             for index,delay in enumerate((4200000,4200001,4500000)):
-                start=1800000000000+index*9000000
+                start=work_watch.epoch('2027-01-15 16:00:00')+index*2*work_watch.HOUR
                 clock.return_value=start
                 phase('lunch')
                 self.assertEqual(member.get('/api/auth/me').status_code,401)

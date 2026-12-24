@@ -96,6 +96,19 @@ const WorkWatch = (() => {
             parent.append(button);
             return button;
         }
+        // The server's monitoring window ends at 18:00 Caracas, six hours after lunch opens.
+        const untilLunch=user.watch_end-6*3600000-user.server_ms;
+        let lunchOpen=untilLunch<=0;
+        function showLunch(button) {
+            button.disabled=!lunchOpen;
+            button.textContent=lunchOpen ? t('Salir a almorzar · 70 min','午休签退 · 70 分钟')
+                : t('Almuerzo · Disponible desde las 12:00 VE','午休 · 12:00 VE 后开放');
+        }
+        const lunchTimer=worker && untilLunch>0 ? setTimeout(()=>{
+            lunchOpen=true;
+            const button=area.querySelector('[data-lunch]');
+            if(button)showLunch(button);
+        },untilLunch) : null;
         function shift(status) {
             btn.textContent=phase[status];
             if (!box.open || area.dataset.phase===status) return;
@@ -104,7 +117,9 @@ const WorkWatch = (() => {
                 'En turno se verifica la conexión y la última actividad (contactos, notas, llamadas y SMS). Data Agent recibe avisos de inactividad, desconexión y salida. Control hasta las 18:00 y cierre de sesión a las 02:00 (Venezuela).',
                 '上班期间检测连接及最近的联系人录入、催记、拨号和短信活动。无活动、掉线和退出提醒发给管辖你的 Data Agent。委内瑞拉时间 18:00 停止监控，次日 02:00 自动退出。')+'</p>';
             const set=target=>()=>{area.replaceChildren(); delete area.dataset.phase; refresh(target);};
-            action(area,t('Salir a almorzar · 70 min','午休签退 · 70 分钟'),set('lunch'));
+            const lunch=action(area,'',set('lunch'));
+            lunch.dataset.lunch='';
+            showLunch(lunch);
         }
         const date=ms=>new Date(ms).toLocaleString('sv-SE',{timeZone:'America/Caracas'});
         function draw(data) {
@@ -230,6 +245,7 @@ const WorkWatch = (() => {
         const stopTimer=worker && user.watch_end ? setTimeout(()=>clear(),user.watch_end-user.server_ms) : null;
         clear=()=>{
             clearTimeout(stopTimer);
+            clearTimeout(lunchTimer);
             disposed=true; ++seq; clearTimeout(timer); details=()=>{};
             document.removeEventListener('visibilitychange',wake);
             window.removeEventListener('online',wake);

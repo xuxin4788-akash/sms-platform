@@ -11,6 +11,7 @@ from flask import g, jsonify, request
 from .activity import HOUR, DAY, shift_window, enabled, record_mark, stop_at
 from .events import emit, INBOX_ROLE
 from database.locks import lock_users
+from core.time_utils import VE_TZ
 import business_policy
 
 TRANSITIONS = {'off': ('working',), 'break': ('working',), 'working': ('lunch',)}
@@ -118,6 +119,8 @@ def shift(db, user, target):
     day, end, _ = shift_window(now)
     phase = row['phase'] if row and row['since_ms'] >= day else 'off'
     lunch = phase=='break' and row['kind']=='lunch'
+    if target=='lunch' and datetime.fromtimestamp(now / 1000, VE_TZ).hour < 12:
+        return jsonify(error='El almuerzo solo está disponible a partir de las 12:00 (hora VE) / 午休仅在委内瑞拉时间 12:00 后开放'), 400
     if target not in TRANSITIONS[phase] or (lunch and target!='working'):
         return jsonify(error='Actualice el turno / 请刷新班次状态'), 409
     if target=='lunch' and now >= end:

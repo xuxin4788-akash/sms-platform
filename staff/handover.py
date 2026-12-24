@@ -32,7 +32,7 @@ def checkins(db, team, now):
     rows = db.execute(
         """SELECT uid,min(at_ms) AS first_ms FROM (
         SELECT uid,since_ms AS at_ms FROM work_watch
-          WHERE team=? AND phase='working' AND since_ms BETWEEN ? AND ?
+          WHERE team=? AND phase IN ('working','break') AND since_ms BETWEEN ? AND ?
         UNION ALL SELECT uid,at_ms FROM work_activity_mark
           WHERE team=? AND at_ms BETWEEN ? AND ?
         ) AS activity GROUP BY uid""",
