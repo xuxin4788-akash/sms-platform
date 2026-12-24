@@ -6,11 +6,12 @@ import re
 import secrets
 from uuid import uuid4
 
-from flask import g, jsonify, request, send_file, session
+from flask import g, jsonify, request, session
 from werkzeug.security import check_password_hash
 
 import business_policy
 from auth.passwords import hash_password
+from core.spreadsheet import attachment
 from database.locks import lock_users
 from . import accounts, application, attachments, rate_limit, risk, workflow
 from .bindings import close_bindings
@@ -509,8 +510,7 @@ def install(app,get_db,login_required,permissions):
                 for j,value in enumerate(values):
                     # Force literal text even for formula prefixes, URLs and leading zeros.
                     sheet.write_string(i,j,value or '')
-        stream.seek(0)
-        return send_file(stream,as_attachment=True,download_name='nomina.xlsx')
+        return attachment(stream, 'nomina.xlsx')
 
     @app.get('/api/staff/roster')
     @login_required

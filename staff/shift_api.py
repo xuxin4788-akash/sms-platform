@@ -5,10 +5,11 @@ from io import BytesIO
 import re
 from uuid import uuid4
 
-from flask import jsonify, request, send_file
+from flask import jsonify, request
 
 import business_policy
 from access_policy import lead_members
+from core.spreadsheet import attachment
 from database.locks import lock_users
 from . import handover as h
 from .bindings import close_bindings
@@ -262,5 +263,4 @@ def journal(db, user, team, export):
         for n, row in enumerate(result, 1):
             for j, key in enumerate(keys):
                 sheet.write_string(n, j, '' if row[key] is None else str(row[key]))
-    stream.seek(0)
-    return private(send_file(stream, as_attachment=True, download_name='relevos.xlsx'))
+    return attachment(stream, 'relevos.xlsx')

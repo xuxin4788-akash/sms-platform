@@ -1241,7 +1241,10 @@ class EmployeePortal(base.PolicyTest):
             if expected==2:
                 self.assertIn(book.active['I2'].value,(None,''))
             book.close()
-        res=clients['boss'].get(export+by_hr+'&country=ve&q=001234')
+        with patch('mimetypes.guess_type', return_value=(None, None)):
+            res=clients['boss'].get(export+by_hr+'&country=ve&q=001234')
+        self.assertEqual(res.mimetype, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        self.assertIn('filename=nomina.xlsx', res.headers['Content-Disposition'])
         self.assertEqual(res.headers['Cache-Control'],'private, no-store')
         self.assertEqual(res.headers['X-Content-Type-Options'],'nosniff')
         book=load_workbook(BytesIO(res.data))

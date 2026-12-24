@@ -262,7 +262,11 @@ class Handovers(base.PolicyTest):
         self.assertEqual(leader.get(log+'/export').status_code,403)
         filters='?event_type=approved_unbind&q=work0&date_from=2026-12-24&date_to=2026-12-24'
         self.assertEqual(len(owner.get(log+filters).json['rows']),1)
-        res=owner.get(log+'/export'+filters)
+        with patch('mimetypes.guess_type', return_value=(None, None)):
+            res=owner.get(log+'/export'+filters)
+        self.assertEqual(res.mimetype, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        self.assertIn('filename=relevos.xlsx', res.headers['Content-Disposition'])
+        self.assertEqual(res.headers['X-Content-Type-Options'], 'nosniff')
         self.assertEqual(res.headers['Cache-Control'],'private, no-store')
         ws=load_workbook(BytesIO(res.data)).active
         self.assertEqual(ws.max_row,2)

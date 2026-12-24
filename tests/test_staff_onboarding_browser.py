@@ -535,8 +535,10 @@ class ReviewBrowser(unittest.TestCase):
             expect(manager.locator('dialog textarea')).to_have_count(0)
             manager.click('dialog [data-log]')
             expect(manager.locator('dialog tbody tr')).to_have_count(2)
-            with manager.expect_download():
+            with manager.expect_download() as handover:
                 manager.click('dialog [data-export]')
+            self.assertEqual(handover.value.suggested_filename, 'relevos.xlsx')
+            self.assertIsNone(handover.value.failure())
             manager.click('dialog [data-close]')
             manager.evaluate("location.hash='#/dashboard'")
             expect(manager.locator('[data-attendance-slot]')).to_be_attached()
@@ -554,6 +556,7 @@ class ReviewBrowser(unittest.TestCase):
             with manager.expect_download() as downloaded:
                 manager.click('[data-export]')
             self.assertEqual(downloaded.value.suggested_filename,'nomina.xlsx')
+            self.assertIsNone(downloaded.value.failure())
             manager.click('[data-files]')
             manager.click('[data-preview=portrait]')
             expect(manager.locator('dialog .viewer img')).to_be_visible()
