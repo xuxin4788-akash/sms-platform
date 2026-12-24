@@ -62,10 +62,18 @@ function password(root,first){
     });
 }
 
+const milestones={training_issued_at:'Inicio de capacitación (VE)',confirmed_at:'Fecha de contratación (VE)'};
+function milestoneFields(p){
+    return Object.entries(milestones).map(([key,title])=>state.user.role==='admin'
+        ?`<label><span>${title}</span><input type="datetime-local" step="1" name="${key}" value="${esc((p[key]||'').replace(' ','T'))}"></label>`
+        :`<div><span>${title}</span><br>${plain(p[key])}</div>`).join('');
+}
+
 function editor(p,leads){
     const options=Object.fromEntries(regions(p.country).map(k=>[k,k]));
     return `<form data-edit autocomplete="off">
         <div class="hire-grid">
+        ${leads?milestoneFields(p):''}
         ${leads?`<label>Nombre completo<input name="full_name" value="${esc(p.full_name)}" required maxlength="100"></label>
         ${select('lead_id','Líder',{'':'Sin asignar',...people(leads)},p.lead_id||'')}`:''}
         <label>Telefono<input type="tel" name="contact_phone" value="${esc(p.contact_phone)}"></label>
@@ -87,6 +95,11 @@ function onEdit(host,p,send){
         delete data.repeat_payout;
         data.power_backup=new FormData(form).getAll('power_backup');
         if('lead_id' in data)data.lead_id=Number(data.lead_id)||null;
+        for(const key of Object.keys(milestones)){
+            if(!(key in data))continue;
+            const value=data[key].replace('T',' ');
+            data[key]=value.length===16?value+':00':value;
+        }
         for(const k of Object.keys(questions))data[k]=data[k]===''?null:Number(data[k]);
         const changes=Object.fromEntries(Object.entries(data).filter(([k,v])=>JSON.stringify(p[k]??'')!==JSON.stringify(v??'')));
         if(!Object.keys(changes).length)throw Error(t('Sin cambios'));
@@ -260,12 +273,12 @@ async function detail(root,id,leads,refresh){
 const counters={active:'Activos',resigned:'Baja',pending:'Solicitudes de cambio',payout_empty:'Sin Binance ID',portal_missing:'Sin cuenta personal'};
 function table(profiles,lead){
     if(!profiles.length)return '<p>Sin resultados</p>';
-    const columns=['Número de empleado','Nombre','País',...lead?[]:['Líder','Reclutador'],'Telefono','Estado',
+    const columns=['Número de empleado','Nombre','País',...lead?[]:['Líder','Reclutador',...Object.values(milestones)],'Telefono','Estado',
         ...lead?[]:['Binance ID','Acceso personal','Solicitudes','Acciones']];
     return `<div class="roster-scroll"><table><thead><tr>${columns.map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>
         ${profiles.map(p=>`<tr data-person="${esc(p.id)}">
             <td>${plain(p.number)}</td><td>${plain(p.full_name)}${lead?'':warning(p.blacklist_alert)}</td><td>${countries[p.country]}</td>
-            ${lead?'':`<td>${plain(p.lead_name)}</td><td>${plain(p.recruiter_name)}</td>`}
+            ${lead?'':`<td>${plain(p.lead_name)}</td><td>${plain(p.recruiter_name)}</td><td>${plain(p.training_issued_at)}</td><td>${plain(p.confirmed_at)}</td>`}
             <td>${plain(p.contact_phone)} ${lead&&p.contact_phone?'<button data-copy>Copiar teléfono</button>':''}</td>
             <td>${p.enabled?'En plantilla':'Baja'}</td>
             ${lead?'':`<td>${plain(p.payout_account)} ${p.payout_account?'<button data-copy>Copiar</button>':''}</td>

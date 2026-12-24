@@ -126,14 +126,19 @@ def matches(db, phone_hashes, identity_hash):
                                ('identity', identity_hash and r['identity_hash'] == identity_hash)) if hit]
 
 
+def redact_note(note):
+    # Never echo phone numbers, email addresses or document-like tokens in review notes.
+    reason = unicodedata.normalize('NFKC', note)
+    reason = re.sub(r'\S+@\S+|(?:\+?\d[ .()-]*){4,}|\b(?=[a-zA-Z0-9]*\d)[a-zA-Z0-9]{4,}\b',
+                    '***', reason)
+    return reason.strip()
+
+
 def alert(hits):
     if not hits:
         return None
-    # Never echo phone numbers, email addresses or document-like tokens in review notes.
-    reason = unicodedata.normalize('NFKC', hits[0]['reason'])
-    reason = re.sub(r'\S+@\S+|(?:\+?\d[ .()-]*){4,}|\b(?=[a-zA-Z0-9]*\d)[a-zA-Z0-9]{4,}\b',
-                    '***', reason)
-    return dict(fields=sorted({h['field'] for h in hits}), reason=reason.strip())
+    reason = redact_note(hits[0]['reason'])
+    return dict(fields=sorted({h['field'] for h in hits}), reason=reason)
 
 
 def alerts(db, rows):

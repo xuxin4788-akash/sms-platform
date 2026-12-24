@@ -229,9 +229,11 @@ def review(db,user,permissions,pid,data):
             changes['notes'] = text(data,'notes')
         risk.check(db,changes.get('phone_hash',p['phone_hash']),changes.get('identity_hash',p['identity_hash']),
                    p['country'],changes.get('contact_phone',p['contact_phone']))
-    elif action=='training_confirm' and not p['training_number']:
-        issued = issue(db)
-        changes.update(training_number=issued,training_issued_at=now)
+    elif action=='training_confirm':
+        changes['training_issued_at'] = p['training_issued_at'] or now
+        if not p['training_number']:
+            issued = issue(db)
+            changes['training_number'] = issued
     elif action=='training_pass':
         if (data.get('team_id',team)!=team or (role=='trainer' and team!=user['team_creator_id'])
                 or not db.execute('SELECT id FROM users WHERE id=? AND team_creator_id=?',(p['recruiter_id'],team)).fetchone()
@@ -245,7 +247,7 @@ def review(db,user,permissions,pid,data):
             raise StaffError(403)
         lead_valid(db,team,lead)
         issued = issue(db,lead,p['country'])
-        changes.update(number=issued,confirmed_at=now,enabled=1,lead_id=lead)
+        changes.update(number=issued,confirmed_at=p['confirmed_at'] or now,enabled=1,lead_id=lead)
     elif action=='reject':
         changes.update(reject_reason=note,rejected_at=now)
     elif target in ('hr_review','in_training') and stage in ('final_review','lead_review'):
@@ -269,5 +271,6 @@ def review(db,user,permissions,pid,data):
         from .accounts import create_account
         create_account(db,p)
         log(db,p,target,'portal_created',uid)
-    log(db,p,stage,action,uid,note,issued)
+    # A return clears the live assignment, but its audit keeps the deciding team.
+    log(db,dict(p,team_id=p['team_id'] or old['team_id']),stage,action,uid,note,issued)
     return dict(stage=target,revision=revision+1,issued_number=issued)

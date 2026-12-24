@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from flask import g, jsonify, request
 
-from . import application, risk, handover, shift_api
+from . import application, risk, handover, shift_api, reviews
 from .bindings import release
 from .directory import TRAINING, directory, leaders, teams
 from access_policy import lead_members
@@ -73,6 +73,8 @@ def install(app, get_db, login_required, lock, permissions):
             return shift_api.private(jsonify(teams=options,team=team,**result))
 
         data = request.get_json(silent=True)
+        if isinstance(data,dict):
+            reviews.date_fields(user,data)
         if request.path=='/api/staff/profiles' and isinstance(data,dict):
             if data.setdefault('action','create')!='create':
                 return invalid

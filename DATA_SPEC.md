@@ -18,7 +18,7 @@
 | `team_admin`（团队管理员） | 自己 + 自己 `team_creator_id` 下的所有成员 | `created_by IN (SELECT id FROM users WHERE id=? OR team_creator_id=?)` |
 | `team_member`（团队成员） | 仅自己的行 | `created_by = ?` |
 | `data_agent`（只读） | 仅授权报告中的有效同团队员工，逐项授权 | `access_grants` 关联查看者、团队管理员和员工，按业务过滤 |
-| `hr_recruiter`、`trainer` | 人事仅入职工作台；获权培训员可共享本队培训池的监控、改密及在训绑号权限 | 人事按永久归属，培训按在审阶段或本人审核流水 |
+| `hr_recruiter`、`trainer` | 人事仅入职工作台；获权培训员可共享本队培训池的监控、改密及在训绑号权限 | 人事按永久归属，培训按本队在审阶段或本人经手的本队档案查看审核反馈 |
 | 自定义角色 | 等同 member，除非勾选了团队级菜单权限（由 `role_permissions` 驱动） | 同上 |
 
 > 角色解析唯一入口：`get_me` 读 `role_permissions`。`team` 过滤（按 team_admin）与 `sender` 过滤（按单账号）都会通过 `_resolve_team_scope_filter` 收敛到当前角色可见范围——超出即被钳制。
@@ -628,9 +628,14 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - 由数据库所有者显式运行 `deploy/install-staff.sql`。在事务内登记 staff v3，给 users 增加 must_change_password，给 staff_invite_links、staff_profiles、staff_lead_codes 增加 country（旧记录默认 ve）。staff_profiles 增加 portal_user_id、收款与离职字段。staff_portal_user 部分唯一索引约束一人一号。staff_profile_change_requests 保存变更前值、申请值及审批轨迹，staff_change_one_pending 限每人一条待审。sms_runtime 无 CREATE，新表仅授 SELECT、INSERT、UPDATE。运行时仅核验契约。迁移前排查重名自定义角色 staff_member，须备份并验证可恢复性，旧 v2 镜像的版本契约不接受 v3。
 - 招聘链接和手工建档选择国家。委内瑞拉 ve 为默认值，居住地限 24 州，玻利维亚 bo 限 9 省。公开申请只继承链接国家。新录身份证号限 64 字符，NFKC 规范化并移除空白、点号、逗号和连字符后须匹配 [A-Za-z0-9]{4,48}。指纹和密文均使用归整后的值，不回填历史记录。保留 v2 的历史指纹归一化和密钥域。
 - 人事初审 hr_review 无工号。培训员在 training_review 核对资料后 training_confirm 发 TR-XXXX，进入 in_training。training_pass 在同一事务释放全部在训绑定，由招聘人确定团队，清空 lead_id 并进入 lead_review。本队团队管理员或系统管理员选择本队有效组长，lead_approve 在一次事务内发正式工号、开个人账号并确认入职，取消终审。淘汰和退回培训必填原因。历史 final_review 仍可由相同角色确认。
+- 审核通过可填反馈，退回或拒绝必填原因，最多 500 字，保存在 staff_review_log.note。在训队列最近一次培训流转为 return_to_training 时，培训员可见 latest_feedback，重新送审或复训后标记消失。详情 events 仅展示入职流程动作、审核人、阶段、发号、时间及反馈。
+- GET /api/staff/candidates?history=1 按 occurred_at 倒序，最多 500 条。trainer 仅查本队本人经手档案的审核和反馈，team_admin 仅查本队（含尚未分队的本队招聘档案），admin 可跨队并按 team_id 筛选。退回清空档案归属时保留审核时的团队。其他角色禁止查询。审核记录排除 blacklist_hit、证件、联系方式、收款和账号操作日志，培训员反馈中常见电话、邮箱及证件样式的值脱敏。响应使用 private, no-store。
+- action=approved 包括初审通过、确认培训、培训通过和转正式，returned 包括各阶段退回，rejected 为拒绝，all 同时包含其他允许的流程动作。date_from 和 date_to 按委内自然日取起始日零点至结束日次日零点的左闭右开区间。q 匹配姓名、培训号、工号或备注。记录展示档案当前状态和当前里程碑时间，事件时间与该次发号取自原日志。
+- training_confirm 首次写 training_issued_at，lead_approve 或 final_confirm 首次写 confirmed_at，已有值保留。存库为 naive UTC，候选人和审核记录由前端转换至 America/Caracas，花名册列表、详情和 nomina.xlsx 直接返回委内时间，精确到秒。空值不推算、不回填。
+- 仅 admin 可通过 PUT /api/staff/roster/<pid> 携带 revision 更正两项时间。接受委内日期（当天零点）或日期加时分、时分秒，日期与时间用 T 或空格分隔。空串或 null 清除，仅校验并更新提交字段，合并后入职不得早于培训。事务内向 staff_review_log 追加 edit_dates，记录操作者及修改前后的委内时间，不改原审核记录。入职时间仍参与既有绑定归属判断，更正时应核对实际入职日。
 - 仅系统管理员按 (lead_id, country) 设置全球唯一代号。新代号为 1–2 位大写 ASCII 字母或数字，旧代码保留至 8 位。正式工号 X-YYY 按国家独立行锁计数，从 1 或指定的更高起点起，至少三位补零，超过 999 顺延。修改代号保留序号下界，忽略中间空缺并跳过重名登录名。离职永久占号。配置代号时扫描历史最大号，手工补录命中本队有效代号的高序号时同步推进计数器。日常发号锁定计数器，按精确工号及有效登录名逐号检查冲突。
 - 审核与花名册详情仅展示同团队工作账号绑定历史，按委内瑞拉自然日汇总。员工历史操作记录链接跳至 `#/agent-report?accounts=…&start=…&end=…&team=…&staff=…`，日期固定、成员预筛，只有系统管理员可指定团队。查询依旧需要综合报表授权，链接不扩权。按日预筛不会裁剪日内分钟。
-- 独立 `#/staff-roster` 只向系统管理员和具有 users、manage 的本队管理员开放。按团队、状态、国家、组长、收款、账号、待审、关键词筛选分页，支持 revision 编辑、补开、重置、注销在职状态与审批。更换组长前先解绑。正式员工照片和简历按花名册权限访问，不依赖招聘开关。team_summary 为本团队全部正式档案的全局计数，filtered_total 按筛选统计。审批队列按团队集中展示。仅管理员或另具 export 权限的花名册管理者可按当前筛选导出发薪核对 XLSX，不受分页限制，仅含工号、姓名、国家、组长、状态、个人号保留截止日、Binance ID 和电话，均按文本写入。正式组长 data_agent 持有效 group_lead 可在 `#/lead-staff` 只读本组正式员工的 ID、工号、姓名、电话、国家、在职状态，不返回证件、收款资料、审批单。
+- 独立 `#/staff-roster` 只向系统管理员和具有 users、manage 的本队管理员开放。按团队、状态、国家、组长、收款、账号、待审、关键词筛选分页，支持 revision 编辑、补开、重置、注销在职状态与审批。更换组长前先解绑。正式员工照片和简历按花名册权限访问，不依赖招聘开关。team_summary 为本团队全部正式档案的全局计数，filtered_total 按筛选统计。审批队列按团队集中展示。仅管理员或另具 export 权限的花名册管理者可按当前筛选导出发薪核对 XLSX，不受分页限制，包含工号、姓名、国家、组长、状态、个人号保留截止日、Binance ID、电话、招聘 RH、培训开始时间及入职时间，均按文本写入。正式组长 data_agent 持有效 group_lead 可在 `#/lead-staff` 只读本组正式员工的 ID、工号、姓名、电话、国家、在职状态，不返回证件、收款资料、审批单。
 - `staff_member` 新建时写入 team_creator_id，登录名为正式工号，独立于工作账户与配额、通信、结算、分机、打卡、培训池及凌晨下线。只可进入 `#/my-profile`，仅看本人照片。初始或重置密码 123456 必须先修改，8–128 位、无首尾空白、ASCII 字母/数字/可打印符号至少两类、不可沿用旧密码。IP 每分钟 30 次、账号 5 次。改密轮换令牌。重置清会话。禁止单删、批删及普通用户管理变更。
 - 手工建档提供证件号时，指纹、密文及 staff_document_log 在同一事务保存。个人账号改密后，`GET /api/staff-portal/me` 的 missing_fields 只列本人缺项。证件指纹与密文必须同时存在，缺一时须与留存值匹配。身份证正面和自拍照分别认可未删除的 OSS 附件或旧版加密文档。邮箱、居住州省、备用供电方式必填，选择其他须说明。只有 VE 缺少收款账号时提示补填，BO 不显示 Binance ID 输入框。
 - `POST /api/staff-portal/complete-profile` 以 multipart 一次补齐全部缺项，禁止覆盖已有值。上传照片后重新锁定本人账号及档案，复核缺项、黑名单和跨团队证件重复，登记加密附件并写 profile_first_complete。无缺项返回 409。不会批量回填历史资料。

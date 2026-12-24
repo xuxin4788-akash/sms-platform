@@ -14,6 +14,10 @@ A team-oriented SMS marketing management platform with Spanish (es) UI. Built wi
 - **前端渲染**：后端返回 UTC naive 字符串 → 前端 `formatDate`/`parseAppDate`（把 naive 视为 UTC + 追加 Z → `Intl` 以 `APP_TZ='America/Caracas'` 转 VE）；后端已转 VE 的字段（voice 页面）前端**直接展示字符串，不再二次 formatDate**（额外 -4h 会把"当天"显示成前一天）。
 - **定时任务**（auto-clear 等后台循环）按 VE 时间判断执行（`datetime.utcnow()-4h`），不依赖服务器本地。
 
+## 入职反馈与档案时间
+- 候选人审核记录按动作白名单投影，禁止把完整审计日志传给培训员。培训队列按本队在审范围，反馈历史还须验证本人经手。团队管理员限定本队，系统管理员可筛选团队。详情事件、队列反馈与历史查询均须排除 blacklist_hit，培训员备注使用脱敏值。所有动态内容转义。
+- 培训确认和正式入职只在对应时间缺失时写入 UTC。花名册及 XLSX 已转委内时间，前端不可再次转换。仅 admin 可在带 revision 的档案更新中更正或清除这两项时间，校验先后顺序并在同一事务追加 edit_dates 审计，禁止回写历史日志。复用 staff v4 现有字段，无需迁移。
+
 ## 工作账号缺卡提醒
 - 每日 America/Caracas 09:30 起，仅对开启 work_watch 的团队显示缺卡提醒。侧栏显示账号数，数据面板和工作账号绑定页双重标红。补签保留迟到标记，一键选择排除已补签账号。
 - 禁止后台自动解绑或重置密码。仅 admin 或有权限的本队 team_admin 确认后执行缺卡解绑。按 DATA_SPEC.md 在事务内核对当日截止时刻、绑定及打卡，记录实际操作人和 no_checkin_unbind。组长 09:30 前可直接解绑，之后只能申请。

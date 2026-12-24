@@ -18,6 +18,7 @@ from .bindings import close_bindings
 from .directory import teams, leaders
 from .risk import StaffError
 from .workflow import integer, text
+from . import reviews
 
 EDITABLE = {'email','contact_phone','residence_state','power_backup','power_backup_other',
             'payout_account',*application.QUESTIONS}
@@ -443,7 +444,7 @@ def install(app,get_db,login_required,permissions):
         LEFT JOIN users r ON r.id=p.recruiter_id AND r.team_creator_id=p.team_id
         LEFT JOIN staff_profile_change_requests c ON c.profile_id=p.id AND c.team_id=p.team_id AND c.status='pending'
         WHERE """
-    columns = f"""SELECT p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,
+    columns = f"""SELECT p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,p.training_issued_at,p.confirmed_at,
         p.portal_user_id,p.portal_access_until,u.must_change_password,p.payout_account,c.id AS pending,
         l.username AS lead_name,r.id AS recruiter_id,{workflow.RECRUITER_NAME} AS recruiter_name"""
 
@@ -501,12 +502,13 @@ def install(app,get_db,login_required,permissions):
         with Workbook(stream,{'in_memory':True,'strings_to_formulas':False,'strings_to_urls':False}) as book:
             sheet = book.add_worksheet('Nómina')
             sheet.freeze_panes(1,0)
-            sheet.set_column(0,8,23)
-            sheet.write_row(0,0,['Número','Nombre','País','Líder','Estado','Acceso hasta','Binance ID','Teléfono','Reclutador'],
+            sheet.set_column(0,10,26)
+            sheet.write_row(0,0,['Número','Nombre','País','Líder','Estado','Acceso hasta','Binance ID','Teléfono','Reclutador','Inicio de capacitación (VE)','Fecha de contratación (VE)'],
                             book.add_format({'bold':True,'bg_color':'#DDEEFF'}))
             for i,p in enumerate(rows,1):
                 values = (p['number'],p['full_name'],p['country'].upper(),p['lead_name'],
-                          'Activo' if p['enabled'] else 'Baja',last_day(p),p['payout_account'],p['contact_phone'],p['recruiter_name'])
+                          'Activo' if p['enabled'] else 'Baja',last_day(p),p['payout_account'],p['contact_phone'],p['recruiter_name'],
+                          reviews.local(p['training_issued_at']),reviews.local(p['confirmed_at']))
                 for j,value in enumerate(values):
                     # Force literal text even for formula prefixes, URLs and leading zeros.
                     sheet.write_string(i,j,value or '')
@@ -539,7 +541,7 @@ def install(app,get_db,login_required,permissions):
         return jsonify(team_id=team,teams=choices,leads=leaders(db,team),page=page,page_size=size,
                        recruiters=[dict(r) for r in recruiters],
                        team_summary=team_summary,filtered_total=summary['total'],can_export=can_export(db,team),
-                       profiles=[dict(r,blacklist_alert=alerts.get(r['id']),expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
+                       profiles=[dict(r,**{k:reviews.local(r[k]) for k in reviews.DATES},blacklist_alert=alerts.get(r['id']),expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
 
     @app.route('/api/staff/roster/<pid>',methods=['GET','PUT'])
     @login_required
@@ -550,16 +552,21 @@ def install(app,get_db,login_required,permissions):
             recruiter = db.execute(f"""SELECT r.id AS recruiter_id,{workflow.RECRUITER_NAME} AS recruiter_name
                 FROM users r WHERE r.id=? AND r.team_creator_id=?""",(p['recruiter_id'],p['team_id'])).fetchone()
             owner = dict(recruiter) if recruiter else dict(recruiter_id=None,recruiter_name=None)
-            return jsonify(**owner,**view(p),**history(db,p),blacklist_alert=risk.alerts(db,[p])[pid],notes=p['notes'],revision=p['revision'],lead_id=p['lead_id'],
+            details = view(p)
+            details.update({k:reviews.local(p[k]) for k in reviews.DATES})
+            return jsonify(**owner,**details,**history(db,p),blacklist_alert=risk.alerts(db,[p])[pid],notes=p['notes'],revision=p['revision'],lead_id=p['lead_id'],
                            portal_user_id=p['portal_user_id'],expired=accounts.expired(p),resign_reason=p['resign_reason'],
                            requests=requests_for(db,"c.profile_id=? AND c.status='pending'",(pid,)))
         data = payload()
+        dates = reviews.date_fields(g.user,data)
         lead = integer(data,'lead_id') if data.get('lead_id') is not None else None
         p,bindings = managed(db,pid,True,lead)
         if integer(data,'revision')!=p['revision']:
             raise StaffError(409)
         data.pop('revision')
         extra = {}
+        if dates:
+            extra,note = reviews.edit_dates(p,data)
         if 'notes' in data:
             extra['notes'] = text(data,'notes')
             data.pop('notes')
@@ -581,6 +588,12 @@ def install(app,get_db,login_required,permissions):
             raise StaffError()
         modify(db,p,extra)
         p.update(extra)
+        if dates:
+            # A correction is not a new lead assignment.
+            audit = dict(p,lead_id=None)
+            if set(extra)<=set(reviews.DATES)|{'updated_at'}:
+                return finish(db,audit,'edit_dates',note)
+            workflow.log(db,audit,p['stage'],'edit_dates',g.user['id'],note)
         return finish(db,p,'roster_edit')
 
     @app.post('/api/staff/roster/<pid>/portal')

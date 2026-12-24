@@ -263,12 +263,62 @@ class Onboarding(base.PolicyTest):
         step('other',pid,8,'lead_approve',403)
         step('one',pid,8,'reassign_lead',403,lead_id=ids['two'])
         self.assertIsNone(call('boss',C+'/'+pid)['lead_id'])
-        step('boss',pid,8,'return_to_training',reason='again')
+        step('boss',pid,8,'lead_approve',403,confirmed_at='2025-01-01')
+        step('boss',pid,8,'return_to_training',400)
+        step('boss',pid,8,'return_to_training',reason='again test@example.org')
+        waiting = call('teach',C)['candidates'][0]
+        self.assertTrue(waiting['training_issued_at'])
+        self.assertIsNone(waiting['confirmed_at'])
+        self.assertEqual(waiting['latest_feedback']['note'],'again ***')
+        event = call('teach',C+'/'+pid)['events'][-1]
+        self.assertEqual((event['actor_name'],event['note'],event['to_stage']),('boss','again ***','in_training'))
         step('teach',pid,9,'training_pass')
         step('boss',pid,10,'lead_approve',409,lead_id=ids['one'])
         step('boss',pid,10,'lead_approve',403,lead_id=ids['other'])
         call('root',K,dict(lead_id=ids['one'],code='a'))
-        self.assertEqual(step('boss',pid,10,'lead_approve',lead_id=ids['one'])['issued_number'],'A-001')
+        step('boss',pid,10,'lead_approve',400,lead_id=ids['one'],reason='x'*501)
+        self.assertEqual(step('boss',pid,10,'lead_approve',lead_id=ids['one'],reason='Bien')['issued_number'],'A-001')
+        hist = C+'?history=1'
+        for who in ('hr','one','member'):
+            call(who,hist,status=403)
+        call('teach',hist+'&team_id='+str(ids['other']),status=403)
+        call('boss',hist+'&team_id='+str(ids['other']),status=403)
+        call('boss',hist+'&action=bad',status=400)
+        call('boss',hist+'&date_from=2025-02-29',status=400)
+        self.assertFalse(call('root',hist+'&team_id='+str(ids['other']))['history'])
+        self.assertFalse(call('coach',hist)['history'])
+        for who in ('teach','boss','root'):
+            result = call(who,hist+'&action=approved&q=bien')['history']
+            self.assertEqual(len(result),1)
+            item = result[0]
+            self.assertEqual((item['issued_number'],item['target_lead_name'],item['actor_name']),('A-001','one','boss'))
+            self.assertEqual(item['recruiter_name'],'Ana RH')
+            self.assertEqual(item['current_stage'],'confirmed')
+            self.assertTrue(item['confirmed_at'])
+            self.assertTrue(item['training_issued_at'])
+            self.assertFalse({'email','contact_phone','identity','identity_hash','payout_account','blacklist_alert'} & item.keys())
+            self.assertEqual(call(who,hist+'&action=returned&q=again')['history'][0]['profile_id'],pid)
+        self.assertTrue(call('boss',hist+'&q=A-001')['history'])
+        self.assertTrue(call('boss',hist+'&q=TR-0001')['history'])
+        self.assertFalse(call('boss',hist+'&date_to=2001-01-01')['history'])
+        with a.app.app_context():
+            from staff.workflow import log, profile
+            db=a.get_db()
+            log(db,profile(db,pid),'confirmed','blacklist_hit',team,'private-hit')
+            db.commit()
+        self.assertFalse(call('teach',hist+'&q=private-hit')['history'])
+        self.assertFalse(call('teach',hist+'&q=example.org')['history'])
+        self.assertNotIn('test@example.org',str(call('teach',hist)))
+        from datetime import datetime
+        with a.app.app_context(), patch('staff.workflow.datetime') as clock:
+            db=a.get_db()
+            for hour in (3,4):
+                clock.utcnow.return_value=datetime(2025,2,2,hour)
+                log(db,profile(db,pid),'lead_review','lead_approve',team,'boundary'+str(hour))
+            db.commit()
+        day=hist+'&date_from=2025-02-01&date_to=2025-02-01&q=boundary'
+        self.assertEqual([r['note'] for r in call('boss',day)['history']],['boundary3'])
+        self.assertFalse(call('boss',hist+'&q=private-hit')['history'])
         block = call('root',B,dict(profile_id=pid,reason='review'),201)['id']
         call('one',S,bind,409)
         with a.app.app_context():
@@ -323,6 +373,7 @@ class Onboarding(base.PolicyTest):
             kwargs = assign if rev==3 else {'reason':'closed'} if rev==4 else {}
             step(who,extra,rev,action,**kwargs)
         self.assertEqual(call('root',C+'/'+extra)['stage'],'rejected')
+        self.assertEqual(call('teach',hist+'&action=rejected&q=closed')['history'][0]['profile_id'],extra)
         self.assertEqual(call('root',H)['recruiters'][0]['counts']['confirmed'],3)
         # The cohort includes a rejected trainee and a previously retrained hire.
         summary = call('hr',H)['recruiters'][0]
@@ -611,6 +662,10 @@ class TenantIsolation(base.PolicyTest):
         review(ta,pid,2,'training_confirm')
         review(ta,pid,3,'training_pass',403,team_id=ids['beta'],lead_id=ids['lead_b'])
         review(ta,pid,3,'reject',reason='private reason')
+        for viewer in (tb,beta):
+            self.assertEqual(viewer.get(C+'?history=1&q=private').json['history'],[])
+        self.assertEqual(alpha.get(C+'?history=1&action=rejected').json['history'][0]['profile_id'],pid)
+        self.assertFalse(admin.get(C+'?history=1&team_id='+str(ids['beta'])).json['history'])
         self.assertEqual(admin.put('/api/users/%s'%ids['ta'],json=dict(team_creator_id=ids['beta'])).status_code,409)
         apply(url2)
         second = hb.get(C).json['candidates'][0]['id']
@@ -1233,6 +1288,31 @@ class EmployeePortal(base.PolicyTest):
         call('boss',path,dict(revision=row['revision'],notes='a'*501),400,'PUT')
         call('boss',path,dict(revision=row['revision'],notes='Memo',full_name='=2+3'),method='PUT')
         self.assertEqual(call('boss',path)['notes'],'Memo')
+        rev=call('boss',path)['revision']
+        dates=dict(revision=rev,training_issued_at='2025-01-02T19:30',confirmed_at='2025-01-03 21:04:05')
+        for who in ('boss','hr','lead','coach','work'):
+            call(who,path,dates,403,'PUT')
+        call('root',path,dict(dates,confirmed_at='2025-01-01'),400,'PUT')
+        call('root',path,dict(dates,confirmed_at='2025-02-30'),400,'PUT')
+        call('root',path,dates,method='PUT')
+        call('root',path,dates,409,'PUT')
+        call('root',path,dict(revision=rev+1,training_issued_at='2025-01-04'),400,'PUT')
+        for record in (call('boss',path),call('boss',R+'?q=001234')['profiles'][0]):
+            self.assertEqual(record['training_issued_at'],'2025-01-02 19:30:00')
+            self.assertEqual(record['confirmed_at'],'2025-01-03 21:04:05')
+        with a.app.app_context():
+            db=a.get_db()
+            row=db.execute('SELECT training_issued_at,confirmed_at FROM staff_profiles WHERE id=?',(pid,)).fetchone()
+            self.assertEqual(str(row['training_issued_at']),'2025-01-02 23:30:00')
+            self.assertEqual(str(row['confirmed_at']),'2025-01-04 01:04:05')
+            audits=db.execute("SELECT actor,note FROM staff_review_log WHERE action='edit_dates' AND profile_id=?",(pid,)).fetchall()
+            self.assertEqual(len(audits),1)
+            self.assertEqual(audits[0]['actor'],ids['root'])
+            self.assertIn('2025-01-03 21:04:05',audits[0]['note'])
+        for who in ('boss','coach','root','hr','lead','work'):
+            res=clients[who].get(C+'?history=1')
+            self.assertEqual(res.headers['Cache-Control'],'private, no-store')
+
         from openpyxl import load_workbook
         from io import BytesIO
         for query,expected in [('?q=LEG-025',2), (by_hr+'&q=LEG-025',1)]:
@@ -1249,10 +1329,15 @@ class EmployeePortal(base.PolicyTest):
         self.assertEqual(res.headers['X-Content-Type-Options'],'nosniff')
         book=load_workbook(BytesIO(res.data))
         sheet=book.active
-        self.assertEqual((sheet.max_row,sheet.max_column),(2,9))
+        self.assertEqual((sheet.max_row,sheet.max_column),(2,11))
         self.assertEqual((sheet['I2'].value,sheet['I2'].data_type),('=RH','s'))
         self.assertEqual((sheet['B2'].value,sheet['B2'].data_type,sheet['G2'].value),('=2+3','s','001234'))
-        self.assertEqual(list(sheet.values)[0],('Número','Nombre','País','Líder','Estado','Acceso hasta','Binance ID','Teléfono','Reclutador'))
+        self.assertEqual(list(sheet.values)[0],('Número','Nombre','País','Líder','Estado','Acceso hasta','Binance ID','Teléfono','Reclutador','Inicio de capacitación (VE)','Fecha de contratación (VE)'))
+        self.assertEqual((sheet['J2'].value,sheet['K2'].value),('2025-01-02 19:30:00','2025-01-03 21:04:05'))
+        call('root',path,dict(revision=rev+1,training_issued_at='2025-01-01'),method='PUT')
+        self.assertEqual(call('boss',path)['training_issued_at'],'2025-01-01 00:00:00')
+        call('root',path,dict(revision=rev+2,training_issued_at='',confirmed_at=None),method='PUT')
+        self.assertIsNone(call('boss',path)['confirmed_at'])
         book.close()
         call('boss',path,dict(revision=call('boss',path)['revision'],full_name='New Name'),method='PUT')
         call('boss',path+'/revoke-access',{},409)

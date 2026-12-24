@@ -4,6 +4,12 @@
     'use strict';
     const labels = window.panelLabels;
     Object.assign(labels, {
+        'Historial de revisiones':'审核记录','Mis revisiones y comentarios':'我的审核与反馈','Corrección de fechas':'更正时间',
+        'Inicio de capacitación (VE)':'培训开始时间（委内）','Fecha de contratación (VE)':'入职时间（委内）',
+        'Comentario o motivo (opcional al aprobar, obligatorio al devolver o descartar)':'反馈或说明（通过可选填，退回/拒绝必填）',
+        'Comentario o motivo':'反馈或原因','Revisor':'审核人','Etapa actual':'当前阶段','Revisión (VE)':'审核时间（委内）',
+        'Devuelto':'已退回','Devueltos':'已退回','Aprobados':'已通过','Descartados':'已拒绝',
+        'Resultado':'结果','Código de capacitación':'培训号','Sin revisiones':'暂无审核记录',
         'Relevos diarios':'每日换班流水','Contraseñas nuevas':'新密码回执','Guárdalas antes de cerrar.':'仅显示一次，请在关闭前保存。',
         'Antes de las 09:30 VE · sin aprobación':'委内时间 09:30 前 · 组长免审解绑',
         'Desde las 09:30 VE · los líderes necesitan aprobación':'委内时间 09:30 起 · 组长解绑需审批',

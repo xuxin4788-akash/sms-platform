@@ -7,7 +7,7 @@ import {preview} from './preview.js';
 
 const stages={hr_review:'Revisión de RR. HH.',training_review:'Ingreso a capacitación',in_training:'En capacitación',
     lead_review:'Decisión del equipo',final_review:'Aprobación final',confirmed:'Contratado',rejected:'Descartado'};
-const actions={apply:'Postulación',create:'Registro manual',edit:'Edición',hr_approve:'Enviar a capacitación',
+const actions={edit_dates:'Corrección de fechas',apply:'Postulación',create:'Registro manual',edit:'Edición',hr_approve:'Enviar a capacitación',
     training_confirm:'Asignar código de capacitación',training_pass:'Aprobar capacitación',retrain:'Repetir capacitación',
     lead_approve:'Asignar líder y contratar',return_to_training:'Devolver a capacitación',return_to_hr:'Devolver a RR. HH.',
     final_return:'Devolver al líder',final_confirm:'Emitir número de empleado',reject:'Descartar',
@@ -16,7 +16,7 @@ const moves={hr_review:['hr_approve'],training_review:['training_confirm','retur
     in_training:['training_pass','retrain'],lead_review:['lead_approve','return_to_training'],
     final_review:['lead_approve','return_to_training']};
 const tabs={queue:'Solicitudes',links:'Enlaces de postulación',entry:'Registro manual',summary:'Embudo de contratación',
-    history:'Mis revisiones',codes:'Códigos de líderes',blocks:'Lista de bloqueo',directory:'Personal y cuentas de trabajo'};
+    history:'Mis revisiones y comentarios',codes:'Códigos de líderes',blocks:'Lista de bloqueo',directory:'Personal y cuentas de trabajo'};
 const esc=v=>escapeHtml(String(v??'—'));
 const plain=v=>`<span translate="no">${esc(v)}</span>`;
 function linkTitle({source,label}){
@@ -40,11 +40,37 @@ function filterResults(area){
         row.hidden=!!select.value&&row.dataset.owner!==select.value;
     });
 }
-const stamp=v=>v?formatDate(v):'—';
+const stamp=v=>v?esc(formatDate(v)):'—';
+const milestones=p=>[
+    ['Inicio de capacitación (VE)',p.training_issued_at],
+    ['Fecha de contratación (VE)',p.confirmed_at]
+].filter(([,value])=>value).map(([title,value])=>`<small><span>${title}</span> · ${stamp(value)}</small>`).join('');
 const request=(path,body)=>api('/api/staff/'+path,body?{method:'POST',body}:{});
-const options=rows=>'<option value="">—</option>'+rows.map(r=>`<option value="${r.id}" translate="no">${esc(r.username)}</option>`).join('');
+const options=rows=>'<option value="">—</option>'+rows.map(r=>`<option value="${esc(r.id)}" translate="no">${esc(r.username)}</option>`).join('');
 const flags=p=>p.qualification_flags.map(k=>`<span class="flag">${names[k]}</span>`).join('');
-const eventList=events=>events.map(r=>`<p>${stamp(r.occurred_at)} · <span>${actions[r.action]||esc(r.action)}</span> ${plain(r.note||r.issued_number||'')}</p>`).join('');
+const eventList=events=>events.map(r=>`<p>${stamp(r.occurred_at)} · ${plain(r.actor_name)}
+    · <span>${esc(actions[r.action]||r.action)}</span> ${plain(r.issued_number||'')} ${plain(r.note||'')}</p>`).join('');
+
+function historyTable(rows){
+    if(!rows.length)return '<p>Sin revisiones</p>';
+    const titles=['Revisión (VE)','Nombre','Código de capacitación','Número de empleado','Líder','Reclutador',
+        'Inicio de capacitación (VE)','Fecha de contratación (VE)','Resultado','Comentario o motivo','Revisor','Etapa actual'];
+    return `<div class="roster-scroll"><table class="review-history">
+        <thead><tr>${titles.map(t=>`<th>${t}</th>`).join('')}</tr></thead>
+        <tbody>${rows.map(r=>`<tr>
+            <td>${stamp(r.occurred_at)}</td><td>${plain(r.full_name)}</td><td>${plain(r.training_number)}</td>
+            <td>${plain(r.number||(r.action!=='training_confirm'&&r.issued_number)||'—')}</td>
+            <td>${plain(r.target_lead_name)}</td><td>${plain(r.recruiter_name)}</td>
+            <td>${stamp(r.training_issued_at)}</td><td>${stamp(r.confirmed_at)}</td>
+            <td>${esc(actions[r.action]||r.action)}</td><td class="feedback-note">${plain(r.note||'—')}</td>
+            <td>${plain(r.actor_name)}</td><td>${esc(stages[r.current_stage]||r.current_stage)}</td>
+        </tr>`).join('')}</tbody></table></div>`;
+}
+
+function feedback(hit){
+    return hit?`<strong class="review-return"><span>Devuelto</span> · ${plain(hit.note)}</strong>`:'';
+}
+
 const failure='No se pudo completar la operación. Actualiza y revisa los datos.';
 
 export function warningBar(count){
@@ -73,13 +99,13 @@ async function review(root,p,refresh){
         <button data-close>Cerrar</button></div>
         ${warning(p.blacklist_alert)}<div class="steps">${Object.keys(moves).filter(k=>k!=='final_review'||p.stage===k).map(k=>`<span aria-current="${p.stage===k}">${stages[k]}</span>`).join('')}</div>
         <div class="split"><section><strong>${stages[p.stage]}</strong> · ${stamp(p.created_at)}
-        ${channel(p)} · ${p.country==='bo'?'Bolivia':'Venezuela'}${activity(p)}<p>${plain(p.number||p.training_number)}</p>${flags(p)}
+        ${channel(p)} · ${p.country==='bo'?'Bolivia':'Venezuela'}${activity(p)}<p>${plain(p.number||p.training_number)}</p>${milestones(p)}${flags(p)}
         ${p.history?.length?`<h3>Otras postulaciones</h3>${p.history.map(h=>`<p>${stamp(h.created_at)} · <b>${stages[h.stage]}</b> ${plain(h.reject_reason||'')}</p>`).join('')}`:''}
         <dl>${answers}</dl><p>${plain(p.notes||'')}</p>
         ${choices.length?`<form><div data-placement></div>
-        <textarea name="reason" maxlength="500" placeholder="Motivo para devolver o descartar"></textarea>
+        <textarea name="reason" maxlength="500" placeholder="Comentario o motivo (opcional al aprobar, obligatorio al devolver o descartar)"></textarea>
         <div class="hire-actions">${[...choices,'reject'].map((k,i)=>`<button class="${i===0?'primary':k==='reject'?'danger':''}" value="${k}">${actions[k]}</button>`).join('')}</div></form>`:''}
-        <p role="alert"></p><h3>Historial de revisión</h3>${eventList(p.reviews||p.events)}
+        <p role="alert"></p><h3>Historial de revisión</h3>${eventList(p.events)}
         </section><section data-docs></section></div>`;
     const language=dialog.querySelector('[data-review-lang]');
     const picker=document.querySelector('.topbar .language-picker');
@@ -221,12 +247,12 @@ export async function codeEditor(area,fixedTeam){
 
 export function mount(root){
     const viewer=state.user, admin=viewer.role==='admin', hr=viewer.role==='hr_recruiter', trainer=viewer.role==='trainer';
-    const menu=admin?['queue','links','entry','summary','codes','blocks','directory']:
+    const menu=admin?['queue','history','links','entry','summary','codes','blocks','directory']:
         hr?['queue','links','entry','summary']:trainer?['queue','history',...(viewer.group_lead && viewer.permissions.includes('agent-report')?['directory']:[])]:
-        viewer.role==='team_admin'?['queue','summary',...(canEditCodes(viewer)?['codes']:[]),'directory']:['queue','directory'];
+        viewer.role==='team_admin'?['queue','history','summary',...(canEditCodes(viewer)?['codes']:[]),'directory']:['queue','directory'];
     root.innerHTML=`<div class="hire"><h1>Ingreso de personal</h1>
         ${hr?'<button data-password>Cambiar contraseña</button><span aria-live="polite"></span>':''}<div class="hire-actions">
-        ${menu.map(k=>`<button data-tab="${k}">${trainer&&k==='directory'?'Personal y cuentas':k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>
+        ${menu.map(k=>`<button data-tab="${k}">${k==='history'&&!trainer?'Historial de revisiones':trainer&&k==='directory'?'Personal y cuentas':k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>
         <p role="alert"></p><section data-area></section></div>`;
     const error=root.querySelector('[role=alert]');
     window.trainingPoolEntry(root.querySelector('[data-tab]'));
@@ -279,9 +305,9 @@ export function mount(root){
                     selected=stage.value;
                     owner=rh?.value||'';
                     const rows=candidates.filter(p=>(!selected||p.stage===selected)&&(!owner||String(p.recruiter_id)===owner));
-                    get('.hire-list').innerHTML=rows.map(p=>`<button class="person" data-person="${p.id}">
-                        <strong>${plain(p.full_name)}</strong>${warning(p.blacklist_alert)}${channel(p)}<span>${stages[p.stage]}</span>
-                        ${plain(p.training_number||'')}<small>${stamp(p.created_at)}</small>${flags(p)}</button>`).join('')||'Sin solicitudes';
+                    get('.hire-list').innerHTML=rows.map(p=>`<button class="person" data-person="${esc(p.id)}">
+                        <strong>${plain(p.full_name)}</strong>${warning(p.blacklist_alert)}${feedback(p.latest_feedback)}${channel(p)}<span>${stages[p.stage]}</span>
+                        ${plain(p.training_number||'')}${milestones(p)}<small>${stamp(p.created_at)}</small>${flags(p)}</button>`).join('')||'Sin solicitudes';
                     handle('[data-person]',async d=>{
                         const p=await request('candidates/'+d.person);
                         if(valid()&&area.isConnected) await review(root,p,refresh);
@@ -293,7 +319,26 @@ export function mount(root){
                 area.innerHTML='<form autocomplete="off"></form>';
                 applicationForm(get('form'),async data=>{await request('candidates',data);refresh();},admin);
             }
-            if(tab==='history') area.innerHTML=eventList((await request('candidates?history=1')).history)||'Sin revisiones';
+            if(tab==='history'){
+                const teams=admin?(await request('targets')).teams:[];
+                area.innerHTML=`<form class="hire-actions" data-history>
+                    ${admin?`<label>Equipo<select name="team_id">${options(teams)}</select></label>`:''}
+                    <label>Resultado<select name="action">
+                        <option value="all">Todos</option><option value="approved">Aprobados</option>
+                        <option value="returned">Devueltos</option><option value="rejected">Descartados</option>
+                    </select></label>
+                    <label>Desde<input type="date" name="date_from"></label>
+                    <label>Hasta<input type="date" name="date_to"></label>
+                    <label>Buscar<input type="search" name="q" maxlength="500"></label>
+                    <button class="primary">Consultar</button></form><div data-results></div>`;
+                handle('form',async filters=>{
+                    get('[data-results]').replaceChildren();
+                    const query=new URLSearchParams(Object.entries(filters).filter(([,v])=>v));
+                    const {history}=await request('candidates?history=1&'+query);
+                    if(valid()&&area.isConnected)get('[data-results]').innerHTML=historyTable(history);
+                });
+                get('form').requestSubmit();
+            }
             if(tab==='summary'){
                 area.innerHTML='<form class="hire-actions"><label>Desde<input type="date" name="date_from"></label><label>Hasta<input type="date" name="date_to"></label><button>Consultar</button></form><div data-results></div>';
                 handle('form',async d=>{

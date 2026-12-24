@@ -9,7 +9,7 @@ from uuid import uuid4
 from flask import g, jsonify, request
 from core.time_utils import ve_day_utc_bounds
 from database.locks import lock_users
-from . import attachments, application, risk, workflow as flow
+from . import attachments, application, reviews, risk, workflow as flow
 from .directory import leaders
 from .risk import StaffError
 from .rate_limit import consume, minute
@@ -161,6 +161,7 @@ def install(app,get_db,login_required,admin_required,permissions):
         db,user = get_db(),g.user
         if request.method=='POST':
             data = attachments.form_data()
+            reviews.date_fields(user,data)
             owner = scoped_owner(db,user,data)
             if data.keys()-(application.INPUTS | {'recruiter_id','source','notes','country'}):
                 raise StaffError()
@@ -173,14 +174,12 @@ def install(app,get_db,login_required,admin_required,permissions):
             return jsonify(id=key,revision=1),201
         where,args = flow.scope(db,user,permissions)
         role = user['role']
-        if request.args.get('history')=='1' and role=='trainer' and not pid:
-            rows = db.execute("""SELECT profile_id,action,from_stage,to_stage,occurred_at
-                FROM staff_review_log WHERE actor=? ORDER BY occurred_at DESC""",(user['id'],)).fetchall()
-            return jsonify(history=[dict(r) for r in rows])
+        if request.args.get('history')=='1' and not pid:
+            return jsonify(history=reviews.history(db,user,request.args))
         if not pid and 'recruiter_id' in request.args:
             where = f'({where}) AND recruiter_id=?'
             args = (*args,integer({'id':request.args.get('recruiter_id',type=int)},'id'))
-        cols = 'id,recruiter_id,country,full_name,training_number,stage,revision,team_id,lead_id,created_at'
+        cols = 'id,recruiter_id,country,full_name,training_number,training_issued_at,confirmed_at,stage,revision,team_id,lead_id,created_at'
         if role in ('hr_recruiter','admin'):
             cols+=',number,notes,reject_reason,'+','.join(application.COLUMNS)
         elif role=='trainer':
@@ -217,7 +216,12 @@ def install(app,get_db,login_required,admin_required,permissions):
         if not pid:
             rows = db.execute(sql+' ORDER BY p.created_at DESC',args).fetchall()
             alerts = risk.alerts(db,rows) if manager else {}
-            return jsonify(candidates=[present(r,alerts) for r in rows])
+            items = [present(r,alerts) for r in rows]
+            if role=='trainer':
+                latest = reviews.feedback(db,user['team_creator_id'])
+                for item in items:
+                    item['latest_feedback'] = latest.get(item['id'])
+            return jsonify(candidates=items)
         row = db.execute(sql+' WHERE p.id=?',(*args,pid)).fetchone()
         if not row:
             raise StaffError(403)
@@ -233,8 +237,7 @@ def install(app,get_db,login_required,admin_required,permissions):
             answers = application.present({k:person[k] for k in application.COLUMNS
                                            if k not in ('email','contact_phone')})
             result.update(answers)
-        result['events'] = [dict(r) for r in db.execute("""SELECT action,occurred_at FROM staff_review_log
-            WHERE profile_id=? AND action<>'blacklist_hit' AND (from_stage IS NULL OR from_stage<>'confirmed') ORDER BY occurred_at""",(pid,)).fetchall()]
+        result['events'] = reviews.events(db,pid,role)
         if role in ('admin','hr_recruiter','trainer'):
             phones = risk.phone_hashes(person['country'],person['contact_phone'],person['phone_hash'])
             marks = ','.join('?' for _ in phones) or 'NULL'
@@ -258,7 +261,9 @@ def install(app,get_db,login_required,admin_required,permissions):
     @login_required
     def staff_review(pid):
         db = get_db()
-        result = flow.review(db,g.user,permissions,pid,body())
+        data = body()
+        reviews.date_fields(g.user,data)
+        result = flow.review(db,g.user,permissions,pid,data)
         db.commit()
         return jsonify(result)
 
