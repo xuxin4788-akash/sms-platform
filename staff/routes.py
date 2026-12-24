@@ -1,12 +1,11 @@
 """Staff HTTP endpoints. Serialize roster changes with the existing account locks."""
 from database.locks import lock_users
 import re
-from datetime import datetime
 from uuid import uuid4
 
 from flask import g, jsonify, request
 
-from . import application, risk
+from . import application, risk, handover, shift_api
 from .bindings import release
 from .directory import TRAINING, directory, leaders, teams
 from access_policy import lead_members
@@ -24,6 +23,9 @@ FIELDS = {
 
 
 def install(app, get_db, login_required, lock, permissions):
+    @app.get('/api/staff/handover-log')
+    @app.get('/api/staff/handover-log/export')
+    @app.post('/api/staff/bindings/batch-unbind')
     @app.post('/api/staff/profiles')
     @app.route('/api/staff', methods=['GET','POST'])
     @login_required
@@ -39,10 +41,24 @@ def install(app, get_db, login_required, lock, permissions):
             options = teams(db,user,permissions)
             if not options:
                 return denied
-            team = request.args.get('team',str(options[0]['id']))
+            team = request.args.get('team',request.args.get('team_id',str(options[0]['id'])))
             if team not in {str(t['id']) for t in options}:
                 return denied
-            return jsonify(teams=options,team=int(team),**directory(db,int(team),lead,training))
+            team = int(team)
+            if request.path.startswith('/api/staff/handover-log'):
+                return shift_api.journal(db,user,team,request.path.endswith('/export'))
+            result = directory(db,team,lead,training)
+            if not training:
+                now = handover.clock()
+                day, cutoff = handover.boundary(now)
+                result['cutoff_ms'] = int((cutoff-now).total_seconds()*1000)
+                hits = handover.checkins(db,team,now)
+                result.update(work_date_ve=day,morning=now<cutoff,monitored=handover.monitored(db,team),
+                              can_export=shift_api.can_export(db,user,team))
+                for profile in result['profiles']:
+                    for b in profile['bindings']:
+                        b.update(checked_in=b['account_id'] in hits,checkin_time_ve=hits.get(b['account_id']))
+            return shift_api.private(jsonify(teams=options,team=team,**result))
 
         data = request.get_json(silent=True)
         if request.path=='/api/staff/profiles' and isinstance(data,dict):
@@ -51,9 +67,17 @@ def install(app, get_db, login_required, lock, permissions):
         if not isinstance(data,dict) or not isinstance(data.get('action'),str):
             return invalid
         action, team = data['action'], data.get('team')
+        if request.path.endswith('/batch-unbind'):
+            if set(data)!={'team','action','items'} or action not in ('release','request','approve'):
+                return invalid
+            return shift_api.unbind(db,user,permissions,team,data['items'],action)
         extra = {'phone','identity'} & data.keys() if action=='create' else set()
+        if lead and not training and action in ('release','request') and 'pending' in data:
+            extra.add('pending')
         if action not in FIELDS or set(data)-extra != FIELDS[action] | {'team','action'}:
             return invalid
+        if not training and action in ('release','request','approve','reject'):
+            return shift_api.unbind(db,user,permissions,team,[{k:data[k] for k in FIELDS[action]|extra}],action)
         if training:
             if action not in ('bind','release'):
                 return denied
@@ -88,7 +112,7 @@ def install(app, get_db, login_required, lock, permissions):
             profile = db.execute("SELECT * FROM staff_profiles WHERE id=? AND "+scope+suffix,(pid,team)).fetchone()
             if not profile or (lead and not training and (profile['lead_id'] != lead or not profile['enabled'])):
                 return denied
-        now = datetime.utcnow()
+        now = handover.clock()
         if action in ('create','edit'):
             name, owner = data['full_name'],data['lead_id']
             if not isinstance(name,str) or not 1 <= len(name.strip()) <= 100 or not name.isprintable():
@@ -157,25 +181,15 @@ def install(app, get_db, login_required, lock, permissions):
                     VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
                     (uuid4().hex,pid,account,2 if 1 in slots else 1,uid,now)).rowcount:
                 return stale
+            if not training:
+                handover.record(db,dict(team_id=team,lead_id=lead,profile_id=pid,account_id=account),
+                                uid,'same_day_assign',now,account in handover.checkins(db,team,now))
         else:
+            # Only training releases reach here. They do not rotate formal work accounts.
             bid = data['binding']
-            row = db.execute("""SELECT b.bound_by,q.id,q.requested_by FROM staff_bindings b LEFT JOIN staff_requests q
-                ON q.binding_id=b.id AND q.decision IS NULL
-                WHERE b.id=? AND b.profile_id=? AND b.account_id=? AND b.ended_at IS NULL""",
-                (bid,pid,account)).fetchone()
-            if training and not row:
+            if not db.execute('''SELECT 1 FROM staff_bindings WHERE id=? AND profile_id=?
+                    AND account_id=? AND ended_at IS NULL''',(bid,pid,account)).fetchone():
                 return denied
-            if not row or row['id'] != data.get('pending'):
-                return stale
-            if action=='request':
-                db.execute("""INSERT INTO staff_requests(id,binding_id,requested_by,requested_at)
-                              VALUES (?,?,?,?)""",(uuid4().hex,bid,uid,now))
-            elif action in ('approve','reject'):
-                if row['requested_by']==uid:
-                    return denied
-                db.execute('UPDATE staff_requests SET decision=?,decided_by=?,decided_at=? WHERE id=?',
-                           (action,uid,now,row['id']))
-            if action in ('approve','release'):
-                release(db,account,uid,'trainer_release' if training else action,bid)
+            release(db,account,uid,'trainer_release',bid)
         db.commit()
         return jsonify(ok=True)

@@ -1588,3 +1588,38 @@ class LegacyRoster(base.PolicyTest):
             db = a.get_db()
             self.assertEqual(db.execute("""SELECT ciphertext FROM staff_documents WHERE profile_id=?
                 AND field='identity'""",(pid,)).fetchone()['ciphertext'],value)
+
+
+class StaffV4Upgrade(base.PolicyTest):
+    def check_policy(self,a):
+        from staff import schema
+        from test_payroll_policy import install
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute('DROP TABLE staff_handover_log')
+            db.execute("DELETE FROM module_migrations WHERE module='staff' AND version=4")
+            db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,enabled,created_by,created_at)
+                SELECT 'old','OLD','Ana',id,1,id,CURRENT_TIMESTAMP FROM users WHERE role='admin' LIMIT 1""")
+            db.commit()
+            for _ in range(2):
+                schema.init(db)
+                db.commit()
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],4)
+            self.assertEqual(db.execute("SELECT number FROM staff_profiles WHERE id='old'").fetchone()['number'],'OLD')
+            self.assertFalse(db.execute("SELECT 1 FROM staff_handover_log").fetchone())
+            install(db)
+            if db.db_type=='postgres':
+                ns=db.execute('SELECT current_schema() AS ns').fetchone()['ns']
+                grants=schema.SCRIPT.read_text().split('-- END PG INVARIANTS')[1].split('-- BEGIN STAFF CONTRACT')[0]
+                db.execute(grants)
+                db.execute('GRANT SELECT ON module_migrations TO sms_runtime')
+                contract=schema.contract().replace('public.',ns+'.').replace("'public'",repr(ns))
+                db.execute(contract)
+                db.commit()
+                for statement in ('GRANT UPDATE ON staff_handover_log TO sms_runtime',
+                                  'DROP INDEX staff_handover_team_day',
+                                  'ALTER TABLE staff_handover_log DROP CONSTRAINT staff_handover_log_actor_id_fkey'):
+                    db.execute(statement)
+                    with self.assertRaises(Exception):
+                        db.execute(contract)
+                    db.rollback()

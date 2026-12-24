@@ -1,5 +1,4 @@
 """Current shifts, connection status and scoped incidents. No customer content."""
-import json
 import os
 import tempfile
 import time
@@ -9,6 +8,7 @@ from pathlib import Path
 
 from flask import g, jsonify, request
 
+from .activity import HOUR, DAY, shift_window, enabled, record_mark, stop_at
 from .events import emit, INBOX_ROLE
 from database.locks import lock_users
 import business_policy
@@ -35,20 +35,6 @@ def now_ms():
 # The compatibility entry point supplies its replaceable clock.
 clock = now_ms
 logger = logging.getLogger(__name__)
-
-HOUR = 3600000
-DAY = 24 * HOUR
-
-
-def shift_window(at):
-    # Caracas 02:00 is 06:00 UTC. The login day spans midnight.
-    start = at - (at - 6 * HOUR) % DAY
-    return start, start + 16 * HOUR, start + DAY
-
-
-def enabled(settings):
-    return bool(settings) and json.loads(settings).get('work_watch') is True
-
 
 def session_user(db, uid):
     # Read the current team, its policy and this exact membership's shift together.
@@ -80,21 +66,6 @@ def guard():
     if request.endpoint not in ('get_me','work_shift','work_pulse') and g.watch_phase!='working':
         return jsonify(error='Inicie o reanude el turno / 请先签到或结束休息',
                        shift_required=True,phase=g.watch_phase),403
-
-
-def record_mark(db, ids, at, kind):
-    # One marker per successful work transition. No timer or heartbeat writes.
-    day, end, _ = shift_window(at)
-    if not ids or at >= end:
-        return
-    marks = ','.join('?' for _ in ids)
-    db.execute(f"""INSERT INTO work_activity_mark(uid,team,shift_ms,at_ms,kind,phone_country)
-        SELECT w.uid,w.team,w.since_ms,?,?,CASE WHEN trim(coalesce(u.extnumber,''))='' THEN ''
-            ELSE coalesce((SELECT lower(e.country) FROM extensions e WHERE e.assigned_to=u.id
-                AND e.extnumber=u.extnumber ORDER BY e.id LIMIT 1),'unknown') END
-        FROM work_watch w JOIN users u ON u.id=w.uid
-        WHERE w.uid IN ({marks}) AND w.phase='working' AND w.since_ms>=? AND w.since_ms<=?
-        ON CONFLICT DO NOTHING""",(at,kind,*ids,day,at))
 
 
 def touch(db, kind):
@@ -269,12 +240,4 @@ def stop(db,uid):
 
 
 def stop_many(db,ids):
-    if not ids:
-        return
-    now = clock()
-    day, end, _ = shift_window(now)
-    marks = ','.join('?' for _ in ids)
-    record_mark(db,ids,now,'stop')
-    db.execute(f"UPDATE work_watch SET phase='off' WHERE uid IN ({marks}) AND phase<>'off'",tuple(ids))
-    db.execute(f"""UPDATE work_event SET recovered=? WHERE uid IN ({marks}) AND anchor>=?
-        AND recovered IS NULL AND kind IN ('lost','logout')""",(min(now,end),*ids,day))
+    stop_at(db,ids,clock())

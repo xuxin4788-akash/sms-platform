@@ -4,6 +4,17 @@
     'use strict';
     const labels = window.panelLabels;
     Object.assign(labels, {
+        'Relevos diarios':'每日换班流水','Contraseñas nuevas':'新密码回执','Guárdalas antes de cerrar.':'仅显示一次，请在关闭前保存。',
+        'Antes de las 09:30 VE · sin aprobación':'委内时间 09:30 前 · 组长免审解绑',
+        'Desde las 09:30 VE · los líderes necesitan aprobación':'委内时间 09:30 起 · 组长解绑需审批',
+        'Control de entrada desactivado':'未开启签到监控，不执行自动解绑',
+        'Solo sin entrada':'仅看未打卡','Seleccionar sin entrada':'一键勾选未打卡','Entrada de hoy (VE)':'今日打卡（委内时间）',
+        'Solicitar desvinculación en lote':'批量申请解绑','Desvincular y renovar claves en lote':'批量解绑并重置密码',
+        'Aprobar en lote':'批量批准解绑','Todos los eventos':'全部事件','Asignación':'当日分号',
+        'Desvinculación matutina':'早班解绑','Sin entrada a las 09:30':'09:30 未打卡自动解绑',
+        'Desvinculación autorizada':'管理员解绑','Clave renovada':'已改密','Hora VE':'委内时间',
+        'Evento':'事件','Operador':'操作人','Entrada':'打卡','Copiar todo':'复制全部','Seleccionar':'选择',
+
         'Revise la coincidencia antes de aprobar o vincular cuentas.':'审批或绑定账户前请先核查命中记录。',
         'Reclutador':'招聘 RH','Todos los reclutadores':'全部 RH',
         'Alerta de lista negra':'黑名单警报',

@@ -8,6 +8,7 @@ import sms_numbers
 import sms_audit
 from flask import g, jsonify, request
 from database.locks import lock_users
+from staff.bindings import lock_lifecycle
 from auth.passwords import MAX_PASSWORD_LENGTH
 from .permissions import RETIRED_PAGE_IDS, STAFF_ROLES
 
@@ -578,6 +579,7 @@ def install(app, deps):
         current = g.user
         db = get_db()
         if current['role'] == 'team_admin' and (data.get('assign_extension') or data.get('release_extension')):
+            lock_lifecycle(db, [user_id], current['id'])
             denial = _lock_batch(db,[user_id])
             if denial:
                 return denial
@@ -588,7 +590,7 @@ def install(app, deps):
             if 'stage_id' in data and current['role']=='admin':
                 prior=db.execute('SELECT team_creator_id FROM users WHERE id=?',(user_id,)).fetchone()
                 previous_team=prior['team_creator_id'] if prior else None
-            lock_users(db, current['id'], user_id, parent, previous_team)
+            lock_lifecycle(db, [user_id], current['id'], parent, previous_team)
         user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not user:
             return jsonify({'error': 'Usuario no encontrado'}), 404
@@ -805,7 +807,7 @@ def install(app, deps):
         db = get_db()
         if user_id == current['id']:
             return jsonify({'error': 'No puede eliminar su propia cuenta'}), 400
-        lock_users(db, current['id'], user_id)
+        lock_lifecycle(db, [user_id], current['id'])
         user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not user:
             return jsonify({'error': 'Usuario no encontrado'}), 404

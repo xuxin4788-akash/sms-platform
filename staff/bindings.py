@@ -1,5 +1,25 @@
 """Account lifecycle hooks run inside the caller's transaction."""
-from datetime import datetime
+from . import handover
+from database.locks import lock_users
+from .risk import StaffError
+
+
+def lock_lifecycle(db, targets, *related):
+    """Lock accounts that may be freed by removing a lead, before any user update."""
+    def members():
+        result = set()
+        for start in range(0,len(targets),400):
+            ids = targets[start:start+400]
+            marks = ','.join('?' for _ in ids)
+            rows = db.execute(f"""SELECT b.account_id FROM staff_bindings b
+                JOIN staff_profiles p ON p.id=b.profile_id AND p.stage='confirmed'
+                WHERE b.bound_by IN ({marks}) AND b.ended_at IS NULL""",tuple(ids)).fetchall()
+            result.update(r['account_id'] for r in rows)
+        return result
+    accounts = members()
+    lock_users(db,*related,*targets,*accounts)
+    if members()-accounts:
+        raise StaffError(409,'Actualice los datos / 绑定发生变化，请刷新')
 
 
 def release(db, account, actor, reason, binding=None):
@@ -12,15 +32,26 @@ def release(db, account, actor, reason, binding=None):
     return True
 
 
-def close_bindings(db, ids, actor, reason):
-    now = datetime.utcnow()
+def close_bindings(db, ids, actor, reason, *, now=None):
+    now = now or handover.clock()
     for start in range(0, len(ids), 400):
         batch = ids[start:start+400]
         marks = ','.join('?' for _ in batch)
-        db.execute(f"""UPDATE staff_requests SET decided_at=?,decided_by=?,decision='closed'
-                       WHERE binding_id IN ({marks}) AND decision IS NULL""", (now,actor,*batch))
-        db.execute(f"""UPDATE staff_bindings SET ended_at=?,ended_by=?,end_reason=?
-                       WHERE id IN ({marks}) AND ended_at IS NULL""", (now,actor,reason,*batch))
+        if reason in ('lead_removed','account_change','resigned'):
+            # Implicit revocations also invalidate the previous operator's login.
+            # Never deliver passwords through user-management or resignation APIs.
+            rows = db.execute(f"""SELECT b.account_id,b.profile_id,p.team_id,p.lead_id,u.username
+                FROM staff_bindings b JOIN staff_profiles p ON p.id=b.profile_id
+                JOIN users u ON u.id=b.account_id WHERE b.id IN ({marks})
+                AND b.ended_at IS NULL AND p.stage='confirmed' ORDER BY b.account_id""",tuple(batch)).fetchall()
+            for team in {r['team_id'] for r in rows}:
+                group = [r for r in rows if r['team_id']==team]
+                hits = handover.checkins(db,team,now)
+                for i in range(0,len(group),32):
+                    chunk = group[i:i+32]
+                    handover.rotate(db,chunk,actor,'approved_unbind',now,
+                                    handover.credentials(len(chunk)),hits,reason)
+        handover.end_rows(db,batch,actor,reason,now)
 
 
 def release_training(db, team, actor):

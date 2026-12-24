@@ -283,7 +283,7 @@ export async function mount(container,page){
     root.innerHTML=`${lead?'<h1 data-lead-title>Mi equipo</h1>':'<h1>Nómina de empleados</h1>'}
         <form><div class="hire-actions">
         ${!lead&&state.user.role==='admin'?'<label>Equipo<select name="team_id"></select></label>':''}
-        ${lead?'':`<button type="button" data-tab="list"><span>Nómina</span></button>
+        ${lead?'<button type="button" data-work>Cuentas de trabajo</button>':`<button type="button" data-tab="list"><span>Nómina</span></button>
         <button type="button" data-tab="queue"><span>Solicitudes de cambio</span> <b data-badge>0</b></button>
         ${canEditCodes(state.user)?'<button type="button" data-lead-codes disabled>Códigos de líderes</button>':''}
         <button type="button" data-work>Cuentas de trabajo</button>`}</div>
@@ -423,8 +423,14 @@ export async function mount(container,page){
             }
         }catch(err){if(valid())error.textContent=err.message;}
     }
+    form.querySelector('[data-work]').onclick=async()=>{
+        const viewer=state.user;
+        try{
+            const {openStaff}=await import('./directory.js');
+            if(root.isConnected&&viewer===state.user)openStaff(fields.team_id?.value);
+        }catch(e){error.textContent=e.message;}
+    };
     if(!lead){
-        form.querySelector('[data-work]').onclick=()=>window.StaffUI.open();
         form.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{queue=b.dataset.tab==='queue';load();});
     }
     form.querySelector('[data-reset]').onclick=()=>{reset();load();};

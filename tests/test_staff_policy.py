@@ -5,6 +5,9 @@ import test_access_policy as base
 
 class Staff(base.PolicyTest):
     def check_policy(self, a):
+        from datetime import datetime
+        from unittest.mock import patch
+        self.enterContext(patch('staff.handover.clock',return_value=datetime(2026,12,23,13,30)))
         clients = {}
         with a.app.app_context():
             db = a.get_db()
@@ -52,7 +55,7 @@ class Staff(base.PolicyTest):
         self.assertEqual(write('bind',profile=p2['id'],account=accounts[0]),409)
         binding = read()['profiles'][1]['bindings'][0]
         details = dict(first,binding=binding['id'])
-        self.assertEqual(write('release',**details),403)
+        self.assertEqual(write('release','peer',**details),403)
         self.assertEqual(write('request',**details),200)
         self.assertEqual(write('request',**details),409)
         pending = read('manager')['profiles'][1]['bindings'][0]['pending']
@@ -66,7 +69,7 @@ class Staff(base.PolicyTest):
         self.assertEqual(write('approve','manager',**decision),200)
         self.assertEqual(write('bind',profile=p2['id'],account=accounts[0]),200)
         self.assertEqual(write('approve','manager',**decision),409)
-        self.assertEqual(clients['work0'].get('/api/auth/me').status_code,200)
+        self.assertEqual(clients['work0'].get('/api/auth/me').status_code,401)
         self.assertEqual(clients['manager'].put('/api/users/'+str(accounts[0]),json={'is_active':False}).status_code,200)
         self.assertEqual(read()['profiles'][0]['bindings'],[])
         edit = dict(profile=p2['id'],revision=1,full_name='Ana B',enabled=False,lead_id=lead)
@@ -122,7 +125,7 @@ class Staff(base.PolicyTest):
         with a.app.app_context():
             rows = a.get_db().execute('SELECT * FROM staff_bindings WHERE account_id=? ORDER BY started_at',
                                      (accounts[0],)).fetchall()
-            self.assertEqual([r['end_reason'] for r in rows],['approve','account_change'])
+            self.assertEqual([r['end_reason'] for r in rows],['approved_unbind','account_change'])
             self.assertLessEqual(rows[0]['ended_at'],rows[1]['started_at'])
 
 
@@ -163,3 +166,125 @@ class IdentityAndEmployeeNumbers(unittest.TestCase):
         for value in ('0','JH-000','JH--1','BAD-2','1000000000'):
             with self.assertRaises(StaffError):
                 employee_number('JH',value)
+
+
+class Handovers(base.PolicyTest):
+    def check_policy(self, a):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from io import BytesIO
+        from openpyxl import load_workbook
+        from werkzeug.security import check_password_hash
+        from staff import handover
+        morning = datetime(2026,12,24,13,29,59)
+        cutoff = datetime(2026,12,24,13,30)
+        clock = self.enterContext(patch('staff.handover.clock',return_value=morning))
+        with a.app.app_context():
+            db=a.get_db()
+            def user(name,role,team=None):
+                return db.execute("""INSERT INTO users(username,role,team_creator_id,password_hash,session_token)
+                    VALUES (?,?,?,'x','fixture') RETURNING id""",(name,role,team)).fetchone()['id']
+            team=user('boss','team_admin')
+            lead=user('lead','data_agent',team)
+            peer=user('peer','data_agent',team)
+            accounts=[user('work'+str(n),'team_member',team) for n in range(5)]
+            a.access_policy.replace(db,team,lead,team,[a.access_policy.LEAD]+[
+                [key,str(mid)] for mid in accounts for key in a.access_policy.MEMBER_BUNDLE])
+            a.access_policy.replace(db,team,peer,team,[a.access_policy.LEAD])
+            db.commit()
+
+        def client(uid):
+            c=a.app.test_client()
+            with c.session_transaction() as s:
+                s.update(user_id=uid,session_token='fixture')
+            return c
+
+        owner,leader=client(team),client(lead)
+        url='/api/staff'
+        batch=url+'/bindings/batch-unbind'
+        log=url+'/handover-log'
+        for i in range(3):
+            self.assertEqual(owner.post(url,json=dict(action='create',number='A'+str(i),team=team,
+                full_name='=2+2',lead_id=lead)).status_code,200)
+
+        def bind(*indices):
+            people=leader.get(url).json['profiles']
+            for i in indices:
+                res=leader.post(url,json=dict(team=team,action='bind',profile=people[i//2]['id'],account=accounts[i]))
+                self.assertEqual(res.status_code,200,res.data)
+
+        def items():
+            return [dict(profile=p['id'],account=b['account_id'],binding=b['id'],
+                         **({'pending':b['pending']} if b['pending'] else {}))
+                    for p in leader.get(url).json['profiles'] for b in p['bindings']]
+
+        def submit(actor,rows,action='release',status=200):
+            res=actor.post(batch,json=dict(team=team,action=action,items=rows))
+            self.assertEqual(res.status_code,status,res.data)
+            if status==200:
+                self.assertEqual(res.headers['Cache-Control'],'private, no-store')
+                return res.json
+
+        def verify(result,count):
+            self.assertEqual(len(result['rotated_passwords']),count)
+            with a.app.app_context():
+                db=a.get_db()
+                for receipt in result['rotated_passwords']:
+                    plain=receipt['password']
+                    self.assertRegex(plain,r'^[A-HJ-NP-Za-km-z2-9]{12}$')
+                    row=db.execute('SELECT session_token,password_hash FROM users WHERE id=?',
+                                   (receipt['account_id'],)).fetchone()
+                    self.assertIsNone(row['session_token'])
+                    self.assertTrue(check_password_hash(row['password_hash'],plain))
+                    self.assertNotIn(plain,str([dict(r) for r in db.execute('SELECT * FROM staff_handover_log').fetchall()]))
+
+        bind(0,1,2)
+        first,*rest=items()
+        submit(leader,rest*101,status=400)
+        submit(leader,[rest[0],dict(rest[1],binding='0'*32)],status=409)
+        submit(client(peer),rest,status=403)
+        self.assertEqual(len(items()),3)
+        single=leader.post(url,json=dict(action='request',team=team,**first))
+        self.assertEqual(single.headers['Cache-Control'],'private, no-store')
+        verify(single.json,1)
+        verify(submit(leader,rest),2)
+        bind(0,1,2,3)
+        clock.return_value=cutoff
+        result=submit(leader,items()[:2])
+        self.assertTrue(result['requested'])
+        verify(result,0)
+        pending=items()[:2]
+        self.assertTrue(all(i['pending'] for i in pending))
+        submit(leader,pending,'approve',403)
+        verify(submit(owner,pending,'approve'),2)
+        self.assertEqual(client(peer).get(log).json['rows'],[])
+        self.assertEqual(leader.get(log+'?lead_id='+str(peer)).status_code,403)
+        self.assertEqual(leader.get(log+'/export').status_code,403)
+        filters='?event_type=approved_unbind&q=work0&date_from=2026-12-24&date_to=2026-12-24'
+        self.assertEqual(len(owner.get(log+filters).json['rows']),1)
+        res=owner.get(log+'/export'+filters)
+        self.assertEqual(res.headers['Cache-Control'],'private, no-store')
+        ws=load_workbook(BytesIO(res.data)).active
+        self.assertEqual(ws.max_row,2)
+        self.assertEqual(ws['D2'].value,'=2+2')
+        self.assertEqual(ws['D2'].data_type,'s')
+        bind(4)  # exactly 09:30 is excluded
+        with a.app.app_context():
+            db=a.get_db()
+            self.assertEqual(handover.sweep(db,cutoff),0)
+            db.execute("""INSERT INTO business_access(uid,team_id,settings)
+                VALUES (?,?,'{"work_watch":true,"export":false}')""",(team,team))
+            ms=int(cutoff.replace(tzinfo=timezone.utc).timestamp()*1000)
+            db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')",(accounts[2],team,ms,ms))
+            db.execute("INSERT INTO work_watch VALUES (?,?,'working',?,?,'')",(accounts[3],team,ms+1,ms+1))
+            db.commit()
+            self.assertEqual(handover.sweep(db,morning),0)
+            self.assertEqual(handover.sweep(db,cutoff),1)
+            self.assertEqual(handover.sweep(db,cutoff),0)
+            row=db.execute("SELECT * FROM staff_handover_log WHERE event_type='no_checkin_unbind'").fetchone()
+            self.assertEqual((row['account_id'],row['checked_in'],row['password_rotated'],row['actor_id']),
+                             (accounts[3],0,1,None))
+            self.assertIsNone(db.execute('SELECT session_token FROM users WHERE id=?',(accounts[3],)).fetchone()['session_token'])
+        self.assertEqual([i['account'] for i in items()],[accounts[2],accounts[4]])
+        self.assertEqual(owner.get(log+'/export').status_code,403)
+        self.assertEqual(leader.get(url).json['profiles'][1]['bindings'][0]['checkin_time_ve'],'09:30:00')

@@ -20,12 +20,18 @@ def cleanup_cache(application):
 def serve(application, stop):
     threads = application.start_background_jobs(stop)
     from staff.retention import daily
+    from staff.handover import daily as handovers
+    last_handover = None
     last_sweep = None
     minute = 0
     try:
         while not stop.wait(60):
             if any(not t.is_alive() for t in threads if t.name != 'sms-billing-autorecompute'):
                 raise RuntimeError('A recurring background job stopped')
+            try:
+                last_handover = handovers(application, last_handover)
+            except Exception:
+                application.app.logger.warning("Staff handover unavailable, retrying next minute")
             minute = (minute + 1) % 15
             if minute != 1:
                 continue

@@ -3,41 +3,54 @@ import { state } from '../core/state.js';
 import { smsText } from '../core/i18n.js';
 import { escapeHtml, formatDate } from '../core/format.js';
 
-export function openStaff() {
+import { downloadSheet } from '../core/spreadsheet.js';
+
+export function openStaff(initialTeam) {
     const viewer = state.user, lead = viewer.group_lead, training = viewer.role === 'trainer';
     const t = smsText, esc = escapeHtml;
     const box = document.createElement('dialog');
     box.style.cssText = 'width:min(960px,96vw);max-height:88vh;overflow:auto;border:1px solid #dce3ee;border-radius:16px;margin:auto;padding:22px;color:inherit';
     document.querySelector('#page-content').append(box);
-    box.onclose = () => box.remove();
+    let timer;
+    box.onclose = () => { clearTimeout(timer); box.remove(); };
     box.innerHTML = `<div class="flex-between"><h2>${training?t('Personal y cuentas','培训绑号'):t('Personal y cuentas de trabajo','员工档案与工作账户')}</h2>
         <button class="btn btn-secondary btn-sm" data-close>${t('Cerrar','关闭')}</button></div>
-        <p class="text-secondary mb-3">${training?t('Hasta dos cuentas por persona. Desvinculación inmediata.','每人最多两个培训账户，解绑立即生效。'):t('Hasta dos cuentas por persona. La solicitud no libera la cuenta hasta su aprobación. El acceso sigue con la cuenta de trabajo.',
-        '每人最多绑定两个工作账户。解绑经管理员批准后生效。仍使用工作账户登录。')}</p>
+        <p class="text-secondary mb-3">${training?t('Hasta dos cuentas por persona. Desvinculación inmediata.','每人最多两个培训账户，解绑立即生效。'):t('Hasta dos cuentas por persona. Al desvincular se renueva la contraseña y se cierra la sesión.',
+        '每人最多两个账户。解绑生效时自动改密并踢下线。')}</p>
+        ${training?'':`<div class="mb-3"><button data-bindings class="btn btn-secondary">Cuentas de trabajo</button>
+        <button data-log class="btn btn-secondary">Relevos diarios</button></div>`}
         <div style="display:flex;gap:10px;flex-wrap:wrap">
         <select data-team class="form-control" style="width:auto"></select>
         <input class="form-control" style="flex:1;min-width:180px" type="search" placeholder="${t('Número, nombre o cuenta','搜索工号、姓名或账户')}">
         <button data-refresh class="btn btn-secondary btn-sm">${t('Actualizar','刷新')}</button></div>
         <p role="alert" style="color:#b42318"></p><div data-body></div>`;
     const $ = s => box.querySelector(s);
-    $('[data-close]').onclick = () => box.close();
+    $('[data-close]').onclick = () => { if(!busy) box.close(); };
+    box.oncancel = e => { if(busy)e.preventDefault(); };
     box.showModal();
     const team = $('[data-team]'), query = $('input'), body = $('[data-body]'), error = $('[role=alert]');
     const options = rows => rows.map(r => `<option value="${r.id}">${esc(r.username)}</option>`).join('');
-    let data, busy = false, generation = 0;
+    let journal=false, data, busy = false, generation = 0;
     const valid = () => box.isConnected && state.user === viewer;
     async function refresh() {
         const seq = ++generation;
+        const selected=team.value || initialTeam;
+        query.hidden=journal;
         error.textContent = '';
         body.textContent = t('Cargando…','加载中…');
         try {
-            const next = await api('/api/staff'+(team.value?'?team='+team.value:''));
+            const next = await api('/api/staff'+(selected?'?team='+selected:''));
             if (!valid() || seq !== generation) return;
             data = next;
             if (training) for (const p of data.profiles) p.number = p.training_number;
             team.innerHTML = options(data.teams);
             team.value = data.team;
-            render();
+            if(journal) showJournal();
+            else render();
+            clearTimeout(timer);
+            if(!training&&data.morning&&!journal)timer=setTimeout(()=>{
+                if(valid()&&!busy)refresh();
+            },data.cutoff_ms+100);
         } catch(e) {
             if (seq === generation) { body.textContent = ''; error.textContent = e.message; }
         }
@@ -48,9 +61,12 @@ export function openStaff() {
         team.disabled = $('[data-refresh]').disabled = true;
         body.inert = true;
         try {
-            await api('/api/staff',{method:'POST',body:{action,team:data.team,...fields},
+            const result=await api('/api/staff'+(fields.items?'/bindings/batch-unbind':''),{method:'POST',body:{action,team:data.team,...fields},
                 headers:{'Content-Type':'application/json','X-Work-User':String(viewer.id)}});
-            if (valid()) await refresh();
+            if (!valid()) return;
+            if(result.rotated_passwords?.length) receipt(result.rotated_passwords);
+            await refresh();
+            if(result.requested) error.textContent=t('Solicitud enviada','解绑申请已提交');
         } catch(e) {
             error.textContent = e.message;
             error.scrollIntoView({block:'nearest'});
@@ -59,9 +75,92 @@ export function openStaff() {
             body.inert = team.disabled = $('[data-refresh]').disabled = false;
         }
     }
+    function receipt(rows) {
+        const d=document.createElement('dialog');
+        d.className='hire';
+        d.innerHTML=`<h2>Contraseñas nuevas</h2><p>Guárdalas antes de cerrar.</p>
+            <textarea readonly translate="no" autocomplete="off" rows="8" cols="40"></textarea>
+            <button data-copy>Copiar todo</button><button data-dismiss>Cerrar</button>`;
+        const text=d.querySelector('textarea');
+        text.value=rows.map(r=>r.username+'\t'+r.password).join('\n');
+        rows.length=0;
+        d.querySelector('[data-copy]').onclick=async e=>{
+            const button=e.currentTarget;
+            try{await navigator.clipboard.writeText(text.value);button.textContent=t('Copiado','已复制');}
+            catch{text.select();}
+        };
+        d.querySelector('[data-dismiss]').onclick=()=>d.close();
+        d.onclose=()=>{text.value='';d.remove();};
+        box.append(d);
+        d.showModal();
+    }
     function filter() {
-        const q = query.value.trim().toLowerCase();
-        for (const row of box.querySelectorAll('tbody tr')) row.hidden = !row.dataset.search.includes(q);
+        const q = query.value.trim().toLowerCase(), only=$('[data-absent]')?.checked;
+        for (const row of body.querySelectorAll('tr[data-search]')) {
+            row.hidden=!row.dataset.search.includes(q) || (only && !row.querySelector('[data-hit="0"]'));
+            for(const cell of row.querySelectorAll('[data-hit]')){
+                cell.hidden=only && cell.dataset.hit==='1';
+                if(cell.hidden||row.hidden)for(const c of cell.querySelectorAll('input'))c.checked=false;
+            }
+        }
+    }
+    function showJournal(){
+        const events={same_day_assign:'Asignación',morning_unbind:'Desvinculación matutina',
+            no_checkin_unbind:'Sin entrada a las 09:30',approved_unbind:'Desvinculación autorizada'};
+        body.innerHTML=`<form class="hire-actions">
+            <label>Desde<input type="date" name="date_from" value="${data.work_date_ve}" required></label>
+            <label>Hasta<input type="date" name="date_to" value="${data.work_date_ve}" required></label>
+            ${lead?'':`<select name="lead_id"><option value="">Todos los líderes</option>${options(data.leaders)}</select>`}
+            <select name="event_type"><option value="">Todos los eventos</option>
+            ${Object.entries(events).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select>
+            <input name="q" placeholder="${t('Número, nombre o cuenta','工号、姓名或账号')}"><button>Consultar</button>
+            ${data.can_export?'<button type="button" data-export>Exportar Excel</button>':''}</form>
+            <div class="table-container"><table><thead><tr><th>Hora VE</th><th>Líder</th><th>Empleado</th>
+            <th>Cuenta</th><th>Evento</th><th>Operador</th><th>Entrada</th><th>Clave renovada</th></tr></thead><tbody></tbody></table></div>`;
+        const form=$('form'), table=$('tbody');
+        let seq=0;
+        async function load(download=false){
+            const params=new URLSearchParams(new FormData(form));
+            params.set('team',data.team);
+            const url='/api/staff/handover-log';
+            const id=++seq;
+            error.textContent='';
+            try{
+                if(download){await downloadSheet(url+'/export?'+params,'relevos.xlsx');return;}
+                table.textContent='';
+                const {rows}=await api(url+'?'+params);
+                if(!valid()||!table.isConnected||id!==seq)return;
+                for(const r of rows){
+                    const row=table.insertRow();
+                    for(const v of [r.time_ve,r.leader,r.number+' · '+r.full_name,r.username,events[r.event_type],
+                        r.actor||t('Sistema','系统'),r.checked_in?'✓':'—',r.password_rotated?'✓':'—'])
+                        row.insertCell().textContent=v||'—';
+                }
+                if(!rows.length)table.insertRow().insertCell().textContent=t('Sin resultados','暂无记录');
+            }catch(e){if(form.isConnected&&seq===id)error.textContent=e.message;}
+        }
+        form.onsubmit=e=>{e.preventDefault();load();};
+        if(data.can_export)form.querySelector('[data-export]').onclick=()=>load(true);
+        load();
+    }
+    function batch() {
+        const checks=()=>[...body.querySelectorAll('[data-pick]')];
+        $('[data-absent]').onchange=filter;
+        $('[data-select]').onclick=()=>{
+            for(const c of checks())c.checked=!c.closest('[hidden]')&&c.dataset.hit==='0';
+        };
+        function submit(approve){
+            const picked=checks().filter(c=>c.checked);
+            if(!picked.length||picked.length>200||(!lead&&picked.some(c=>!!c.item.pending!==approve))){
+                error.textContent=t('Selecciona de 1 a 200 cuentas del mismo estado.','请选择 1–200 个审批状态一致的账号。');
+                return;
+            }
+            const button=$(approve?'[data-approve]':'[data-batch]');
+            if(confirm(button.textContent+' · '+picked.length+'?'))
+                save(approve?'approve':lead?'request':'release',{items:picked.map(c=>c.item)});
+        }
+        $('[data-batch]').onclick=()=>submit(false);
+        if(!lead)$('[data-approve]').onclick=()=>submit(true);
     }
     function edit(p) {
         const form = $('form');
@@ -84,10 +183,18 @@ export function openStaff() {
     function render() {
         const pending = p => p.bindings.some(b=>b.pending);
         const list = data.profiles.sort((a,b)=>Number(pending(b))-Number(pending(a)));
-        const labels = {request:t('Solicitar baja del vínculo','申请解绑'), approve:t('Aprobar','批准解绑'),
+        const labels = {request:data.morning?t('Desvincular y renovar clave','解绑并重置密码'):t('Solicitar baja del vínculo','申请解绑'), approve:t('Aprobar','批准解绑'),
             reject:t('Rechazar','驳回'),release:t('Desvincular',training?'解绑':'管理员解绑')};
         const btn = (key,label) => `<button type="button" class="btn btn-secondary btn-sm" data-action="${key}">${label}</button>`;
-        body.innerHTML = `${training && !data.pool_size ? '<p>Solicite al administrador que agregue cuentas de capacitación.</p>' : ''}
+        const ask=lead&&!data.morning;
+        body.innerHTML = `${training?'':`<p><strong>${data.morning?
+            'Antes de las 09:30 VE · sin aprobación':'Desde las 09:30 VE · los líderes necesitan aprobación'}</strong></p>
+            ${data.monitored?'':'<p>Control de entrada desactivado</p>'}
+            <label><input type="checkbox" data-absent> Solo sin entrada</label>
+            <button data-select class="btn btn-secondary btn-sm">Seleccionar sin entrada</button>
+            <button data-batch class="btn btn-primary btn-sm">${ask?'Solicitar desvinculación en lote':'Desvincular y renovar claves en lote'}</button>
+            ${lead?'':'<button data-approve class="btn btn-secondary btn-sm">Aprobar en lote</button>'}`}
+            ${training && !data.pool_size ? '<p>Solicite al administrador que agregue cuentas de capacitación.</p>' : ''}
             <div class="flex-between mb-3"  style="margin-top:16px"><strong>${list.length} ${t('personas','名员工')} ·
             ${list.flatMap(p=>p.bindings).filter(b=>b.pending).length} ${t('pendientes','项待审批')}</strong>
             ${lead?'':btn('new',t('Alta de empleado','新增员工'))}</div>
@@ -139,7 +246,7 @@ export function openStaff() {
             if (!p.bindings.length) row.cells[3].textContent='—';
             for (const b of p.bindings) {
                 const area = document.createElement('div');
-                const actions = training ? ['release'] : lead ? (b.pending?[]:['request']) : (b.pending?['approve','reject']:['release']);
+                const actions = training ? ['release'] : lead ? (b.pending&&!data.morning?[]:['request']) : (b.pending?['approve','reject']:['release']);
                 area.innerHTML = `<strong>${esc(b.username)}</strong> · ${esc(formatDate(b.started_at))}
                     ${training?'<span>Vinculada por</span> <span translate="no">'+esc(b.binder)+'</span>':''}
                     ${b.pending?t('Pendiente','待审批')+' '+esc(b.requester):''}
@@ -159,7 +266,40 @@ export function openStaff() {
                     save('bind',{profile:p.id,account:Number(select.value)});
             };
         }
+        if(!training){
+            $('thead tr').insertAdjacentHTML('afterbegin','<th>Seleccionar</th>');
+            $('thead tr').insertAdjacentHTML('beforeend','<th>Entrada de hoy (VE)</th>');
+            for(const [i,row] of [...$('tbody').rows].entries()){
+                const left=row.insertCell(0), right=row.insertCell();
+                for(const [j,b] of list[i].bindings.entries()){
+                    const hit=Number(b.checked_in);
+                    row.cells[4].children[j].dataset.hit=hit;
+                    const label=document.createElement('label');
+                    label.style.whiteSpace='nowrap';
+                    label.dataset.hit=hit;
+                    if(!lead||!b.pending||data.morning){
+                        const c=document.createElement('input');
+                        c.type='checkbox';
+                        c.dataset.pick=b.id;
+                        c.dataset.hit=hit;
+                        c.item={profile:list[i].id,account:b.account_id,binding:b.id,...(b.pending?{pending:b.pending}:{})};
+                        label.append(c);
+                    }
+                    label.append(' '+b.username);
+                    left.append(label,document.createElement('br'));
+                    const status=document.createElement('div');
+                    status.dataset.hit=hit;
+                    status.textContent=b.username+' · '+(b.checkin_time_ve||t('Sin entrada','未打卡'));
+                    right.append(status);
+                }
+            }
+            batch();
+        }
         filter();
+    }
+    if(!training){
+        $('[data-log]').onclick=()=>{if(!busy){journal=true;refresh();}};
+        $('[data-bindings]').onclick=()=>{if(!busy){journal=false;refresh();}};
     }
     team.onchange = () => {query.value='';refresh();};
     query.oninput = filter;

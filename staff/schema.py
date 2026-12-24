@@ -1,4 +1,4 @@
-"""Install the same additive schema in both test database engines."""
+"""Install the same additive staff v4 schema in both test database engines."""
 from pathlib import Path
 
 
@@ -6,7 +6,10 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy' / 'install-staff.sql'
 
 
 def contract():
-    return SCRIPT.read_text().split('-- BEGIN STAFF CONTRACT')[1].split('-- END STAFF CONTRACT')[0]
+    sql = SCRIPT.read_text().split('-- BEGIN STAFF CONTRACT')[1].split('-- END STAFF CONTRACT')[0]
+    if not all(name in sql for name in ('staff_handover_log','staff_handover_team_day','version=4')):
+        raise RuntimeError('Incomplete staff v4 contract')
+    return sql
 
 
 def init(db):

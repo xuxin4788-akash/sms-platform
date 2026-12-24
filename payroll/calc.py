@@ -223,7 +223,14 @@ def spans(rows, key):
 
 def daily(day, cc, bindings, history, rates, decision, details, bounds):
     lo, hi = bounds
-    overlap = [(end, r) for start, end, r in bindings if start < hi and end > lo]
+    cutoff = lo + timedelta(hours=9, minutes=30)
+    overlap = [
+        (end, r) for start, end, r in bindings
+        if start < hi and end > lo and not (
+            end < hi and (r['end_reason'] == 'no_checkin_unbind'
+                          or (r['end_reason'] == 'morning_unbind' and end <= cutoff))
+        )
+    ]
     active = [r for _, r in overlap]
     last = max((end for end, _ in overlap if lo < end < hi), default=None)
     stage = next(

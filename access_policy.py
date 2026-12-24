@@ -1,5 +1,6 @@
 """Delegation settings and isolated, read-only Data Agent reports."""
 from database.locks import lock_users
+from staff.bindings import lock_lifecycle
 import csv
 import io
 from datetime import datetime, timedelta, timezone
@@ -376,7 +377,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                     return error
                 before = pool_ids(db, team)
                 members = before + ids
-            lock_users(db, g.user['id'], uid, team, *members)
+            lock_lifecycle(db, [uid], g.user['id'], team, *members)
             actor = training_pool.active_actor(db)
             if not actor:
                 if edit_pool:

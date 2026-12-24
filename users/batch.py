@@ -9,6 +9,7 @@ from .permissions import STAFF_ROLES
 import sms_numbers
 from flask import g, jsonify, request, session
 from database.locks import lock_users
+from staff.bindings import lock_lifecycle
 from . import stages as account_stages
 from auth.passwords import MAX_PASSWORD_LENGTH
 
@@ -787,7 +788,7 @@ def install(app, deps, accounts):
                 targets.append(int(value))
             except (TypeError, ValueError, OverflowError):
                 continue
-        lock_users(db, current['id'], *targets)
+        lock_lifecycle(db, targets, current['id'])
         if any(db.execute("SELECT 1 FROM users WHERE id=? AND role='staff_member'",(target,)).fetchone()
                for target in targets):
             return jsonify(error='Rol restringido'),403

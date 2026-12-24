@@ -495,6 +495,33 @@ class ReviewBrowser(unittest.TestCase):
             expect(worker.locator('[data-cancel]')).to_be_visible()
             manager.click('[data-personnel=staff-roster]')
             expect(manager.locator('.hire table [data-person]')).to_contain_text('BB-001')
+            with a.app.app_context():
+                db=a.get_db()
+                account=db.execute("""INSERT INTO users(username,password_hash,role,team_creator_id)
+                    VALUES ('shiftQA','x','team_member',?) RETURNING id""",(team,)).fetchone()['id']
+                for cap in a.access_policy.MEMBER_BUNDLE:
+                    db.execute('INSERT INTO access_grants VALUES (?,?,?,?)',(leader,team,cap,str(account)))
+                db.commit()
+            lead.on('dialog',lambda d:d.accept())
+            lead.click('[data-work]')
+            lead.select_option('dialog tbody select',label='shiftQA')
+            lead.click('dialog [data-action=bind]')
+            expect(lead.locator('dialog [data-pick]')).to_have_count(1)
+            lead.click('dialog [data-close]')
+            manager.once('dialog',lambda d:d.accept())
+            manager.click('[data-work]')
+            manager.check('dialog [data-absent]')
+            manager.click('dialog [data-select]')
+            expect(manager.locator('[data-pick]')).to_be_checked()
+            manager.click('dialog [data-batch]')
+            expect(manager.locator('dialog textarea')).to_have_value(re.compile(r'^shiftQA\t[A-Za-z0-9]{12}$'))
+            manager.click('[data-dismiss]')
+            expect(manager.locator('dialog textarea')).to_have_count(0)
+            manager.click('dialog [data-log]')
+            expect(manager.locator('dialog tbody tr')).to_have_count(2)
+            with manager.expect_download():
+                manager.click('dialog [data-export]')
+            manager.click('dialog [data-close]')
             with manager.expect_request(re.compile(r'/api/staff/roster\?.*recruiter_id='+rh+r'(&|$)')):
                 manager.select_option('.hire [name=recruiter_id]',rh)
             expect(manager.locator('.hire table [data-person]')).to_contain_text('Luz <em>RH</em>')
@@ -629,7 +656,9 @@ class ReviewBrowser(unittest.TestCase):
             expect(p.locator('.sidebar-nav')).to_be_visible()
             p.evaluate("navigateTo('users')")
             p.locator('tr').filter(has=p.get_by_text('trainer',exact=True)).locator('[onclick^="showPermModal"]').click()
-            expect(p.locator('#perm-panel [name=account]')).to_be_disabled()
+            expect(p.locator('#perm-panel [name=account]')).to_have_count(2)
+            for option in p.locator('#perm-panel [name=account]').all():
+                expect(option).to_be_disabled()
             p.click('#perm-panel [onclick="hideModal()"]')
             for name in ('hr_recruiter','trainer'):
                 if name=='trainer':

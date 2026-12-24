@@ -102,7 +102,11 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 1. 员工综合报表提取一套查询、排序和导出逻辑，核对相同范围的账号集合和金额。
 
-## 入职 staff v3 后端接口
+## 入职 staff v4 后端接口
+
+- 上线前由所有者显式安装 staff v4，随后核验 cases v2、payroll v2。Web 不执行迁移。worker.py 持有 background.lock 后通过 staff/handover.py 每分钟检查 VE 09:30 任务，仅处理开启签到监控的团队。watch/activity.py 提供共用的签到记录和停止工作逻辑。
+- 工作账号绑定页沿用 GET /api/staff 返回的 VE 分界、打卡时间和权限。POST /api/staff/bindings/batch-unbind 接受 team、action（request、release、approve）和 1–200 个 items，每项含 profile、account、binding，批准需带 pending。staff/shift_api.py 按用户 ID 升序加锁并复核整批归属、绑定及申请，按服务端时间决定组长是否需要审批。生效时 rotated_passwords 仅随 private, no-store 响应交付，关闭回执清空。
+- GET /api/staff/handover-log 及 /export 支持 team、date_from、date_to、lead_id、event_type、q，日期按 America/Caracas，默认当天。组长只见本组，纯文本 XLSX 导出需团队 export，组长另受账户 read_export 限制。
 
 - `staff/onboarding.py` 在原有可见范围内为候选人、邀请链接和招聘漏斗返回 `recruiter_id`、`recruiter_name`。候选人同时返回 `invite_label`，兼容原 `referral_label`。邀请链接列表支持 `GET /api/staff/invite-links`，沿用 `/links` 的权限与返回值。工作台按招聘人 ID 筛选，候选人列表也接受 `recruiter_id` 查询参数。
 - `staff/portal.py` 的管理端花名册列表和详情显示招聘人，列表提供本队 `recruiters` 选项。列表与 XLSX 导出共用 `recruiter_id` 筛选。员工自助资料与工资接口不包含招聘人信息。
@@ -157,11 +161,11 @@ staff/attachments.py 负责提交补偿、授权与审计，staff/storage.py 负
 - GET `/api/cases/account-stages/export` 和 POST `/api/cases/account-stages/import` 由 `cases/stages.py` 实现。文件覆盖和手动分配共用同一时间线切换逻辑。
 - `cases/stages.py` 管理 GET/POST `/api/cases/stages`、PUT `/api/cases/stages/<sid>`、GET `/api/cases/account-stages`、GET `/api/cases/account-stages/<account_id>/history` 与 POST `/api/cases/account-stages/assign`。在职员工与组长通过 `staff/attribution.py` 查询。
 - `cases/analytics.py` 提供 GET `/api/cases/performance` 和 `/api/cases/performance/export`，按 VE 业务日匹配账户阶段或采用案件账龄。复用 `cases/rules.py` 的奖金试算。区间规则按国家和阶段匹配固定档位，VE 按 USDT、BO 按 BOB 分开汇总，混合国家组长需先筛国家，口径见 DATA_SPEC.md。保留 priority_scoring 规则存储与校验，不提供打分或排序页面。
-- cases v2 由 `deploy/install-cases.sql` 显式安装，依赖 staff v2 或以上。表为 case_clients、case_rule_versions、case_import_batches、case_assignments、case_repayments、case_import_issues、case_stages、case_account_stages。后两张表记录按团队、甲方隔离的阶段字典与账户分配历史。v1 数据升级保留空 client_id，需先在隔离库演练迁移，旧 v1 代码不接受 v2 契约。运行角色仅有 SELECT、INSERT、UPDATE，契约由 `cases/schema.py` 复用。
+- cases v2 由 `deploy/install-cases.sql` 显式安装，依赖 staff v4。表为 case_clients、case_rule_versions、case_import_batches、case_assignments、case_repayments、case_import_issues、case_stages、case_account_stages。后两张表记录按团队、甲方隔离的阶段字典与账户分配历史。v1 数据升级保留空 client_id，需先在隔离库演练迁移，旧 v1 代码不接受 v2 契约。运行角色仅有 SELECT、INSERT、UPDATE，契约由 `cases/schema.py` 复用。
 
 ## payroll v2 · 工资与奖金逐日明细账
 
-- `deploy/install-payroll.sql` 由数据库所有者安装，依赖 staff v3 与 cases v2。保留 payroll_daily_rates（日薪标准）、payroll_unbind_rulings（按人日裁定）、payroll_adjustments（补贴与扣款，保留作废记录）。新增 payroll_daily_marks、payroll_stage_settings、payroll_lead_configs。`payroll/schema.py` 与 `deploy/check-db-modules.sh` 复用契约。
+- `deploy/install-payroll.sql` 由数据库所有者安装，依赖 staff v4 与 cases v2。保留 payroll_daily_rates（日薪标准）、payroll_unbind_rulings（按人日裁定）、payroll_adjustments（补贴与扣款，保留作废记录）。新增 payroll_daily_marks、payroll_stage_settings、payroll_lead_configs。`payroll/schema.py` 与 `deploy/check-db-modules.sh` 复用契约。
 - app.py 注册 payroll/routes.py。管理端 `#/payroll` 使用 `/api/payroll` 下的 GET periods、report、employees/<profile_id>/days、export，PUT rulings、marks，GET/PUT stage-settings、lead-configs，POST adjustments、adjustments/<id>/void。GET/POST rates，GET rates/template，POST rates/import 由 payroll/rates.py 复用 core/spreadsheet 完成模板和整批校验。
 - 员工在 `#/my-profile` 使用 GET `/api/staff-portal/payroll` 查看本人可选周期、汇总、逐日明细和调整原因。auth、staff.accounts 与 staff.attribution 约束会话、访问期限、黑名单及档案归属。
 - payroll/calc.py 从 staff.attribution 获取档案和正式绑定，复用 cases.analytics、cases.stages.matcher 和 cases.rules.interval_tier 逐日计算。payroll/reports.py 提供按员工、组长和国家分币种汇总及四页 Excel 导出。周与半月仅为查询筛选，规则变动会影响历史显示。无工资结算状态、快照或后台发放任务。口径见 DATA_SPEC.md。

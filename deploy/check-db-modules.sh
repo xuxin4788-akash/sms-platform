@@ -29,8 +29,9 @@ try:
     c.execute(payroll_contract())
     print("工资逐日明细账 v2 字段、外键、索引与最小权限检查通过")
     print("分案与回款 v2 权限、规则冻结及去重索引检查通过")
-    print("档案 v3 全部字段、权限及索引契约通过")
+    print("档案 v4 全部字段、权限及索引契约通过")
     specs={
+      'staff_handover_log':'id team_id lead_id work_date_ve event_type account_id from_profile_id to_profile_id actor_id checked_in password_rotated note occurred_at',
       'staff_profiles':'id number full_name team_id lead_id enabled revision created_by created_at country portal_user_id payout_method payout_account payout_confirmed_at resigned_at resign_reason resigned_by portal_access_until',
       'staff_profile_change_requests':'id profile_id team_id requested_by status changes_json previous_json note reviewed_by review_note created_at reviewed_at',
       'staff_lead_codes':'lead_id country code next_seq updated_by updated_at',
@@ -49,7 +50,7 @@ try:
             continue
         grants={r[0] for r in query("""SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE']) AS p
             WHERE has_table_privilege(current_user, to_regclass(%s), p)""",('public.'+table,))}
-        required={'INSERT'} if table=='staff_document_log' else {'SELECT','INSERT','UPDATE'}
+        required={'SELECT','INSERT'} if table=='staff_handover_log' else {'INSERT'} if table=='staff_document_log' else {'SELECT','INSERT','UPDATE'}
         missing=set(cols.split())-present
         print(table,'缺少字段',sorted(missing),'缺少权限',sorted(required-grants),'额外权限',sorted(grants-required))
         ok=ok and not missing and grants==required
@@ -68,7 +69,7 @@ try:
     key=os.getenv('STAFF_DOCUMENT_KEY','')
     print('档案字段、表权限和五项索引检查',ok)
     if not ok:
-        raise RuntimeError('Invalid staff v3 schema')
+        raise RuntimeError('Invalid staff v4 schema')
     print('证件密钥格式及分机密钥区分检查',bool(re.fullmatch('[a-fA-F0-9]{64}',key)) and key.lower()!=os.getenv('EXTENSION_KEY','').lower())
     db.rollback()
     db.close()

@@ -350,7 +350,12 @@ class Payroll(base.PolicyTest):
         update("UPDATE staff_bindings SET ended_at=NULL WHERE id='two'")
         self.assertFalse(req(path + week)['items'][1]['unbound_today'])
         req('rulings', rule, 409, 'PUT')
-        update("UPDATE staff_bindings SET ended_at='2026-01-06 22:17:00' WHERE id='two'")
+        for reason,stamp in [('morning_unbind','13:30:00'),('no_checkin_unbind','15:01:01')]:
+            update("UPDATE staff_bindings SET end_reason=?,ended_at=? WHERE id='two'",reason,'2026-01-06 '+stamp)
+            item = req(path + week)['items'][1]
+            self.assertEqual((item['base_micros'],item['unbound_today'],item['unbind_ruling']),(0,0,'none'))
+        update("UPDATE staff_bindings SET end_reason='approved_unbind',ended_at='2026-01-06 22:17:00' WHERE id='two'")
+        self.assertTrue(req(path + week)['items'][1]['unbound_today'])
         update(
             "UPDATE case_repayments SET match_status='unmatched_staff',staff_profile_id=NULL WHERE id='bo2026-01-05'"
         )

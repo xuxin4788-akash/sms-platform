@@ -205,6 +205,23 @@ CREATE TABLE IF NOT EXISTS staff_profile_change_requests (
 CREATE UNIQUE INDEX IF NOT EXISTS staff_change_one_pending ON staff_profile_change_requests(profile_id) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS staff_change_queue ON staff_profile_change_requests(team_id,status,created_at DESC);
 INSERT INTO module_migrations(module,version) VALUES ('staff',3) ON CONFLICT(module,version) DO NOTHING;
+CREATE TABLE IF NOT EXISTS staff_handover_log (
+    id TEXT PRIMARY KEY NOT NULL,
+    team_id INTEGER NOT NULL REFERENCES users(id),
+    lead_id INTEGER REFERENCES users(id),
+    work_date_ve TEXT NOT NULL,
+    event_type TEXT NOT NULL CHECK(event_type IN ('same_day_assign','morning_unbind','no_checkin_unbind','approved_unbind')),
+    account_id INTEGER NOT NULL REFERENCES users(id),
+    from_profile_id TEXT REFERENCES staff_profiles(id),
+    to_profile_id TEXT REFERENCES staff_profiles(id),
+    actor_id INTEGER REFERENCES users(id),
+    checked_in INTEGER CHECK(checked_in IN (0,1)),
+    password_rotated INTEGER NOT NULL DEFAULT 0 CHECK(password_rotated IN (0,1)),
+    note TEXT NOT NULL DEFAULT '',
+    occurred_at TIMESTAMP NOT NULL
+);
+CREATE INDEX IF NOT EXISTS staff_handover_team_day ON staff_handover_log(team_id,work_date_ve,occurred_at);
+INSERT INTO module_migrations(module,version) VALUES ('staff',4) ON CONFLICT(module,version) DO NOTHING;
 -- END SHARED SCHEMA
 -- PG INVARIANTS
 DO $constraints$
@@ -231,15 +248,46 @@ GRANT SELECT ON module_migrations TO sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON staff_documents TO sms_runtime;
 GRANT INSERT ON staff_document_log TO sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON staff_profiles,staff_bindings,staff_requests TO sms_runtime;
+REVOKE ALL ON staff_handover_log FROM PUBLIC,sms_runtime;
+GRANT SELECT, INSERT ON staff_handover_log TO sms_runtime;
 -- BEGIN STAFF CONTRACT
 DO $contract$
 DECLARE problem text;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=3)
-       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>3) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=4)
+       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>4) THEN
         RAISE EXCEPTION 'Unexpected staff migration version';
     END IF;
+    IF (SELECT array_agg(attname::text||':'||format_type(atttypid,atttypmod)||
+                CASE WHEN attnotnull THEN '!' ELSE '' END ORDER BY attnum)
+          FROM pg_attribute WHERE attrelid='public.staff_handover_log'::regclass
+          AND attnum>0 AND NOT attisdropped) IS DISTINCT FROM ARRAY[
+          'id:text!','team_id:integer!','lead_id:integer','work_date_ve:text!','event_type:text!',
+          'account_id:integer!','from_profile_id:text','to_profile_id:text','actor_id:integer',
+          'checked_in:integer','password_rotated:integer!','note:text!','occurred_at:timestamp without time zone!']
+       OR EXISTS (SELECT FROM unnest(ARRAY[
+           'PRIMARY KEY (id)','FOREIGN KEY (team_id) REFERENCES users(id)',
+           'FOREIGN KEY (lead_id) REFERENCES users(id)','FOREIGN KEY (account_id) REFERENCES users(id)',
+           'FOREIGN KEY (actor_id) REFERENCES users(id)',
+           'FOREIGN KEY (from_profile_id) REFERENCES staff_profiles(id)',
+           'FOREIGN KEY (to_profile_id) REFERENCES staff_profiles(id)',
+           'CHECK ((checked_in = ANY (ARRAY[0, 1])))',
+           'CHECK ((password_rotated = ANY (ARRAY[0, 1])))',
+           'CHECK ((event_type = ANY (ARRAY[''same_day_assign''::text, ''morning_unbind''::text, ''no_checkin_unbind''::text, ''approved_unbind''::text])))'
+           ]) def WHERE NOT EXISTS (SELECT FROM pg_constraint WHERE convalidated
+           AND conrelid='public.staff_handover_log'::regclass AND pg_get_constraintdef(oid)=def))
+       OR NOT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('public.staff_handover_team_day')
+           AND indrelid='public.staff_handover_log'::regclass AND indisvalid AND indisready AND NOT indisunique
+           AND indpred IS NULL AND indnatts=3 AND indkey::text='2 4 13' AND indnkeyatts=3)
+       OR (SELECT count(*) FROM pg_attrdef WHERE adrelid='public.staff_handover_log'::regclass
+           AND ((adnum=11 AND pg_get_expr(adbin,adrelid)='0')
+             OR (adnum=12 AND pg_get_expr(adbin,adrelid)='''''::text'))) <> 2
+       OR has_any_column_privilege('sms_runtime','public.staff_handover_log','UPDATE,REFERENCES')
+       OR has_database_privilege('sms_runtime',current_database(),'CREATE') THEN
+        RAISE EXCEPTION 'Invalid append-only staff handover contract';
+    END IF;
     WITH expected(rel,cols,rights) AS (VALUES
+        ('staff_handover_log','id team_id lead_id work_date_ve event_type account_id from_profile_id to_profile_id actor_id checked_in password_rotated note occurred_at','SELECT INSERT'),
         ('staff_review_log','id profile_id from_stage to_stage action actor note target_team_id target_lead_id issued_number occurred_at','SELECT INSERT'),
         ('staff_apply_rate','bucket window_id hits','SELECT INSERT UPDATE'),
         ('staff_invite_links','id country token_hash recruiter_id label source max_uses used_count expires_at revoked_at created_at','SELECT INSERT UPDATE'),
@@ -272,7 +320,7 @@ BEGIN
         SELECT FROM pg_attribute WHERE attrelid='public.users'::regclass AND attname='must_change_password' AND attnotnull AND NOT attisdropped)
        OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_lead_codes'::regclass AND contype='p'
            AND pg_get_constraintdef(oid)='PRIMARY KEY (lead_id, country)') THEN
-        RAISE EXCEPTION 'Invalid staff v3 runtime or portal contract';
+        RAISE EXCEPTION 'Invalid staff v4 runtime or portal contract';
     END IF;
     IF (SELECT count(*) FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass
         AND convalidated AND contype='c' AND conname IN ('staff_stage','staff_confirmed','staff_disabled','staff_trained',

@@ -100,7 +100,7 @@ def payroll_people(db, team=None, portal_user=None):
 
 def payroll_bindings(db, team, start, end):
     rows = db.execute(
-        """SELECT b.profile_id,b.account_id,b.started_at,b.ended_at,u.username
+        """SELECT b.profile_id,b.account_id,b.started_at,b.ended_at,b.end_reason,u.username
            FROM staff_bindings b JOIN staff_profiles p ON p.id=b.profile_id
            JOIN users u ON u.id=b.account_id AND u.team_creator_id=p.team_id
            WHERE p.team_id=? AND p.stage='confirmed' AND b.started_at<?
