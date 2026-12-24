@@ -383,7 +383,7 @@ class ReviewBrowser(unittest.TestCase):
             def sign(name,route,password='sample123'):
                 tab=page()
                 tab.set_default_timeout(7000)
-                tab.goto(host+'/login#/'+route)
+                tab.goto(host+('/empleado' if route=='my-profile' else '/login')+'#/'+route)
                 tab.fill('#login-username',name)
                 tab.fill('#login-password',password)
                 tab.press('#login-password','Enter')
@@ -539,7 +539,17 @@ class ReviewBrowser(unittest.TestCase):
             lead.select_option('.topbar .language-picker','zh')
             expect(lead.locator('[data-personnel=lead-staff]')).to_have_text('我的员工')
             expect(lead.locator('[data-lead-title]')).to_have_text('我的员工')
+            expect(lead.locator('[data-password-pending]')).to_be_visible()
+            blocked=sign('formal','my-profile')
+            expect(blocked.locator('#login-error')).to_contain_text('/panel')
+            blocked.close()
+            blocked=sign('BB-001','dashboard','123456')
+            expect(blocked.locator('#login-error')).to_contain_text('/empleado')
+            blocked.close()
             worker=sign('BB-001','my-profile','123456')
+            expect(worker.locator('.welcome')).to_contain_text('BB-001')
+            worker.goto(host+'/panel')
+            expect(worker).to_have_url(host+'/empleado#/my-profile')
             expect(worker.locator('[data-pay]')).to_have_count(0)
             for k,v in [('current_password','123456'),('new_password','Employee123'),('confirm','Employee123')]:
                 worker.fill('.hire [name='+k+']',v)
@@ -657,7 +667,7 @@ class ReviewBrowser(unittest.TestCase):
             manager.click('[data-op=revoke-access]')
             expect(manager.locator('[data-person]')).to_contain_text('Acceso vencido')
             self.assertEqual(former.request.get(host+'/api/auth/me').status,401)
-            self.assertEqual(former.request.post(host+'/api/auth/login',data=dict(username='BB-001',password='123456')).status,403)
+            self.assertEqual(former.request.post(host+'/api/auth/login',data=dict(portal='employee',username='BB-001',password='123456')).status,403)
             from io import BytesIO
             from openpyxl import load_workbook
             manager.click('[data-import]')
@@ -687,6 +697,11 @@ class ReviewBrowser(unittest.TestCase):
                 db=a.get_db()
                 db.execute("UPDATE staff_blacklist SET lifted_at=CURRENT_TIMESTAMP,lifted_by=?,lift_reason='QA' WHERE id='legacy'",(team,))
                 db.commit()
+            manager.click('[data-count=identity_missing]')
+            expect(manager.locator('[data-person]').filter(has_text='BB-002').locator('[data-identity-missing]')).to_be_visible()
+            lead.reload()
+            lead.select_option('[name=identity]','missing')
+            expect(lead.locator('[data-person]').filter(has_text='BB-002').locator('[data-password-pending]')).to_be_visible()
             legacy=sign('BB-002','my-profile','123456')
             expect(legacy.locator('.hire [name=current_password]')).to_be_visible()
             def complete(tab,region):

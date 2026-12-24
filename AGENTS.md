@@ -317,3 +317,6 @@ docker-compose up -d
 - Responsive design (mobile + desktop)
 - Mobile CSS: drawer sidebar, card-style tables under 640px, bottom-sheet modals under 480px
 - Android packaging: Capacitor 6 loads the production site through `server.url`; `static/js/mobile.js` exposes `window.MobileNative.getContacts()` backed by `@capacitor-community/contacts`, with Web Contact Picker API fallback
+
+## 员工独立入口
+个人工号仅从 /empleado 登录，管理和工作账号使用 /panel。共用 POST /api/auth/login 限流，密码正确后才判定入口，拒绝时不轮换会话。首次改密前禁止访问个人资料。花名册和我的员工仅对在职者提示未建个人账号或待改密、缺证件指纹或密文或正面照。组长只接收待办布尔值，不得下发证件资料。

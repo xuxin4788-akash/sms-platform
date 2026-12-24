@@ -4,6 +4,10 @@
     'use strict';
     const labels = window.panelLabels;
     Object.assign(labels, {
+        'Portal del Empleado':'员工个人门户','Consulta de nómina y ficha personal':'个人档案与工资奖金查询',
+        'Panel de trabajo':'工作台','Ej.: A-035':'例如 A-035','¡Bienvenido al sistema Pagoserve SMS!':'欢迎使用 Pagoserve SMS 系统！',
+        'Cambia tu clave inicial (123456). Después revisa tu equipo, líder, teléfono, correo, documento y cuenta de pago. Completa los datos que faltan y solicita una corrección o contacta al administrador si hay errores.':'请先修改初始密码（123456），进入后请及时核对所属团队、组长、手机号、邮箱、身份证信息及收款账户。缺失资料请补全，信息有误请提交修改申请或联系管理员。',
+        'Cambio de clave pendiente':'待改密','Sin documento ID':'缺身份证','Documento ID':'身份证信息','Sin cambiar clave':'未改密','Sin ID':'缺身份证',
         'Solo empleados a tu cargo · Hora de Venezuela':'仅显示本人名下员工 · 委内瑞拉时间',
         'La baja es inmediata. Se desvinculan las cuentas, se cambian sus contraseñas y se cierran sus sesiones.':'辞退立即生效，工作账号将自动解绑、重置密码并强制下线。',
         'Solo se podrá consultar la nómina durante 7 días. No se añade a la lista de bloqueo. Para volver, se requiere un nuevo ingreso.':'个人账号保留 7 天只读查薪权限，不加入黑名单。重新入职须另走入职流程。',

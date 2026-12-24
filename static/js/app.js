@@ -401,6 +401,8 @@ function closeModal(event) {
 // ============================================================
 // Auth
 // ============================================================
+const employeePortal=document.documentElement.dataset.portal==='employee';
+document.getElementById('exit-work')?.addEventListener('click',logout);
 document.getElementById('login-form').addEventListener('submit', async function(e) {
     e.preventDefault();
     var username = document.getElementById('login-username').value.trim();
@@ -408,8 +410,9 @@ document.getElementById('login-form').addEventListener('submit', async function(
     var errorEl = document.getElementById('login-error');
     errorEl.style.display = 'none';
     try {
-        var data = await api('/api/auth/login', { method: 'POST', body: { username: username, password: password } });
+        var data = await api('/api/auth/login', { method: 'POST', body: { username, password, portal:employeePortal?'employee':'panel' } });
         state.user = (await api('/api/auth/me')).user;
+        document.getElementById('login-password').value='';
         showMainApp();
     } catch (err) {
         errorEl.textContent = err.message;
@@ -421,10 +424,11 @@ async function checkAuth() {
     // Embedded bubble panel: skip sidebar/dashboard, render the compact
     // quick-send view directly inside the native WebView panel.
     var isEmbed = (window.location.hash || '').indexOf('#/quick-send-embed') === 0;
-    if (isEmbed) {
+    if (isEmbed && !employeePortal) {
         try {
             var d = await api('/api/auth/me');
             state.user = d.user;
+            if(state.user.role==='staff_member')return showMainApp();
             renderQuickSendEmbed();
         } catch (e) {
             renderEmbedLogin();
@@ -449,6 +453,8 @@ function goLogin() {
 }
 
 function showLogin() {
+    document.getElementById('login-form').hidden=false;
+    document.getElementById('wrong-portal').hidden=true;
     clearAttendance();
     document.querySelectorAll('dialog.hire').forEach(d=>d.close());
     if(['staff-onboarding','lead-staff','my-profile','staff-roster'].includes(state.currentPage)) document.getElementById('page-content')?.replaceChildren();
@@ -467,6 +473,13 @@ function showLogin() {
 }
 
 function showMainApp() {
+    if(!employeePortal && state.user.role==='staff_member')return location.replace('/empleado#/my-profile');
+    if(employeePortal && state.user.role!=='staff_member'){
+        showLogin();
+        document.getElementById('login-form').hidden=true;
+        document.getElementById('wrong-portal').hidden=false;
+        return;
+    }
     if (WorkWatch.required(state.user)) return;
     if (location.pathname === '/login') {
         history.replaceState(history.state, '', '/panel' + location.search + location.hash);
@@ -895,6 +908,7 @@ function navigateTo(page) {
 }
 
 window.addEventListener('hashchange', function() {
+    if(employeePortal && state.user?.role!=='staff_member')return;
     var hash = hashPage() || 'dashboard';
     // Sin sesion: solo las paginas publicas de solo lectura pueden mostrarse.
     if (!state.user) {

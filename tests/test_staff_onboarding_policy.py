@@ -1293,14 +1293,30 @@ class EmployeePortal(base.PolicyTest):
         self.assertEqual(response.headers['Cache-Control'],'private, no-store')
         for person in response.json['profiles']:
             self.assertEqual(set(person),{'id','number','full_name','contact_phone','country','enabled',
-                'revision','accounts','confirmed_at','resigned_at','resign_reason'})
+                'revision','accounts','confirmed_at','resigned_at','resign_reason','password_pending','identity_missing','must_change_password'})
             self.assertIsNone(person['resigned_at'])
             self.assertEqual(person['accounts'],[])
             self.assertRegex(person['confirmed_at'],r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$')
         login='/api/auth/login'
+        trial=a.app.test_client()
+        from auth.passwords import hash_password
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE users SET password_hash=? WHERE id=?",(hash_password('Testing123'),ids['boss']))
+            db.commit()
+        self.assertEqual(trial.post(login,json=dict(username='boss',password='Testing123',portal='employee')).status_code,403)
+        with a.app.app_context():
+            unchanged=a.get_db().execute("SELECT session_token,last_login_at FROM users WHERE id=?",(ids['boss'],)).fetchone()
+            self.assertEqual(unchanged['session_token'],'fixture')
+            self.assertFalse(unchanged['last_login_at'])
+        for mode,pwd,status in [('bogus','123456',400),('panel','wrong',401),('panel','123456',403)]:
+            self.assertEqual(trial.post(login,json=dict(portal=mode,username=number,password=pwd)).status_code,status)
+        self.assertIn(b'data-portal="employee"',trial.get('/empleado').data)
+        self.assertIn(b'data-portal="panel"',trial.get('/panel').data)
+        self.assertTrue(call('lead',S+'/lead-roster?portal=must_change')['profiles'][0]['password_pending'])
         pw=P+'/password'
         def enter(name):
-            call('staff',login,dict(username=name,password='123456'))
+            call('staff',login,dict(portal='employee',username=name,password='123456'))
             self.assertEqual(call('staff',P+'/me',status=403)['code'],'password_change_required')
             call('staff',pw,dict(current_password='123456',new_password='Secret23!'))
         export=R+'/export'
@@ -1337,7 +1353,7 @@ class EmployeePortal(base.PolicyTest):
         call('staff',P+'/payout',dict(confirmed=True,payout_account=''))
         call('staff',P+'/payout',dict(confirmed=True,payout_account='0009'))
         with patch('staff.rate_limit.minute',return_value=999):
-            call('staff',login,dict(username=number,password='123456'))
+            call('staff',login,dict(portal='employee',username=number,password='123456'))
             for bad in ('12345678','abcabcabc','123456',' 123456a','abcdef1 '):
                 call('staff',pw,dict(current_password='123456',new_password=bad),400)
             call('staff',pw,dict(current_password='123456',new_password='Goodpass1'),429)
@@ -1368,7 +1384,11 @@ class EmployeePortal(base.PolicyTest):
         self.assertEqual((queue[0]['previous']['power_backup'],queue[0]['changes']['power_backup']),(['Mini UPS'],['Powerbank']))
         page=call('boss',filtered)
         self.assertEqual(page['filtered_total'],1)
-        self.assertEqual(page['team_summary'],dict(active=4,resigned=0,pending=1,payout_empty=2,portal_missing=0))
+        counts=page['team_summary']
+        self.assertEqual(counts['password_pending'],call('boss',R+'?portal=must_change')['filtered_total'])
+        self.assertEqual(counts['identity_missing'],call('boss',R+'?identity=missing')['filtered_total'])
+        self.assertEqual({k:v for k,v in counts.items() if k not in ('password_pending','identity_missing')},
+                         dict(active=4,resigned=0,pending=1,payout_empty=2,portal_missing=0))
         self.assertEqual(page['profiles'][0]['lead_name'],'lead')
         call('boss',review,dict(action='approve'))
         self.assertEqual(call('staff',P+'/me')['payout_account'],'001234')
@@ -1461,12 +1481,12 @@ class EmployeePortal(base.PolicyTest):
             self.assertFalse(db.execute('SELECT 1 FROM staff_blacklist').fetchone())
             self.assertTrue(db.execute("SELECT 1 FROM staff_review_log WHERE profile_id=? AND action='portal_access_revoked'",(pid,)).fetchone())
         call('staff',P+'/me',status=401)
-        call('staff',login,dict(username=number,password='Secret23!'),403)
+        call('staff',login,dict(portal='employee',username=number,password='Secret23!'),403)
         call('boss',path+'/reset-password',{},409)
-        call('staff',login,dict(username=second,password='Secret23!'))
+        call('staff',login,dict(portal='employee',username=second,password='Secret23!'))
         call('root',B,dict(profile_id=bo,reason='Risk'),201)
         call('staff',P+'/me',status=401)
-        call('staff',login,dict(username=second,password='Secret23!'),403)
+        call('staff',login,dict(portal='employee',username=second,password='Secret23!'),403)
         call('boss',S,dict(action='create',team=team,number='A-080',full_name='Legacy',lead_id=ids['lead']))
         with a.app.app_context():
             db=a.get_db()
@@ -1764,7 +1784,7 @@ class LegacyRoster(base.PolicyTest):
                 ],
                 3,
             )
-        r = a.app.test_client().post('/api/auth/login', json=dict(username='A-010', password='123456'))
+        r = a.app.test_client().post('/api/auth/login', json=dict(portal='employee',username='A-010', password='123456'))
         self.assertEqual(r.status_code, 200)
 
         from staff_test_storage import image
@@ -1774,7 +1794,7 @@ class LegacyRoster(base.PolicyTest):
 
         def employee(number):
             member = a.app.test_client()
-            self.assertEqual(member.post('/api/auth/login',json=dict(username=number,password='123456')).status_code,200)
+            self.assertEqual(member.post('/api/auth/login',json=dict(portal='employee',username=number,password='123456')).status_code,200)
             self.assertEqual(member.post(complete).status_code,403)
             self.assertEqual(member.post(portal+'password',json=dict(
                 current_password='123456',new_password='NewPass123')).status_code,200)
@@ -1788,6 +1808,11 @@ class LegacyRoster(base.PolicyTest):
         def photos():
             return {k:(BytesIO(image()),k+'.jpg') for k in ('front','portrait')}
 
+        roster='/api/staff/roster'
+        def outstanding(query):
+            return c.get(roster+'?q=B-001&'+query).json['profiles']
+        self.assertIs(outstanding('identity=missing')[0]['identity_missing'],True)
+        self.assertIs(outstanding('portal=must_change')[0]['password_pending'],True)
         ve = employee('A-011')
         bo_user = employee('B-001')
         common = {'front','portrait','residence_state','power_backup'}
@@ -1820,6 +1845,8 @@ class LegacyRoster(base.PolicyTest):
             self.assertTrue(a.get_db().execute("SELECT 1 FROM staff_review_log WHERE action='blacklist_hit' AND profile_id=?",
                                                (result['items'][2]['id'],)).fetchone())
         self.assertEqual(missing(bo_user),set())
+        self.assertFalse(outstanding('identity=missing'))
+        self.assertFalse(outstanding('portal=must_change'))
         self.assertEqual(len(store.objects),2)
         self.assertTrue(all(not raw.startswith(b'\xff\xd8') for raw in store.objects.values()))
         self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),identity='OTHER')).status_code,409)

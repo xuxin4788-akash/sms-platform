@@ -39,7 +39,8 @@ class PayrollBrowser(unittest.TestCase):
                 p.set_default_timeout(5500)
                 p.on("pageerror", lambda e: print(str(e)[:160]))
                 p.route('https://**/*', lambda route: route.abort())
-                p.goto(f'http://127.0.0.1:{server.server_port}/login')
+                entry = 'empleado' if name in ('ve','bo') else 'login'
+                p.goto(f'http://127.0.0.1:{server.server_port}/{entry}')
                 p.fill('#login-username', name)
                 p.fill('#login-password', 'Sample123!')
                 p.press('#login-password', 'Enter')

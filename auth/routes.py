@@ -254,19 +254,15 @@ def install(app, deps):
         if request.host.partition(':')[0].lower() in ('pagoserve.com', 'www.pagoserve.com'):
             query = '?' + request.query_string.decode('latin1') if request.query_string else ''
             return redirect('/home' + query, code=302)
-        return render_template(
-            'index.html',
-            **panel_assets(app.static_folder),
-            app_environment=app.config['APP_ENVIRONMENT'],
-            app_label=app.config['APP_LABEL'],
-        )
+        return panel()
 
 
+    @app.route('/empleado')
     @app.route('/panel')
     @app.route('/login')
     def panel():
         return render_template(
-            'index.html',
+            'index.html', portal_mode='employee' if request.path=='/empleado' else 'panel',
             **panel_assets(app.static_folder),
             app_environment=app.config['APP_ENVIRONMENT'],
             app_label=app.config['APP_LABEL'],
@@ -307,6 +303,9 @@ def install(app, deps):
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict):
             data = {}
+        portal = data.get('portal','panel')
+        if portal not in ('employee','panel'):
+            return jsonify(error='Portal inválido'),400
         username = data.get('username')
         password = data.get('password')
         username = username.strip() if isinstance(username, str) else ''
@@ -336,6 +335,10 @@ def install(app, deps):
                 db.commit()
                 session.clear()
                 return jsonify(error='Acceso vencido'),403
+        if portal=='employee' and user['role']!='staff_member':
+            return jsonify(error='Esta entrada es solo para cuentas personales de empleados. Use /panel para cuentas de trabajo / 此入口仅限员工个人工号登录，工作及管理账号请前往 /panel'),403
+        if portal=='panel' and user['role']=='staff_member':
+            return jsonify(error='Los empleados deben iniciar sesión en /empleado con su número de empleado / 员工个人工号请前往 /empleado 入口登录'),403
         # Single-session policy: generate a new token for this login.
         # Any older session with a different token is invalidated.
         session_token = secrets.token_urlsafe(32)
@@ -345,8 +348,8 @@ def install(app, deps):
         changed = db.execute(
             "UPDATE users SET last_login_ip=?, last_login_at=datetime('now'), session_token=?"
             + (", password_hash=?" if upgraded else "")
-            + " WHERE id=? AND deleted_at IS NULL AND is_active=1 AND password_hash=?",
-            (login_ip, session_token) + ((upgraded,) if upgraded else ()) + (user['id'], user['password_hash'])
+            + " WHERE id=? AND deleted_at IS NULL AND is_active=1 AND password_hash=? AND role=?",
+            (login_ip, session_token) + ((upgraded,) if upgraded else ()) + (user['id'], user['password_hash'], user['role'])
         )
         if not changed.rowcount:
             session.clear()

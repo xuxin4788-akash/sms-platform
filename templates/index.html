@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="es" data-asset-version="{{ asset_version }}">
+<html lang="es" data-portal="{{ portal_mode }}" data-asset-version="{{ asset_version }}">
 <head>
     <meta charset="UTF-8">
     <script type="importmap">{"imports": {{ asset_imports | tojson }}}</script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Pagoserve SMS - Panel de Gestión</title>
+    <title>{{ 'Pagoserve - Portal del Empleado' if portal_mode=='employee' else 'Pagoserve SMS - Panel de Gestión' }}</title>
     <link rel="preconnect" href="https://fonts.googleapis.cn">
     <link rel="preconnect" href="https://fonts.gstatic.cn" crossorigin>
     <link href="https://fonts.googleapis.cn/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -38,13 +38,13 @@
                     <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#2563EB" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
                     </svg>
-                    <h1>Pagoserve SMS</h1>
+                    <h1>{{ 'Portal del Empleado' if portal_mode=='employee' else 'Pagoserve SMS' }}</h1>
                 </div>
-                <p class="login-subtitle">Panel de Gestión de Mensajes</p>
+                <p class="login-subtitle">{{ 'Consulta de nómina y ficha personal' if portal_mode=='employee' else 'Panel de Gestión de Mensajes' }}</p>
                 <form id="login-form">
                     <div class="form-group">
-                        <label for="login-username">Usuario</label>
-                        <input type="text" id="login-username" placeholder="Ingrese su usuario" required>
+                        <label for="login-username">{{ 'Número de empleado' if portal_mode=='employee' else 'Usuario' }}</label>
+                        <input type="text" id="login-username" placeholder="{{ 'Ej.: A-035' if portal_mode=='employee' else 'Ingrese su usuario' }}" required>
                     </div>
                     <div class="form-group">
                         <label for="login-password">Contrasena</label>
@@ -53,6 +53,11 @@
                     <div id="login-error" class="form-error" style="display:none;"></div>
                     <button type="submit" class="btn btn-primary btn-block">Iniciar Sesion</button>
                 </form>
+                <div id="wrong-portal" hidden>
+                    <p>Cuenta de trabajo activa. / 当前已登录工作或管理账号。</p>
+                    <button class="btn" id="exit-work" type="button">Cerrar sesión / 退出登录</button>
+                </div>
+                <a class="portal-switch" href="{{ '/panel' if portal_mode=='employee' else '/empleado' }}">{{ 'Panel de trabajo' if portal_mode=='employee' else 'Portal del Empleado' }}</a>
             </div>
         </div>
 

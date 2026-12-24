@@ -2188,3 +2188,7 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 .absence-row td { background:#fff1f2; color:#991b1b; }
 .absence-badge { display:inline-block; padding:2px 8px; border-radius:14px; font-size:12px; background:#c81e35; color:white; white-space:nowrap; }
 .sidebar-nav .absence-badge { margin-left:auto; }
+
+html[data-portal=employee] #quick-sms-fab,#login-form[hidden],#wrong-portal[hidden]{display:none!important}
+.portal-switch{display:block;text-align:center;margin-top:18px;color:#244da7}
+html[data-portal=employee] .login-logo h1{font-size:1.35rem}

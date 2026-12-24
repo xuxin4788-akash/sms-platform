@@ -53,7 +53,11 @@ function password(root,first){
         <label>Nueva contraseña<input required type="password" name="new_password" minlength="8" maxlength="128" autocomplete="new-password"></label>
         <label>Confirmar contraseña<input type="password" name="confirm" required autocomplete="new-password"></label>${save}</form></section>`;
     const host=first?root:popup(root,html);
-    if(first)host.innerHTML=html;
+    if(first)host.innerHTML=`<section class="welcome">
+        <h2>¡Bienvenido al sistema Pagoserve SMS!</h2>
+        <b>${plain(state.user.username)} · ${plain(state.user.full_name)}</b>
+        <p>Cambia tu clave inicial (123456). Después revisa tu equipo, líder, teléfono, correo, documento y cuenta de pago. Completa los datos que faltan y solicita una corrección o contacta al administrador si hay errores.</p>
+        </section>${html}`;
     bind(host.querySelector('form'),async d=>{
         if(d.confirm!==d.new_password)throw Error(t('Las contraseñas no coinciden'));
         delete d.confirm;
@@ -290,14 +294,17 @@ function leadResign(root,p,refresh){
     });
 }
 
-const counters={active:'Activos',resigned:'Baja',pending:'Solicitudes de cambio',payout_empty:'Sin Binance ID',portal_missing:'Sin cuenta personal'};
+const counters={password_pending:'Cambio de clave pendiente',identity_missing:'Sin documento ID',active:'Activos',resigned:'Baja',pending:'Solicitudes de cambio',payout_empty:'Sin Binance ID',portal_missing:'Sin cuenta personal'};
 function table(profiles,lead){
     if(!profiles.length)return '<p>Sin resultados</p>';
     const columns=['Número de empleado','Nombre','País',...lead?['Fecha de contratación (VE)','Cuentas de trabajo']:['Líder','Reclutador',...Object.values(milestones)],'Telefono','Estado',
         ...lead?['Acciones']:['Binance ID','Acceso personal','Solicitudes','Acciones']];
     return `<div class="roster-scroll"><table><thead><tr>${columns.map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>
-        ${profiles.map(p=>`<tr data-person="${esc(p.id)}">
-            <td>${plain(p.number)}</td><td>${plain(p.full_name)}${lead?'':warning(p.blacklist_alert)}</td><td>${countries[p.country]}</td>
+        ${profiles.map(p=>`<tr data-person="${esc(p.id)}" class="${p.password_pending||p.identity_missing?'staff-incomplete':''}">
+            <td>${plain(p.number)}</td><td>${plain(p.full_name)}
+            ${p.password_pending?'<strong class="staff-todo" data-password-pending>Sin cambiar clave</strong>':''}
+            ${p.identity_missing?'<strong class="staff-todo" data-identity-missing>Sin ID</strong>':''}
+            ${lead?'':warning(p.blacklist_alert)}</td><td>${countries[p.country]}</td>
             ${lead?`<td>${plain(p.confirmed_at)}</td><td>${workNames(p)}</td>`:`<td>${plain(p.lead_name)}</td><td>${plain(p.recruiter_name)}</td><td>${plain(p.training_issued_at)}</td><td>${plain(p.confirmed_at)}</td>`}
             <td>${plain(p.contact_phone)} ${lead&&p.contact_phone?'<button data-copy>Copiar teléfono</button>':''}</td>
             <td><span>${p.enabled?'En plantilla':'Baja'}</span>
@@ -327,7 +334,8 @@ export async function mount(container,page){
         <div data-warnings></div><div data-summary></div>
         <div data-filters class="hire-actions">
         ${select('status','Estado',{all:'Todos',active:'En plantilla',resigned:'Baja'},'active')}
-        ${lead?'':select('country','País',{all:'Todos',...countries})+
+        ${select('identity','Documento ID',{all:'Todos',missing:'Sin documento ID'})}
+        ${lead?select('portal','Acceso personal',{all:'Todos',must_change:'Cambio de clave pendiente'}):select('country','País',{all:'Todos',...countries})+
             '<label>Líder<select name="lead_id"></select></label>'+
             '<label><span>Reclutador</span><select name="recruiter_id"></select></label>'+
             select('payout','Binance ID',{all:'Todos',filled:'Registrado',empty:'Sin registrar'})+
@@ -342,7 +350,7 @@ export async function mount(container,page){
     if(shortcut&&fields.team_id)fields.team_id.add(new Option(requestedTeam,requestedTeam));
     let generation=0,queue=false;
     function reset(status='active'){
-        for(const k of ['country','lead_id','recruiter_id','payout','portal','pending'])if(fields[k])fields[k].value='all';
+        for(const k of ['country','lead_id','recruiter_id','payout','portal','identity','pending'])if(fields[k])fields[k].value='all';
         fields.status.value=status;
         fields.q.value='';
     }
@@ -351,13 +359,15 @@ export async function mount(container,page){
         form.querySelector('[data-badge]').textContent=counts.pending;
         form.querySelector('[data-warnings]').innerHTML=warningBar(data.summary.blacklist_count);
         const bar=form.querySelector('[data-summary]');
-        bar.innerHTML=Object.entries(counters).map(([k,label])=>`<button type="button" data-count="${k}"><span>${label}</span><b>${counts[k]}</b></button>`).join('');
+        bar.innerHTML=Object.entries(counters).map(([k,label])=>`<button type="button" data-count="${k}" class="${counts[k]&&['password_pending','identity_missing'].includes(k)?'staff-todo':''}"><span>${label}</span><b>${counts[k]}</b></button>`).join('');
         bar.querySelectorAll('button').forEach(b=>b.onclick=()=>{
             const key=b.dataset.count;
             reset('all');
             queue=key==='pending';
             if(key==='active'||key==='resigned')fields.status.value=key;
             if(key==='payout_empty')fields.payout.value='empty';
+            if(key==='password_pending')fields.portal.value='must_change';
+            if(key==='identity_missing')fields.identity.value='missing';
             if(key==='portal_missing')fields.portal.value='missing';
             load();
         });

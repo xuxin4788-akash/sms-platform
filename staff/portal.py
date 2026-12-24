@@ -226,6 +226,20 @@ def own(db,write=True):
     return person
 
 
+ACTIVE = "(p.enabled=1 AND p.resigned_at IS NULL)"
+PASSWORD_PENDING = f"({ACTIVE} AND (p.portal_user_id IS NULL OR u.must_change_password=1))"
+IDENTITY_MISSING = f"""({ACTIVE} AND (COALESCE(p.identity_hash,'')=''
+    OR NOT EXISTS (SELECT 1 FROM staff_documents d WHERE d.profile_id=p.id AND d.field='identity')
+    OR (NOT EXISTS (SELECT 1 FROM staff_documents d WHERE d.profile_id=p.id AND d.field='front')
+        AND NOT EXISTS (SELECT 1 FROM staff_attachments a WHERE a.profile_id=p.id
+                        AND a.field='front' AND a.deleted_at IS NULL))))"""
+FLAGS = f"{PASSWORD_PENDING} AS password_pending,{IDENTITY_MISSING} AS identity_missing"
+
+
+def flags(row):
+    return {k:bool(row[k]) for k in ('password_pending','identity_missing')}
+
+
 def filters(team,lead=False):
     args = request.args
     where = ["p.stage='confirmed'",'p.team_id=?']
@@ -236,7 +250,16 @@ def filters(team,lead=False):
     if status!='all':
         where.append('p.enabled=?')
         params.append(int(status=='active'))
+    identity = args.get('identity','all')
+    if identity=='missing':
+        where.append(IDENTITY_MISSING)
+    elif identity!='all':
+        raise StaffError()
     if lead:
+        if args.get('portal')=='must_change':
+            where.append(PASSWORD_PENDING)
+        elif args.get('portal','all')!='all':
+            raise StaffError()
         where.append('p.lead_id=?')
         params.append(g.user['id'])
     else:
@@ -244,7 +267,7 @@ def filters(team,lead=False):
             ('country',{'ve':"p.country='ve'",'bo':"p.country='bo'"}),
             ('payout',{'filled':"p.payout_account<>''",'empty':"p.payout_account=''"}),
             ('portal',{'created':'p.portal_user_id IS NOT NULL','missing':'p.portal_user_id IS NULL',
-                       'must_change':'u.must_change_password=1','expired':'p.portal_access_until<=?'}),
+                       'must_change':PASSWORD_PENDING,'expired':'p.portal_access_until<=?'}),
             ('pending',{'yes':'c.id IS NOT NULL'})):
             value = args.get(key,'all')
             if value!='all':
@@ -443,8 +466,8 @@ def install(app,get_db,login_required,permissions):
         where,args = filters(g.user['team_creator_id'],True)
         fields = (*BASIC,'revision','confirmed_at','resigned_at','resign_reason')
         columns = ','.join('p.'+key for key in fields)
-        rows = db.execute(f'''SELECT {columns},w.id AS account_id,w.username
-            FROM staff_profiles p LEFT JOIN staff_bindings b ON b.profile_id=p.id AND b.ended_at IS NULL
+        rows = db.execute(f'''SELECT {columns},{FLAGS},u.must_change_password,w.id AS account_id,w.username
+            FROM staff_profiles p LEFT JOIN users u ON u.id=p.portal_user_id LEFT JOIN staff_bindings b ON b.profile_id=p.id AND b.ended_at IS NULL
             LEFT JOIN users w ON w.id=b.account_id AND w.team_creator_id=p.team_id AND w.role='team_member'
             WHERE {where} ORDER BY p.number,p.id,b.account_id''',args)
         profiles = {}
@@ -454,7 +477,7 @@ def install(app,get_db,login_required,permissions):
                 item = {k:row[k] for k in fields}
                 for k in ('confirmed_at','resigned_at'):
                     item[k] = reviews.local(row[k])
-                profiles[pid] = dict(item,accounts=[])
+                profiles[pid] = dict(item,accounts=[],must_change_password=bool(row['must_change_password']),**flags(row))
             if row['account_id'] is not None:
                 profiles[pid]['accounts'].append(dict(account_id=row['account_id'],username=row['username']))
         return jsonify(profiles=list(profiles.values()))
@@ -467,7 +490,7 @@ def install(app,get_db,login_required,permissions):
         LEFT JOIN users r ON r.id=p.recruiter_id AND r.team_creator_id=p.team_id
         LEFT JOIN staff_profile_change_requests c ON c.profile_id=p.id AND c.team_id=p.team_id AND c.status='pending'
         WHERE """
-    columns = f"""SELECT p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,p.training_issued_at,p.confirmed_at,
+    columns = f"""SELECT {FLAGS},p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,p.training_issued_at,p.confirmed_at,
         p.portal_user_id,p.portal_access_until,u.must_change_password,p.payout_account,c.id AS pending,
         l.username AS lead_name,r.id AS recruiter_id,{workflow.RECRUITER_NAME} AS recruiter_name"""
 
@@ -544,12 +567,14 @@ def install(app,get_db,login_required,permissions):
         team,choices = options(db,g.user)
         where,args = filters(team)
         sql = joins+where
-        totals = """SELECT count(*) total,coalesce(sum(p.enabled),0) active,
+        totals = f"""SELECT count(CASE WHEN {PASSWORD_PENDING} THEN 1 END) password_pending,
+            count(CASE WHEN {IDENTITY_MISSING} THEN 1 END) identity_missing,count(*) total,coalesce(sum(p.enabled),0) active,
             count(c.id) pending,count(p.portal_user_id) created,count(NULLIF(p.payout_account,'')) filled"""
         summary = dict(db.execute(totals+sql,args).fetchone())
         all_rows = db.execute(totals+joins+"p.stage='confirmed' AND p.team_id=?",(team,)).fetchone()
         total = all_rows['total']
-        team_summary = dict(active=all_rows['active'],resigned=total-all_rows['active'],pending=all_rows['pending'],
+        team_summary = dict(password_pending=all_rows['password_pending'],identity_missing=all_rows['identity_missing'],
+                            active=all_rows['active'],resigned=total-all_rows['active'],pending=all_rows['pending'],
                             payout_empty=total-all_rows['filled'],portal_missing=total-all_rows['created'])
         page = max(1,min(1000000,request.args.get('page',1,type=int)))
         size = max(1,min(100,request.args.get('page_size',30,type=int)))
@@ -564,7 +589,7 @@ def install(app,get_db,login_required,permissions):
         return jsonify(team_id=team,teams=choices,leads=leaders(db,team),page=page,page_size=size,
                        recruiters=[dict(r) for r in recruiters],
                        team_summary=team_summary,filtered_total=summary['total'],can_export=can_export(db,team),
-                       profiles=[dict(r,**{k:reviews.local(r[k]) for k in reviews.DATES},blacklist_alert=alerts.get(r['id']),expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
+                       profiles=[dict(r,**flags(r),**{k:reviews.local(r[k]) for k in reviews.DATES},blacklist_alert=alerts.get(r['id']),expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
 
     @app.route('/api/staff/roster/<pid>',methods=['GET','PUT'])
     @login_required

@@ -170,3 +170,6 @@ staff/attachments.py 负责提交补偿、授权与审计，staff/storage.py 负
 - app.py 注册 payroll/routes.py。管理端 `#/payroll` 使用 `/api/payroll` 下的 GET periods、report、employees/<profile_id>/days、export，PUT rulings、marks，GET/PUT stage-settings、lead-configs，POST adjustments、adjustments/<id>/void。GET/POST rates，GET rates/template，POST rates/import 由 payroll/rates.py 复用 core/spreadsheet 完成模板和整批校验。
 - 员工在 `#/my-profile` 使用 GET `/api/staff-portal/payroll` 查看本人可选周期、汇总、逐日明细和调整原因。auth、staff.accounts 与 staff.attribution 约束会话、访问期限、黑名单及档案归属。
 - payroll/calc.py 从 staff.attribution 获取档案和正式绑定，复用 cases.analytics、cases.stages.matcher 和 cases.rules.interval_tier 逐日计算。payroll/reports.py 提供按员工、组长和国家分币种汇总及四页 Excel 导出。周与半月仅为查询筛选，规则变动会影响历史显示。无工资结算状态、快照或后台发放任务。口径见 DATA_SPEC.md。
+
+## 员工独立入口
+个人工号仅从 /empleado 登录，管理和工作账号使用 /panel。共用 POST /api/auth/login 限流，密码正确后才判定入口，拒绝时不轮换会话。首次改密前禁止访问个人资料。花名册和我的员工仅对在职者提示未建个人账号或待改密、缺证件指纹或密文或正面照。组长只接收待办布尔值，不得下发证件资料。

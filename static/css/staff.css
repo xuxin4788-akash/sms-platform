@@ -96,3 +96,7 @@ dialog.sheet-import [role=alert] {color:#b42318}
 .insight-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
 .insight-cards div{background:#f4f5fe;border-radius:10px;padding:12px;font-size:13px}
 .insight-cards b{display:block;font-size:21px;color:var(--brand)}
+
+.hire .welcome{background:#eef6ff;border-left:4px solid #2762b3;padding:18px;border-radius:10px}
+.roster-scroll tr.staff-incomplete td{background:#fff2f2}
+.hire .staff-todo,.hire [data-summary] button.staff-todo{display:inline-block;color:#a01427;background:#ffe0e3;border:1px solid #ffb7bf;border-radius:6px;padding:3px 7px;margin:3px;font-size:13px}

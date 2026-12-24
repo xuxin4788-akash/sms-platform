@@ -412,6 +412,7 @@ with ExitStack() as stack:
             ('/api/settings/billing', 'GET', 'get_billing_settings'),
             ('/api/settings/billing', 'PUT', 'update_billing_settings'),
             ('/home', 'GET', 'public_landing'),
+            ('/empleado', 'GET', 'panel'),
             ('/login', 'GET', 'panel'),
             ('/panel', 'GET', 'panel'),
         ]
