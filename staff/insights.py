@@ -32,7 +32,7 @@ def profiles(db, user, params, permissions, *, archive):
     if role not in ('admin','team_admin','hr_recruiter' if archive else 'trainer'):
         raise StaffError(403)
     workflow.scope(db,user,permissions)
-    where, args = ['1=1'], []
+    where, args = ["COALESCE(p.source, '') <> 'legacy_import'"], []
     if role!='admin' and 'team_id' in params:
         raise StaffError(403)
     if role=='hr_recruiter':

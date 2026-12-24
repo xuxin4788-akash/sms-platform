@@ -1504,7 +1504,7 @@ class LegacyRoster(base.PolicyTest):
             lead = user('chief', 'data_agent', team)
             outside = user('outside', 'data_agent', other)
             db.execute(
-                """INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,'{"export":false}')""",
+                """INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,'{"export":false,"staff_onboarding":true}')""",
                 (team, team),
             )
             db.commit()
@@ -1621,6 +1621,25 @@ class LegacyRoster(base.PolicyTest):
         self.assertEqual(by_number['A-011']['contact_phone'],'+584241234567')
         self.assertEqual(by_number['B-001']['contact_phone'],'553333333')
         self.assertEqual(by_number['A-010']['blacklist_alert'],expected)
+        archive = c.get(C+'/archive').json
+        self.assertEqual(archive['items'], [])
+        self.assertEqual(archive['summary_by_source'], [])
+        flow = S+'/retention-summary'
+        report = c.get(flow).json
+        self.assertEqual(report['items'], [])
+        self.assertEqual(report['breakdown'], [])
+        self.assertEqual(report['summary']['confirmed'], 0)
+        self.assertEqual(report['summary']['active'], 0)
+        self.assertEqual(c.get(flow+'?export=1').status_code, 403)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute('UPDATE business_access SET settings=? WHERE uid=?',
+                       ('{"export":true,"staff_onboarding":true}',team))
+            db.commit()
+        export = c.get(flow+'?export=1')
+        self.assertEqual(export.status_code, 200)
+        self.assertIn('rotacion.xlsx', export.headers['Content-Disposition'])
+        self.assertEqual(load_workbook(BytesIO(export.data)).active.max_row, 1)
         with a.app.app_context():
             db = a.get_db()
             self.assertTrue(db.execute("SELECT 1 FROM staff_review_log WHERE action='blacklist_hit' AND profile_id=?",
