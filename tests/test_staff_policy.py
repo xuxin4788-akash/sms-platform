@@ -187,7 +187,7 @@ class Handovers(base.PolicyTest):
             team=user('boss','team_admin')
             lead=user('lead','data_agent',team)
             peer=user('peer','data_agent',team)
-            accounts=[user('work'+str(n),'team_member',team) for n in range(5)]
+            accounts=[user('work'+str(n),'team_member',team) for n in range(6)]
             a.access_policy.replace(db,team,lead,team,[a.access_policy.LEAD]+[
                 [key,str(mid)] for mid in accounts for key in a.access_policy.MEMBER_BUNDLE])
             a.access_policy.replace(db,team,peer,team,[a.access_policy.LEAD])
@@ -248,7 +248,7 @@ class Handovers(base.PolicyTest):
         self.assertEqual(single.headers['Cache-Control'],'private, no-store')
         verify(single.json,1)
         verify(submit(leader,rest),2)
-        bind(0,1,2,3)
+        bind(0,1,2,3,5)
         clock.return_value=cutoff
         result=submit(leader,items()[:2])
         self.assertTrue(result['requested'])
@@ -271,21 +271,72 @@ class Handovers(base.PolicyTest):
         bind(4)  # exactly 09:30 is excluded
         with a.app.app_context():
             db=a.get_db()
-            self.assertEqual(handover.sweep(db,cutoff),0)
+            other=user('another_team','team_admin')
+            admin=user('global_admin','admin')
+            db.commit()
+        alerts=url+'/bindings/no-checkin-alerts'
+        self.assertEqual(owner.get(alerts).json['count'],0)  # disabled
+        self.assertEqual(leader.get(alerts).status_code,403)
+        self.assertEqual(client(accounts[3]).get(alerts).status_code,403)
+        self.assertEqual(client(other).get(alerts+'?team_id='+str(team)).status_code,403)
+        with a.app.app_context():
+            db=a.get_db()
             db.execute("""INSERT INTO business_access(uid,team_id,settings)
                 VALUES (?,?,'{"work_watch":true,"export":false}')""",(team,team))
             ms=int(cutoff.replace(tzinfo=timezone.utc).timestamp()*1000)
             db.execute("INSERT INTO work_watch VALUES (?,?,'break',?,?,'lunch')",(accounts[0],team,ms-60000,ms-60000))
             self.assertEqual(handover.checkins(db,team,cutoff)[accounts[0]],'09:29:00')
             db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')",(accounts[2],team,ms,ms))
-            db.execute("INSERT INTO work_watch VALUES (?,?,'working',?,?,'')",(accounts[3],team,ms+1,ms+1))
+            db.execute("INSERT INTO work_watch VALUES (?,?,'working',?,?,'')",(accounts[3],team,ms+120000,ms+120000))
             db.commit()
-            self.assertEqual(handover.sweep(db,morning),0)
-            self.assertEqual(handover.sweep(db,cutoff),1)
-            self.assertEqual(handover.sweep(db,cutoff),0)
-            row=db.execute("SELECT * FROM staff_handover_log WHERE event_type='no_checkin_unbind'").fetchone()
-            self.assertEqual((row['account_id'],row['checked_in'],row['password_rotated'],row['actor_id']),
-                             (accounts[3],0,1,None))
+        self.assertFalse(hasattr(handover,'sweep'))
+        import inspect,worker
+        self.assertNotIn('handover',inspect.getsource(worker.serve))
+        clock.return_value=morning
+        self.assertFalse(owner.get(alerts).json['active'])
+        self.assertEqual(owner.get(alerts).json['count'],0)
+        clock.return_value=cutoff
+        response=owner.get(alerts)
+        self.assertEqual(response.headers['Cache-Control'],'private, no-store')
+        current=response.json
+        self.assertTrue(current['active'])
+        self.assertEqual(current['count'],2)
+        self.assertEqual(current['items'][0]['account_id'],accounts[3])
+        self.assertIsNone(current['items'][0]['late_checkin_ve'])
+        self.assertEqual(owner.get(url).json['no_checkin_alerts'],current)
+        self.assertEqual(client(admin).get(alerts).json,current)
+        self.assertEqual(client(other).get(alerts).json['items'],[])
+        self.assertNotIn('no_checkin_alerts',leader.get(url).json)
+        self.assertEqual(len(items()),4)
+        waiting=next(i for i in items() if i['account']==accounts[5])
+        self.assertTrue(submit(leader,[waiting])['requested'])
+        pending=next(i for i in items() if i['account']==accounts[5])
+        self.assertTrue(pending['pending'])
+        clock.return_value=datetime(2026,12,24,13,35)
+        late=owner.get(alerts).json['items'][0]
+        self.assertEqual(late['late_checkin_ve'],'09:32:00')
+        item=next(i for i in items() if i['account']==accounts[3])
+        submit(leader,[item],'confirm_absence',403)
+        selected=[dict(pending,late_checkin_ve=None),dict(item,late_checkin_ve=None)]
+        submit(owner,selected,'confirm_absence',409)
+        self.assertEqual(len(items()),4)
+        self.assertIn(pending,items())
+        selected[1]['late_checkin_ve']=late['late_checkin_ve']
+        verify(submit(owner,selected,'confirm_absence'),2)
+        self.assertEqual(owner.get(alerts).json['count'],0)
+        with a.app.app_context():
+            from payroll.calc import daily
+            db=a.get_db()
+            b=db.execute('SELECT * FROM staff_bindings WHERE id=?',(item['binding'],)).fetchone()
+            self.assertEqual(b['end_reason'],'no_checkin_unbind')
+            day=daily('2026-12-24','ve',[(morning,clock.return_value,b)],{}, {},None,[],
+                      (datetime(2026,12,24,4),datetime(2026,12,25,4)))
+            self.assertEqual((day['base_micros'],day['unbind_ruling']),(0,'none'))
+            rows=db.execute("SELECT * FROM staff_handover_log WHERE event_type='no_checkin_unbind'").fetchall()
+            self.assertCountEqual([(r['account_id'],r['checked_in'],r['password_rotated'],r['actor_id']) for r in rows],
+                                  [(accounts[3],0,1,team),(accounts[5],0,1,team)])
+            self.assertEqual(db.execute("SELECT decision FROM staff_requests WHERE id=?",
+                                        (pending['pending'],)).fetchone()['decision'],'approve')
             self.assertIsNone(db.execute('SELECT session_token FROM users WHERE id=?',(accounts[3],)).fetchone()['session_token'])
         self.assertEqual([i['account'] for i in items()],[accounts[2],accounts[4]])
         self.assertEqual(owner.get(log+'/export').status_code,403)

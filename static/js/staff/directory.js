@@ -11,6 +11,8 @@ export function openStaff(initialTeam) {
     const box = document.createElement('dialog');
     box.style.cssText = 'width:min(960px,96vw);max-height:88vh;overflow:auto;border:1px solid #dce3ee;border-radius:16px;margin:auto;padding:22px;color:inherit';
     document.querySelector('#page-content').append(box);
+    const manager=['admin','team_admin'].includes(viewer.role);
+    if(manager)box.dataset.attendance='';
     let timer;
     box.onclose = () => { clearTimeout(timer); box.remove(); };
     box.innerHTML = `<div class="flex-between"><h2>${training?t('Personal y cuentas','培训绑号'):t('Personal y cuentas de trabajo','员工档案与工作账户')}</h2>
@@ -65,6 +67,7 @@ export function openStaff(initialTeam) {
                 headers:{'Content-Type':'application/json','X-Work-User':String(viewer.id)}});
             if (!valid()) return;
             if(result.rotated_passwords?.length) receipt(result.rotated_passwords);
+            if(manager)window.dispatchEvent(new Event('staff-bindings-changed'));
             await refresh();
             if(result.requested) error.textContent=t('Solicitud enviada','解绑申请已提交');
         } catch(e) {
@@ -156,11 +159,33 @@ export function openStaff(initialTeam) {
                 return;
             }
             const button=$(approve?'[data-approve]':'[data-batch]');
-            if(confirm(button.textContent+' · '+picked.length+'?'))
-                save(approve?'approve':lead?'request':'release',{items:picked.map(c=>c.item)});
+            const missing=picked.filter(c=>c.alert).length;
+            const notice=missing?t(' · Sin sueldo base por ausencia: ',' · 缺卡绑定不计当日底薪：')+missing:'';
+            if(!confirm(button.textContent+' · '+picked.length+notice+'?'))return;
+            if(missing===picked.length)confirmAbsence(picked);
+            else save(approve?'approve':lead?'request':'release',{items:picked.map(c=>c.item)});
         }
         $('[data-batch]').onclick=()=>submit(false);
         if(!lead)$('[data-approve]').onclick=()=>submit(true);
+        function confirmAbsence(picked){
+            save('confirm_absence',{items:picked.map(c=>({...c.item,late_checkin_ve:c.alert.late_checkin_ve}))});
+        }
+        if(!$('[data-select-absent]'))return;
+        $('[data-select-absent]').onclick=()=>{
+            for(const c of checks())c.checked=!c.closest('[hidden]')&&c.alert?.late_checkin_ve===null;
+        };
+        $('[data-confirm-absent]').onclick=()=>{
+            const picked=checks().filter(c=>c.checked);
+            if(!picked.length||picked.length>200||picked.some(c=>!c.alert)){
+                error.textContent=t('Seleccione de 1 a 200 cuentas marcadas en rojo.','请选择 1–200 个红标账号。');
+                return;
+            }
+            const late=picked.filter(c=>c.alert.late_checkin_ve).length;
+            if(confirm(t('Desvincular sin sueldo base, aprobar solicitudes pendientes y renovar claves',
+                         '确认按缺卡解绑、批准相关待审申请并改密，所选绑定不计当日底薪')+' · '+picked.length+
+                       t(' · Entradas tardías: ',' · 其中迟到已上线：')+late+'?'))
+                confirmAbsence(picked);
+        };
     }
     function edit(p) {
         const form = $('form');
@@ -187,9 +212,15 @@ export function openStaff(initialTeam) {
             reject:t('Rechazar','驳回'),release:t('Desvincular',training?'解绑':'管理员解绑')};
         const btn = (key,label) => `<button type="button" class="btn btn-secondary btn-sm" data-action="${key}">${label}</button>`;
         const ask=lead&&!data.morning;
+        const alerts=new Map((data.no_checkin_alerts?.items||[]).map(r=>[r.binding_id,r]));
         body.innerHTML = `${training?'':`<p><strong>${data.morning?
             'Antes de las 09:30 VE · sin aprobación':'Desde las 09:30 VE · los líderes necesitan aprobación'}</strong></p>
             ${data.monitored?'':'<p>Control de entrada desactivado</p>'}
+            ${alerts.size?`<section class="absence-banner" data-absence-banner translate="no">
+                <strong>${alerts.size} · ${t('Estas cuentas no ficharon antes de las 09:30 VE. Confirme si desea desvincularlas.',
+                    '以下账号今日 09:30 VE 前未打卡，请确认是否解绑。')}</strong>
+                <div><button data-select-absent class="btn btn-secondary btn-sm">${t('Seleccionar solo sin entrada','一键勾选仍未上线账号')}</button>
+                <button data-confirm-absent class="btn btn-danger btn-sm">${t('Desvincular selección','批量解绑选中')}</button></div></section>`:''}
             <label><input type="checkbox" data-absent> Solo sin entrada</label>
             <button data-select class="btn btn-secondary btn-sm">Seleccionar sin entrada</button>
             <button data-batch class="btn btn-primary btn-sm">${ask?'Solicitar desvinculación en lote':'Desvincular y renovar claves en lote'}</button>
@@ -254,8 +285,13 @@ export function openStaff(initialTeam) {
                 row.cells[3].append(area);
                 for (const button of area.querySelectorAll('button')) button.onclick=()=>{
                     const k=button.dataset.action;
-                    if (confirm(labels[k]+' · '+p.number+' / '+b.username+'?'))
-                        save(k,{profile:p.id,account:b.account_id,binding:b.id,...(b.pending?{pending:b.pending}:{})});
+                    const absence=alerts.get(b.id);
+                    const notice=absence&&k!=='reject'?t(' · Sin sueldo base por ausencia',' · 缺卡绑定不计当日底薪')+
+                        (absence.late_checkin_ve?' · '+absence.late_checkin_ve+' VE':''):'';
+                    if (!confirm(labels[k]+' · '+p.number+' / '+b.username+notice+'?'))return;
+                    const item={profile:p.id,account:b.account_id,binding:b.id,...(b.pending?{pending:b.pending}:{})};
+                    if(notice)save('confirm_absence',{items:[{...item,late_checkin_ve:absence.late_checkin_ve}]});
+                    else save(k,item);
                 };
             }
             if (!lead) row.querySelector('[data-action=edit]').onclick=()=>edit(p);
@@ -281,6 +317,7 @@ export function openStaff(initialTeam) {
                         const c=document.createElement('input');
                         c.type='checkbox';
                         c.dataset.pick=b.id;
+                        c.alert=alerts.get(b.id);
                         c.dataset.hit=hit;
                         c.item={profile:list[i].id,account:b.account_id,binding:b.id,...(b.pending?{pending:b.pending}:{})};
                         label.append(c);
@@ -290,6 +327,17 @@ export function openStaff(initialTeam) {
                     const status=document.createElement('div');
                     status.dataset.hit=hit;
                     status.textContent=b.username+' · '+(b.checkin_time_ve||t('Sin entrada','未打卡'));
+                    const alert=alerts.get(b.id);
+                    if(alert){
+                        row.classList.add('absence-row');
+                        const badge=document.createElement('b');
+                        badge.className='absence-badge';
+                        badge.translate=false;
+                        badge.textContent=alert.late_checkin_ve?
+                            t('Entrada tardía ','迟到已上线 ')+alert.late_checkin_ve.slice(0,5):
+                            t('Sin fichar 09:30','09:30 未打卡');
+                        status.replaceChildren(b.username+' ',badge);
+                    }
                     right.append(status);
                 }
             }
@@ -301,6 +349,13 @@ export function openStaff(initialTeam) {
         $('[data-log]').onclick=()=>{if(!busy){journal=true;refresh();}};
         $('[data-bindings]').onclick=()=>{if(!busy){journal=false;refresh();}};
     }
+    if(manager)box.addEventListener('attendance',({detail})=>{
+        if(!valid()||busy||journal||!data||!body.querySelector('tbody'))return;
+        const items=detail.items.filter(r=>r.team_id===data.team);
+        // Discard obsolete checkbox selections if a late check-in or a release changed the list.
+        if(detail.work_date_ve!==data.work_date_ve ||
+           JSON.stringify(items)!==JSON.stringify(data.no_checkin_alerts.items))refresh();
+    });
     team.onchange = () => {query.value='';refresh();};
     query.oninput = filter;
     $('[data-refresh]').onclick = refresh;

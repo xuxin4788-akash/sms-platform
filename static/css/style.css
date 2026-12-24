@@ -2180,3 +2180,11 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 .pay-dialog summary {cursor:pointer;color:#1558be}
 .pay-dialog button:disabled,.payroll button:disabled {opacity:.5;cursor:default}
 .case-panel label[hidden] {display:none}
+
+/* Manager-only attendance review */
+.absence-banner { margin:12px 0 18px; padding:14px 16px; border:1px solid #fca5a5; border-left:5px solid #c81e35; border-radius:10px; background:#fff1f2; color:#991b1b; }
+.absence-banner > div { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-top:10px; overflow-wrap:anywhere; }
+.absence-banner .btn-danger { background:#b91c1c; color:white; }
+.absence-row td { background:#fff1f2; color:#991b1b; }
+.absence-badge { display:inline-block; padding:2px 8px; border-radius:14px; font-size:12px; background:#c81e35; color:white; white-space:nowrap; }
+.sidebar-nav .absence-badge { margin-left:auto; }

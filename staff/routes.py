@@ -23,8 +23,10 @@ FIELDS = {
 
 
 def install(app, get_db, login_required, lock, permissions):
+    @app.get('/api/staff/bindings/no-checkin-alerts')
     @app.get('/api/staff/handover-log')
     @app.get('/api/staff/handover-log/export')
+    @app.post('/api/staff/bindings/unbind')
     @app.post('/api/staff/bindings/batch-unbind')
     @app.post('/api/staff/profiles')
     @app.route('/api/staff', methods=['GET','POST'])
@@ -41,7 +43,15 @@ def install(app, get_db, login_required, lock, permissions):
             options = teams(db,user,permissions)
             if not options:
                 return denied
-            team = request.args.get('team',request.args.get('team_id',str(options[0]['id'])))
+            selected = request.args.get('team',request.args.get('team_id'))
+            if request.path.endswith('/no-checkin-alerts'):
+                if user['role'] not in ('admin','team_admin'):
+                    return denied
+                scope = [t['id'] for t in options if selected is None or str(t['id'])==selected]
+                if not scope:
+                    return denied
+                return shift_api.private(jsonify(handover.overdue_no_checkin(db,scope,handover.clock())))
+            team = str(options[0]['id']) if selected is None else selected
             if team not in {str(t['id']) for t in options}:
                 return denied
             team = int(team)
@@ -52,6 +62,8 @@ def install(app, get_db, login_required, lock, permissions):
                 now = handover.clock()
                 day, cutoff = handover.boundary(now)
                 result['cutoff_ms'] = int((cutoff-now).total_seconds()*1000)
+                if not lead:
+                    result['no_checkin_alerts'] = handover.overdue_no_checkin(db,[team],now)
                 hits = handover.checkins(db,team,now)
                 result.update(work_date_ve=day,morning=now<cutoff,monitored=handover.monitored(db,team),
                               can_export=shift_api.can_export(db,user,team))
@@ -67,8 +79,8 @@ def install(app, get_db, login_required, lock, permissions):
         if not isinstance(data,dict) or not isinstance(data.get('action'),str):
             return invalid
         action, team = data['action'], data.get('team')
-        if request.path.endswith('/batch-unbind'):
-            if set(data)!={'team','action','items'} or action not in ('release','request','approve'):
+        if request.path.endswith(('/batch-unbind','/unbind')):
+            if set(data)!={'team','action','items'} or action not in ('release','request','approve','confirm_absence'):
                 return invalid
             return shift_api.unbind(db,user,permissions,team,data['items'],action)
         extra = {'phone','identity'} & data.keys() if action=='create' else set()

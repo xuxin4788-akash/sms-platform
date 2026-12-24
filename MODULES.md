@@ -104,8 +104,9 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 ## 入职 staff v4 后端接口
 
-- 上线前由所有者显式安装 staff v4，随后核验 cases v2、payroll v2。Web 不执行迁移。worker.py 持有 background.lock 后通过 staff/handover.py 每分钟检查 VE 09:30 任务，仅处理开启签到监控的团队。watch/activity.py 提供共用的签到记录和停止工作逻辑。
+- 上线前由所有者显式安装 staff v4，随后核验 cases v2、payroll v2。Web 不执行迁移。staff/handover.py 只读计算 09:30 缺卡提醒，worker.py 不执行解绑。watch/activity.py 提供共用的签到记录和停止工作逻辑。
 - 工作账号绑定页沿用 GET /api/staff 返回的 VE 分界、打卡时间和权限。POST /api/staff/bindings/batch-unbind 接受 team、action（request、release、approve）和 1–200 个 items，每项含 profile、account、binding，批准需带 pending。staff/shift_api.py 按用户 ID 升序加锁并复核整批归属、绑定及申请，按服务端时间决定组长是否需要审批。生效时 rotated_passwords 仅随 private, no-store 响应交付，关闭回执清空。
+- GET /api/staff/bindings/no-checkin-alerts 只向具备花名册权限的管理员返回授权团队当日缺卡账号。GET /api/staff 返回当前团队 no_checkin_alerts。侧栏与数据面板共用提醒，绑定页复用批量接口（另支持 /api/staff/bindings/unbind），confirm_absence 逐项携带 late_checkin_ve，锁内复核后生效。
 - GET /api/staff/handover-log 及 /export 支持 team、date_from、date_to、lead_id、event_type、q，日期按 America/Caracas，默认当天。组长只见本组，纯文本 XLSX 导出需团队 export，组长另受账户 read_export 限制。
 
 - `staff/onboarding.py` 在原有可见范围内为候选人、邀请链接和招聘漏斗返回 `recruiter_id`、`recruiter_name`。候选人同时返回 `invite_label`，兼容原 `referral_label`。邀请链接列表支持 `GET /api/staff/invite-links`，沿用 `/links` 的权限与返回值。工作台按招聘人 ID 筛选，候选人列表也接受 `recruiter_id` 查询参数。

@@ -280,6 +280,9 @@ export async function mount(container,page){
     const root=container.firstElementChild;
     if(page==='my-profile')return personal(root);
     const lead=page==='lead-staff';
+    const requestedTeam=new URLSearchParams(location.hash.split('?')[1]).get('bindings');
+    const shortcut=!lead && /^[1-9]\d*$/.test(requestedTeam);
+    if(shortcut)history.replaceState(history.state,'','#/staff-roster');
     root.innerHTML=`${lead?'<h1 data-lead-title>Mi equipo</h1>':'<h1>Nómina de empleados</h1>'}
         <form><div class="hire-actions">
         ${!lead&&state.user.role==='admin'?'<label>Equipo<select name="team_id"></select></label>':''}
@@ -302,6 +305,7 @@ export async function mount(container,page){
         <p role="alert"></p><div data-results></div>`;
     const form=root.querySelector('form'),area=root.querySelector('[data-results]'),error=root.querySelector('[role=alert]');
     const fields=form.elements,download=form.querySelector('[data-export]');
+    if(shortcut&&fields.team_id)fields.team_id.add(new Option(requestedTeam,requestedTeam));
     let generation=0,queue=false;
     function reset(status='active'){
         for(const k of ['country','lead_id','recruiter_id','payout','portal','pending'])if(fields[k])fields[k].value='all';
@@ -440,4 +444,6 @@ export async function mount(container,page){
         if(e.target.tagName==='SELECT')load();
     };
     await load();
+    if(shortcut&&root.isConnected&&String(fields.team_id?.value||state.user?.id)===requestedTeam)
+        form.querySelector('[data-work]').click();
 }

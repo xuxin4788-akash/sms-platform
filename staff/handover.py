@@ -6,7 +6,6 @@ from uuid import uuid4
 
 from auth.passwords import hash_batch
 from core.time_utils import VE_TZ
-from database.locks import lock_users
 from watch.activity import enabled, stop_at
 from .risk import StaffError
 
@@ -25,20 +24,66 @@ def boundary(now):
     return day.isoformat(), cutoff.replace(tzinfo=None)
 
 
-def checkins(db, team, now):
-    """Earliest observed sign-in or activity, inclusive through now (UTC)."""
+def first_marks(db, teams, now):
+    """Earliest observed sign-in or activity in the VE day, inclusive through now."""
     midnight = local(now).replace(hour=0, minute=0, second=0, microsecond=0)
     lo, hi = int(midnight.timestamp() * 1000), int(now.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    marks = ','.join('?' for _ in teams)
     rows = db.execute(
-        """SELECT uid,min(at_ms) AS first_ms FROM (
-        SELECT uid,since_ms AS at_ms FROM work_watch
-          WHERE team=? AND phase IN ('working','break') AND since_ms BETWEEN ? AND ?
-        UNION ALL SELECT uid,at_ms FROM work_activity_mark
-          WHERE team=? AND at_ms BETWEEN ? AND ?
-        ) AS activity GROUP BY uid""",
-        (team, lo, hi, team, lo, hi),
+        f"""SELECT team,uid,min(at_ms) AS first_ms FROM (
+        SELECT team,uid,since_ms AS at_ms FROM work_watch
+          WHERE team IN ({marks}) AND phase IN ('working','break') AND since_ms BETWEEN ? AND ?
+        UNION ALL SELECT team,uid,at_ms FROM work_activity_mark
+          WHERE team IN ({marks}) AND at_ms BETWEEN ? AND ?
+        ) AS activity GROUP BY team,uid""",
+        (*teams, lo, hi, *teams, lo, hi),
     ).fetchall()
-    return {r['uid']: datetime.fromtimestamp(r['first_ms'] / 1000, VE_TZ).strftime('%H:%M:%S') for r in rows}
+    return {(r['team'], r['uid']): r['first_ms'] for r in rows}
+
+
+def mark_time(ms):
+    return datetime.fromtimestamp(ms / 1000, VE_TZ).strftime('%H:%M:%S')
+
+
+def checkins(db, team, now):
+    return {uid: mark_time(ms) for (_, uid), ms in first_marks(db, [team], now).items()}
+
+
+def overdue_no_checkin(db, teams, now):
+    """Read only. Caller supplies authorized team IDs. Never infer attendance from a session."""
+    day, cutoff = boundary(now)
+    result = dict(active=now >= cutoff, work_date_ve=day, count=0, items=[])
+    if not result['active'] or not teams:
+        return result
+    limit = int(cutoff.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    for start in range(0, len(teams), 400):
+        scope = teams[start:start+400]
+        marks = ','.join('?' for _ in scope)
+        settings = db.execute(f"""SELECT uid,settings FROM business_access
+            WHERE uid=team_id AND uid IN ({marks})""", tuple(scope)).fetchall()
+        watched = [r['uid'] for r in settings if enabled(r['settings'])]
+        if not watched:
+            continue
+        marks = ','.join('?' for _ in watched)
+        rows = db.execute(f"""SELECT b.id AS binding_id,b.account_id,b.profile_id,p.team_id,
+            coalesce(nullif(trim(t.full_name),''),t.username) AS team_name,
+            coalesce(nullif(trim(l.full_name),''),l.username) AS lead_name,
+            u.username,p.number AS employee_number,p.full_name
+            FROM staff_bindings b JOIN staff_profiles p ON p.id=b.profile_id
+            JOIN users u ON u.id=b.account_id AND u.team_creator_id=p.team_id
+            JOIN users t ON t.id=p.team_id LEFT JOIN users l ON l.id=p.lead_id
+            WHERE p.team_id IN ({marks}) AND p.stage='confirmed' AND b.ended_at IS NULL
+            AND b.started_at<? AND u.role='team_member' AND u.is_active=1 AND u.deleted_at IS NULL
+            ORDER BY p.team_id,p.number,b.account_id""", (*watched, cutoff)).fetchall()
+        if not rows:
+            continue
+        hits = first_marks(db, watched, now)
+        for row in rows:
+            ms = hits.get((row['team_id'],row['account_id']))
+            if ms is None or ms > limit:
+                result['items'].append(dict(row,late_checkin_ve=mark_time(ms) if ms is not None else None))
+    result['count'] = len(result['items'])
+    return result
 
 
 def record(db, row, actor, event, now, checked, note=''):
@@ -125,73 +170,3 @@ def monitored(db, team):
         (team, team),
     ).fetchone()
     return bool(row and enabled(row['settings']))
-
-
-def candidates(db, team, cutoff):
-    return db.execute(
-        """SELECT b.id,b.account_id,b.profile_id,p.team_id,p.lead_id,u.username
-        FROM staff_bindings b JOIN staff_profiles p ON p.id=b.profile_id
-        JOIN users u ON u.id=b.account_id AND u.team_creator_id=p.team_id
-        WHERE p.team_id=? AND p.stage='confirmed' AND b.ended_at IS NULL AND b.started_at<?
-          AND u.role='team_member' ORDER BY b.account_id""",
-        (team, cutoff),
-    ).fetchall()
-
-
-def sweep(db, now):
-    """One durable team/day claim in the same transaction as all its closures."""
-    day, cutoff = boundary(now)
-    if now < cutoff:
-        return 0
-    teams = db.execute("""SELECT id FROM users WHERE role='team_admin'
-        AND is_active=1 AND deleted_at IS NULL ORDER BY id""").fetchall()
-    total = 0
-    for team_row in teams:
-        team = team_row['id']
-        key = 'handover:' + day + ':' + str(team)
-        if (
-            not monitored(db, team)
-            or db.execute('SELECT 1 FROM staff_sequences WHERE seq_key=?', (key,)).fetchone()
-        ):
-            continue
-        original = candidates(db, team, cutoff)
-        hits = checkins(db, team, cutoff)
-        before = {r['id']: r['account_id'] for r in original if r['account_id'] not in hits}
-        db.rollback()  # keep expensive scrypt outside the lock/transaction budget
-        prepared = dict(zip(before, credentials(len(before))))
-        lock_users(db, team, *before.values(), *(r['lead_id'] for r in original))
-        if (
-            not monitored(db, team)
-            or not db.execute(
-                """INSERT INTO staff_sequences(seq_key,next_val)
-                VALUES (?,1) ON CONFLICT DO NOTHING""",
-                (key,),
-            ).rowcount
-        ):
-            db.rollback()
-            continue
-        hits = checkins(db, team, cutoff)
-        rows = [
-            r
-            for r in candidates(db, team, cutoff)
-            if before.get(r['id']) == r['account_id'] and r['account_id'] not in hits
-        ]
-        for start in range(0, len(rows), 400):
-            end_rows(db, [r['id'] for r in rows[start : start + 400]], None, 'no_checkin_unbind', now)
-        for start in range(0, len(rows), 400):
-            chunk = rows[start : start + 400]
-            rotate(db, chunk, None, 'no_checkin_unbind', now, [prepared[r['id']] for r in chunk], hits)
-        db.commit()
-        total += len(rows)
-    db.rollback()  # End reads for disabled or already completed teams.
-    return total
-
-
-def daily(application, previous):
-    now = clock()
-    day, cutoff = boundary(now)
-    if now < cutoff or previous == day:
-        return previous
-    with application.app.app_context():
-        sweep(application.get_db(), now)
-    return day

@@ -449,6 +449,7 @@ function goLogin() {
 }
 
 function showLogin() {
+    clearAttendance();
     document.querySelectorAll('dialog.hire').forEach(d=>d.close());
     if(['staff-onboarding','lead-staff','my-profile','staff-roster'].includes(state.currentPage)) document.getElementById('page-content')?.replaceChildren();
     scheduleEmployeeExpiry(null);
@@ -655,7 +656,72 @@ function canEnter(user,page){
         (page==='staff-roster'&&user?.staff_roster) ||
         (page==='lead-staff'&&user?.role==='data_agent'&&user.group_lead&&user.permissions.includes('agent-report'));
 }
+let attendanceTimer, attendanceSeq=0;
+function clearAttendance(){
+    clearTimeout(attendanceTimer);
+    ++attendanceSeq;
+    document.querySelector('[data-absence-count]')?.remove();
+    document.querySelector('[data-absence-dashboard]')?.remove();
+}
+function drawAttendance({count,items}){
+    const menu=document.querySelector('[data-personnel="staff-roster"]');
+    const dashboard=document.querySelector('[data-attendance-slot]');
+    document.querySelector('[data-absence-count]')?.remove();
+    dashboard?.replaceChildren();
+    if(!count)return;
+    const badge=document.createElement('b');
+    badge.dataset.absenceCount='';
+    badge.className='absence-badge';
+    badge.textContent=count;
+    badge.title=smsText('Sin fichar 09:30 VE','09:30 VE 未打卡');
+    menu?.append(badge);
+    if(!dashboard)return;
+    const card=document.createElement('section');
+    card.dataset.absenceDashboard='';
+    card.className='absence-banner';
+    card.translate=false;
+    const heading=document.createElement('strong');
+    heading.textContent=smsText('Cuentas sin fichar a las 09:30 VE','09:30 VE 未打卡账号')+' · '+count;
+    card.append(heading);
+    const groups=new Map();
+    for(const item of items){
+        if(!groups.has(item.team_id))groups.set(item.team_id,[]);
+        groups.get(item.team_id).push(item);
+    }
+    for(const [team,rows] of groups){
+        const line=document.createElement('div'),summary=document.createElement('span');
+        summary.textContent=rows[0].team_name+' ('+rows.length+') · '+rows.slice(0,4).map(r=>
+            r.employee_number+' '+r.full_name+' ('+r.username+')'+(r.late_checkin_ve?
+                smsText(' · Entrada tardía ',' · 迟到已上线 ')+r.late_checkin_ve:'')).join(', ')+(rows.length>4?' …':'');
+        const link=document.createElement('a');
+        link.className='btn btn-danger btn-sm';
+        link.href='#/staff-roster?bindings='+team;
+        link.textContent=smsText('Revisar cuentas de trabajo','前往工作账号绑定处理');
+        line.append(summary,link);
+        card.append(line);
+    }
+    dashboard.append(card);
+}
+async function refreshAttendance(){
+    clearTimeout(attendanceTimer);
+    const viewer=state.user, seq=++attendanceSeq;
+    if(!viewer?.staff_roster || !['admin','team_admin'].includes(viewer.role))return clearAttendance();
+    if(document.hidden)return;
+    try{
+        const result=await api('/api/staff/bindings/no-checkin-alerts');
+        if(seq!==attendanceSeq||state.user!==viewer)return;
+        drawAttendance(result);
+        document.querySelector('dialog[data-attendance]')?.dispatchEvent(new CustomEvent('attendance',{detail:result}));
+    }catch{
+        if(seq===attendanceSeq)drawAttendance({count:0});
+    }finally{
+        if(seq===attendanceSeq&&state.user===viewer)attendanceTimer=setTimeout(refreshAttendance,30000);
+    }
+}
+window.addEventListener('staff-bindings-changed',refreshAttendance);
+document.addEventListener('visibilitychange',refreshAttendance);
 function personnelMenu(user){
+    refreshAttendance();
     document.querySelectorAll('[data-personnel]').forEach(a=>a.style.display=canEnter(user,a.dataset.personnel)?'flex':'none');
 }
 function canImport(user) {
@@ -993,6 +1059,12 @@ async function renderDashboard(container, opts) {
         }).join('');
     } catch (err) { if (!pendingView?.isConnected) return;
         container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
+    }
+    if(container.isConnected && state.user?.staff_roster){
+        const slot=document.createElement('div');
+        slot.dataset.attendanceSlot='';
+        container.prepend(slot);
+        refreshAttendance();
     }
 }
 

@@ -75,7 +75,7 @@ def unbind(db, user, permissions, team, items, action):
     lead = user['role'] == 'data_agent'
     if (
         user['role'] not in ('admin', 'team_admin', 'data_agent')
-        or (lead and action in ('approve', 'reject'))
+        or (lead and action in ('approve', 'reject', 'confirm_absence'))
         or (not lead and action == 'request')
     ):
         raise StaffError(403)
@@ -84,17 +84,20 @@ def unbind(db, user, permissions, team, items, action):
     fields = {'binding', 'account', 'profile'}
     if action in ('approve', 'reject'):
         fields.add('pending')
+    confirming = action == 'confirm_absence'
+    if confirming:
+        fields.add('late_checkin_ve')
     for i in items:
         if not isinstance(i, dict):
             raise StaffError()
-        expected = fields | {'pending'} if lead and 'pending' in i else fields
+        expected = fields | {'pending'} if (lead or confirming) and 'pending' in i else fields
         if (
             set(i) != expected
             or type(i['account']) != int
             or not 0 < i['account'] < 2**31
             or any(
                 not isinstance(i[k], str) or not re.fullmatch('[a-f0-9]{32}', i[k])
-                for k in expected - {'account'}
+                for k in expected - {'account','late_checkin_ve'}
             )
         ):
             raise StaffError()
@@ -122,13 +125,24 @@ def unbind(db, user, permissions, team, items, action):
                 (uuid4().hex, r['id'], uid, now),
             )
     else:
-        if action in ('approve', 'reject'):
+        alerts = {}
+        if not lead and action != 'reject':
+            alerts = {a['binding_id']: a['late_checkin_ve']
+                      for a in h.overdue_no_checkin(db, [team], now)['items']}
+        if confirming:
+            for item in items:
+                bid = item['binding']
+                if bid not in alerts or alerts[bid] != item['late_checkin_ve']:
+                    raise StaffError(409, 'Entrada actualizada, revise la lista / 打卡状态已变化，请刷新后重新确认')
+        if action in ('approve', 'reject') or confirming:
             for r in rows:
+                if not r['pending']:
+                    continue
                 if (
                     db.execute(
                         """UPDATE staff_requests SET decision=?,decided_by=?,decided_at=?
                         WHERE id=? AND decision IS NULL""",
-                        (action, uid, now, r['pending']),
+                        ('approve' if confirming else action, uid, now, r['pending']),
                     ).rowcount
                     != 1
                 ):
@@ -138,8 +152,16 @@ def unbind(db, user, permissions, team, items, action):
                 raise StaffError(409)
             event = 'morning_unbind' if lead else 'approved_unbind'
             hits = h.checkins(db, team, now)
-            close_bindings(db, [r['id'] for r in rows], uid, event, now=now)
-            receipts = h.rotate(db, rows, uid, event, now, prepared, hits)
+            for absent in (False, True):
+                group = [(r, pwd) for r, pwd in zip(rows, prepared, strict=True)
+                         if (r['id'] in alerts) == absent]
+                if not group:
+                    continue
+                subset, passwords = zip(*group)
+                reason = 'no_checkin_unbind' if absent else event
+                close_bindings(db, [r['id'] for r in subset], uid, reason, now=now)
+                # For absences the journal reflects the 09:30 snapshot, even after late arrival.
+                receipts.extend(h.rotate(db, subset, uid, reason, now, passwords, {} if absent else hits))
     response = private(jsonify(ok=True, requested=requested, rotated_passwords=receipts))
     db.commit()
     return response

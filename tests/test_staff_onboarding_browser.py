@@ -502,6 +502,8 @@ class ReviewBrowser(unittest.TestCase):
                 for cap in a.access_policy.MEMBER_BUNDLE:
                     db.execute('INSERT INTO access_grants VALUES (?,?,?,?)',(leader,team,cap,str(account)))
                 db.commit()
+            from datetime import datetime
+            shift_clock=self.enterContext(patch('staff.handover.clock',return_value=datetime(2026,12,24,13,25)))
             lead.on('dialog',lambda d:d.accept())
             lead.click('[data-work]')
             lead.select_option('dialog tbody select',label='shiftQA')
@@ -509,11 +511,25 @@ class ReviewBrowser(unittest.TestCase):
             expect(lead.locator('dialog [data-pick]')).to_have_count(1)
             lead.click('dialog [data-close]')
             manager.once('dialog',lambda d:d.accept())
-            manager.click('[data-work]')
-            manager.check('dialog [data-absent]')
-            manager.click('dialog [data-select]')
+            with a.app.app_context():
+                import json
+                db=a.get_db()
+                settings=json.loads(db.execute('SELECT settings FROM business_access WHERE uid=?',(team,)).fetchone()['settings'])
+                settings['work_watch']=True
+                db.execute('UPDATE business_access SET settings=? WHERE uid=?',(json.dumps(settings),team))
+                db.commit()
+            shift_clock.return_value=datetime(2026,12,24,13,31)
+            manager.evaluate("location.hash='#/dashboard'")
+            expect(manager.locator('[data-absence-dashboard]')).to_contain_text('BB-001')
+            expect(manager.locator('[data-absence-count]')).to_have_text('1')
+            manager.click('[data-absence-dashboard] a')
+            expect(manager.locator('[data-absence-banner]')).to_be_visible()
+            expect(manager.locator('dialog .absence-row .absence-badge')).to_contain_text('09:30')
+            manager.click('dialog [data-select-absent]')
             expect(manager.locator('[data-pick]')).to_be_checked()
-            manager.click('dialog [data-batch]')
+            manager.click('dialog [data-confirm-absent]')
+            expect(manager.locator('[data-absence-count]')).to_have_count(0)
+            expect(manager.locator('[data-absence-banner]')).to_have_count(0)
             expect(manager.locator('dialog textarea')).to_have_value(re.compile(r'^shiftQA\t[A-Za-z0-9]{12}$'))
             manager.click('[data-dismiss]')
             expect(manager.locator('dialog textarea')).to_have_count(0)
@@ -522,6 +538,11 @@ class ReviewBrowser(unittest.TestCase):
             with manager.expect_download():
                 manager.click('dialog [data-export]')
             manager.click('dialog [data-close]')
+            manager.evaluate("location.hash='#/dashboard'")
+            expect(manager.locator('[data-attendance-slot]')).to_be_attached()
+            expect(manager.locator('[data-absence-dashboard]')).to_have_count(0)
+            manager.click('[data-personnel=staff-roster]')
+            expect(manager.locator('.hire table [data-person]')).to_contain_text('BB-001')
             with manager.expect_request(re.compile(r'/api/staff/roster\?.*recruiter_id='+rh+r'(&|$)')):
                 manager.select_option('.hire [name=recruiter_id]',rh)
             expect(manager.locator('.hire table [data-person]')).to_contain_text('Luz <em>RH</em>')
