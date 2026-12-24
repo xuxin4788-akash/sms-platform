@@ -1,3 +1,4 @@
+import {insights} from './insights.js';
 import {api} from '../core/api.js';
 import {state} from '../core/state.js';
 import {formatDate,escapeHtml} from '../core/format.js';
@@ -15,7 +16,7 @@ const actions={edit_dates:'Corrección de fechas',apply:'Postulación',create:'R
 const moves={hr_review:['hr_approve'],training_review:['training_confirm','return_to_hr'],
     in_training:['training_pass','retrain'],lead_review:['lead_approve','return_to_training'],
     final_review:['lead_approve','return_to_training']};
-const tabs={queue:'Solicitudes',links:'Enlaces de postulación',entry:'Registro manual',summary:'Embudo de contratación',
+const tabs={archive:'Postulantes y origen',retention:'Rotación post-capacitación',queue:'Solicitudes',links:'Enlaces de postulación',entry:'Registro manual',summary:'Embudo de contratación',
     history:'Mis revisiones y comentarios',codes:'Códigos de líderes',blocks:'Lista de bloqueo',directory:'Personal y cuentas de trabajo'};
 const esc=v=>escapeHtml(String(v??'—'));
 const plain=v=>`<span translate="no">${esc(v)}</span>`;
@@ -247,9 +248,9 @@ export async function codeEditor(area,fixedTeam){
 
 export function mount(root){
     const viewer=state.user, admin=viewer.role==='admin', hr=viewer.role==='hr_recruiter', trainer=viewer.role==='trainer';
-    const menu=admin?['queue','history','links','entry','summary','codes','blocks','directory']:
-        hr?['queue','links','entry','summary']:trainer?['queue','history',...(viewer.group_lead && viewer.permissions.includes('agent-report')?['directory']:[])]:
-        viewer.role==='team_admin'?['queue','history','summary',...(canEditCodes(viewer)?['codes']:[]),'directory']:['queue','directory'];
+    const menu=admin?['queue','history','links','entry','summary','archive','retention','codes','blocks','directory']:
+        hr?['queue','links','entry','summary','archive']:trainer?['queue','history','retention',...(viewer.group_lead && viewer.permissions.includes('agent-report')?['directory']:[])]:
+        viewer.role==='team_admin'?['queue','history','summary','archive','retention',...(canEditCodes(viewer)?['codes']:[]),'directory']:['queue','directory'];
     root.innerHTML=`<div class="hire"><h1>Ingreso de personal</h1>
         ${hr?'<button data-password>Cambiar contraseña</button><span aria-live="polite"></span>':''}<div class="hire-actions">
         ${menu.map(k=>`<button data-tab="${k}">${k==='history'&&!trainer?'Historial de revisiones':trainer&&k==='directory'?'Personal y cuentas':k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>
@@ -319,6 +320,7 @@ export function mount(root){
                 area.innerHTML='<form autocomplete="off"></form>';
                 applicationForm(get('form'),async data=>{await request('candidates',data);refresh();},admin);
             }
+            if(tab==='archive'||tab==='retention')await insights({area,tab,viewer,request,handle,stages,plain,esc,stamp});
             if(tab==='history'){
                 const teams=admin?(await request('targets')).teams:[];
                 area.innerHTML=`<form class="hire-actions" data-history>

@@ -84,3 +84,12 @@ dialog.sheet-import [role=alert] {color:#b42318}
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
+.hire .insight-filters{align-items:flex-end;margin-bottom:18px}
+.insight-filters label{max-width:240px}
+.insight-filters + div h2{margin-top:22px}
+.insight-filters + div summary{cursor:pointer;color:var(--brand);font-weight:600}
+.insight-filters + div dl{width:min(350px,70vw);white-space:normal}
+.insight-filters + div dd{margin:0 0 10px;font-weight:600}
+.insight-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+.insight-cards div{background:#f4f5fe;border-radius:10px;padding:12px;font-size:13px}
+.insight-cards b{display:block;font-size:21px;color:var(--brand)}

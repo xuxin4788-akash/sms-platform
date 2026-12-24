@@ -78,7 +78,7 @@ def scoped_owner(db,user,data):
 
 
 def install(app,get_db,login_required,admin_required,permissions):
-    from . import portal
+    from . import portal, insights
     portal.install(app,get_db,login_required,permissions)
 
     @app.after_request
@@ -153,6 +153,19 @@ def install(app,get_db,login_required,admin_required,permissions):
              integer(data,'max_uses',0) if 'max_uses' in data else 1,expires,now,application.country(data)))
         db.commit()
         return jsonify(id=key,token=token),201
+
+    @app.get('/api/staff/candidates/archive')
+    @login_required
+    def staff_archive():
+        return jsonify(insights.archive(get_db(),g.user,request.args,permissions))
+
+    @app.get('/api/staff/retention-summary')
+    @login_required
+    def staff_retention():
+        report = insights.retention(get_db(),g.user,request.args,permissions)
+        if request.args.get('export')=='1':
+            return insights.export(report)
+        return jsonify(report)
 
     @app.route('/api/staff/candidates',methods=['GET','POST'])
     @app.get('/api/staff/candidates/<pid>')

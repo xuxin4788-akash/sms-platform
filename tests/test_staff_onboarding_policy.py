@@ -210,6 +210,7 @@ class Onboarding(base.PolicyTest):
                 if who not in ('hr','root'):
                     self.assertFalse({'email','identity','contact_phone','invite_link_id'} & item.keys())
         check_channel('root')
+        self.assertEqual(call('hr',C+'/archive')['items'][0]['email'],applicant()['email'])
         with a.app.app_context():
             db = a.get_db()
             db.execute("UPDATE staff_profiles SET source='' WHERE id=?",(pid,))
@@ -278,6 +279,70 @@ class Onboarding(base.PolicyTest):
         call('root',K,dict(lead_id=ids['one'],code='a'))
         step('boss',pid,10,'lead_approve',400,lead_id=ids['one'],reason='x'*501)
         self.assertEqual(step('boss',pid,10,'lead_approve',lead_id=ids['one'],reason='Bien')['issued_number'],'A-001')
+        archive,flow = C+'/archive',S+'/retention-summary'
+        for who in ('teach','one','member'):
+            call(who,archive,status=403)
+        for who in ('hr','one','member'):
+            call(who,flow,status=403)
+        for path in (archive,flow):
+            self.assertFalse(call('root',path+'?team_id='+str(ids['other']))['items'])
+            call('boss',path+'?team_id='+str(ids['other']),status=403)
+            call('boss',path+'?date_from=2026-02-30',status=400)
+            self.assertFalse(call('boss',path+'?date_to=2000-01-01')['items'])
+        for who in ('boss','root'):
+            item = call(who,archive+'?stage=confirmed&q=Recomendado')['items'][0]
+            self.assertEqual(item['contact_phone'],applicant()['contact_phone'])
+            self.assertEqual(item['email'],applicant()['email'])
+            self.assertEqual(call(who,flow)['items'][0]['full_name'],'Ana Pérez López')
+        self.assertFalse(call('hr2',archive+'?recruiter_id='+str(ids['hr']))['items'])
+        masked = call('hr',archive+'?recruiter_id='+str(ids['hr2']))
+        self.assertIn('***',masked['items'][0]['email'])
+        for value in ('email','contact_phone','identity'):
+            self.assertNotIn(applicant()[value],str(masked))
+        query = flow+f"?lead_id={ids['one']}&trainer_id={ids['teach']}&recruiter_id={ids['hr']}&group_by=trainer"
+        report = call('teach',query)
+        self.assertEqual(report['breakdown'][0]['passed'],1)
+        self.assertEqual(report['items'][0]['full_name'],'A***')
+        self.assertIsNone(report['summary']['retention_7'])
+        self.assertFalse(call('teach',flow+'?trainer_id='+str(ids['coach']))['items'])
+        import io, openpyxl
+        for who in ('teach','root','boss'):
+            client = a.app.test_client()
+            with client.session_transaction() as sess:
+                sess.update(user_id=ids[who],session_token='fixture')
+            response = client.get(query+'&export=1')
+            self.assertEqual(response.headers['Cache-Control'],'private, no-store')
+            self.assertIn('spreadsheetml.sheet',response.mimetype)
+            sheet = openpyxl.load_workbook(io.BytesIO(response.data))
+            content = str([list(ws.values) for ws in sheet])
+            self.assertEqual('Ana Pérez López' in content,who!='teach')
+            if who=='teach':
+                self.assertIn('A***',content)
+                for key in ('email','contact_phone','identity'):
+                    self.assertNotIn(applicant()[key],content+str(report))
+        from datetime import datetime, timedelta
+        start = datetime.fromisoformat(str(report['items'][0]['confirmed_at']))
+        with patch('staff.insights.datetime',wraps=datetime) as clock:
+            for n in (7,15,30):
+                clock.utcnow.return_value = start+timedelta(days=n,microseconds=-1)
+                self.assertIsNone(call('teach',flow)['summary'][f'retention_{n}'])
+                clock.utcnow.return_value = start+timedelta(days=n)
+                self.assertEqual(call('teach',flow)['summary'][f'retention_{n}'],1)
+            # Resigning at the exact 15-day boundary qualifies for 7 and 15, not 30.
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute("UPDATE staff_profiles SET resigned_at=?,resign_reason=? WHERE id=?",
+                           (start+timedelta(days=15),'Ana Pérez López '+applicant()['email'],pid))
+                db.commit()
+            departed = call('teach',flow+'?status=resigned')
+            self.assertEqual([departed['summary'][f'retention_{n}'] for n in (7,15,30)],[1,1,0])
+            self.assertEqual(departed['summary']['active'],0)
+            self.assertNotIn(applicant()['email'],str(departed))
+            self.assertNotIn('Ana Pérez López',str(departed))
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute("UPDATE staff_profiles SET resigned_at=NULL,resign_reason='' WHERE id=?",(pid,))
+                db.commit()
         hist = C+'?history=1'
         for who in ('hr','one','member'):
             call(who,hist,status=403)
@@ -662,6 +727,13 @@ class TenantIsolation(base.PolicyTest):
         review(ta,pid,2,'training_confirm')
         review(ta,pid,3,'training_pass',403,team_id=ids['beta'],lead_id=ids['lead_b'])
         review(ta,pid,3,'reject',reason='private reason')
+        archive = C+'/archive?stage=rejected&q=private'
+        flow = S+'/retention-summary?status=training_failed'
+        self.assertEqual(alpha.get(archive).json['summary_by_source'][0]['rejection_rate'],1)
+        self.assertFalse(beta.get(archive).json['items'])
+        self.assertEqual(ta.get(flow).json['summary']['training_failed'],1)
+        for viewer in (tb,beta):
+            self.assertFalse(viewer.get(flow).json['items'])
         for viewer in (tb,beta):
             self.assertEqual(viewer.get(C+'?history=1&q=private').json['history'],[])
         self.assertEqual(alpha.get(C+'?history=1&action=rejected').json['history'][0]['profile_id'],pid)

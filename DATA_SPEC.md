@@ -629,6 +629,11 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - 招聘链接和手工建档选择国家。委内瑞拉 ve 为默认值，居住地限 24 州，玻利维亚 bo 限 9 省。公开申请只继承链接国家。新录身份证号限 64 字符，NFKC 规范化并移除空白、点号、逗号和连字符后须匹配 [A-Za-z0-9]{4,48}。指纹和密文均使用归整后的值，不回填历史记录。保留 v2 的历史指纹归一化和密钥域。
 - 人事初审 hr_review 无工号。培训员在 training_review 核对资料后 training_confirm 发 TR-XXXX，进入 in_training。training_pass 在同一事务释放全部在训绑定，由招聘人确定团队，清空 lead_id 并进入 lead_review。本队团队管理员或系统管理员选择本队有效组长，lead_approve 在一次事务内发正式工号、开个人账号并确认入职，取消终审。淘汰和退回培训必填原因。历史 final_review 仍可由相同角色确认。
 - 审核通过可填反馈，退回或拒绝必填原因，最多 500 字，保存在 staff_review_log.note。在训队列最近一次培训流转为 return_to_training 时，培训员可见 latest_feedback，重新送审或复训后标记消失。详情 events 仅展示入职流程动作、审核人、阶段、发号、时间及反馈。
+- 入职分析只读，JSON 和 Excel 使用 private, no-store。admin 可跨队或指定 team_id。team_admin 与培训员按档案所属团队隔离，未分队档案按招聘 HR 所属团队判定。日期按 America/Caracas 自然日转换为 UTC 半开区间。两个入口对 admin、team_admin 均不脱敏，均不提供证件、黑名单明细或收款资料。
+- GET /api/staff/candidates/archive 按 created_at 筛选。active 表示尚未确认或淘汰。来源使用档案来源，缺失时取邀请来源。淘汰环节取最后一次 reject 的原阶段。各来源淘汰率为筛选结果中 rejected 人数除以该来源人数。仅 hr_recruiter 限本人招入，离开 hr_review 后在服务端掩码电话与邮箱，保留姓名、问卷、渠道与淘汰原因。培训员无权查询。
+- GET /api/staff/retention-summary 以 training_issued_at 或 confirmed_at 任一落入区间为准。仅 admin、team_admin 与本队 trainer 可查。仅 trainer 在 training_review、in_training 之外看到掩码姓名。人员流动不取联系方式、证件、住址或收款信息。export=1 与明细共用筛选及角色投影，Excel 时间为委内时间。
+- 参训按有培训号、培训开始时间、培训通过记录或培训环节淘汰的档案去重。通过按曾有 training_pass，培训淘汰按从 training_review 或 in_training 拒绝。通过率和入职转化率分别为通过人数及已入职参训人数除以参训人数。入职按 confirmed_at 非空，在职须 confirmed、enabled=1 且无 resigned_at，离职按 resigned_at 非空。总离职率为已入职者中离职占比。平均在职天数取已入职者从入职到离职或查询时刻的完整天数均值。按组长、招聘 HR、培训员或来源分组，同一培训员多次经手仅计一次，多名培训员各计一次，总计仍按档案去重。
+- N 日留存率（N 为 7、15、30）分母只计查询时距 confirmed_at 满 N×24 小时的人。分子只计其中当前在职或离职时已满 N×24 小时的人。各比率以小数返回，分母为零返回 null，页面显示“—”。
 - GET /api/staff/candidates?history=1 按 occurred_at 倒序，最多 500 条。trainer 仅查本队本人经手档案的审核和反馈，team_admin 仅查本队（含尚未分队的本队招聘档案），admin 可跨队并按 team_id 筛选。退回清空档案归属时保留审核时的团队。其他角色禁止查询。审核记录排除 blacklist_hit、证件、联系方式、收款和账号操作日志，培训员反馈中常见电话、邮箱及证件样式的值脱敏。响应使用 private, no-store。
 - action=approved 包括初审通过、确认培训、培训通过和转正式，returned 包括各阶段退回，rejected 为拒绝，all 同时包含其他允许的流程动作。date_from 和 date_to 按委内自然日取起始日零点至结束日次日零点的左闭右开区间。q 匹配姓名、培训号、工号或备注。记录展示档案当前状态和当前里程碑时间，事件时间与该次发号取自原日志。
 - training_confirm 首次写 training_issued_at，lead_approve 或 final_confirm 首次写 confirmed_at，已有值保留。存库为 naive UTC，候选人和审核记录由前端转换至 America/Caracas，花名册列表、详情和 nomina.xlsx 直接返回委内时间，精确到秒。空值不推算、不回填。

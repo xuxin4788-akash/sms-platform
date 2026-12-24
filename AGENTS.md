@@ -14,6 +14,10 @@ A team-oriented SMS marketing management platform with Spanish (es) UI. Built wi
 - **前端渲染**：后端返回 UTC naive 字符串 → 前端 `formatDate`/`parseAppDate`（把 naive 视为 UTC + 追加 Z → `Intl` 以 `APP_TZ='America/Caracas'` 转 VE）；后端已转 VE 的字段（voice 页面）前端**直接展示字符串，不再二次 formatDate**（额外 -4h 会把"当天"显示成前一天）。
 - **定时任务**（auto-clear 等后台循环）按 VE 时间判断执行（`datetime.utcnow()-4h`），不依赖服务器本地。
 
+## 入职分析
+- 候选人来源和留存接口必须在后端限定团队及角色。档案归属优先，未分队按招聘 HR 归属。仅 hr_recruiter 查本人档案时在人事审核后掩码联系方式，仅 trainer 查看已结束培训的留存明细时掩码姓名。admin、team_admin 不脱敏。禁止向留存视图传入联系方式、证件、住址、收款或黑名单信息。导出与 JSON 共用投影，禁止前端自行脱敏或从原始档案另行导出。
+- 按 DATA_SPEC.md 使用委内自然日范围与 UTC 满期时长。跨培训员汇总按档案去重。不得改写档案或审计日志。
+
 ## 入职反馈与档案时间
 - 候选人审核记录按动作白名单投影，禁止把完整审计日志传给培训员。培训队列按本队在审范围，反馈历史还须验证本人经手。团队管理员限定本队，系统管理员可筛选团队。详情事件、队列反馈与历史查询均须排除 blacklist_hit，培训员备注使用脱敏值。所有动态内容转义。
 - 培训确认和正式入职只在对应时间缺失时写入 UTC。花名册及 XLSX 已转委内时间，前端不可再次转换。仅 admin 可在带 revision 的档案更新中更正或清除这两项时间，校验先后顺序并在同一事务追加 edit_dates 审计，禁止回写历史日志。复用 staff v4 现有字段，无需迁移。

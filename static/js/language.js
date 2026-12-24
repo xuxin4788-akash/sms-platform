@@ -4,6 +4,14 @@
     'use strict';
     const labels = window.panelLabels;
     Object.assign(labels, {
+        'Postulantes y origen':'候选人资料与来源','Rotación post-capacitación':'培训后人员流动',
+        'Origen':'来源','Instructor':'培训员','En proceso':'处理中','Solo descartados':'仅看淘汰',
+        'Descartados en capacitación':'培训淘汰','Capacitación aprobada':'培训通过人数','Tasa de aprobación':'培训通过率',
+        'Conversión a contratación':'入职转化率','En activo':'在职','Bajas':'离职','Tasa de bajas':'总离职率',
+        'Promedio de días':'平均在职天数','Retención a 7 días':'7 日留存率','Retención a 15 días':'15 日留存率',
+        'Retención a 30 días':'30 日留存率','Agrupar por':'分组维度','Motivos de baja':'离职原因分布',
+        'Baja (VE)':'离职时间（委内）','Tasa de descarte':'淘汰率','Etapa de descarte':'淘汰环节',
+        'Postulación (VE)':'申请时间（委内）','Descarte (VE)':'淘汰时间（委内）','Exportar Excel':'导出 Excel',
         'Historial de revisiones':'审核记录','Mis revisiones y comentarios':'我的审核与反馈','Corrección de fechas':'更正时间',
         'Inicio de capacitación (VE)':'培训开始时间（委内）','Fecha de contratación (VE)':'入职时间（委内）',
         'Comentario o motivo (opcional al aprobar, obligatorio al devolver o descartar)':'反馈或说明（通过可选填，退回/拒绝必填）',

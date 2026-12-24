@@ -495,6 +495,26 @@ class ReviewBrowser(unittest.TestCase):
                 expect(tab.locator('.review-history tbody tr')).to_have_count(1)
                 expect(tab.locator('.review-history')).to_contain_text('BB-001')
                 expect(tab.locator('.review-history')).to_contain_text('Aprobación QA')
+            for tab in (manager,hr):
+                tab.click('[data-tab=archive]')
+                tab.locator('[data-results] summary').filter(has_text='Alicia').click()
+                details=tab.locator('[data-results] details[open]')
+                if tab==hr:
+                    expect(details).to_contain_text('a***@example.org')
+                    expect(details).not_to_contain_text(candidate()['contact_phone'])
+                else:
+                    expect(details).to_contain_text(candidate()['email'])
+                    expect(details).to_contain_text(candidate()['contact_phone'])
+            for tab in (manager,trainer):
+                tab.click('[data-tab=retention]')
+                row=tab.locator('[data-results] tr').filter(has_text='BB-001')
+                expect(row).to_contain_text('A***' if tab==trainer else 'Alicia')
+                expect(row.locator('em')).to_have_count(0)
+                if tab==trainer:
+                    expect(row).not_to_contain_text('Alicia')
+                    with tab.expect_download() as exported:
+                        tab.click('[data-download]')
+                    self.assertEqual(exported.value.suggested_filename,'rotacion.xlsx')
             admin=sign(root,'staff-onboarding')
             admin.click('[data-tab=history]')
             admin.select_option('[data-history] [name=team_id]',str(team))
