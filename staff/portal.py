@@ -217,7 +217,13 @@ def own(db,write=True):
     row = db.execute('SELECT id FROM staff_profiles WHERE portal_user_id=?',(uid,)).fetchone()
     if not row or not accounts.eligible(db,uid):
         raise StaffError(403)
-    return workflow.profile(db,row['id'],write)
+    person = workflow.profile(db,row['id'],write)
+    if person['resigned_at'] and db.execute("""SELECT 1 FROM staff_review_log
+            WHERE profile_id=? AND action='resign' AND actor=target_lead_id""",(person['id'],)).fetchone():
+        if request.endpoint not in ('portal_password','portal_me','portal_payroll'):
+            raise StaffError(403)
+        person['read_only'] = True
+    return person
 
 
 def filters(team,lead=False):
@@ -283,13 +289,15 @@ def install(app,get_db,login_required,permissions):
             raise StaffError(403)
         return int(team),choices
 
-    def managed(db,pid,write=False,lead=None):
-        if g.user['role'] not in ('admin','team_admin'):
+    def managed(db,pid,write=False,lead=None,*,by_lead=False):
+        roles = ('data_agent',) if by_lead else ('admin','team_admin')
+        if g.user['role'] not in roles or (by_lead and not teams(db,g.user,permissions)):
             raise StaffError(403)
         p = workflow.profile(db,pid)
 
         def authorize(person,user):
-            if (user['role'] not in ('admin','team_admin') or person['stage']!='confirmed'
+            if (user['role'] not in roles or person['stage']!='confirmed'
+                    or (by_lead and (person['lead_id']!=user['id'] or person['team_id']!=user['team_creator_id']))
                     or person['team_id'] not in {t['id'] for t in teams(db,user,permissions)}):
                 raise StaffError(403)
         authorize(p,g.user)
@@ -304,7 +312,7 @@ def install(app,get_db,login_required,permissions):
         fresh = workflow.profile(db,pid,True)
         authorize(fresh,current_user(db))
         if live()!=bindings or fresh['portal_user_id']!=p['portal_user_id'] or fresh['team_id']!=p['team_id']:
-            raise StaffError(409)
+            raise StaffError(409,'Actualice los datos / 绑定已变更，请刷新')
         return fresh,bindings
 
     @app.post('/api/staff-portal/password')
@@ -337,8 +345,8 @@ def install(app,get_db,login_required,permissions):
             FROM users t LEFT JOIN users l ON l.id=? AND l.team_creator_id=t.id WHERE t.id=?""",
             (p['lead_id'],p['team_id'])).fetchone()
         missing = missing_fields(db,p)
-        return jsonify(**view(p),team_name=info['team_name'],lead_name=info['lead_name'],
-                       missing_fields=missing,has_portrait='portrait' not in missing,
+        return jsonify(**view(p),read_only=p.get('read_only',False),team_name=info['team_name'],lead_name=info['lead_name'],
+                       missing_fields=[] if p.get('read_only') else missing,has_portrait='portrait' not in missing,
                        requests=requests_for(db,'c.profile_id=?',(p['id'],)))
 
     @app.post('/api/staff-portal/complete-profile')
@@ -433,8 +441,23 @@ def install(app,get_db,login_required,permissions):
         if g.user['role']!='data_agent' or not teams(db,g.user,permissions):
             raise StaffError(403)
         where,args = filters(g.user['team_creator_id'],True)
-        rows = db.execute('SELECT '+','.join(BASIC)+' FROM staff_profiles p WHERE '+where+' ORDER BY number',args)
-        return jsonify(profiles=[dict(r) for r in rows.fetchall()])
+        fields = (*BASIC,'revision','confirmed_at','resigned_at','resign_reason')
+        columns = ','.join('p.'+key for key in fields)
+        rows = db.execute(f'''SELECT {columns},w.id AS account_id,w.username
+            FROM staff_profiles p LEFT JOIN staff_bindings b ON b.profile_id=p.id AND b.ended_at IS NULL
+            LEFT JOIN users w ON w.id=b.account_id AND w.team_creator_id=p.team_id AND w.role='team_member'
+            WHERE {where} ORDER BY p.number,p.id,b.account_id''',args)
+        profiles = {}
+        for row in rows.fetchall():
+            pid = row['id']
+            if pid not in profiles:
+                item = {k:row[k] for k in fields}
+                for k in ('confirmed_at','resigned_at'):
+                    item[k] = reviews.local(row[k])
+                profiles[pid] = dict(item,accounts=[])
+            if row['account_id'] is not None:
+                profiles[pid]['accounts'].append(dict(account_id=row['account_id'],username=row['username']))
+        return jsonify(profiles=list(profiles.values()))
 
     def can_export(db,team):
         return g.user['role']=='admin' or business_policy.allowed(business_policy.load(db,team),'export') is True
@@ -620,17 +643,28 @@ def install(app,get_db,login_required,permissions):
     @app.post('/api/staff/roster/<pid>/resign')
     @login_required
     def roster_resign(pid):
-        db,data = get_db(),payload()
-        p,bindings = managed(db,pid,True)
+        return resign(pid,by_lead=False)
+
+    @app.post('/api/staff/lead-roster/<pid>/resign')
+    @login_required
+    def lead_resign(pid):
+        return resign(pid,by_lead=True)
+
+    def resign(pid,*,by_lead):
+        db = get_db()
+        p,bindings = managed(db,pid,True,by_lead=by_lead)
+        data = payload()
         reason = text(data,'reason',True)
-        if p['resigned_at'] or integer(data,'revision')!=p['revision']:
-            raise StaffError(409)
-        if 'account_ids' in data and sorted(bindings)!=data['account_ids']:
-            raise StaffError(409)
+        if p['resigned_at'] or (by_lead and not p['enabled']) or integer(data,'revision')!=p['revision']:
+            raise StaffError(409,'Actualice los datos / 请刷新员工资料')
+        if by_lead or 'account_ids' in data:
+            ids = data.get('account_ids')
+            if not isinstance(ids,list) or any(type(i) is not int for i in ids) or sorted(ids)!=sorted(bindings):
+                raise StaffError(409,'Actualice los datos / 绑定已变更，请刷新')
         now = datetime.utcnow()
         close_bindings(db,list(bindings.values()),g.user['id'],'resigned')
         modify(db,p,dict(enabled=0,resigned_at=now,resigned_by=g.user['id'],resign_reason=reason,
-                         portal_access_until=accounts.deadline(now)))
+                         portal_access_until=accounts.deadline(now,by_lead=by_lead)))
         return finish(db,p,'resign',reason)
 
     @app.post('/api/staff/roster/<pid>/revoke-access')

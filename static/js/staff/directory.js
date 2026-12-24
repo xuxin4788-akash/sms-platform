@@ -360,4 +360,5 @@ export function openStaff(initialTeam) {
     query.oninput = filter;
     $('[data-refresh]').onclick = refresh;
     refresh();
+    return box;
 }

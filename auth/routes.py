@@ -113,7 +113,7 @@ def install(app, deps):
                     allowed.update({'agent_report','agent_voice','trainer_passwords','lead_password','work_watch','staff_directory'})
                 if request.endpoint not in allowed:
                     return jsonify(error='Acceso restringido'),403
-            if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory','lead_roster'):
+            if user['role'] == 'data_agent' and request.endpoint not in ('get_me', 'agent_report', 'agent_voice', 'lead_password', 'work_watch', 'staff_directory','lead_roster','lead_resign'):
                 return jsonify(error='Acceso de solo lectura restringido'), 403
             if request.headers.get('X-Work-User',str(user['id']))!=str(user['id']):
                 return jsonify(error='Cuenta cambiada'),409

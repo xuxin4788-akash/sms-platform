@@ -1289,8 +1289,14 @@ class EmployeePortal(base.PolicyTest):
         for who in ('root','boss','coach','work','hr'):
             call(who,S+'/lead-roster',status=403)
         self.assertFalse(call('peer',S+'/lead-roster')['profiles'])
-        self.assertEqual(set(call('lead',S+'/lead-roster')['profiles'][0]),
-                         {'id','number','full_name','contact_phone','country','enabled'})
+        response=clients['lead'].get(S+'/lead-roster')
+        self.assertEqual(response.headers['Cache-Control'],'private, no-store')
+        for person in response.json['profiles']:
+            self.assertEqual(set(person),{'id','number','full_name','contact_phone','country','enabled',
+                'revision','accounts','confirmed_at','resigned_at','resign_reason'})
+            self.assertIsNone(person['resigned_at'])
+            self.assertEqual(person['accounts'],[])
+            self.assertRegex(person['confirmed_at'],r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$')
         login='/api/auth/login'
         pw=P+'/password'
         def enter(name):
@@ -1466,7 +1472,85 @@ class EmployeePortal(base.PolicyTest):
             db=a.get_db()
             db.execute("INSERT INTO users(username,role,password_hash) VALUES ('A-081','team_member','x')")
             db.commit()
-        self.assertEqual(hire('ve',4)[1],'A-082')
+        fresh,code=hire('ve',4)
+        self.assertEqual(code,'A-082')
+        enter(code)
+        from datetime import timedelta
+        from auth.passwords import hash_password
+        from staff import reviews
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE users SET team_creator_id=?,password_hash=?,session_token='fixture' WHERE id=?",
+                       (team,hash_password('OldSecret123'),ids['work']))
+            db.commit()
+        call('lead',S,dict(action='bind',profile=fresh,account=ids['work'],team=team))
+        mine=S+'/lead-roster'
+        url=mine+'/'+fresh+'/resign'
+        def entry():
+            return call('lead',mine+'?q=A-082')['profiles'][0]
+        person=entry()
+        self.assertEqual(person['accounts'],[dict(account_id=ids['work'],username='work')])
+        body=dict(reason='Fin',revision=person['revision'],account_ids=[ids['work']])
+        for who in ('peer','coach','hr','work','root','boss','staff'):
+            call(who,url,body,403)
+        call('lead',R+'/'+fresh,status=403)
+        call('lead',R+'/'+fresh+'/resign',body,403)
+        for bad in (' ','x'*501):
+            call('lead',url,dict(body,reason=bad),400)
+        for change in (dict(revision=body['revision']+1),dict(account_ids=[]),dict(account_ids=None)):
+            call('lead',url,dict(body,**change),409)
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE users SET team_creator_id=? WHERE id=?",(ids['other'],ids['peer']))
+            db.execute("UPDATE access_grants SET team_id=? WHERE subject_id=?",(ids['other'],ids['peer']))
+            db.commit()
+        self.assertFalse(call('peer',mine)['profiles'])
+        call('peer',url,body,403)
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("DELETE FROM access_grants WHERE subject_id=? AND capability='group_lead'",(ids['lead'],))
+            db.commit()
+        call('lead',mine,status=403)
+        call('lead',url,body,403)
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("INSERT INTO access_grants VALUES (?,?,'group_lead','')",(ids['lead'],team))
+            db.commit()
+        with a.app.app_context():
+            db=a.get_db()
+            binding=db.execute("SELECT id FROM staff_bindings WHERE profile_id=?",(fresh,)).fetchone()['id']
+            db.execute("INSERT INTO work_watch VALUES (?,?,'working',1,1,'')",(ids['work'],team))
+            db.commit()
+        now=datetime.utcnow().replace(hour=15,minute=30)
+        with patch('staff.handover.clock',return_value=now), patch('staff.portal.datetime',wraps=datetime) as clock:
+            clock.utcnow.return_value=now
+            call('lead',S,dict(action='request',team=team,profile=fresh,account=ids['work'],binding=binding))
+            response=clients['lead'].post(url,json=body)
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.headers['Cache-Control'],'private, no-store')
+        self.assertEqual(response.json,{'ok':True})
+        call('lead',url,dict(body,revision=entry()['revision'],account_ids=[]),409)
+        self.assertEqual(entry()['accounts'],[])
+        self.assertEqual(entry()['resigned_at'],reviews.local(now))
+        self.assertEqual(entry()['resign_reason'],'Fin')
+        self.assertEqual(call('boss',R+'?status=resigned&q=A-082')['profiles'][0]['id'],fresh)
+        self.assertIn(fresh,[i['id'] for i in call('boss',S+'/retention-summary?status=resigned')['items']])
+        self.assertTrue(call('staff',P+'/me')['read_only'])
+        call('staff',P+'/change-requests',dict(email='other@example.org'),403)
+        with a.app.app_context():
+            db=a.get_db()
+            row=db.execute("SELECT * FROM staff_profiles WHERE id=?",(fresh,)).fetchone()
+            self.assertEqual((row['enabled'],row['resigned_by']),(0,ids['lead']))
+            self.assertEqual(datetime.fromisoformat(str(row['portal_access_until'])),now+timedelta(days=7))
+            self.assertFalse(db.execute("SELECT 1 FROM staff_blacklist WHERE source_profile_id=?",(fresh,)).fetchone())
+            self.assertEqual(db.execute("SELECT phase FROM work_watch WHERE uid=?",(ids['work'],)).fetchone()['phase'],'off')
+            self.assertEqual(db.execute("SELECT decision FROM staff_requests WHERE binding_id=?",(binding,)).fetchone()['decision'],'closed')
+            work=db.execute("SELECT password_hash,session_token FROM users WHERE id=?",(ids['work'],)).fetchone()
+            self.assertIsNone(work['session_token'])
+            self.assertFalse(verify_and_upgrade(work['password_hash'],'OldSecret123')[0])
+            self.assertTrue(db.execute("SELECT 1 FROM staff_bindings WHERE profile_id=? AND end_reason='resigned' AND ended_at IS NOT NULL",(fresh,)).fetchone())
+            self.assertTrue(db.execute("SELECT 1 FROM staff_handover_log WHERE from_profile_id=? AND actor_id=? AND password_rotated=1 AND note='resigned'",(fresh,ids['lead'])).fetchone())
+            self.assertTrue(db.execute("SELECT 1 FROM staff_review_log WHERE profile_id=? AND actor=? AND action='resign' AND note='Fin'",(fresh,ids['lead'])).fetchone())
 
 
 class StaffV3Upgrade(base.PolicyTest):

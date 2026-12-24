@@ -6,7 +6,9 @@ from auth.passwords import hash_password
 from .risk import StaffError
 
 
-def deadline(now):
+def deadline(now, *, by_lead=False):
+    if by_lead:
+        return now + timedelta(days=7)
     day = (now - timedelta(hours=4)).date()
     return datetime(day.year + (day.month == 12), day.month % 12 + 1, 11, 4)
 

@@ -4,6 +4,11 @@
     'use strict';
     const labels = window.panelLabels;
     Object.assign(labels, {
+        'Solo empleados a tu cargo · Hora de Venezuela':'仅显示本人名下员工 · 委内瑞拉时间',
+        'La baja es inmediata. Se desvinculan las cuentas, se cambian sus contraseñas y se cierran sus sesiones.':'辞退立即生效，工作账号将自动解绑、重置密码并强制下线。',
+        'Solo se podrá consultar la nómina durante 7 días. No se añade a la lista de bloqueo. Para volver, se requiere un nuevo ingreso.':'个人账号保留 7 天只读查薪权限，不加入黑名单。重新入职须另走入职流程。',
+        'Indique el motivo de la baja.':'请填写辞退原因。','Confirmar baja':'确认辞退','Baja registrada.':'已辞退员工。',
+        'Consulta de nómina hasta (VE)':'查薪截止时间（委内）',
         'Postulantes y origen':'候选人资料与来源','Rotación post-capacitación':'培训后人员流动',
         'Origen':'来源','Instructor':'培训员','En proceso':'处理中','Solo descartados':'仅看淘汰',
         'Descartados en capacitación':'培训淘汰','Capacitación aprobada':'培训通过人数','Tasa de aprobación':'培训通过率',
@@ -229,6 +234,8 @@
         const source = last?.shown===current ? last.source : current;
         const shown = !name && node.parentElement.matches('[data-personnel="lead-staff"] > span, [data-lead-title]')
             ? (lang==='zh'?'我的员工':'Mi equipo')
+            : !name && lang==='zh' && node.parentElement.matches('[data-lead-resign],[data-dismiss-title]') ? '辞退'
+            : !name && lang==='zh' && node.parentElement.matches('[data-dismiss-reason]') ? '辞退原因'
             : !name && node.parentElement.matches('.badge-status') && Object.hasOwn(statusLabels,source)
             ? statusLabels[source][lang==='zh' ? 1 : 0] : translate(source);
         if (shown===current && !last) return;

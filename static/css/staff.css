@@ -52,6 +52,9 @@ dialog.hire::backdrop{background:#11193692}
 .roster-scroll table{background:white;width:100%;border-collapse:collapse;text-align:left}
 .roster-scroll th,.roster-scroll td{white-space:nowrap;text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);font-size:14px}
 .roster-scroll th{background:#eef0fc;color:#34395b}
+.roster-scroll .lead-reason{max-width:30ch;white-space:normal;overflow-wrap:anywhere}
+.hire button[data-lead-resign],.hire [data-dismiss-form] button{color:#a22332;background:#fff1f2;border-color:#e59ca7;font-weight:650}
+.hire [data-dismiss-form] button{background:#a22332;color:white}
 .roster-scroll tr:hover{background:#f6f7fe}
 .roster-scroll button{font-size:13px;padding:6px 9px}
 .roster .change-card{margin:14px 0;padding:18px;border-radius:12px;border:1px solid var(--line);background:white;overflow-wrap:anywhere}

@@ -169,15 +169,15 @@ async function personal(root){
     const statuses={pending:'Pendiente',approved:'Aprobada',rejected:'Rechazada',canceled:'Cancelada'};
     root.innerHTML=`<div class="hire-row"><h1>Mi ficha personal</h1><button data-password>Cambiar contraseña</button></div>
         ${completionForm(p)}
-        ${p.last_day?`<strong class="flag"><span>Baja registrada. Último día de acceso en Venezuela</span> · ${p.last_day} · <span>El acceso termina al día siguiente.</span></strong>`:''}
+        ${p.read_only?`<strong class="flag"><span>Consulta de nómina hasta (VE)</span> · ${plain(formatDate(p.portal_access_until))}</strong>`:p.last_day?`<strong class="flag"><span>Baja registrada. Último día de acceso en Venezuela</span> · ${p.last_day} · <span>El acceso termina al día siguiente.</span></strong>`:''}
         <section><div class="hire-row"><h2>${plain(p.number)} · ${plain(p.full_name)}</h2>${countries[p.country]}
         ${p.has_portrait?'<button data-photo>Foto del empleado</button>':'<small>Sin foto</small>'}
         </div><p><span>Equipo</span> · ${plain(p.team_name)} · <span>Líder</span> · ${plain(p.lead_name)}
         · <span>Fecha de contratación</span> · ${plain(p.confirmed_at?formatDate(p.confirmed_at):'—')}</p><p>${plain(p.contact_phone)} · ${plain(p.email)} · ${plain(p.residence_state)}</p>
         ${p.country==='ve'?`<p>Binance ID · ${plain(p.payout_account)}</p>`:''}</section>
-        ${p.missing_fields.length?'':`<section><h2>Solicitar cambios</h2>${editor(p)}</section>`}
+        ${p.read_only||p.missing_fields.length?'':`<section><h2>Solicitar cambios</h2>${editor(p)}</section>`}
         <section><h2>Mis solicitudes</h2>${p.requests.map(r=>`<article><b>${statuses[r.status]}</b> · ${formatDate(r.created_at)}
-        ${changes(r)}${plain(r.review_note)} ${r.status==='pending'?`<button data-cancel="${esc(r.id)}">Retirar solicitud</button>`:''}</article>`).join('')}</section><p role="alert"></p>`;
+        ${changes(r)}${plain(r.review_note)} ${!p.read_only&&r.status==='pending'?`<button data-cancel="${esc(r.id)}">Retirar solicitud</button>`:''}</article>`).join('')}</section><p role="alert"></p>`;
     const receipts=document.createElement('section');
     root.lastElementChild.before(receipts);
     import('../pages/payroll.js').then(m=>m.personal(receipts),()=>{
@@ -188,7 +188,7 @@ async function personal(root){
     if(p.has_portrait)root.querySelector('[data-photo]').onclick=()=>attachments(root,p,true);
     const completion=root.querySelector('[data-complete]');
     if(completion)bindCompletion(root,completion);
-    else onEdit(root,p,async changes=>{await post(portal+'change-requests',{changes,confirmed:'payout_account' in changes});await personal(root);});
+    else if(!p.read_only)onEdit(root,p,async changes=>{await post(portal+'change-requests',{changes,confirmed:'payout_account' in changes});await personal(root);});
     const cancel=root.querySelector('[data-cancel]');
     if(cancel)cancel.onclick=async()=>{
         try{await post(portal+'change-requests/'+cancel.dataset.cancel+'/cancel');await personal(root);}
@@ -270,18 +270,39 @@ async function detail(root,id,leads,refresh){
     });
 }
 
+const workNames=p=>plain(p.accounts.map(a=>a.username).join(', '));
+function leadResign(root,p,refresh){
+    const d=popup(root,`<h2 data-dismiss-title>Registrar baja</h2>
+        <p>${plain(p.number)} · ${plain(p.full_name)}</p>
+        <p><span>Cuentas de trabajo</span> · ${workNames(p)}</p>
+        <p class="flag">La baja es inmediata. Se desvinculan las cuentas, se cambian sus contraseñas y se cierran sus sesiones.</p>
+        <p>Solo se podrá consultar la nómina durante 7 días. No se añade a la lista de bloqueo. Para volver, se requiere un nuevo ingreso.</p>
+        <form data-dismiss-form><label><span data-dismiss-reason>Motivo</span>
+        <input name="reason" required maxlength="500" autocomplete="off"></label>
+        <p role="alert"></p><button type="submit" class="danger">Confirmar baja</button></form>`);
+    bind(d.querySelector('form'),async({reason})=>{
+        if(!reason.trim())throw Error(t('Indique el motivo de la baja.'));
+        await post(staff+'lead-roster/'+encodeURIComponent(p.id)+'/resign',{
+            revision:p.revision,reason:reason.trim(),account_ids:p.accounts.map(a=>a.account_id)
+        });
+        d.close();
+        await refresh();
+    });
+}
+
 const counters={active:'Activos',resigned:'Baja',pending:'Solicitudes de cambio',payout_empty:'Sin Binance ID',portal_missing:'Sin cuenta personal'};
 function table(profiles,lead){
     if(!profiles.length)return '<p>Sin resultados</p>';
-    const columns=['Número de empleado','Nombre','País',...lead?[]:['Líder','Reclutador',...Object.values(milestones)],'Telefono','Estado',
-        ...lead?[]:['Binance ID','Acceso personal','Solicitudes','Acciones']];
+    const columns=['Número de empleado','Nombre','País',...lead?['Fecha de contratación (VE)','Cuentas de trabajo']:['Líder','Reclutador',...Object.values(milestones)],'Telefono','Estado',
+        ...lead?['Acciones']:['Binance ID','Acceso personal','Solicitudes','Acciones']];
     return `<div class="roster-scroll"><table><thead><tr>${columns.map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>
         ${profiles.map(p=>`<tr data-person="${esc(p.id)}">
             <td>${plain(p.number)}</td><td>${plain(p.full_name)}${lead?'':warning(p.blacklist_alert)}</td><td>${countries[p.country]}</td>
-            ${lead?'':`<td>${plain(p.lead_name)}</td><td>${plain(p.recruiter_name)}</td><td>${plain(p.training_issued_at)}</td><td>${plain(p.confirmed_at)}</td>`}
+            ${lead?`<td>${plain(p.confirmed_at)}</td><td>${workNames(p)}</td>`:`<td>${plain(p.lead_name)}</td><td>${plain(p.recruiter_name)}</td><td>${plain(p.training_issued_at)}</td><td>${plain(p.confirmed_at)}</td>`}
             <td>${plain(p.contact_phone)} ${lead&&p.contact_phone?'<button data-copy>Copiar teléfono</button>':''}</td>
-            <td>${p.enabled?'En plantilla':'Baja'}</td>
-            ${lead?'':`<td>${plain(p.payout_account)} ${p.payout_account?'<button data-copy>Copiar</button>':''}</td>
+            <td><span>${p.enabled?'En plantilla':'Baja'}</span>
+                ${lead&&p.resigned_at?`<br>${plain(p.resigned_at)}<div class="lead-reason">${plain(p.resign_reason)}</div>`:''}</td>
+            ${lead?`<td>${p.enabled&&!p.resigned_at?'<button class="danger" data-lead-resign>Registrar baja</button>':'—'}</td>`:`<td>${plain(p.payout_account)} ${p.payout_account?'<button data-copy>Copiar</button>':''}</td>
             <td>${p.expired?'Acceso vencido':!p.portal_user_id?'Sin crear':p.last_day?`<span>Acceso hasta</span> ${p.last_day}`:p.must_change_password?'Cambio obligatorio':'Creado'}</td>
             <td>${p.pending?'Pendiente':'—'}</td>
             <td><button data-manage>Gestionar</button> <button data-files>Ver adjuntos</button></td>`}</tr>`).join('')}
@@ -296,7 +317,7 @@ export async function mount(container,page){
     const requestedTeam=new URLSearchParams(location.hash.split('?')[1]).get('bindings');
     const shortcut=!lead && /^[1-9]\d*$/.test(requestedTeam);
     if(shortcut)history.replaceState(history.state,'','#/staff-roster');
-    root.innerHTML=`${lead?'<h1 data-lead-title>Mi equipo</h1>':'<h1>Nómina de empleados</h1>'}
+    root.innerHTML=`${lead?'<h1 data-lead-title>Mi equipo</h1><p>Solo empleados a tu cargo · Hora de Venezuela</p><p role="status"></p>':'<h1>Nómina de empleados</h1>'}
         <form><div class="hire-actions">
         ${!lead&&state.user.role==='admin'?'<label>Equipo<select name="team_id"></select></label>':''}
         ${lead?'<button type="button" data-work>Cuentas de trabajo</button>':`<button type="button" data-tab="list"><span>Nómina</span></button>
@@ -353,6 +374,7 @@ export async function mount(container,page){
         if(codes)codes.disabled=true;
         if(download)download.hidden=upload.hidden=true;
         area.replaceChildren();
+        if(lead)root.querySelector('[role=status]').textContent='';
         error.textContent='';
         try{
             const data=await api(staff+(lead?'lead-roster':'roster')+'?'+params);
@@ -427,7 +449,15 @@ export async function mount(container,page){
                     try{await navigator.clipboard.writeText(lead?p.contact_phone:p.payout_account);copy.textContent=t('Copiado');}
                     catch(err){error.textContent=err.message;}
                 };
-                if(lead)return;
+                if(lead){
+                    const button=row.querySelector('[data-lead-resign]');
+                    if(button)button.onclick=()=>leadResign(root,p,async()=>{
+                        fields.status.value='resigned';
+                        await load();
+                        root.querySelector('[role=status]').textContent=t('Baja registrada.');
+                    });
+                    return;
+                }
                 row.querySelector('[data-files]').onclick=()=>attachments(root,p);
                 row.querySelector('[data-manage]').onclick=async()=>{
                     try{await detail(root,p.id,leads,()=>load(n));}
@@ -444,7 +474,10 @@ export async function mount(container,page){
         const viewer=state.user;
         try{
             const {openStaff}=await import('./directory.js');
-            if(root.isConnected&&viewer===state.user)openStaff(fields.team_id?.value);
+            if(root.isConnected&&viewer===state.user){
+                const dialog=openStaff(fields.team_id?.value);
+                if(lead)dialog.addEventListener('close',()=>load(),{once:true});
+            }
         }catch(e){error.textContent=e.message;}
     };
     if(!lead){
