@@ -1,4 +1,4 @@
-"""Code-only 18c3061. Run outside the production checkout with python3 -IBu."""
+"""Code-only 6ea75a3. Run outside the production checkout with python3 -IBu."""
 
 import argparse
 from datetime import datetime, timezone
@@ -23,13 +23,15 @@ BASE = '6e5953ad81b4f7fd47ab56ca8a0830b8a3a36dd5'
 PREVIOUS_RELEASE = '1aaa60b61d48cb237243ef7060c963b1f7f2fef3'
 ANALYTICS = '937aa50bef8cbc65f2d142274261de31c99404ce'
 TRAINER_BASE = '5b3ff086e6d11dfc8d3bfc44b68ffff82d3d4d5e'
-TARGET = '18c3061b97d3c9d969a2559625c7cc91657b73cf'
+TRAINER_TARGET = '18c3061b97d3c9d969a2559625c7cc91657b73cf'
+TRAINER_RELEASE = '8c3a67ed74360273dafd5b7a0df0084f1f424ba4'
+TARGET = '6ea75a377de28faf9626b8b0952fe61c7c36347f'
 BASE_IMAGE = 'sha256:f829a099cceef2e9b7fc1a2bc31394eb8aa42aeda3a49fac1155e7c8c2620178'
 OLD = None  # Bound once per run to the verified production receipt and running trio.
 ROOT = Path('/opt/sms-platform')
 BACKUP = ROOT.parent / 'sms-platform-backup'
-PREFIX = 'code-18c3061-'
-RECEIPT = BACKUP / 'code-18c3061.json'
+PREFIX = 'code-6ea75a3-'
+RECEIPT = BACKUP / 'code-6ea75a3.json'
 MX_SOURCE = Path('/etc/sms-platform/ses-mx-credentials')
 QA = 'sms-local:staff-browser-qa'
 TENANT_PIN = '4016c520d7ee5aba364c9b0f3898ac76d6ac970ed465d087a79d568c6b9290a5'
@@ -88,9 +90,12 @@ def validate_scope(guard):
         (PREVIOUS_RELEASE, ANALYTICS, {'M\tDATA_SPEC.md', 'M\tstaff/insights.py',
                                     'M\ttests/test_staff_onboarding_policy.py'}),
         (ANALYTICS, TRAINER_BASE, {'A\tdeploy/release-937aa50.py', 'A\ttests/test_release_937aa50.py'}),
-        (TRAINER_BASE, TARGET, {'M\tDATA_SPEC.md', 'M\tstaff/attachments.py',
+        (TRAINER_BASE, TRAINER_TARGET, {'M\tDATA_SPEC.md', 'M\tstaff/attachments.py',
                                 'M\ttests/test_staff_attachments_policy.py',
                                 'M\ttests/test_staff_onboarding_policy.py'}),
+        (TRAINER_TARGET, TRAINER_RELEASE, {'A\tdeploy/release-18c3061.py',
+                                           'A\ttests/test_release_18c3061.py'}),
+        (TRAINER_RELEASE, TARGET, {'M\ttests/test_staff_onboarding_browser.py'}),
     ):
         changes = h.git('diff', '--name-status', '--no-renames', start, end).decode().splitlines()
         h.check(set(changes) == expected, '发布范围不符 ' + end[:7])

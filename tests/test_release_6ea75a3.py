@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / 'deploy/release-18c3061.py'
+SCRIPT = ROOT / 'deploy/release-6ea75a3.py'
 OLD = 'sha256:f829a099cceef2e9b7fc1a2bc31394eb8aa42aeda3a49fac1155e7c8c2620178'
 
 
@@ -52,10 +52,12 @@ class CodeRelease(unittest.TestCase):
     def test_scope(self):
         m = self.m
         self.assertEqual(m.BASE, '6e5953ad81b4f7fd47ab56ca8a0830b8a3a36dd5')
-        self.assertEqual(m.TARGET, '18c3061b97d3c9d969a2559625c7cc91657b73cf')
+        self.assertEqual(m.TRAINER_TARGET, '18c3061b97d3c9d969a2559625c7cc91657b73cf')
+        self.assertEqual(m.TRAINER_RELEASE, '8c3a67ed74360273dafd5b7a0df0084f1f424ba4')
+        self.assertEqual(m.TARGET, '6ea75a377de28faf9626b8b0952fe61c7c36347f')
         self.assertEqual(m.PREVIOUS_RELEASE, '1aaa60b61d48cb237243ef7060c963b1f7f2fef3')
-        self.assertEqual(m.PREFIX, 'code-18c3061-')
-        self.assertEqual(m.RECEIPT.name, 'code-18c3061.json')
+        self.assertEqual(m.PREFIX, 'code-6ea75a3-')
+        self.assertEqual(m.RECEIPT.name, 'code-6ea75a3.json')
         self.assertEqual(set(m.STATIC_PROBES), {
             'static/css/staff.css', 'static/js/staff/insights.js', 'static/js/language.js',
             'static/js/staff/roster.js', 'static/js/staff/workbench.js',
@@ -125,7 +127,7 @@ class CodeRelease(unittest.TestCase):
 
         git('init', '-q')
         for name in ['deploy/staff-guard.py','deploy/install-staff.sql','obsolete',
-                     *business,*trainer]:
+                     *business,*trainer,'tests/test_staff_onboarding_browser.py']:
             path = Path(name)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('base')
@@ -149,11 +151,22 @@ class CodeRelease(unittest.TestCase):
         for name in trainer:
             Path(name).write_text('trainer change')
         git('commit','-qam','trainer review')
+        m.TRAINER_TARGET = git('rev-parse','HEAD')
+        for name in ('deploy/release-18c3061.py','tests/test_release_18c3061.py'):
+            Path(name).write_text('tool')
+        git('add','.')
+        git('commit','-qm','trainer release')
+        m.TRAINER_RELEASE = git('rev-parse','HEAD')
+        Path('tests/test_staff_onboarding_browser.py').write_text('roster selector')
+        git('commit','-qam','scope roster selector')
         clean = m.TARGET = git('rev-parse','HEAD')
         m.validate_scope(b'base')
         with patch.object(m,'PREVIOUS_RELEASE',m.BASE), self.assertRaises(RuntimeError):
             m.validate_scope(b'base')
-        for name in ('staff/insights.py','deploy/release-937aa50.py','staff/portal.py','deploy/release-6e5953a.py','deploy/install-staff.sql','deploy/new.sql','staff/unexpected.SQL','deploy/test.Dockerfile',
+        with patch.object(m,'TRAINER_RELEASE',m.TRAINER_TARGET), self.assertRaises(RuntimeError):
+            m.validate_scope(b'base')
+        for name in ('staff/attachments.py','tests/test_staff_onboarding_policy.py','deploy/release-18c3061.py',
+                     'staff/insights.py','deploy/release-937aa50.py','staff/portal.py','deploy/release-6e5953a.py','deploy/install-staff.sql','deploy/new.sql','staff/unexpected.SQL','deploy/test.Dockerfile',
                      'docker-compose.yml','Dockerfile','requirements.txt','ses_feedback.py',
                      '.dockerignore','deploy/staff-guard.py','nginx/extra','static/js/extra.js','obsolete'):
             path = Path(name)
@@ -183,7 +196,7 @@ class CodeRelease(unittest.TestCase):
     def test_evidence_rechecks_files_script_image_and_backup(self):
         m = self.m
         m.OLD = m.t.OLD = OLD
-        d = m.t.D = self.out / 'code-18c3061-abcdefgh'
+        d = m.t.D = self.out / 'code-6ea75a3-abcdefgh'
         d.mkdir(mode=0o700)
         m.t.NEW = 'sha256:'+'b'*64
         config = {'.env':b'fixture'}
