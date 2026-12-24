@@ -63,9 +63,11 @@ def backend():
 
 
 def object_key(pid,field,version):
-    if (not re.fullmatch('[0-9a-f]{32}',pid) or field not in ('portrait','front','resume')
+    if (not re.fullmatch('[0-9a-f]{32}',pid) or field not in ('portrait','front','resume','payout_photo')
             or not re.fullmatch('[0-9a-f]{32}',version)):
         raise ValueError
+    if field=='payout_photo':
+        return f'{PREFIX}payout_photo/{pid}/{version}'
     return f'{PREFIX}{pid}/{field}/{version}'
 
 

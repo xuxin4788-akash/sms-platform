@@ -1177,7 +1177,8 @@ class EmployeePortal(base.PolicyTest):
         from staff import accounts
         from staff_test_storage import candidate
         self.enterContext(patch.dict(os.environ,STAFF_DOCUMENT_KEY=os.urandom(32).hex()))
-        self.enterContext(patch('staff.storage.backend',return_value=Memory()))
+        store=Memory()
+        self.enterContext(patch('staff.storage.backend',return_value=store))
         ids={}
         with a.app.app_context():
             db=a.get_db()
@@ -1363,18 +1364,100 @@ class EmployeePortal(base.PolicyTest):
             call('staff',url,status=403)
         self.assertEqual(worker.get(S+'/'+pid+'/attachments/portrait').status_code,200)
         self.assertEqual(worker.get(P+'/me').headers['Cache-Control'],'private, no-store')
-        for bad in ('1a',' 123','１２','123 ','1'*33):
-            call('staff',P+'/payout',dict(confirmed=True,payout_account=bad),400)
-        call('staff',P+'/payout',dict(confirmed=True,payout_account='0123'))
-        call('staff',P+'/payout',dict(confirmed=True,payout_account='0123'),409)
+        from io import BytesIO
+        from staff_test_storage import image
+        from hashlib import sha256
+        cap=P+'/payout-capture/'
         changes=P+'/change-requests'
+        def issue():
+            return call('staff',cap+'token',{})
+        def upload(client,url,status=200,raw=None):
+            response=client.post(url,data={'photo':(BytesIO(image() if raw is None else raw),'selfie.jpg')})
+            self.assertEqual(response.status_code,status,response.json)
+            self.assertEqual(response.headers['Cache-Control'],'private, no-store')
+        def direct():
+            cid=issue()['capture_id']
+            upload(worker,cap+cid+'/photo')
+            return cid
+        mobile=a.app.test_client()
+        old=issue()
+        ticket=issue()
+        self.assertEqual(mobile.get(old['url']).status_code,410)
+        cid=ticket['capture_id']
+        with a.app.app_context():
+            db=a.get_db()
+            token=dict(db.execute('SELECT * FROM staff_capture_tokens WHERE id=?',(cid,)).fetchone())
+            self.assertEqual(token['token_hash'],sha256(ticket['token'].encode()).hexdigest())
+            self.assertNotIn(ticket['token'],str(token))
+            self.assertEqual((datetime.fromisoformat(str(token['expires_at']))-datetime.fromisoformat(str(token['created_at']))).total_seconds(),600)
+            db.execute('UPDATE staff_capture_tokens SET expires_at=? WHERE id=?',(datetime(2020,1,1),cid))
+            db.commit()
+        upload(mobile,S+ticket['url'],410)
+        for bad in ('0123','1a',' 123','１２','123 ','1'*33):
+            call('staff',P+'/payout',dict(confirmed=True,payout_account=bad),400)
+        call('boss',path,dict(revision=call('boss',path)['revision'],payout_account='0001'),403,'PUT')
+        first=dict(confirmed=True,changes=dict(payout_account='0123'))
+        call('staff',changes,first,400)
+        ticket=issue()
+        cid=ticket['capture_id']
+        call('staff',changes,dict(first,capture_id=cid),409)
+        self.assertFalse(call('staff',cap+cid)['has_photo'])
+        page=mobile.get(ticket['url'])
+        self.assertEqual(page.status_code,200)
+        self.assertEqual(page.headers['Referrer-Policy'],'no-referrer')
+        url=S+ticket['url']
+        upload(mobile,url,400,b'not an image')
+        upload(mobile,url,400,image()+bytes(2*1024*1024))
+        upload(mobile,url)
+        upload(mobile,url,409)
+        self.assertTrue(call('staff',cap+cid)['has_photo'])
+        preview=worker.get(cap+cid+'/photo')
+        self.assertEqual(preview.mimetype,'image/jpeg')
+        self.assertNotIn(b'sensitive_metadata',preview.data)
+        encrypted=[v for k,v in store.objects.items() if '/payout_photo/' in k]
+        self.assertEqual(len(encrypted),1)
+        self.assertNotIn(preview.data,encrypted[0])
+        with a.app.app_context():
+            db=a.get_db()
+            other_uid=db.execute('SELECT portal_user_id FROM staff_profiles WHERE id=?',(bo,)).fetchone()['portal_user_id']
+            db.execute("UPDATE users SET session_token='another' WHERE id=?",(other_uid,))
+            db.commit()
+        another=a.app.test_client()
+        with another.session_transaction() as sess:
+            sess.update(user_id=other_uid,session_token='another')
+        self.assertEqual(another.get(cap+cid+'/photo').status_code,403)
+        rid=call('staff',changes,dict(first,capture_id=cid),201)['id']
+        self.assertFalse(call('staff',P+'/me')['payout_account'])
+        call('staff',cap+cid,status=410)
+        upload(mobile,url,410)
+        photo=S+'/change-requests/'+rid+'/photo'
+        for name in ('other','staff','coach','lead'):
+            self.assertEqual(clients[name].get(photo).status_code,403)
+        for name in ('boss','root'):
+            view=clients[name].get(photo)
+            self.assertEqual(view.data,preview.data)
+            self.assertEqual(view.headers['X-Content-Type-Options'],'nosniff')
+            self.assertIn('no-store',view.headers['Cache-Control'])
+        with a.app.app_context():
+            self.assertTrue(a.get_db().execute("SELECT 1 FROM staff_document_log WHERE field='payout_photo' AND actor=? AND profile_id=?",(team,pid)).fetchone())
+        item=call('boss',S+'/change-requests')['requests'][0]
+        self.assertTrue(item['has_photo'] and item['photo_captured_at'])
+        self.assertNotIn('object_key',str(item))
+        call('boss',S+'/change-requests/'+rid+'/review',dict(action='approve'))
+        self.assertEqual(call('staff',P+'/me')['payout_account'],'0123')
         call('staff',changes,dict(full_name='Unsafe'),400)
         call('staff',changes,dict(payout_account='456'),400)
         call('staff',changes,dict(confirmed=1,changes=dict(payout_account='456')),400)
-        rid=call('staff',changes,dict(confirmed=True,payout_account='456'),201)['id']
-        call('staff',changes,dict(confirmed=True,payout_account='789'),409)
+        call('staff',changes,dict(confirmed=True,payout_account='456',capture_id=cid),410)
+        with patch('staff.rate_limit.minute',return_value=12345):
+            for _ in range(20):
+                self.assertEqual(mobile.get(ticket['url']).status_code,410)
+            self.assertEqual(mobile.get(ticket['url']).status_code,429)
+        rid=call('staff',changes,dict(confirmed=True,payout_account='456',capture_id=direct()),201)['id']
+        fresh=direct()
+        call('staff',changes,dict(confirmed=True,payout_account='789',capture_id=fresh),409)
         call('staff',changes+'/'+rid+'/cancel',{})
-        rid=call('staff',changes,dict(confirmed=True,changes=dict(payout_account='001234',power_backup=['Powerbank'])),201)['id']
+        rid=call('staff',changes,dict(confirmed=True,capture_id=fresh,changes=dict(payout_account='001234',power_backup=['Powerbank'])),201)['id']
         review=S+'/change-requests/'+rid+'/review'
         call('other',review,dict(action='approve'),403)
         call('boss',review,dict(action='reject'),400)
@@ -1816,7 +1899,7 @@ class LegacyRoster(base.PolicyTest):
         ve = employee('A-011')
         bo_user = employee('B-001')
         common = {'front','portrait','residence_state','power_backup'}
-        self.assertEqual(missing(ve),common|{'identity','email','payout_account'})
+        self.assertEqual(missing(ve),common|{'identity','email'})
         self.assertEqual(missing(bo_user),common|{'identity','email'})
         self.assertEqual(c.post(complete).status_code,403)
         form = dict(email='eva@example.org',residence_state='Beni',power_backup='Mini UPS',identity='BO－９，９９９')
@@ -1860,7 +1943,8 @@ class LegacyRoster(base.PolicyTest):
                 WHERE profile_id=? AND action='profile_first_complete'""",(row['id'],)).fetchone())
             db.execute("UPDATE staff_profiles SET identity_hash=? WHERE number='A-011'",(risk.fingerprint('identity','VE4444'),))
             db.commit()
-        fields = dict(form,residence_state='Lara',payout_account='00123')
+        fields = dict(form,residence_state='Lara')
+        self.assertEqual(ve.post(complete,data=dict(fields,**photos(),payout_account='00123')).status_code,400)
         self.assertEqual(ve.post(complete,data=dict(fields,**photos())).status_code,409)
         fields['identity']='VE4444'
         self.assertEqual(ve.post(complete,data=dict(fields,**photos())).status_code,200)
@@ -1893,7 +1977,7 @@ class LegacyRoster(base.PolicyTest):
                 AND field='identity'""",(pid,)).fetchone()['ciphertext'],value)
 
 
-class StaffV4Upgrade(base.PolicyTest):
+class StaffV5Upgrade(base.PolicyTest):
     def check_policy(self,a):
         from staff import schema
         from test_payroll_policy import install
@@ -1907,7 +1991,15 @@ class StaffV4Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db)
                 db.commit()
-            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],4)
+            db.execute('DROP TABLE staff_capture_tokens')
+            for col in ('object_key','mime','size_bytes','sha256','captured_at'):
+                db.execute('ALTER TABLE staff_profile_change_requests DROP COLUMN photo_'+col)
+            db.execute("DELETE FROM module_migrations WHERE module='staff' AND version=5")
+            db.commit()
+            for _ in range(2):
+                schema.init(db)
+                db.commit()
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],5)
             self.assertEqual(db.execute("SELECT number FROM staff_profiles WHERE id='old'").fetchone()['number'],'OLD')
             self.assertFalse(db.execute("SELECT 1 FROM staff_handover_log").fetchone())
             install(db)
@@ -1921,6 +2013,8 @@ class StaffV4Upgrade(base.PolicyTest):
                 db.commit()
                 for statement in ('GRANT UPDATE ON staff_handover_log TO sms_runtime',
                                   'DROP INDEX staff_handover_team_day',
+                                  'GRANT DELETE ON staff_capture_tokens TO sms_runtime',
+                                  'DROP INDEX staff_capture_profile',
                                   'ALTER TABLE staff_handover_log DROP CONSTRAINT staff_handover_log_actor_id_fkey'):
                     db.execute(statement)
                     with self.assertRaises(Exception):

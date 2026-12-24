@@ -205,3 +205,18 @@ def install(app,get_db,login_required,permissions):
         if field=='identity':
             return jsonify(value=raw.decode())
         return binary(field,raw,mime)
+
+
+def payout_photo():
+    limit = 2 * 1024 * 1024
+    if (request.mimetype!='multipart/form-data' or not request.content_length
+            or request.content_length>limit+65536 or set(request.files)!={'photo'}
+            or len(request.files.getlist('photo'))!=1 or request.form):
+        raise StaffError()
+    raw = request.files['photo'].read(limit+1)
+    if len(raw)>limit or not raw.startswith((b'\xff\xd8\xff',b'\x89PNG\r\n\x1a\n')):
+        raise StaffError()
+    mime,clean = normalize('payout_photo',BytesIO(raw))
+    if len(clean)>limit:
+        raise StaffError()
+    return mime,clean

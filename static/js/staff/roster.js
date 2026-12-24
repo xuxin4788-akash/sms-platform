@@ -1,3 +1,4 @@
+import {mountCapture} from './capture.js';
 import {canEditCodes,codeEditor,warning,warningBar} from './workbench.js';
 import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {api} from '../core/api.js';
@@ -15,9 +16,9 @@ const post=(path,body={})=>api(path,{method:'POST',body});
 const countries={ve:'Venezuela',bo:'Bolivia'};
 const payoutHint='Solo números, sin espacios. Los empleados de Bolivia pueden dejarlo vacío.';
 const verify='No compartas tu cuenta. Verifica cada dígito de tu propio Binance ID. Asumes el riesgo de pagos incorrectos.';
-const payoutInfo='La primera confirmación es inmediata. Todo cambio posterior requiere aprobación del administrador de equipo.';
-const payField=(p,double=false,required=false)=>`<label>Binance ID<input name="payout_account" ${required?'required':''} value="${esc(p.payout_account)}" inputmode="numeric" pattern="[0-9]+" maxlength="32" autocomplete="off"></label>
-    ${double?`<label>Confirmar Binance ID<input name="repeat_payout" ${required?'required':''} inputmode="numeric" pattern="[0-9]+" maxlength="32" autocomplete="off"></label>`:''}
+const payoutInfo='El registro y los cambios requieren una foto en vivo y aprobación del administrador.';
+const payField=(p,double=false)=>`<label>Binance ID<input name="payout_account" value="${esc(p.payout_account)}" inputmode="numeric" pattern="[0-9]+" maxlength="32" autocomplete="off"></label>
+    ${double?`<label>Confirmar Binance ID<input name="repeat_payout" inputmode="numeric" pattern="[0-9]+" maxlength="32" autocomplete="off"></label>`:''}
     <small>${payoutHint}</small>`;
 const select=(key,title,map,selected='all')=>`<label><span>${title}</span><select name="${key}">
     ${Object.entries(map).map(([k,v])=>`<option value="${esc(k)}" ${String(selected)===k?'selected':''}>${esc(v)}</option>`).join('')}</select></label>`;
@@ -84,8 +85,13 @@ function editor(p,leads){
         <label>Email<input type="email" name="email" value="${esc(p.email)}"></label>
         ${select('residence_state',names.residence_state,{'':'—',...options},p.residence_state)}
         ${leads?`<label>Notas<textarea name="notes" maxlength="500">${esc(p.notes)}</textarea></label>`:''}
-        ${leads||p.country==='ve'?payField(p,!leads):''}</div>
-        ${leads||p.country==='ve'?`<p class="flag">${verify}</p>${leads?'':`<p>${payoutInfo}</p>`}`:''}
+        ${p.country==='ve'&&leads?`<p>Binance ID · ${plain(p.payout_account)}</p>`:leads||p.country==='ve'?payField(p,!leads):''}</div>
+        ${leads||p.country==='ve'?`<p class="flag">${verify}</p>${leads?'':`<p>${payoutInfo}</p>
+        <div data-capture>
+            <button type="button" data-direct>Usar cámara</button>
+            <button type="button" data-scan>Escanear con el móvil</button>
+            <div data-viewfinder aria-live="polite"></div>
+        </div>`}`:''}
         <div class="hire-grid">${Object.entries(questions).map(([k,v])=>select(k,v,{'':'—',1:'Sí',0:'No'},p[k]??'')).join('')}</div>
         <fieldset><legend>${names.power_backup}</legend>${power.map(k=>`<label><input type="checkbox" name="power_backup" value="${k}" ${p.power_backup.includes(k)?'checked':''}>${k}</label>`).join('')}</fieldset>
         <label>Otro<input name="power_backup_other" maxlength="120" value="${esc(p.power_backup_other)}"></label>
@@ -121,24 +127,21 @@ function completionForm(p){
     const missing=new Set(p.missing_fields);
     if(!missing.size)return '';
     const need=k=>missing.has(k);
-    const payout=p.country==='ve'&&need('payout_account');
     const photo=(key,label)=>need(key)?`<label><span>${label}</span>
         <input required type="file" name="${key}" accept="image/jpeg,image/png,image/webp"></label>`:'';
     return `<section><h2 class="flag">Completa tu ficha personal al iniciar sesión por primera vez</h2>
-        <form data-complete ${payout?'data-pay':''} autocomplete="off"><div class="hire-grid">
+        <form data-complete autocomplete="off"><div class="hire-grid">
         ${need('identity')?`<label><span>${names.identity}</span><input required name="identity" maxlength="64"></label>`:''}
         ${photo('front','Foto de Cédula de Identidad')}${photo('portrait','Foto del empleado')}
         ${need('email')?'<label>Email<input required type="email" name="email" maxlength="254"></label>':''}
         ${need('residence_state')?`<label><span>${names.residence_state}</span><select required name="residence_state">
             <option value="">—</option>${regions(p.country).map(s=>`<option translate="no" value="${s}">${s}</option>`).join('')}</select></label>`:''}
-        ${payout?payField(p,true,true):''}</div>
+        </div>
         ${need('power_backup')?`<fieldset><legend>${names.power_backup}</legend>
             ${power.map(k=>`<label><input type="checkbox" name="power_backup" value="${k}">${k}</label>`).join('')}
             <label><input type="checkbox" data-other> Otro</label></fieldset>`:''}
         ${need('power_backup')||need('power_backup_other')?`<label ${need('power_backup')?'hidden':''}>Otro
             <input name="power_backup_other" required maxlength="120" ${need('power_backup')?'disabled':''}></label>`:''}
-        ${payout?`<p class="flag">${verify}</p><p>${payoutInfo}</p>
-            <label><input type="checkbox" required> Confirmo que es mi cuenta</label>`:''}
         ${save}</form></section>`;
 }
 
@@ -152,14 +155,12 @@ function bindCompletion(root,form){
         text.disabled=text.parentElement.hidden=!other.checked;
     };
     bind(form,async data=>{
-        if(data.payout_account!==data.repeat_payout)throw Error(t('Los ID de Binance no coinciden.'));
         const body=new FormData(form);
         if(body.has('identity')){
             const identity=cleanIdentity(body.get('identity'));
             if(!identity)throw Error(t('Use 4 a 48 letras o dígitos. Se eliminan espacios, puntos, comas y guiones.'));
             body.set('identity',identity);
         }
-        body.delete('repeat_payout');
         if(other&&!other.checked&&!body.has('power_backup'))throw Error(t('Selecciona un método de respaldo eléctrico.'));
         await post(portal+'complete-profile',body);
         form.reset();
@@ -170,7 +171,7 @@ function bindCompletion(root,form){
 async function personal(root){
     if(state.user.must_change_password)return password(root,true);
     const p=await api(portal+'me');
-    const statuses={pending:'Pendiente',approved:'Aprobada',rejected:'Rechazada',canceled:'Cancelada'};
+    const statuses={pending:'En revisión',approved:'Aprobada',rejected:'Rechazada',canceled:'Cancelada'};
     root.innerHTML=`<div class="hire-row"><h1>Mi ficha personal</h1><button data-password>Cambiar contraseña</button></div>
         ${completionForm(p)}
         ${p.read_only?`<strong class="flag"><span>Consulta de nómina hasta (VE)</span> · ${plain(formatDate(p.portal_access_until))}</strong>`:p.last_day?`<strong class="flag"><span>Baja registrada. Último día de acceso en Venezuela</span> · ${p.last_day} · <span>El acceso termina al día siguiente.</span></strong>`:''}
@@ -192,7 +193,16 @@ async function personal(root){
     if(p.has_portrait)root.querySelector('[data-photo]').onclick=()=>attachments(root,p,true);
     const completion=root.querySelector('[data-complete]');
     if(completion)bindCompletion(root,completion);
-    else if(!p.read_only)onEdit(root,p,async changes=>{await post(portal+'change-requests',{changes,confirmed:'payout_account' in changes});await personal(root);});
+    else if(!p.read_only){
+        const photo=mountCapture(root,api);
+        onEdit(root,p,async changes=>{
+            const confirmed='payout_account' in changes;
+            const capture_id=confirmed?photo():undefined;
+            if(confirmed&&(!capture_id||!changes.payout_account))throw Error(t('Verifica el ID y toma una foto.'));
+            await post(portal+'change-requests',{changes,confirmed,capture_id});
+            await personal(root);
+        });
+    }
     const cancel=root.querySelector('[data-cancel]');
     if(cancel)cancel.onclick=async()=>{
         try{await post(portal+'change-requests/'+cancel.dataset.cancel+'/cancel');await personal(root);}
@@ -212,6 +222,11 @@ function reviewCard(r){
     return `<article class="change-card" data-request="${esc(r.id)}"><h2>${plain(r.number)} · ${plain(r.full_name)}</h2>
         ${'payout_account' in r.changes?'<strong class="flag">Verifica el Binance ID con el titular antes de aprobar.</strong>':''}
         ${changes(r)}${plain(r.note)}
+        ${r.has_photo?`<strong>Foto de verificación (VE)</strong> · ${plain(r.photo_captured_at)}
+        <div class="payout-compare">
+            <div><span>Foto de ficha</span><img alt="Foto de ficha" src="/api/staff/${esc(encodeURIComponent(r.profile_id))}/attachments/portrait"></div>
+            <div><span>Foto de verificación</span><img alt="Foto de verificación" src="/api/staff/change-requests/${esc(encodeURIComponent(r.id))}/photo"></div>
+        </div>`:''}
         <label>Motivo<input name="note" maxlength="500"></label><button data-op="approve">Aprobar</button><button data-op="reject">Rechazar</button>
         <p role="alert"></p></article>`;
 }
@@ -221,6 +236,8 @@ function reviews(host,done){
             const action=b.dataset.op,note=card.querySelector('input').value.trim();
             try{
                 if(action==='reject'&&!note)throw Error(t('Escribe el motivo.'));
+                if(action==='approve'&&Array.from(card.querySelectorAll('.payout-compare img')).some(img=>!img.naturalWidth))
+                    throw Error(t('Espere a que se carguen ambas fotos.'));
                 card.inert=true;
                 await post(staff+'change-requests/'+card.dataset.request+'/review',{action,note});
                 done();

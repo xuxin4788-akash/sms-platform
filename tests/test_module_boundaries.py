@@ -420,6 +420,16 @@ with ExitStack() as stack:
                                for r in server.url_map.iter_rules()], expected)
         deps.get_db.assert_not_called()
 
+    def test_capture_routes(self):
+        from flask import Flask
+        from staff import capture
+        server=Flask(__name__,static_folder=None)
+        capture.install(server,None,lambda f:f,None,None,None)
+        self.assertEqual({r.rule for r in server.url_map.iter_rules()}, {
+            '/capture/<token>','/api/staff/capture/<token>','/api/staff/change-requests/<rid>/photo',
+            '/api/staff-portal/payout-capture/token','/api/staff-portal/payout-capture/<cid>',
+            '/api/staff-portal/payout-capture/<cid>/photo'})
+
     def test_staff_table_ownership(self):
         for source in ROOT.rglob('*.py'):
             relative = source.relative_to(ROOT)
@@ -427,7 +437,7 @@ with ExitStack() as stack:
                     not part.isidentifier() for part in relative.parts[:-1]):
                 continue
             self.assertNotRegex(source.read_text(),
-                r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|documents|document_log|review_log|invite_links|lead_codes|sequences|blacklist|attachments|apply_rate|profile_change_requests)\b',
+                r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|documents|document_log|review_log|invite_links|lead_codes|sequences|blacklist|attachments|apply_rate|capture_tokens|profile_change_requests)\b',
                 f'{source.name} must use staff interfaces')
 
 

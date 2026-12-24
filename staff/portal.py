@@ -18,7 +18,7 @@ from .bindings import close_bindings
 from .directory import teams, leaders
 from .risk import StaffError
 from .workflow import integer, text
-from . import reviews
+from . import capture, reviews
 
 EDITABLE = {'email','contact_phone','residence_state','power_backup','power_backup_other',
             'payout_account',*application.QUESTIONS}
@@ -101,8 +101,6 @@ def missing_fields(db,p):
             missing.append('power_backup_other')
         elif not json.loads((p['power_backup'] or '').strip() or '[]'):
             missing.append('power_backup')
-    if p['country']=='ve' and not (p['payout_account'] or '').strip():
-        missing.append('payout_account')
     return missing
 
 
@@ -131,7 +129,7 @@ def completion(db,p,data):
     if 'power_backup' in missing and values.get('power_backup_other'):
         required.add('power_backup_other')
         values.setdefault('power_backup',[])
-    if set(values)!=required or ('payout_account' in values and not values['payout_account']):
+    if set(values)!=required:
         raise StaffError()
     identity = values.pop('identity',None)
     if 'power_backup_other' in missing:
@@ -191,10 +189,11 @@ def request_values(raw):
 
 def requests_for(db,where,args):
     rows = db.execute(f"""SELECT c.id,c.profile_id,c.previous_json,c.changes_json,c.status,c.note,c.review_note,
-        c.created_at,c.reviewed_at,p.number,p.full_name FROM staff_profile_change_requests c
+        c.created_at,c.reviewed_at,c.photo_object_key IS NOT NULL AS has_photo,c.photo_captured_at,p.number,p.full_name FROM staff_profile_change_requests c
         JOIN staff_profiles p ON p.id=c.profile_id AND c.team_id=p.team_id
         WHERE {where} ORDER BY c.created_at DESC""",args).fetchall()
     return [{**{k:r[k] for k in r.keys() if not k.endswith('_json')},
+             'has_photo':bool(r['has_photo']),'photo_captured_at':reviews.local(r['photo_captured_at']),
              'changes':request_values(r['changes_json']),'previous':request_values(r['previous_json'])} for r in rows]
 
 
@@ -338,6 +337,8 @@ def install(app,get_db,login_required,permissions):
             raise StaffError(409,'Actualice los datos / 绑定已变更，请刷新')
         return fresh,bindings
 
+    capture.install(app,get_db,login_required,own,managed,current_user)
+
     @app.post('/api/staff-portal/password')
     @login_required
     def portal_password():
@@ -406,6 +407,8 @@ def install(app,get_db,login_required,permissions):
     def portal_payout():
         db,data = get_db(),payload()
         p = own(db)
+        if p['country']=='ve':
+            raise StaffError(400,'Se requiere foto y revisión / 需实时拍照并提交审核')
         if p['payout_account']:
             raise StaffError(409)
         if data.pop('confirmed',None) is not True or set(data)!={'payout_account'}:
@@ -425,12 +428,19 @@ def install(app,get_db,login_required,permissions):
         p = own(db)
         note = text(data,'note')
         data.pop('note',None)
+        cid = data.pop('capture_id',None)
         confirmed = data.pop('confirmed',None)
         changes = data['changes'] if set(data)=={'changes'} else data
         if not isinstance(changes,dict) or any(not isinstance(k,str) for k in changes):
             raise StaffError()
         if 'payout_account' in changes:
-            if not p['payout_account']:
+            if p['country']=='ve':
+                if not changes['payout_account']:
+                    raise StaffError()
+                capture.require_active(p)
+                if missing_fields(db,p):
+                    raise StaffError(409,'Complete su ficha / 请先补齐档案')
+            elif not p['payout_account']:
                 raise StaffError(409,'Registra primero tu Binance ID / 请先首次录入 Binance ID')
             if confirmed is not True:
                 raise StaffError()
@@ -445,6 +455,8 @@ def install(app,get_db,login_required,permissions):
             VALUES (?,?,?,?,'pending',?,?,?,?) ON CONFLICT DO NOTHING""",
             (rid,p['id'],p['team_id'],g.user['id'],json.dumps(changes),json.dumps(previous),note,datetime.utcnow())).rowcount:
             raise StaffError(409)
+        if 'payout_account' in changes and p['country']=='ve':
+            capture.consume(db,p,cid,rid)
         return finish(db,p,'change_requested',status=201,id=rid)
 
     @app.post('/api/staff-portal/change-requests/<rid>/cancel')
@@ -630,6 +642,8 @@ def install(app,get_db,login_required,permissions):
             extra['full_name'] = application.required(data.pop('full_name'),100)
             db.execute("UPDATE users SET full_name=? WHERE id=? AND role='staff_member'",
                        (extra['full_name'],p['portal_user_id']))
+        if p['country']=='ve' and 'payout_account' in data:
+            raise StaffError(403,'Se requiere foto y revisión / 需员工拍照提交审核')
         if data:
             extra.update(safe_changes(db,p,data))
         if not extra:
@@ -731,5 +745,10 @@ def install(app,get_db,login_required,permissions):
         if status=='approved':
             if any(p[k]!=v for k,v in json.loads(row['previous_json']).items()):
                 raise StaffError(409)
-            modify(db,p,safe_changes(db,p,json.loads(row['changes_json'])))
+            changes = json.loads(row['changes_json'])
+            if 'payout_account' in changes and p['country']=='ve':
+                capture.require_active(p)
+                if not row['photo_object_key'] or not changes['payout_account']:
+                    raise StaffError(409,'Solicite una nueva foto / 请重新拍照申请')
+            modify(db,p,safe_changes(db,p,changes))
         return finish(db,p,'change_'+status,note)

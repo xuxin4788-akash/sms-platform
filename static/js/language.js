@@ -4,6 +4,11 @@
     'use strict';
     const labels = window.panelLabels;
     Object.assign(labels, {
+        'El registro y los cambios requieren una foto en vivo y aprobación del administrador.':'首次录入或修改均须实时拍照并由管理员审核通过后生效。',
+        'Espere a que se carguen ambas fotos.':'请等待两张照片加载完成。',
+        'Usar cámara':'使用当前设备摄像头拍照','Escanear con el móvil':'用手机扫码拍照','En revisión':'审核中',
+        'Verifica el ID y toma una foto.':'请核对 Binance ID 并完成拍照。','Foto de ficha':'档案原自拍照',
+        'Foto de verificación':'实时核验照','Foto de verificación (VE)':'核验拍摄时间（VE）',
         'Portal del Empleado':'员工个人门户','Consulta de nómina y ficha personal':'个人档案与工资奖金查询',
         'Panel de trabajo':'工作台','Ej.: A-035':'例如 A-035','¡Bienvenido al sistema Pagoserve SMS!':'欢迎使用 Pagoserve SMS 系统！',
         'Cambia tu clave inicial (123456). Después revisa tu equipo, líder, teléfono, correo, documento y cuenta de pago. Completa los datos que faltan y solicita una corrección o contacta al administrador si hay errores.':'请先修改初始密码（123456），进入后请及时核对所属团队、组长、手机号、邮箱、身份证信息及收款账户。缺失资料请补全，信息有误请提交修改申请或联系管理员。',

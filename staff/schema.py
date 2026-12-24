@@ -1,4 +1,4 @@
-"""Install the same additive staff v4 schema in both test database engines."""
+"""Install the same additive staff v5 schema in both test database engines."""
 from pathlib import Path
 
 
@@ -7,8 +7,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy' / 'install-staff.sql'
 
 def contract():
     sql = SCRIPT.read_text().split('-- BEGIN STAFF CONTRACT')[1].split('-- END STAFF CONTRACT')[0]
-    if not all(name in sql for name in ('staff_handover_log','staff_handover_team_day','version=4')):
-        raise RuntimeError('Incomplete staff v4 contract')
+    if not all(name in sql for name in ('staff_handover_log','staff_handover_team_day','version=5','staff_capture_tokens','staff_capture_profile')):
+        raise RuntimeError('Incomplete staff v5 contract')
     return sql
 
 
@@ -81,6 +81,35 @@ def _install(db):
     if db.db_type == 'postgres':
         db.execute(script.split('-- PG INVARIANTS')[1].split('-- END PG INVARIANTS')[0])
     else:
+        fields = {'photo_object_key':'TEXT','photo_mime':'TEXT','photo_size_bytes':'BIGINT',
+                  'photo_sha256':'TEXT','photo_captured_at':'TIMESTAMP'}
+        table = 'staff_profile_change_requests'
+        for name,kind in fields.items():
+            if name not in existing(table):
+                db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {kind}')
+        _check_capture(db.conn, fields)
         db.execute('''CREATE TRIGGER IF NOT EXISTS staff_keep_owner BEFORE UPDATE ON staff_profiles
             WHEN OLD.recruiter_id IS NOT NEW.recruiter_id OR OLD.invite_link_id IS NOT NEW.invite_link_id
             BEGIN SELECT RAISE(ABORT,'Immutable recruitment attribution'); END''')
+
+
+def _check_capture(conn, fields):
+    def columns(table):
+        return {r[1]:(r[2].upper(),r[3]) for r in conn.execute(f'PRAGMA table_info({table})')}
+    requests = columns('staff_profile_change_requests')
+    expected = {k:('INTEGER' if k in ('created_by','team_id') else 'TIMESTAMP' if k.endswith('_at')
+                   else 'BIGINT' if k=='size_bytes' else 'TEXT',int(k not in (
+                       'used_at','object_key','mime','size_bytes','sha256','captured_at')))
+                for k in 'id token_hash profile_id team_id created_by purpose expires_at used_at object_key mime size_bytes sha256 captured_at created_at'.split()}
+    unique = {tuple(c[2] for c in conn.execute('SELECT * FROM pragma_index_info(?)',(idx[1],)))
+              for idx in conn.execute('PRAGMA index_list(staff_capture_tokens)') if idx[2] and not idx[4]}
+    keys = {(r[3],r[2],r[4]) for r in conn.execute('PRAGMA foreign_key_list(staff_capture_tokens)')}
+    idx = [(r[2],r[3]) for r in conn.execute('PRAGMA index_xinfo(staff_capture_profile)') if r[5]]
+    ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='staff_capture_tokens'").fetchone()[0]
+    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=5
+            or "CHECK(purpose='payout_photo')" not in ddl
+            or columns('staff_capture_tokens')!=expected or any(requests[k]!=(kind,0) for k,kind in fields.items())
+            or not {('id',),('token_hash',),('object_key',)} <= unique
+            or keys!={('profile_id','staff_profiles','id'),('team_id','users','id'),('created_by','users','id')}
+            or idx!=[('profile_id',0),('created_at',1)]):
+        raise RuntimeError('Invalid SQLite capture contract')

@@ -29,6 +29,22 @@ class Limits(unittest.TestCase):
             self.assertEqual(Image.open(io.BytesIO(data)).size,(1600,800))
             self.assertNotIn(b'Exif',data)
 
+    def test_capture_reencoding(self):
+        from flask import Flask
+        server=Flask(__name__)
+        for fmt in ('WEBP','PNG','JPEG'):
+            raw=io.BytesIO()
+            Image.new('RGB',(90,90)).save(raw,fmt,exif=b'Exif\0\0')
+            raw.seek(0)
+            with server.test_request_context('/',method='POST',data={'photo':(raw,'file.jpg')}):
+                if fmt=='WEBP':
+                    with self.assertRaises(StaffError):
+                        attachments.payout_photo()
+                else:
+                    mime,data=attachments.payout_photo()
+                    self.assertEqual(mime,'image/jpeg')
+                    self.assertNotIn(b'Exif',data)
+
     def test_transport(self):
         with patch.dict(os.environ,STAFF_OSS_BUCKET=''), self.assertRaises(StaffError):
             storage.backend()

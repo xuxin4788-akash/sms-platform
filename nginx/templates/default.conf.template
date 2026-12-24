@@ -19,6 +19,7 @@ map "$request_method:$uri:$status" $watch_log {
     default 1;
     ~*^[^:]+:/api/staff/apply/ 0;
     ~*^[^:]+:/apply/ 0;
+    ~*^[^:]+:/(api/staff/)?capture/ 0;
     "POST:/api/work/pulse:200" 0;
 }
 
@@ -143,6 +144,17 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Do not spill bearer uploads into temporary files or log their URLs.
+    location ^~ /api/staff/capture/ {
+        client_max_body_size 2112k;
+        client_body_buffer_size 2112k;
+        access_log off;
+        proxy_pass http://app_server;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 

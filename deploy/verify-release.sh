@@ -16,7 +16,7 @@ modules=$(git ls-tree -r --name-only "$head" -- 'core/' 'watch/' 'users/' 'conta
 mapfile -t module_files <<< "$modules"
 frontend=$(git ls-tree -r --name-only "$head" -- 'static/js/core/' 'static/js/pages/')
 mapfile -t frontend_files <<< "$frontend"
-for file in "${frontend_files[@]}" app.py cli.py worker.py account_grants.py static/js/staff.js "${module_files[@]}" work_watch.py watch_logging.py gunicorn.conf.py static/js/work-watch.js static/css/work-watch.css report_refresh.py extension_keys.py sms_numbers.py sms_audit.py sms_billing.py infinity_archive.py business_policy.py access_policy.py templates/index.html templates/staff-apply.html static/css/staff.css static/js/{app,contact-entry,access,mobile,labels,language}.js static/css/style.css static/css/language.css; do
+for file in "${frontend_files[@]}" app.py cli.py worker.py account_grants.py static/js/staff.js "${module_files[@]}" work_watch.py watch_logging.py gunicorn.conf.py static/js/work-watch.js static/css/work-watch.css report_refresh.py extension_keys.py sms_numbers.py sms_audit.py sms_billing.py infinity_archive.py business_policy.py access_policy.py templates/index.html templates/staff-apply.html templates/capture.html static/css/staff.css static/js/{app,contact-entry,access,mobile,labels,language}.js static/css/style.css static/css/language.css; do
     ref=$(git show "$head:$file" | sha256sum | cut -d' ' -f1)
     [[ $(sha256sum "$file" | cut -d' ' -f1) == "$ref" ]] || fail "工作区 $file"
     service=app
@@ -54,6 +54,7 @@ fi
 docker compose exec -T nginx nginx -t
 docker compose exec -T nginx nginx -T 2>/dev/null | grep -F -A 3 'location ^~ /api/staff/apply/' | grep -F 'client_max_body_size 12m;' >/dev/null || fail "招聘上传限制未生效"
 docker compose exec -T nginx nginx -T 2>/dev/null | grep -F -A 3 'location ^~ /apply/' | grep -F 'access_log off;' >/dev/null || fail "填报页日志保护未生效"
+docker compose exec -T nginx nginx -T 2>/dev/null | grep -F '/(api/staff/)?capture/ 0;' >/dev/null || fail "Nginx 缺少拍照链接日志保护"
 docker compose exec -T nginx nginx -T 2>/dev/null | grep -F '/api/staff/apply/ 0;' >/dev/null || fail "Nginx 缺少邀请链接日志保护"
 docker compose exec -T nginx curl --noproxy '*' -kfSs --max-time 10 https://127.0.0.1/panel | grep 'js/app.js' >/dev/null || fail "Nginx 登录页"
 docker compose exec -T app python -B - <<'PY'
@@ -71,7 +72,7 @@ with psycopg2.connect(os.environ['DATABASE_URL'], connect_timeout=5) as conn:
         cur.execute(payroll_contract())
         print('工资逐日明细账 v2 契约通过')
         print("分案与回款 v2 权限、规则冻结及去重索引检查通过")
-        print("员工档案 v4 版本、字段、权限及唯一约束通过")
+        print("员工档案 v5 版本、字段、权限及唯一约束通过")
         import extension_keys
         extension_keys.cipher()
         cur.execute("SELECT extension_id,ciphertext FROM extension_secrets")

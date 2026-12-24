@@ -388,10 +388,12 @@ class Payroll(base.PolicyTest):
             datetime.utcnow() + timedelta(days=1),
         )
         self.assertEqual(req(portal + week)['entry']['net_total_micros'], 32)
+        req('/api/staff-portal/payout-capture/token', {}, status=403)
         update("UPDATE staff_profiles SET portal_access_until='2025-01-01' WHERE id='ve'")
         req(portal, status=401)
 
         login('bo')
+        req('/api/staff-portal/payout-capture/token', {}, status=403)
         update("UPDATE users SET must_change_password=1 WHERE id=?", ids['bo'])
         req(portal, status=403)
         update("UPDATE users SET must_change_password=0 WHERE id=?", ids['bo'])

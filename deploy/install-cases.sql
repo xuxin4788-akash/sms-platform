@@ -1,4 +1,4 @@
--- Run with psql -X -v ON_ERROR_STOP=1 as owner, after staff v4.
+-- Run with psql -X -v ON_ERROR_STOP=1 as owner, after staff v5.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL lock_timeout='5s';
@@ -153,8 +153,8 @@ BEGIN
      AND indnkeyatts=2) THEN
     RAISE EXCEPTION 'Invalid account stage indexes';
  END IF;
- IF (SELECT max(version) FROM module_migrations WHERE module='staff') IS DISTINCT FROM 4 THEN
-   RAISE EXCEPTION 'Expected staff v4';
+ IF (SELECT max(version) FROM module_migrations WHERE module='staff') IS DISTINCT FROM 5 THEN
+   RAISE EXCEPTION 'Expected staff v5';
  END IF;
  IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 2 THEN
    RAISE EXCEPTION 'Invalid cases version';

@@ -11,7 +11,7 @@ from flask_cors import CORS
 CALLBACKS = frozenset({'voice_cdr_callback', 'voice_cdr_status_callback',
                        'email_sns_callback', 'email_inbound_sns', 'email_unsubscribe'})
 # These routes already prohibit cross-origin reads, even from an allowed origin.
-PRIVATE = r'api/(?:my-extension|users/refill-extensions|extensions|staff(?:/.*)?)$'
+PRIVATE = r'api/(?:my-extension|users/refill-extensions|extensions|staff-portal/payout-capture/.*|staff(?:/.*)?)$'
 LOCAL = re.compile(r'^https?://(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?$')
 
 

@@ -100,3 +100,13 @@ dialog.sheet-import [role=alert] {color:#b42318}
 .hire .welcome{background:#eef6ff;border-left:4px solid #2762b3;padding:18px;border-radius:10px}
 .roster-scroll tr.staff-incomplete td{background:#fff2f2}
 .hire .staff-todo,.hire [data-summary] button.staff-todo{display:inline-block;color:#a01427;background:#ffe0e3;border:1px solid #ffb7bf;border-radius:6px;padding:3px 7px;margin:3px;font-size:13px}
+
+.capture-page{background:#f2f6fb;color:#142c47;font:16px/1.5 system-ui;margin:0;padding:1rem}
+.capture-page main,[data-capture]{max-width:34rem;margin:1rem auto;padding:1rem;background:white;color:#142c47;border:1px solid #c4d8e8;border-radius:14px;text-align:center}
+.capture-page h1{font-size:1.35rem}
+.capture-page button,[data-capture] button{padding:.7rem 1rem;border:0;border-radius:8px;background:#124f85;color:white;cursor:pointer;margin:.3rem}
+.capture-page :is(video,canvas),[data-capture] :is(video,canvas,img){display:block;max-width:100%;max-height:52vh;margin:1rem auto;object-fit:contain}
+[data-capture] canvas{image-rendering:pixelated}
+.payout-compare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65rem;margin:.8rem 0}
+.payout-compare img{display:block;width:100%;height:clamp(10rem,24vw,22rem);object-fit:contain;background:#e8eef4;border-radius:8px}
+.change-card:has(.payout-compare){border-left:4px solid #df8517;padding-left:.9rem}
