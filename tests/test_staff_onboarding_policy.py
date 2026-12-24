@@ -245,15 +245,24 @@ class Onboarding(base.PolicyTest):
         self.assertEqual(edited['qualification_flags'],['has_stable_internet'])
         self.assertEqual(edited['full_name'],'Ana Pérez López')
         self.assertCountEqual(race(lambda i:step('hr',pid,2,'hr_approve',None)),[200,409])
+
+        def trainer_documents(status):
+            for field in ('front','identity'):
+                call('teach',S+'/'+pid+'/attachments/'+field,status=status)
+
+        trainer_documents(200)
         check_channel('teach')
         step('teach',pid,3,'return_to_hr',400)
         step('teach',pid,3,'return_to_hr',reason='missing')
+        trainer_documents(403)
         step('hr',pid,4,'hr_approve')
         self.assertEqual(step('teach',pid,5,'training_confirm')['issued_number'],'TR-0001')
+        trainer_documents(200)
         step('teach',pid,6,'retrain')
         assign = dict(team_id=team,lead_id=ids['one'])
         step('teach',pid,7,'training_pass',403,team_id=ids['other'],lead_id=ids['one'])
         step('teach',pid,7,'training_pass',**assign)
+        trainer_documents(403)
         call('one',C,status=403)
         check_channel('boss')
         bind = dict(action='bind',profile=pid,account=ids['member'],team=team)
@@ -267,6 +276,7 @@ class Onboarding(base.PolicyTest):
         step('boss',pid,8,'lead_approve',403,confirmed_at='2025-01-01')
         step('boss',pid,8,'return_to_training',400)
         step('boss',pid,8,'return_to_training',reason='again test@example.org')
+        trainer_documents(200)
         waiting = call('teach',C)['candidates'][0]
         self.assertTrue(waiting['training_issued_at'])
         self.assertIsNone(waiting['confirmed_at'])
@@ -279,6 +289,7 @@ class Onboarding(base.PolicyTest):
         call('root',K,dict(lead_id=ids['one'],code='a'))
         step('boss',pid,10,'lead_approve',400,lead_id=ids['one'],reason='x'*501)
         self.assertEqual(step('boss',pid,10,'lead_approve',lead_id=ids['one'],reason='Bien')['issued_number'],'A-001')
+        trainer_documents(403)
         archive,flow = C+'/archive',S+'/retention-summary'
         for who in ('teach','one','member'):
             call(who,archive,status=403)
@@ -727,6 +738,8 @@ class TenantIsolation(base.PolicyTest):
         review(ta,pid,2,'training_confirm')
         review(ta,pid,3,'training_pass',403,team_id=ids['beta'],lead_id=ids['lead_b'])
         review(ta,pid,3,'reject',reason='private reason')
+        for field in ('identity','front','portrait','resume'):
+            self.assertEqual(ta.get(S+'/'+pid+'/attachments/'+field).status_code,403)
         archive = C+'/archive?stage=rejected&q=private'
         flow = S+'/retention-summary?status=training_failed'
         self.assertEqual(alpha.get(archive).json['summary_by_source'][0]['rejection_rate'],1)

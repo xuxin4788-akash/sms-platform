@@ -135,7 +135,7 @@ def allowed(db,user,p,permissions):
     if role=='trainer' and stage in ('training_review','in_training') and db.execute(
             'SELECT id FROM users WHERE id=? AND team_creator_id=?',
             (p['recruiter_id'],user['team_creator_id'])).fetchone():
-        return basic | sensitive if stage=='training_review' else basic
+        return basic | sensitive
     if (role=='team_admin' and stage in ('lead_review','final_review')
             and p['team_id'] in {t['id'] for t in teams(db,user,permissions)}):
         return basic

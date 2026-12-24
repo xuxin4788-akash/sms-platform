@@ -628,6 +628,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - 由数据库所有者显式运行 `deploy/install-staff.sql`。在事务内登记 staff v3，给 users 增加 must_change_password，给 staff_invite_links、staff_profiles、staff_lead_codes 增加 country（旧记录默认 ve）。staff_profiles 增加 portal_user_id、收款与离职字段。staff_portal_user 部分唯一索引约束一人一号。staff_profile_change_requests 保存变更前值、申请值及审批轨迹，staff_change_one_pending 限每人一条待审。sms_runtime 无 CREATE，新表仅授 SELECT、INSERT、UPDATE。运行时仅核验契约。迁移前排查重名自定义角色 staff_member，须备份并验证可恢复性，旧 v2 镜像的版本契约不接受 v3。
 - 招聘链接和手工建档选择国家。委内瑞拉 ve 为默认值，居住地限 24 州，玻利维亚 bo 限 9 省。公开申请只继承链接国家。新录身份证号限 64 字符，NFKC 规范化并移除空白、点号、逗号和连字符后须匹配 [A-Za-z0-9]{4,48}。指纹和密文均使用归整后的值，不回填历史记录。保留 v2 的历史指纹归一化和密钥域。
 - 人事初审 hr_review 无工号。培训员在 training_review 核对资料后 training_confirm 发 TR-XXXX，进入 in_training。training_pass 在同一事务释放全部在训绑定，由招聘人确定团队，清空 lead_id 并进入 lead_review。本队团队管理员或系统管理员选择本队有效组长，lead_approve 在一次事务内发正式工号、开个人账号并确认入职，取消终审。淘汰和退回培训必填原因。历史 final_review 仍可由相同角色确认。
+- 培训员仅在 training_review 和 in_training（含退回培训）可复核本团队 HR 招入者的自拍照、简历、证件正面和证件号，查看写入 staff_document_log。离开这两个阶段立即关闭全部附件和证件号访问。
 - 审核通过可填反馈，退回或拒绝必填原因，最多 500 字，保存在 staff_review_log.note。在训队列最近一次培训流转为 return_to_training 时，培训员可见 latest_feedback，重新送审或复训后标记消失。详情 events 仅展示入职流程动作、审核人、阶段、发号、时间及反馈。
 - 候选人资料与来源、培训后人员流动均在统计前排除 `source=legacy_import` 的批量导入老员工，明细、汇总、比率和 `rotacion.xlsx` 采用相同范围。来源为空的档案仍可纳入。花名册、工资核算和工作账号绑定不受影响。
 - 入职分析只读，JSON 和 Excel 使用 private, no-store。admin 可跨队或指定 team_id。team_admin 与培训员按档案所属团队隔离，未分队档案按招聘 HR 所属团队判定。日期按 America/Caracas 自然日转换为 UTC 半开区间。两个入口对 admin、team_admin 均不脱敏，均不提供证件、黑名单明细或收款资料。

@@ -183,8 +183,9 @@ class AttachmentPolicy(base.PolicyTest):
             view('trainer',field)
         step('trainer',2,'training_confirm')
         view('trainer','portrait')
-        view('trainer','identity',403)
-        view('trainer','front',403)
+        for field in ('identity','front'):
+            view('trainer',field)
+            view('hr',field,403)
         step('trainer',3,'training_pass',team_id=ids['boss'],lead_id=ids['lead'])
         for who in ('boss',):
             for field in ('portrait','resume'):
@@ -229,6 +230,6 @@ class AttachmentPolicy(base.PolicyTest):
             self.assertEqual(snapshot(),before)
             for table,condition,n in [('staff_attachments','deleted_at IS NOT NULL',3),
                     ('staff_review_log',"action='attachment_cleanup'",3),('staff_review_log',"action='reject'",1),
-                    ('staff_blacklist','1=1',1),('staff_document_log',"operation='view' AND field='identity'",3)]:
+                    ('staff_blacklist','1=1',1),('staff_document_log',"operation='view' AND field='identity'",4)]:
                 self.assertEqual(db.execute(f'SELECT count(*) AS n FROM {table} WHERE {condition}').fetchone()['n'],n)
             self.assertTrue(db.execute("SELECT 1 FROM staff_document_log WHERE operation='denied'").fetchone())
