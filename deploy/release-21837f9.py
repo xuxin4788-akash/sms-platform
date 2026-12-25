@@ -20,9 +20,9 @@ import threading
 import time
 import types
 
-BASE = '6ea75a377de28faf9626b8b0952fe61c7c36347f'
+BASE = '2800f8f998d07f77566bc083c99de9f146d759b6'
 TARGET = '21837f9360b40e23cb5688ec56582653c61b2167'
-BASE_IMAGE = 'sha256:330987250395d77ca761e61220fa4f2da89904c8106abc0d6f46770cfe995f87'
+BASE_IMAGE = 'sha256:b8959e9a1bbd0b19bf5ab88fe3cdeddfb2d8dffd14b9ce768e404c1e0cce1f62'
 STAFF_PIN = '553514522b5b5835f67071bf0d1b6e9d5d3c4f9aff2f64db7503b3fdfa860bae'
 SQL_PINS = {
     'staff': STAFF_PIN,
@@ -31,6 +31,7 @@ SQL_PINS = {
 }
 NG_TEMPLATE = 'nginx/templates/default.conf.template'
 NG_PIN = 'f33a56486c6e0436c06609eb77cbde6ba8bd01000508b8898c2ce3693776bd57'
+# directory.js is already deployed on 2800f8f. Keep it in syntax and HTTPS probes.
 STATIC = (
     'static/css/staff.css', 'static/css/style.css', 'static/js/app.js', 'static/js/language.js',
     'static/js/staff/capture.js', 'static/js/staff/directory.js', 'static/js/staff/qrcode.js',
@@ -95,16 +96,16 @@ def validate_scope(guard):
         h.check(h.sha(installer(module)) == pin, module + ' SQL 摘要异常')
     h.check(paths('nginx/') == {NG_TEMPLATE} and h.sha(h.ref(TARGET, NG_TEMPLATE)) == NG_PIN,
             'Nginx 模板差异或摘要异常')
-    h.check(paths('static/') == set(STATIC), '静态资源清单不符')
+    h.check(paths('static/') == set(STATIC) - {'static/js/staff/directory.js'}, '静态资源清单不符')
     h.check(paths('templates/') == set(TEMPLATES), '模板清单不符')
     h.static_files = STATIC
     h.git('diff', '--quiet', BASE, TARGET, '--', 'Dockerfile', 'docker-compose.yml', 'requirements.txt',
           'ses_feedback.py', '.dockerignore', 'deploy/*.Dockerfile', 'deploy/staff-guard.py')
     h.check(h.ref(BASE, 'deploy/staff-guard.py') == guard, '基线维护策略不同')
     deleted = h.git('diff', '--name-only', '--no-renames', '--diff-filter=D', BASE, TARGET)
-    h.check(set(deleted.decode().splitlines()) == set(RETIRED[-2:]), '非预期删除文件')
+    h.check(not deleted, '非预期删除文件')
     delta = h.git('diff', '--name-status', '--no-renames', BASE, TARGET)
-    h.check(h.sha(delta) == '33f49736516108d93341233da3ca53adb36765b0f05dd0f0f7fb51d94e34fc30',
+    h.check(h.sha(delta) == '362fe898a61188605cd9b6eb87d2ec32bbb22605a7c6c8af6dc043a706daf9f4',
             '完整发布清单不符')
 
 
@@ -200,7 +201,7 @@ def changed_js():
 
 def bind_old():
     global OLD
-    path = BACKUP / 'code-6ea75a3.json'
+    path = BACKUP / 'code-2800f8f.json'
     old = read_signed(path)
     image = old.get('image', '')
     h.check(
@@ -210,7 +211,7 @@ def bind_old():
         and re.fullmatch('sha256:[0-9a-f]{64}', image),
         '旧版本证据异常',
     )
-    h.check(image == BASE_IMAGE, '回滚镜像与已验收的 6ea75a3 不符')
+    h.check(image == BASE_IMAGE, '回滚镜像与已验收的 2800f8f 不符')
     items = h.inspect(*h.FOUR[:3])
     h.check(
         len(items) == 3 and all(x['State']['Running'] and x['Image'] == image for x in items),
@@ -584,7 +585,7 @@ def prepare():
         '-f',
         '-',
         src,
-        data=f'FROM {rollback}\nWORKDIR /app\nRUN rm -f -- {" ".join(RETIRED)}\nCOPY . /app/\n'.encode(),
+        data=f'FROM {rollback}\nWORKDIR /app\nCOPY . /app/\n'.encode(),
     )
     t.NEW = h.run('docker', 'image', 'inspect', '-f', '{{.Id}}', tag).decode().strip()
     h.check(re.fullmatch('sha256:[0-9a-f]{64}', t.NEW) and t.NEW != OLD, '候选镜像异常')

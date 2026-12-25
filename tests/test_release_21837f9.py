@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'deploy/release-21837f9.py'
-OLD = 'sha256:330987250395d77ca761e61220fa4f2da89904c8106abc0d6f46770cfe995f87'
+OLD = 'sha256:b8959e9a1bbd0b19bf5ab88fe3cdeddfb2d8dffd14b9ce768e404c1e0cce1f62'
 
 
 class StaffRelease(unittest.TestCase):
@@ -48,7 +48,7 @@ class StaffRelease(unittest.TestCase):
 
     def test_scope(self):
         m = self.m
-        self.assertEqual(m.BASE, '6ea75a377de28faf9626b8b0952fe61c7c36347f')
+        self.assertEqual(m.BASE, '2800f8f998d07f77566bc083c99de9f146d759b6')
         self.assertEqual(m.TARGET, '21837f9360b40e23cb5688ec56582653c61b2167')
         self.assertEqual(m.RECEIPT.name, 'staff-v5-21837f9.json')
         self.assertEqual(m.PREFIX, f'staff-v5-{m.TARGET[:7]}-')
@@ -60,7 +60,7 @@ class StaffRelease(unittest.TestCase):
 
     def test_old_image_and_receipt(self):
         m = self.m
-        path = self.out / 'code-6ea75a3.json'
+        path = self.out / 'code-2800f8f.json'
 
         def write(**changes):
             receipt = dict(target=m.BASE, EVIDENCE_OK=1, image=OLD)
@@ -69,7 +69,8 @@ class StaffRelease(unittest.TestCase):
 
         items = [dict(Image=OLD, State=dict(Running=True)) for _ in range(3)]
         m.h.inspect = Mock(return_value=items)
-        for changes in [dict(target=m.TARGET), dict(EVIDENCE_OK=0), dict(image='latest')]:
+        for changes in [dict(image='sha256:330987250395d77ca761e61220fa4f2da89904c8106abc0d6f46770cfe995f87'),
+                        dict(target=m.TARGET), dict(EVIDENCE_OK=0), dict(image='latest')]:
             write(**changes)
             with self.assertRaises(RuntimeError):
                 m.bind_old()
@@ -386,7 +387,7 @@ class StaffRelease(unittest.TestCase):
 
     def test_check_only_binds_running_image_and_revalidates_without_switch(self):
         m = self.m
-        receipt = self.out / 'code-6ea75a3.json'
+        receipt = self.out / 'code-2800f8f.json'
         m.h.atomic(receipt, json.dumps(m.sign(dict(target=m.BASE,EVIDENCE_OK=1,image=OLD),receipt)).encode())
         m.h.inspect = Mock(return_value=[dict(Image=OLD,State=dict(Running=True)) for _ in range(3)])
         m.workspace, m.t.health, m.evidence = Mock(), Mock(), Mock()
@@ -525,12 +526,12 @@ class StaffRelease(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '非空'):
             m.migrate(Mock(return_value=b'1'), self.out, rehearsal=True)
 
-    def test_already_deployed_2800f8f_is_not_the_authorized_base(self):
+    def test_already_deployed_6ea75a3_is_not_the_authorized_base(self):
         m = self.m
-        m.h.git = Mock(side_effect=[b'main\n', b'2800f8f998d07f77566bc083c99de9f146d759b6\n'])
+        m.h.git = Mock(side_effect=[b'main\n', b'6ea75a377de28faf9626b8b0952fe61c7c36347f\n'])
         m.t.deployment_locks = Mock()
         m.bind_old, m.prepare, m.switch = Mock(), Mock(), Mock()
-        with self.assertRaisesRegex(RuntimeError, '2800f8f'):
+        with self.assertRaisesRegex(RuntimeError, '6ea75a3'):
             m.execute(m.parse_args(['--prepare']), Mock())
         m.bind_old.assert_not_called()
         m.prepare.assert_not_called()
