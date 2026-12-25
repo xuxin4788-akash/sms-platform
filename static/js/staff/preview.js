@@ -2,6 +2,13 @@ import { state } from '../core/state.js';
 
 const titles={back:'Reverso de cédula',identity:'Cedula de Identidad',resume:'CV',portrait:'Foto del empleado',front:'Frente de cédula',compare:'Comparar identidad'};
 
+export function showPdf(target,url){
+    target.innerHTML=`<p class="hire-actions"><a class="download" target="_blank" rel="noopener noreferrer">Abrir en otra pestaña</a>
+        <a class="download" download="resume.pdf">Descargar</a></p><iframe title="CV"></iframe>`;
+    target.querySelectorAll('a').forEach(a=>a.href=url);
+    target.querySelector('iframe').src=url;
+}
+
 export function preview(dialog,person){
     const viewer=state.user, panel=dialog.querySelector('[data-docs]');
     const fields=person.preview_fields;
@@ -87,10 +94,7 @@ export function preview(dialog,person){
             const {url,pdf}=await load(key,signal);
             if(signal.aborted) return;
             if(!pdf) return showImage(url);
-            target.innerHTML=`<p class="hire-actions"><a class="download" target="_blank" rel="noopener noreferrer">Abrir en otra pestaña</a>
-                <a class="download" download="resume.pdf">Descargar</a></p><iframe title="CV"></iframe>`;
-            target.querySelectorAll('a').forEach(a=>a.href=url);
-            target.querySelector('iframe').src=url;
+            showPdf(target,url);
         } catch {
             if(signal.aborted) return;
             clear();

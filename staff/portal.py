@@ -241,12 +241,13 @@ def install(app,get_db,login_required,permissions):
         records = requests_for(db,'c.profile_id=?',(p['id'],))
         pending = next((r for r in records if r['status']=='pending'),None)
         rejected = next((r for r in records if r['status']=='rejected' and r['request_kind']=='first_complete'),None)
-        readonly = bool(p['resigned_at'] or not p['enabled'])
-        return jsonify(**view(p),read_only=readonly,team_name=info['team_name'],lead_name=info['lead_name'],
-                       missing_fields=[] if readonly else missing,has_portrait='portrait' not in missing,
+        can_edit = bool(p['enabled'] and not p['resigned_at'])
+        return jsonify(**view(p),read_only=bool(p.get('read_only',False)),can_edit=can_edit,
+                       team_name=info['team_name'],lead_name=info['lead_name'],
+                       missing_fields=missing if can_edit else [],has_portrait='portrait' not in missing,
                        requests=records,pending_request=pending,active_correction=requests_api.open_order(db,p),
                        rejected_completion=dict(changes=rejected['changes'],review_note=rejected['review_note'])
-                       if rejected and missing and not readonly else None)
+                       if can_edit and rejected and missing else None)
 
     @app.get('/api/staff/lead-roster')
     @login_required

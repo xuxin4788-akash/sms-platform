@@ -5,7 +5,7 @@ import {api} from '../core/api.js';
 import {state,language} from '../core/state.js';
 import {escapeHtml,formatDate} from '../core/format.js';
 import {names,questions,regions,power,cleanIdentity} from './application.js';
-import {preview} from './preview.js';
+import {preview,showPdf} from './preview.js';
 import {activity} from './activity.js';
 
 const esc=v=>escapeHtml(String(v??''));
@@ -120,7 +120,7 @@ function changes(r){
 }
 
 function employeeForm(p){
-    if(p.read_only)return '';
+    if(!p.can_edit)return '';
     if(p.pending_request){
         const pending=p.pending_request;
         return `<section class="staff-review" data-awaiting><strong>Solicitud enviada. Espera la revisión del administrador.</strong>
@@ -199,7 +199,7 @@ async function personal(root){
     const statuses={pending:'En revisión',approved:'Aprobada',rejected:'Rechazada',canceled:'Cancelada'};
     root.innerHTML=`<div class="hire-row"><h1>Mi ficha personal</h1><button data-password>Cambiar contraseña</button></div>
         ${employeeForm(p)}
-        ${p.read_only?`<strong class="flag"><span>Consulta de nómina hasta (VE)</span> · ${plain(formatDate(p.portal_access_until))}</strong>`:p.last_day?`<strong class="flag"><span>Baja registrada. Último día de acceso en Venezuela</span> · ${p.last_day} · <span>El acceso termina al día siguiente.</span></strong>`:''}
+        ${p.read_only?`<strong class="flag"><span>Consulta de nómina hasta (VE)</span> · ${plain(formatDate(p.portal_access_until))}</strong>`:p.last_day?`<strong class="flag"><span>Baja registrada. Último día de acceso en Venezuela</span> · ${esc(p.last_day)} · <span>El acceso termina al día siguiente.</span></strong>`:''}
         <section><div class="hire-row"><h2>${plain(p.number)} · ${plain(p.full_name)}</h2>${countries[p.country]}
         ${p.has_portrait?'<button data-photo>Foto del empleado</button>':'<small>Sin foto</small>'}
         </div><p><span>Equipo</span> · ${plain(p.team_name)} · <span>Líder</span> · ${plain(p.lead_name)}
@@ -271,21 +271,45 @@ function reviewCard(r){
 }
 
 async function showFile(host,url){
-    const viewer=state.user;
-    const fail=()=>host.textContent=t('Documento no disponible.');
+    const viewer=state.user,dialog=host.closest('dialog'),controller=new AbortController();
+    let src;
+    const observer=new MutationObserver(()=>{
+        if(!host.isConnected)dispose();
+    });
+    function dispose(){
+        observer.disconnect();
+        dialog?.removeEventListener('close',dispose);
+        window.removeEventListener('pagehide',dispose);
+        controller.abort();
+        if(src)URL.revokeObjectURL(src);
+        src=null;
+    }
+    function fail(){
+        if(controller.signal.aborted)return;
+        dispose();
+        host.textContent=t('Documento no disponible.');
+    }
+    observer.observe(document.body,{subtree:true,childList:true});
+    dialog?.addEventListener('close',dispose);
+    window.addEventListener('pagehide',dispose);
     host.textContent=t('Cargando documento…');
     try{
-        const response=await fetch(url,{cache:'no-store',headers:{'X-Work-User':String(viewer.id)}});
+        const response=await fetch(url,{signal:controller.signal,cache:'no-store',headers:{'X-Work-User':String(viewer.id)}});
         if(!response.ok)throw Error();
         const blob=await response.blob();
-        if(!host.isConnected||viewer!==state.user)return;
+        if(controller.signal.aborted||!host.isConnected||viewer!==state.user||(dialog&&!dialog.open))return dispose();
         if(!['application/pdf','image/jpeg'].includes(blob.type))throw Error();
-        const media=document.createElement(blob.type==='image/jpeg'?'img':'iframe');
-        const src=URL.createObjectURL(blob);
-        media.onload=()=>URL.revokeObjectURL(src);
-        media.onerror=()=>{URL.revokeObjectURL(src);fail();};
-        media.src=src;
-        host.replaceChildren(media);
+        src=URL.createObjectURL(blob);
+        if(blob.type==='application/pdf'){
+            showPdf(host,src);
+            host.querySelector('iframe').onerror=fail;
+            return;
+        }
+        const img=new Image();
+        img.onload=dispose;
+        img.onerror=fail;
+        img.src=src;
+        host.replaceChildren(img);
     }catch{fail();}
 }
 function reviews(host,done){
