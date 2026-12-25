@@ -20,7 +20,7 @@ from . import calc, reports, rates as bases
 def version(db):
     return (
         db.execute("SELECT max(version) AS v FROM module_migrations WHERE module='payroll'").fetchone()['v']
-        == 2
+        == 3
     )
 
 
@@ -267,15 +267,17 @@ def install(app, get_db, login_required):
             cc, cycle, day = data['country'], data['cycle_type'], data['effective_from']
             calc.calendar_day(day)
             require(cc in calc.CURRENCY and cycle in ('weekly', 'semimonthly'))
-            target = integer(data['daily_points_target_hundredths'], 2**31 - 1)
-            require(target > 0)
+            mode = data.get('pay_mode', 'points')
+            require(mode in ('points', 'protected'))
+            target = 0 if mode == 'protected' else integer(data['daily_points_target_hundredths'], 2**31 - 1)
+            require(mode == 'protected' or target > 0)
             if lid not in {r['id'] for r in leaders(db, team)}:
                 raise PermissionError
             db.execute(
                 '''INSERT INTO payroll_lead_configs(team_id,lead_id,country,cycle_type,effective_from,
-                daily_points_target_hundredths,period_base_micros,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
+                pay_mode,daily_points_target_hundredths,period_base_micros,updated_by,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(team_id,lead_id,country,cycle_type,effective_from) DO UPDATE SET
-                daily_points_target_hundredths=excluded.daily_points_target_hundredths,
+                pay_mode=excluded.pay_mode,daily_points_target_hundredths=excluded.daily_points_target_hundredths,
                 period_base_micros=excluded.period_base_micros,updated_by=excluded.updated_by,updated_at=excluded.updated_at''',
                 (
                     team,
@@ -283,6 +285,7 @@ def install(app, get_db, login_required):
                     cc,
                     cycle,
                     day,
+                    mode,
                     target,
                     integer(data['period_base_micros']),
                     g.user['id'],
@@ -294,13 +297,68 @@ def install(app, get_db, login_required):
             configs=[
                 dict(r)
                 for r in db.execute(
-                    '''SELECT lead_id,country,cycle_type,effective_from,
+                    '''SELECT lead_id,country,cycle_type,effective_from,pay_mode,
             daily_points_target_hundredths,period_base_micros FROM payroll_lead_configs
             WHERE team_id=? ORDER BY effective_from DESC''',
                     (team,),
                 ).fetchall()
             ],
         )
+
+    def check_lead(db, team, lid, configured):
+        if lid in {r['id'] for r in leaders(db, team)}:
+            return
+        if not db.execute(
+            "SELECT 1 FROM users WHERE id=? AND team_creator_id=? AND role='data_agent'", (lid, team)
+        ).fetchone():
+            raise PermissionError
+        if not configured and not any(p['lead_id'] == lid for p in payroll_people(db, team).values()):
+            raise PermissionError
+
+    @route('leads/<int:lead_id>/days')
+    def lead_days(db, team, data, lead_id):
+        integer(lead_id, 2**31 - 1)
+        period = selection()
+        configs, marks = calc.lead_inputs(db, team, period, lead_id)
+        check_lead(db, team, lead_id, configs)
+        country = request.args.get('country', '')
+        require(not country or country in calc.CURRENCY)
+        starts = [
+            r['effective_from']
+            for (_, cc), r in configs.items()
+            if r['pay_mode'] == 'protected' and (not country or cc == country)
+        ]
+        today = calc.today().isoformat()
+        return dict(
+            period=period,
+            items=[
+                dict(
+                    work_date_ve=day,
+                    attendance=marks.get((lead_id, day), 'present'),
+                    payable=any(start <= day <= today for start in starts),
+                    editable=day <= today,
+                )
+                for day in calc.lead_calendar(period)
+            ],
+        )
+
+    @route('lead-marks', ('PUT',))
+    def lead_mark(db, team, data):
+        lid = integer(data['lead_id'], 2**31 - 1)
+        day, attendance = data['work_date_ve'], data['attendance']
+        require(calc.calendar_day(day) <= calc.today() and attendance in calc.LEAD_HALVES)
+        configured = db.execute(
+            'SELECT 1 FROM payroll_lead_configs WHERE team_id=? AND lead_id=? AND effective_from<=?',
+            (team, lid, day),
+        ).fetchone()
+        check_lead(db, team, lid, configured)
+        db.execute(
+            """INSERT INTO payroll_lead_daily_marks(team_id,lead_id,work_date_ve,attendance,updated_by,updated_at)
+               VALUES (?,?,?,?,?,?) ON CONFLICT(team_id,lead_id,work_date_ve) DO UPDATE SET
+               attendance=excluded.attendance, updated_by=excluded.updated_by, updated_at=excluded.updated_at""",
+            (team, lid, day, attendance, g.user['id'], datetime.utcnow()),
+        )
+        return dict(ok=True)
 
     @route('rulings', ('PUT',))
     def rule_day(db, team, data):

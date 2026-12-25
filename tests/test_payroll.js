@@ -40,3 +40,24 @@ test('filtered points salary uses exact period denominator and signed TL',async(
     assert.equal(group.lead_total_micros,138n);
     assert.equal(group.rank_total_micros,9n);
 });
+
+test('monthly denominator and protected salary survive employee filters and empty groups',async()=>{
+    const {filterReport}=await page;
+    const config={lead_id:7,country:'ve',pay_mode:'points',period_base_micros:600000000,
+        period_points_target_hundredths:15000,points_denominator_hundredths:31000,count:2};
+    const report={entries:[{...base,actual_points_hundredths:15000,tl_bonus_micros:13},
+        {...base,number:'B02',actual_points_hundredths:1000,tl_bonus_micros:10}],groups:[config]};
+    const [points]=filterReport(report,{q:'A01'}).groups;
+    assert.equal(points.points_salary_micros,290322580n);
+    assert.equal(points.lead_total_micros,290322593n);
+    const protectedPay={...config,pay_mode:'protected',points_salary_micros:'9007199254740993',
+        lead_worked_days_halves:29,period_base_days:31,points_denominator_hundredths:0};
+    report.groups=[protectedPay,{...protectedPay,lead_id:8,count:0}];
+    const [filtered]=filterReport(report,{q:'A01'}).groups;
+    assert.equal(filtered.lead_total_micros,9007199254741006n);
+    const [empty]=filterReport(report,{lead_id:'8'}).groups;
+    assert.equal(empty.count,0);
+    assert.equal(empty.lead_total_micros,9007199254740993n);
+    for(const filter of [{q:'A01'},{pending_unbind:'1'},{country:'bo'}])
+        assert.equal(filterReport(report,{lead_id:'8',...filter}).groups.length,0);
+});

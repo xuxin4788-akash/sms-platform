@@ -15,6 +15,9 @@ function bound(metric,n){
 const days=n=>decimal(BigInt(n)*5n,1);
 const rulings={pending:'Por confirmar',none:'Sin descuento · 100%',half:'Medio día · 50%',full:'Descuento total · 0%'};
 const metrics={collected_amount:'Cobrado',collected_count:'Pagos',amount_recovery_rate:'Recuperación (%)',count_recovery_rate:'Recup. cant. (%)'};
+const payModes={points:'Por puntos',protected:'Protección por días'};
+const baseLabel=cycle=>cycle==='weekly'?'Base semanal':'Base mensual';
+const literal=v=>`<span translate="no">${esc(v)}</span>`;
 const cycles={weekly:'Semanal',semimonthly:'Quincenal'};
 const countries={ve:'VE · USDT',bo:'BO · BOB'};
 const option=(key,text)=>`<option value="${esc(key)}">${esc(text)}</option>`;
@@ -247,11 +250,24 @@ export function filterReport(data,{country,lead_id,q='',pending_unbind}){
             for(const k of fields)t[k]+=BigInt(e[k]??0);
         }
     }
+    if(!query&&pending_unbind!=='1'){
+        for(const [key,g] of configs){
+            if(g.count!==0||country&&country!==g.country||lead_id&&lead_id!==String(g.lead_id))continue;
+            groups.set(key,{...empty(g.country),lead_id:g.lead_id,lead_name:g.lead_name,
+                actual_points_hundredths:0n,tl_bonus_micros:0n,acta_halves:0n});
+        }
+    }
     for(const [key,g] of groups){
         const config=configs.get(key);
-        const target=BigInt(config?.period_points_target_hundredths??0);
-        g.period_points_target_hundredths=target;
-        g.points_salary_micros=target?BigInt(config.period_base_micros)*g.actual_points_hundredths/target:0n;
+        const denominator=BigInt(config?.points_denominator_hundredths??config?.period_points_target_hundredths??0);
+        Object.assign(g,{
+            pay_mode:config?.pay_mode,missing_config:config?.missing_config,
+            period_base_days:config?.period_base_days,lead_worked_days_halves:config?.lead_worked_days_halves,
+            period_points_target_hundredths:BigInt(config?.period_points_target_hundredths??0),
+            points_denominator_hundredths:denominator
+        });
+        g.points_salary_micros=g.pay_mode==='protected'?BigInt(config.points_salary_micros):
+            denominator?BigInt(config.period_base_micros)*g.actual_points_hundredths/denominator:0n;
         g.lead_total_micros=g.points_salary_micros+g.tl_bonus_micros;
     }
     return {...data,entries,groups:[...groups.values()],summary:{ve_usdt:byCountry.ve,bo_bob:byCountry.bo}};
@@ -288,13 +304,17 @@ async function mount(host){
         $('[data-op=groups]').classList.toggle('selected',grouped);
         $('[data-op=employees]').classList.toggle('selected',!grouped);
         $('[data-grid]').innerHTML=grouped?
-            table(['Líder','País','Personas',...titles,'ACTA','Puntos','Meta del período','Salario por puntos','Bono TL','Total líder'],
-                report.groups.map(e=>[esc(e.lead_name),countries[e.country],e.count,...totals(e),days(e.acta_halves),
-                    decimal(e.actual_points_hundredths,2),e.period_points_target_hundredths?decimal(e.period_points_target_hundredths,2):'Sin configurar',
-                    money(e.points_salary_micros),money(e.tl_bonus_micros),money(e.lead_total_micros)+' '+e.currency])):
+            table(['Líder','País','Personas',...titles,'ACTA','Modo de pago','Puntos','Meta del período',
+                'Días trabajados / base','Base del líder','Bono TL','Total líder',''],
+                report.groups.map((e,i)=>[literal(e.lead_name),countries[e.country],e.count,...totals(e),days(e.acta_halves),
+                    payModes[e.pay_mode]||'Sin configurar',decimal(e.actual_points_hundredths,2),
+                    e.period_points_target_hundredths?decimal(e.period_points_target_hundredths,2):'—',
+                    e.pay_mode==='protected'?days(e.lead_worked_days_halves)+' / '+e.period_base_days:'—',
+                    money(e.points_salary_micros),money(e.tl_bonus_micros),money(e.lead_total_micros)+' '+e.currency,
+                    e.lead_id?btn('attendance-'+i,'Asistencia'):'—'])):
             table(['Código','Nombre','Líder','País','Binance ID','Días',...titles,'ACTA','Desvinculaciones pendientes',''],
                 report.entries.map((e,i)=>[esc(e.number),esc(e.full_name)+(e.resigned?'<small> · <span>Exempleado</span></small>':''),
-                    esc(e.lead_name),countries[e.country],e.binance_id?`<button type="button" data-copy>${esc(e.binance_id)}</button>`:'—',
+                    literal(e.lead_name),countries[e.country],e.binance_id?`<button type="button" data-copy>${esc(e.binance_id)}</button>`:'—',
                     days(e.payable_days_halves),...totals(e),days(e.acta_halves),e.pending_unbind_count,btn('details-'+i,'Detalle diario')]));
     }
     async function load(reset=false){
@@ -319,6 +339,7 @@ async function mount(host){
             $('[data-op=rates]').disabled=false;
             const lead=filters.elements.lead_id, value=lead.value;
             lead.innerHTML=options({'':'Todos',...data.leaders});
+            for(const opt of lead.options)if(opt.value)opt.setAttribute('translate','no');
             lead.value=value in data.leaders?value:'';
             $('[data-main]').hidden=false;
             $('[data-op=export]').hidden=!data.can_export;
@@ -347,6 +368,40 @@ async function mount(host){
             refresh:async()=>{form.closest('dialog').close();await load();}
         });
     }
+    async function leadAttendance(group){
+        const rev=revision, lead_id=group.lead_id;
+        const path=url('leads/'+lead_id+'/days')+'&country='+group.country;
+        const {items}=await api(path);
+        if(rev!==revision||!root.isConnected)return;
+        const rows=items.map(d=>[esc(d.work_date_ve),d.payable?'✓':'—',
+            `<select data-lead-day="${esc(d.work_date_ve)}" aria-label="${esc(d.work_date_ve)}" ${d.editable?'':'disabled'}>
+             ${choice(d.attendance,{...attendance,half:'Medio día'})}</select>`]);
+        const form=dialog(root,'Asistencia del líder',
+            `<strong translate="no">${esc(group.lead_name)} · ${countries[group.country]}</strong>
+            <p>La asistencia se comparte entre países. Los cambios se guardan al seleccionar.</p>`+
+            table(['Fecha (VE)','En protección','Asistencia'],rows));
+        const modal=form.closest('dialog'), close=modal.querySelector('[data-op=close]');
+        const editable=[...form.querySelectorAll('select:enabled')];
+        modal.oncancel=e=>{if(close.disabled)e.preventDefault();};
+        form.onchange=async ({target})=>{
+            const day=items.find(d=>d.work_date_ve===target.dataset.leadDay);
+            if(!day?.editable||close.disabled)return;
+            close.disabled=true;
+            editable.forEach(s=>s.disabled=true);
+            error(modal).textContent='';
+            try{
+                await api(url('lead-marks'),{method:'PUT',body:{lead_id,work_date_ve:day.work_date_ve,attendance:target.value}});
+                day.attendance=target.value;
+                await load();
+            }catch(e){
+                target.value=day.attendance;
+                error(modal).textContent=e.message;
+            }finally{
+                close.disabled=false;
+                editable.forEach(s=>s.disabled=false);
+            }
+        };
+    }
     async function configure(lead){
         const rev=revision, path=url(lead?'lead-configs':'stage-settings');
         const data=await api(path);
@@ -356,21 +411,36 @@ async function mount(host){
         const catalog=Object.fromEntries(stages.filter(s=>s.is_active&&s.client_active).map(s=>[s.id,s.client_code+' · '+s.code]));
         const leaders=data.leaders||{};
         const controls=select('country','País',countries)+points;
-        const body=lead?select('lead_id','Líder',leaders)+select('cycle_type','Ciclo',cycles)+
+        const body=lead?select('lead_id','Líder',leaders)+select('cycle_type','Ciclo',cycles)+select('pay_mode','Modo de pago',payModes)+
             label('Desde',`<input type="date" required name="effective_from" value="${today}">`)+controls+
-            amount('base','Base del período')+table(['Líder','País','Ciclo','Desde','Meta diaria','Base del período'],
-                data.configs.map(r=>[esc(leaders[r.lead_id]||source.leaders[r.lead_id]||'—'),countries[r.country],cycles[r.cycle_type],r.effective_from,
-                    decimal(r.daily_points_target_hundredths,2),money(r.period_base_micros)])):
+            amount('base',baseLabel(pickerUI.cycle()))+
+            '<p>La base mensual se prorratea según los días naturales del mes.</p>'+
+            table(['Líder','País','Ciclo','Desde','Modo de pago','Meta diaria','Base'],
+                data.configs.map(r=>[literal(leaders[r.lead_id]||source.leaders[r.lead_id]||'—'),countries[r.country],
+                    cycles[r.cycle_type],esc(r.effective_from),payModes[r.pay_mode],
+                    r.pay_mode==='protected'?'—':decimal(r.daily_points_target_hundredths,2),
+                    '<span>'+baseLabel(r.cycle_type)+'</span> · '+money(r.period_base_micros)])):
             select('stage_id','Cliente · Etapa',catalog)+controls+amount('first','Top1 · Externo')+amount('second','Top2 · Interno');
         const f=dialog(root,lead?'Salario de líderes':'Premios y puntos',body,async v=>{
             const {country,stage_id,cycle_type,effective_from}=v;
-            const n=Number(units(v.points,2));
-            if(lead)await saveExact(path,{country,cycle_type,effective_from,lead_id:Number(v.lead_id),daily_points_target_hundredths:n},
+            const n=v.pay_mode==='protected'?0:Number(units(v.points,2));
+            if(lead)await saveExact(path,{country,cycle_type,effective_from,pay_mode:v.pay_mode,lead_id:Number(v.lead_id),daily_points_target_hundredths:n},
                 {period_base_micros:v.base});
             else await saveExact(path,{country,stage_id,points_weight_hundredths:n},{top1_micros:v.first,top2_micros:v.second});
             await load();
         });
-        if(lead){f.elements.points.min='0.01';f.elements.cycle_type.value=pickerUI.cycle();return;}
+        if(lead){
+            const {points,cycle_type,pay_mode,base,lead_id}=f.elements;
+            for(const opt of lead_id.options)opt.setAttribute('translate','no');
+            points.min='0.01';
+            cycle_type.value=pickerUI.cycle();
+            cycle_type.onchange=()=>{base.closest('label').querySelector('span').textContent=window.panelText(baseLabel(cycle_type.value));};
+            pay_mode.onchange=()=>{
+                points.disabled=pay_mode.value==='protected';
+                if(points.disabled)points.value='';
+            };
+            return;
+        }
         const sync=()=>{
             const r=data.settings.find(r=>r.stage_id===f.elements.stage_id.value&&r.country===f.elements.country.value);
             f.elements.points.value=decimal(r?.points_weight_hundredths??0,2);
@@ -387,6 +457,7 @@ async function mount(host){
         try{
             if(button.hasAttribute('data-copy'))await navigator.clipboard.writeText(button.textContent);
             if(report&&(k==='groups'||k==='employees')){grouped=k==='groups';draw();}
+            if(report&&k?.startsWith('attendance-'))await leadAttendance(report.groups[Number(k.slice(11))]);
             if(report&&(k==='configs'||k==='settings'))await configure(k==='configs');
             if(k==='bonus-rules')location.hash='#/case-imports?tab=rules&team='+team.value;
             if(k==='rates')await configRates();

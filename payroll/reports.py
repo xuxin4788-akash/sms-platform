@@ -1,9 +1,11 @@
 """Read models and literal text payroll exports."""
 
 from io import BytesIO
-from cases.rules import require, integer, signed
+from cases.rules import require, signed
 from core.spreadsheet import attachment
-from .calc import CURRENCY, ledger, calendar_day
+from staff.directory import leaders as active_leaders
+from . import calc
+from .calc import CURRENCY, ledger
 from .rates import amount
 
 AMOUNTS = (
@@ -37,7 +39,8 @@ def report(db, team, period, args, export, *, include_days=False):
     summary = {cc: totals(cc) for cc in CURRENCY}
     rows = []
     leaders = {}
-    entries, hints = ledger(db, team, period)
+    as_of = calc.today().isoformat()
+    entries, hints = ledger(db, team, period, as_of=as_of)
     for record in entries:
         e = record['entry']
         cc = e['country']
@@ -60,26 +63,28 @@ def report(db, team, period, args, export, *, include_days=False):
                 t[k] = signed(t[k] + e[k])
         for k in ('actual_points_hundredths', 'tl_bonus_micros', 'acta_halves'):
             group[k] = signed(group.get(k, 0) + e[k])
-    days = (calendar_day(period['date_to']) - calendar_day(period['date_from'])).days + 1
-    configs = {}
-    for r in db.execute(
-        '''SELECT * FROM payroll_lead_configs WHERE team_id=? AND cycle_type=?
-                     AND effective_from<=? ORDER BY effective_from DESC''',
-        (team, period['cycle'], period['date_to']),
-    ).fetchall():
-        configs.setdefault((r['lead_id'], r['country']), r)
+    configs, marks = calc.lead_inputs(db, team, period)
+    if not query and pending not in ('1', 'true'):
+        active = {r['id']: r['username'] for r in active_leaders(db, team)}
+        for uid, cc in configs:
+            lid = str(uid)
+            if uid not in active or (country and cc != country) or (lead and lead != lid):
+                continue
+            name = leaders.setdefault(lid, active[uid])
+            groups.setdefault(
+                (lid, cc),
+                dict(
+                    totals(cc),
+                    lead_id=uid,
+                    lead_name=name,
+                    actual_points_hundredths=0,
+                    tl_bonus_micros=0,
+                    acta_halves=0,
+                ),
+            )
     for group in groups.values():
         config = configs.get((group['lead_id'], group['country']))
-        target = config['daily_points_target_hundredths'] * days if config else 0
-        base = config['period_base_micros'] if config else 0
-        salary = integer(base * group['actual_points_hundredths'] // target) if target else 0
-        group.update(
-            period_points_target_hundredths=target,
-            period_base_micros=base,
-            missing_config=not config,
-            points_salary_micros=salary,
-            lead_total_micros=signed(salary + group['tl_bonus_micros']),
-        )
+        group.update(calc.lead_pay(period, group, config, marks, as_of))
     return dict(
         period=period,
         entries=rows,
@@ -122,6 +127,7 @@ def sheet(data):
             if grouped:
                 fields.extend(
                     [
+                        'pay_mode', 'lead_worked_days_halves',
                         'actual_points_hundredths',
                         'period_points_target_hundredths',
                         'points_salary_micros',
@@ -132,9 +138,10 @@ def sheet(data):
                 )
                 labels.extend(
                     [
+                        'Modo de pago', 'Asistencia del líder',
                         'Puntos',
                         'Meta del período',
-                        'Salario por puntos',
+                        'Base del líder',
                         'Bono TL',
                         'Total líder',
                         'Configuración',
@@ -158,6 +165,12 @@ def sheet(data):
                         val = 'Sin configurar' if val else 'OK'
                     if k.endswith('_halves'):
                         val = f'{val//2}.{val%2*5}'
+                    if k == 'pay_mode':
+                        val = {'points': 'Puntos', 'protected': 'Protección'}.get(val, '—')
+                    if k == 'lead_worked_days_halves':
+                        val = f"{val} / {row['period_base_days']}" if row['pay_mode'] == 'protected' else '—'
+                    if k == 'period_points_target_hundredths' and row['pay_mode'] != 'points':
+                        val = '—'
                     ws.write_string(i, j, str(val), text)
         daily = book.add_worksheet('Detalle_diario')
         daily.freeze_panes(1, 2)

@@ -1,5 +1,20 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  "Modo de pago": "计薪方式",
+  "Por puntos": "积分制",
+  "Protección por días": "薪资保护·按上班天数",
+  "Base mensual": "月薪基数",
+  "Base semanal": "周底薪",
+  "La base mensual se prorratea según los días naturales del mes.": "半月薪按当月实际日历天数折算月薪基数。",
+  "Asistencia del líder": "组长出勤",
+  "Días trabajados / base": "上班天数 / 基数天数",
+  "Base del líder": "组长底薪",
+  "Asistencia": "出勤",
+  "En protección": "计入保护期",
+  "Medio día": "半天",
+  "Fecha (VE)": "日期（委内）",
+  "La asistencia se comparte entre países. Los cambios se guardan al seleccionar.": "各国家共用组长本人考勤，选择后自动保存。",
+
   "Columnas de la regla no encontradas. Se usará el mapa visible.": "原规则部分字段未匹配到表头，将按当前界面映射预览。",
   "Mostrar inactivos": "显示已停用",
   "(Inactivo)": "（已停用）",

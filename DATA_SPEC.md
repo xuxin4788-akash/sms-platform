@@ -618,7 +618,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 ### 员工入职 staff v5
 
-- v4 升级只新增 staff_capture_tokens（按 profile_id、created_at 倒序索引）及 staff_profile_change_requests 的 photo_object_key、photo_mime、photo_size_bytes、photo_sha256、photo_captured_at 五个可空字段。旧申请不回填，无照 VE 收款申请须驳回重提。sms_runtime 对新表仅有 SELECT、INSERT、UPDATE，cases 与 payroll 保持 v2。
+- v4 升级只新增 staff_capture_tokens（按 profile_id、created_at 倒序索引）及 staff_profile_change_requests 的 photo_object_key、photo_mime、photo_size_bytes、photo_sha256、photo_captured_at 五个可空字段。旧申请不回填，无照 VE 收款申请须驳回重提。sms_runtime 对新表仅有 SELECT、INSERT、UPDATE，staff v5 升级时未改动 cases 与 payroll，工资升级另见 payroll v3。
 - 独立 worker 每日清理令牌过期满 7×24 小时且无任何变更申请引用的实时核验照。按 UTC 的 expires_at 计算，锁定令牌后复核引用并校验对象键。仅在 OSS 删除成功后清空对象键、类型、大小和摘要，补填空缺的 used_at，保留令牌行。失败留待重试。待审、已通过、已驳回及已撤回申请引用的照片均永久保留。
 - 在职、已改密 VE 员工可签发一个有效期 10 分钟的拍照链接。重新签发作废前一个。数据库只存随机令牌的 SHA256，绑定用途、本人、团队和档案。匿名手机仅能上传一次，不能预览。按 IP 和令牌分别限每分钟 60、20 次。截取时间以服务端接收成功时间为准，存 naive UTC，审核页显示委内时间。
 - JPEG/PNG 不超过 2 MiB，重编码为去元数据的 JPEG，加密后写入私有 OSS `staff/v1/payout_photo/`。本人提交申请时原子消费 capture_id，复制照片元数据。撤回或驳回不恢复令牌。本人预览及本队管理员、总管理员查看均写 staff_document_log。照片仅作人工比对，不能证明物理摄像头来源。
@@ -747,11 +747,11 @@ cases v2 沿用原有权限和既有数据。系统管理员必须指定团队�
 - 区间指标为实收金额 micros、金额催回率 bps、有效回款笔数或个数催回率 bps。个数催回率为有效回款笔数 × 10000 整除有效委案笔数。两种比率分母为零取零，汇总后重算，区间试算不截断超过 100% 的比率。上下界使用显式开闭符号，可缺首档下限或末档上限。每档包含 min、min_op、max、max_op 和 bonus_micros，固定提成模式可加 tl_bonus_micros。四种指标只用于命中判断，每次命中直接取该档固定奖金（−(2^63−1) 至 2^63−1 的整数 micros），不按比例或笔数乘算。全程整数试算，不入账。
 - GET `/api/cases/performance/export` 使用相同筛选与试算逻辑。UTF-8 BOM CSV 每个主体一行，含 staff_country 和 count_recovery_rate_bps，buckets 为分阶段或分账龄 JSON，文本前导公式字符加单引号转义。导出不含证件、手机号或原始导入行。
 
-## 员工工资与奖金逐日明细账（payroll v2）
+## 员工工资与奖金逐日明细账（payroll v3）
 
 ### 存储与访问
 
-- 本模块提供实时查询，不做结算或转账。依赖 staff v5 和 cases v2。由数据库所有者显式执行 `deploy/install-payroll.sql`，以单事务登记 module_migrations('payroll',2)，保留 v1 日薪标准、解绑裁定和调整，新增每日标记、阶段设置及组长薪资配置，不回填历史数据。重复安装保留记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对六表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
+- 本模块提供实时查询，不做结算或转账。依赖 staff v5 和 cases v2。由数据库所有者显式执行 `deploy/install-payroll.sql`，在单事务内支持新装及 v1、v2 升级。module_migrations 保留 payroll 1、2，登记 3。已有组长配置默认为 points，金额原值不变，不回填出勤。重复安装保留各版本记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对七表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
 - admin 指定团队，team_admin 须为本队活跃管理员且有 case_import、manage。写操作按用户 ID 升序锁操作人与团队并复验会话和授权。团队导出（含日薪模板）还要求 export。员工端要求有效 staff_member、完成首登改密、未拉黑并在 staff 允许的访问期限内，仅展示本人，隐藏作废项、调整 ID 和内部操作人。响应禁止缓存。
 - 每个 stage=confirmed 的员工每个 VE 日显示一行，包括无业务日及离职员工。时间戳存 naive UTC，业务日使用 America/Caracas。按周为 ISO 周一至周日（YYYY-Www），按半月为 1–15 日和 16 日至月末（YYYY-MM-H1/H2）。提供含本期在内的最近 26 期，也支持指定对齐起止日期，最多 16 天。周期只用于筛选，不创建周期实体或工资快照。同一天在两种查询中读取相同的绑定、裁定、调整和业务数据。**历史显示会随生效标准、激活规则、档案、绑定、阶段、委案、回款、裁定和调整变化。** 如需保留某次查询结果，可导出当次工作簿。
 
@@ -776,7 +776,12 @@ cases v2 沿用原有权限和既有数据。系统管理员必须指定团队�
 - 每甲方、阶段、日期，按有有效业务且出勤的本队员工比较规则指标。无规则或同组指标不同则统一按实收金额；并列最高均提示，不含 SIN_ETAPA。提示不自动发奖。Top1（外部第一）、Top2（内部第一）每日互斥，可清除。按当日底薪阶段和员工国家从 payroll_stage_settings 取默认金额，允许根据账号数手动调整，保存当日金额，后续修改默认值不覆盖已确认金额。
 - 新保存的区间规则按员工国家锁定组长奖金。BO（BOB）必须为 tl_mode=percent、tl_rate_bps=1000，禁止逐档填写 tl_bonus_micros。按员工当日绩效奖与排名奖之和的 10% 计算，合并同一比例的奖励后以整数 micros 向下取整，排名奖只按底薪阶段计一次。VE（USDT）必须为 tl_mode=fixed，禁止 tl_rate_bps，命中档位取带符号的 tl_bonus_micros，未填为 0。历史规则按原配置读取，不补写或重算其规则定义。
 - 同一团队内，区间规则新建和复制按（甲方、阶段或账龄、员工国家）查重。团队通用规则单独判重，未启用的已保存版本也占用组合。复制全部规则或单块后必须消除所有重复组合。通过“查看”修改原规则并保存新版本时，提交 previous_version_id，仅可沿用该版本仍为最新的组合，内容须变化。新版本需另行启用，原版本保留。
-- 每位出勤员工每日按底薪阶段、国家取一次 points_weight_hundredths，100 表示 1 分。按档案所属组长、国家分别汇总实际积分与提成。payroll_lead_configs 选择同团队、组长、国家、周期类型且 effective_from 不晚于期末的最新配置。周期目标 = 每日积分目标 × 实际日历天数，积分工资 = 周期底薪 × 实际积分 // 周期目标，不封顶。缺配置提示且积分工资为零。组长应发 = 积分工资 + 提成。员工筛选后仅汇总可见贡献，目标不变，USDT 与 BOB 分开计算。每日多甲方业绩按甲方币种单列。
+- 每位出勤员工每日按底薪阶段、国家取一次 points_weight_hundredths，100 表示 1 分。按档案所属组长、国家分别汇总实际积分与提成。payroll_lead_configs 选择同团队、组长、国家、周期类型且 effective_from 不晚于期末的最新配置。缺少配置时底薪为零并提示。组长应发 = 组长底薪 + Bono TL，USDT 与 BOB 分开计算。每日多甲方业绩按甲方币种单列。
+- `period_base_micros` 在 weekly 为周底薪，基数天数 B = 7。在 semimonthly 为月薪基数，B = 当月实际日历天数（28、29、30 或 31）。旧半月配置按原金额作为月薪基数读取，升级前应核对是否需另设生效配置。金额全程使用整数 micros，每期只在最后整除一次。
+- `pay_mode=points` 为默认积分制。日目标 T 必须大于零，展示目标为 T × 当期完整日历天数；计薪分母 `points_denominator_hundredths` 为 T × B。底薪 = 基数 × 截至 VE 今日实际积分 // (T × B)，不封顶。员工关键词与待裁定筛选仅改变可见员工贡献及提成，不改变目标和分母。
+- `pay_mode=protected` 按组长本人上班天数计薪，日目标固定为零。计薪起点取期初和配置生效日的较晚者，终点取期末和 VE 今日的较早者，含首尾，空区间计零。底薪 = 基数 × 上班半天数 // (2 × B)。员工筛选不折减保护底薪，Bono TL 仍按可见员工原规则累加。例如 31 天月份月薪 600，下半月满勤 16 天得 309.677419，休半天得 300.000000。
+- `payroll_lead_daily_marks` 按团队、组长和 VE 自然日唯一，不分国家。缺省或 present 计 2 个半天，half 计 1，off 与 absent 计 0。管理端可查询当期每日标记，仅可修改截至 VE 今日的考勤，updated_at 存 naive UTC。组长本人出勤不改变员工考勤、积分和提成。员工门户不返回组长配置、考勤或薪资。
+- 未传员工关键字且未筛选待裁定时，按组长和国家筛选纳入期末已有配置、名下零员工的在职组长，员工合计为零。Excel 的 Resumen_Lideres 与页面同口径，显示计薪方式、保护期上班天数与基数天数、积分、目标、底薪、提成、应发及配置状态。
 
 ### 阶段录入与统计查询补充
 - 甲方阶段允许仅填代号，新增默认同名且排序为 0，编辑省略字段保留原值。旧名称和批量模板继续兼容。

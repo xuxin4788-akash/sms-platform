@@ -92,9 +92,36 @@ CREATE TABLE IF NOT EXISTS payroll_lead_configs (
 );
 INSERT INTO module_migrations(module,version,applied_at) VALUES ('payroll',2,CURRENT_TIMESTAMP)
  ON CONFLICT(module,version) DO NOTHING;
+-- BEGIN PAYROLL V3
+DO $upgrade$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='payroll_lead_configs'::regclass
+                AND attname='pay_mode' AND NOT attisdropped) THEN
+    ALTER TABLE payroll_lead_configs
+      DROP CONSTRAINT IF EXISTS payroll_lead_configs_daily_points_target_hundredths_check,
+      ADD COLUMN pay_mode TEXT NOT NULL DEFAULT 'points'
+        CONSTRAINT payroll_lead_mode CHECK(pay_mode IN ('points','protected')),
+      ADD CONSTRAINT payroll_lead_target CHECK(
+        (pay_mode='points' AND daily_points_target_hundredths>0) OR
+        (pay_mode='protected' AND daily_points_target_hundredths=0));
+ END IF;
+END $upgrade$;
+-- BEGIN LEAD MARKS
+CREATE TABLE IF NOT EXISTS payroll_lead_daily_marks (
+    team_id INTEGER NOT NULL REFERENCES users(id),
+    lead_id INTEGER NOT NULL REFERENCES users(id),
+    work_date_ve TEXT NOT NULL,
+    attendance TEXT NOT NULL DEFAULT 'present'
+      CONSTRAINT payroll_lead_attendance CHECK(attendance IN ('present','half','off','absent')),
+    updated_by INTEGER NOT NULL REFERENCES users(id),
+    updated_at TIMESTAMP NOT NULL,
+    UNIQUE(team_id, lead_id, work_date_ve)
+);
+INSERT INTO module_migrations(module,version,applied_at) VALUES ('payroll',3,CURRENT_TIMESTAMP)
+ ON CONFLICT(module,version) DO NOTHING;
 -- END PAYROLL
-REVOKE ALL ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments, payroll_daily_marks, payroll_stage_settings, payroll_lead_configs FROM PUBLIC, sms_runtime;
-GRANT SELECT, INSERT, UPDATE ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments, payroll_daily_marks, payroll_stage_settings, payroll_lead_configs TO sms_runtime;
+REVOKE ALL ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments, payroll_daily_marks, payroll_stage_settings, payroll_lead_configs, payroll_lead_daily_marks FROM PUBLIC, sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments, payroll_daily_marks, payroll_stage_settings, payroll_lead_configs, payroll_lead_daily_marks TO sms_runtime;
 -- BEGIN PAYROLL CONTRACT
 DO $legacy$
 BEGIN
@@ -108,7 +135,7 @@ DECLARE r record; obj regclass; priv text;
 BEGIN
  IF (SELECT max(version) FROM module_migrations WHERE module='staff') IS DISTINCT FROM 5
  OR (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 2
- OR (SELECT max(version) FROM module_migrations WHERE module='payroll') IS DISTINCT FROM 2
+ OR (SELECT max(version) FROM module_migrations WHERE module='payroll') IS DISTINCT FROM 3
  THEN RAISE EXCEPTION 'Invalid payroll dependencies or version'; END IF;
  IF has_schema_privilege('sms_runtime',current_schema(),'CREATE') OR has_database_privilege('sms_runtime',current_database(),'CREATE')
  THEN RAISE EXCEPTION 'Excess runtime privileges'; END IF;
@@ -140,13 +167,20 @@ BEGIN
           'FOREIGN KEY (updated_by) REFERENCES users(id)',
           'UNIQUE (team_id, stage_id, country)',
           'FOREIGN KEY (team_id, stage_id) REFERENCES case_stages(team_id, id)']),
+ ('payroll_lead_daily_marks',
+    ARRAY['team_id:integer!', 'lead_id:integer!', 'work_date_ve:text!', 'attendance:text!',
+          'updated_by:integer!', 'updated_at:timestamp without time zone!'],
+    ARRAY['FOREIGN KEY (team_id) REFERENCES users(id)',
+          'FOREIGN KEY (lead_id) REFERENCES users(id)',
+          'FOREIGN KEY (updated_by) REFERENCES users(id)',
+          'UNIQUE (team_id, lead_id, work_date_ve)']),
  ('payroll_lead_configs',
     ARRAY['team_id:integer!',
           'lead_id:integer!',
           'country:text!',
           'cycle_type:text!',
           'effective_from:text!',
-          'daily_points_target_hundredths:integer!',
+          'daily_points_target_hundredths:integer!', 'pay_mode:text!',
           'period_base_micros:bigint!',
           'updated_by:integer!',
           'updated_at:timestamp without time zone!'],
@@ -204,6 +238,24 @@ BEGIN
       SELECT FROM pg_class t CROSS JOIN LATERAL aclexplode(t.relacl) a WHERE t.oid=obj AND a.grantee=0)
    THEN RAISE EXCEPTION 'Invalid public or column privileges'; END IF;
  END LOOP;
+ FOR r IN SELECT * FROM (VALUES
+   ('payroll_lead_configs','payroll_lead_mode',
+    $$CHECK ((pay_mode = ANY (ARRAY['points'::text, 'protected'::text])))$$),
+   ('payroll_lead_configs','payroll_lead_target',
+    $$CHECK ((((pay_mode = 'points'::text) AND (daily_points_target_hundredths > 0)) OR ((pay_mode = 'protected'::text) AND (daily_points_target_hundredths = 0))))$$),
+   ('payroll_lead_daily_marks','payroll_lead_attendance',
+    $$CHECK ((attendance = ANY (ARRAY['present'::text, 'half'::text, 'off'::text, 'absent'::text])))$$)
+ ) AS checks(tab,key,definition) LOOP
+   IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass(r.tab) AND conname=r.key
+       AND convalidated AND pg_get_constraintdef(oid)=r.definition)
+   THEN RAISE EXCEPTION 'Invalid payroll check %',r.key; END IF;
+ END LOOP;
+ IF EXISTS (SELECT FROM pg_constraint WHERE conrelid='payroll_lead_configs'::regclass
+            AND pg_get_constraintdef(oid)='CHECK ((daily_points_target_hundredths > 0))')
+ OR (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND
+     ((table_name='payroll_lead_configs' AND column_name='pay_mode' AND column_default=$$'points'::text$$)
+      OR (table_name='payroll_lead_daily_marks' AND column_name='attendance' AND column_default=$$'present'::text$$))) <> 2
+ THEN RAISE EXCEPTION 'Invalid payroll mode or defaults'; END IF;
  FOR r IN SELECT * FROM (VALUES ('team','team_id'),('profile','profile_id')) AS idx(suffix,col) LOOP
    IF NOT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('payroll_adjustments_'||r.suffix)
        AND indrelid='payroll_adjustments'::regclass AND indisvalid AND indisready AND indpred IS NULL

@@ -27,7 +27,7 @@ try:
     c.execute(cases_contract())
     from payroll.schema import contract as payroll_contract
     c.execute(payroll_contract())
-    print("工资逐日明细账 v2 字段、外键、索引与最小权限检查通过")
+    print("工资逐日明细账 v3 字段、外键、索引与最小权限检查通过")
     print("分案与回款 v2 权限、规则冻结及去重索引检查通过")
     print("档案 v5 全部字段、权限及索引契约通过")
     specs={

@@ -63,6 +63,13 @@ class Contract(base.PolicyTest):
             install(db)
             if db.db_type == 'postgres':
                 db.execute(schema.contract())
+                # Recheck with the same column visibility as the read-only deployment probe.
+                namespace = db.execute('SELECT current_schema() AS n').fetchone()['n']
+                db.execute(f'GRANT USAGE ON SCHEMA "{namespace}" TO sms_runtime')
+                db.execute('GRANT SELECT ON module_migrations TO sms_runtime')  # From the staff owner install
+                db.execute('SET LOCAL ROLE sms_runtime')
+                db.execute(schema.contract())
+                db.rollback()
                 tables = db.execute(
                     "SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename LIKE 'payroll_%'"
                 ).fetchall()
@@ -75,6 +82,7 @@ class Contract(base.PolicyTest):
                         'payroll_daily_marks',
                         'payroll_stage_settings',
                         'payroll_lead_configs',
+                        'payroll_lead_daily_marks',
                     },
                 )
                 for table in ('payroll_periods', 'payroll_entries', 'payroll_daily_items'):
@@ -433,9 +441,44 @@ class PayrollUpgrade(base.PolicyTest):
                 (uid, uid),
             )
             db.commit()
-            for version in (1, 2, 2):
+            for version in (1, 2, 3, 3):
                 if version == 2:
+                    v2 = (
+                        schema.SCRIPT.read_text()
+                        .split('-- BEGIN PAYROLL V2')[1]
+                        .split('-- BEGIN PAYROLL V3')[0]
+                    )
+                    for stmt in v2.split(';'):
+                        if stmt.strip():
+                            db.execute(stmt)
+                    db.execute(
+                        """INSERT INTO payroll_lead_configs VALUES
+                        (?,?,'ve','weekly','2026-01-01',100,777,?,CURRENT_TIMESTAMP)""",
+                        (uid, uid, uid),
+                    )
+                    db.commit()
+                if version == 3:
                     schema.init(db, runtime=True)
+                    if db.db_type == 'postgres':
+                        db.execute(schema.contract())
+                    old = db.execute('SELECT * FROM payroll_lead_configs').fetchone()
+                    self.assertEqual(
+                        (old['pay_mode'], old['daily_points_target_hundredths'], old['period_base_micros']),
+                        ('points', 100, 777),
+                    )
+                    self.assertEqual(
+                        [
+                            r['version']
+                            for r in db.execute(
+                                "SELECT version FROM module_migrations WHERE module='payroll' ORDER BY version"
+                            ).fetchall()
+                        ],
+                        [1, 2, 3],
+                    )
+                    db.commit()
+                    with self.assertRaises(Exception):
+                        db.execute("UPDATE payroll_lead_configs SET pay_mode='protected'")
+                    db.rollback()
                 self.assertEqual(
                     db.execute(
                         "SELECT max(version) v FROM module_migrations WHERE module='payroll'"
@@ -578,7 +621,7 @@ class Incentives(base.PolicyTest):
         for secret in (
             'recruiter_id',
             'recruiter_name',
-            'tl_bonus',
+            'tl_bonus', 'pay_mode', 'lead_worked_days_halves', 'points_salary_micros', 'period_base_micros',
             'acta_halves',
             'profile_id',
             'stage_id',
@@ -588,3 +631,170 @@ class Incentives(base.PolicyTest):
         ):
             self.assertNotIn(secret, receipt.text)
         put('marks', mark, 403)
+
+
+class LeadPay(base.PolicyTest):
+    def check_policy(self, a):
+        from datetime import date
+        from unittest.mock import patch
+        from openpyxl import load_workbook
+        from payroll import calc
+
+        ids = seed(a, incentives=True)
+        lid, team = ids['lead'], ids['boss']
+        c = a.app.test_client()
+        with c.session_transaction() as session:
+            session.update(user_id=team, session_token='pay')
+        root = '/api/payroll/'
+        config = dict(
+            lead_id=lid,
+            country='ve',
+            cycle_type='semimonthly',
+            effective_from='2026-01-01',
+            daily_points_target_hundredths=1000,
+            period_base_micros=600_000_000,
+        )
+        for key, length, expected in [
+            ('2026-01-H1', 15, 290322580),
+            ('2026-01-H2', 16, 309677419),
+            ('2026-02-H1', 15, 321428571),
+            ('2026-02-H2', 13, 278571428),
+            ('2024-02-H2', 14, 289655172),
+            ('2026-04-H1', 15, 300000000),
+            ('2026-04-H2', 15, 300000000),
+            ('2026-W02', 7, 600000000),
+        ]:
+            period = calc.selected(
+                dict(cycle='weekly' if 'W' in key else 'semimonthly', period=key), date(2026, 1, 1)
+            )
+            for mode in ('points', 'protected'):
+                cfg = dict(
+                    config,
+                    pay_mode=mode,
+                    effective_from='2023-01-01',
+                    daily_points_target_hundredths=1000 if mode == 'points' else 0,
+                )
+                result = calc.lead_pay(
+                    period,
+                    dict(lead_id=lid, actual_points_hundredths=1000 * length, tl_bonus_micros=7),
+                    cfg,
+                    {},
+                    '2027-01-01',
+                )
+                self.assertEqual(result['points_salary_micros'], expected, (key, mode))
+                self.assertEqual(result['lead_total_micros'], expected + 7)
+                if mode == 'points':
+                    self.assertEqual(result['period_points_target_hundredths'], length * 1000)
+
+        def put(path, body, status=200):
+            response = c.put(root + path, json=body)
+            self.assertEqual(response.status_code, status, response.data)
+            return response.json
+
+        def groups(params):
+            return {g['country']: g for g in c.get(root + 'report' + params).json['groups']}
+
+        clock = self.enterContext(patch('payroll.calc.today', return_value=date(2026, 1, 31)))
+        put('lead-configs', dict(config, daily_points_target_hundredths=0), 400)
+        put('lead-configs', dict(config, pay_mode='other'), 400)
+        put(
+            'stage-settings',
+            dict(stage_id='s', country='bo', points_weight_hundredths=1000, top1_micros=0, top2_micros=0),
+        )
+        put('lead-configs', dict(config, country='bo'))
+        points = groups('?cycle=semimonthly&period=2026-01-H2')['bo']
+        self.assertEqual(
+            (
+                points['pay_mode'],
+                points['period_points_target_hundredths'],
+                points['points_denominator_hundredths'],
+                points['points_salary_micros'],
+            ),
+            ('points', 16000, 31000, 309677419),
+        )
+        protected = dict(config, pay_mode='protected')
+        for cc in ('ve', 'bo'):
+            saved = put('lead-configs', dict(protected, country=cc))
+            self.assertTrue(all(r['daily_points_target_hundredths'] == 0 for r in saved['configs'] if r['country'] == cc))
+        h1 = '?cycle=semimonthly&period=2026-01-H1'
+        h2 = h1.replace('H1', 'H2')
+        for cc, g in groups(h1).items():
+            self.assertNotEqual(g['tl_bonus_micros'], 0, cc)
+            self.assertEqual(g['lead_total_micros'], 290322580 + g['tl_bonus_micros'])
+        self.assertEqual(groups(h2)['ve']['points_salary_micros'], 309677419)
+        mark = dict(lead_id=lid, work_date_ve='2026-01-18', attendance='half')
+        for state, pay in [('off', 290322580), ('absent', 290322580), ('half', 300000000)]:
+            put('lead-marks', dict(mark, attendance=state))
+            self.assertEqual([g['points_salary_micros'] for g in groups(h2).values()], [pay, pay])
+        put('lead-marks', dict(mark, attendance='invalid'), 400)
+        put('lead-marks', dict(mark, work_date_ve='2026-02-01'), 400)
+        put('lead-marks', dict(mark, team_id=ids['other']), 403)
+        put('lead-marks', dict(mark, lead_id=ids['other']), 403)
+        path = root + f'leads/{lid}/days' + h2
+        self.assertEqual(c.get(path + '&team_id=' + str(ids['other'])).status_code, 403)
+        put('lead-configs', dict(protected, effective_from='2026-01-18'))
+        clock.return_value = date(2026, 1, 19)
+        items = c.get(path + '&country=ve').json['items']
+        self.assertEqual([r['work_date_ve'] for r in items if r['payable']], ['2026-01-18', '2026-01-19'])
+        self.assertEqual(items[2]['attendance'], 'half')
+        self.assertFalse(items[-1]['editable'])
+        self.assertEqual(groups(h2)['ve']['lead_worked_days_halves'], 3)
+        self.assertEqual(groups(h2)['bo']['lead_worked_days_halves'], 7)
+        clock.return_value = date(2026, 1, 15)
+        self.assertEqual(groups(h2)['ve']['points_salary_micros'], 0)
+        clock.return_value = date(2026, 1, 31)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_profiles SET lead_id=NULL WHERE team_id=?", (team,))
+            db.commit()
+        chosen = h2 + f'&lead_id={lid}&country=bo'
+        with a.app.app_context():
+            db = a.get_db()
+            schema.init(db, runtime=True)
+            db.commit()
+            row = db.execute('SELECT * FROM payroll_lead_daily_marks').fetchall()
+            self.assertEqual(len(row), 1)
+            self.assertEqual((row[0]['attendance'], row[0]['updated_by']), ('half', team))
+            if db.db_type == 'postgres':
+                db.execute('GRANT DELETE ON payroll_lead_daily_marks TO sms_runtime')
+                with self.assertRaisesRegex(Exception, 'privileges'):
+                    db.execute(schema.contract())
+                db.rollback()
+                db.execute('ALTER TABLE payroll_lead_configs DROP CONSTRAINT payroll_lead_target')
+                with self.assertRaisesRegex(Exception, 'payroll_lead_target'):
+                    db.execute(schema.contract())
+                db.rollback()
+
+        empty = groups(chosen)['bo']
+        self.assertEqual((empty['count'], empty['lead_total_micros']), (0, 300000000))
+        for extra in ('&q=Ana', '&pending_unbind=1'):
+            self.assertEqual(groups(chosen + extra), {})
+        with c.session_transaction() as session:
+            session.update(user_id=ids['admin'], session_token='pay')
+        res = c.get(root + 'export' + chosen + '&team_id=' + str(team))
+        sheet = load_workbook(BytesIO(res.data))['Resumen_Lideres']
+        self.assertEqual(sheet.max_row, 2)
+        self.assertTrue(all(v.data_type == 's' for v in sheet[2]))
+        self.assertTrue({'Protección', '15.5 / 31', '300.000000'} <= {v.value for v in sheet[2]})
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("DELETE FROM access_grants WHERE subject_id=? AND capability='group_lead'", (lid,))
+            db.commit()
+        self.assertEqual(c.get(path + '&team_id=' + str(team)).status_code, 200)
+        self.assertEqual(c.get(root + 'report' + chosen + '&team_id=' + str(team)).json['groups'], [])
+        with c.session_transaction() as session:
+            session.update(user_id=ids['ve'], session_token='pay')
+        self.assertEqual(c.get(path).status_code, 403)
+        put('lead-marks', mark, 403)
+        receipt = c.get('/api/staff-portal/payroll' + h2)
+        self.assertEqual(receipt.status_code, 200)
+        for field in (
+            'pay_mode',
+            'lead_worked_days_halves',
+            'period_base_days',
+            'lead_total_micros',
+            'points_salary_micros',
+            'points_denominator_hundredths',
+            'tl_bonus_micros',
+        ):
+            self.assertNotIn(field, receipt.text)

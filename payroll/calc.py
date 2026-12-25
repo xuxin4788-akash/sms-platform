@@ -77,6 +77,65 @@ def selected(args, day):
     return result
 
 
+LEAD_HALVES = {'present': 2, 'half': 1, 'off': 0, 'absent': 0}
+
+
+def lead_calendar(period):
+    start = calendar_day(period['date_from'])
+    n = (calendar_day(period['date_to']) - start).days + 1
+    return [(start + timedelta(days=i)).isoformat() for i in range(n)]
+
+
+def lead_inputs(db, team, period, lead_id=None):
+    configs, marks = {}, {}
+    scope = ' AND lead_id=?' if lead_id is not None else ''
+    extra = (lead_id,) if lead_id is not None else ()
+    for r in db.execute(
+        """SELECT * FROM payroll_lead_configs WHERE team_id=? AND cycle_type=?
+           AND effective_from<=?""" + scope + ' ORDER BY effective_from DESC',
+        (team, period['cycle'], period['date_to'], *extra),
+    ).fetchall():
+        configs.setdefault((r['lead_id'], r['country']), r)
+    for r in db.execute(
+        """SELECT lead_id,work_date_ve,attendance FROM payroll_lead_daily_marks
+           WHERE team_id=? AND work_date_ve BETWEEN ? AND ?""" + scope,
+        (team, period['date_from'], period['date_to'], *extra),
+    ).fetchall():
+        marks[r['lead_id'], r['work_date_ve']] = r['attendance']
+    return configs, marks
+
+
+def lead_pay(period, group, config, marks, as_of):
+    dates = lead_calendar(period)
+    start = calendar_day(dates[0])
+    base_days = 7 if period['cycle'] == 'weekly' else monthrange(start.year, start.month)[1]
+    mode = config['pay_mode'] if config else None
+    daily_target = config['daily_points_target_hundredths'] if config else 0
+    base = config['period_base_micros'] if config else 0
+    denominator = daily_target * base_days
+    halves = 0
+    if mode == 'protected':
+        halves = sum(
+            LEAD_HALVES[marks.get((group['lead_id'], day), 'present')]
+            for day in dates
+            if config['effective_from'] <= day <= as_of
+        )
+        salary = base * halves // (2 * base_days)
+    else:
+        salary = base * group['actual_points_hundredths'] // denominator if denominator else 0
+    return dict(
+        pay_mode=mode,
+        period_base_days=base_days,
+        lead_worked_days_halves=halves,
+        period_points_target_hundredths=daily_target * len(dates),
+        points_denominator_hundredths=denominator,
+        period_base_micros=base,
+        missing_config=not config,
+        points_salary_micros=integer(salary),
+        lead_total_micros=signed(salary + group['tl_bonus_micros']),
+    )
+
+
 def calculate_bonus(client, rule, spec, cc, bucket, part):
     if spec.get('mode') != 'interval':
         return None
@@ -262,10 +321,10 @@ def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=No
     )
 
 
-def ledger(db, team, period, person=None, *, portal=False):
+def ledger(db, team, period, person=None, *, portal=False, as_of=None):
     """Calculate one shared day model without materializing periods or pay rows."""
     lo, hi = period['date_from'], period['date_to']
-    as_of = today().isoformat()
+    as_of = as_of or today().isoformat()
     start, end = ve_day_utc_bounds(lo, hi)
     people = {person['id']: person} if person else payroll_people(db, team)
     hints = dict(unmatched_count=0, unassigned_stage_count=0)
