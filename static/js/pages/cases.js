@@ -252,13 +252,15 @@ async function mount(host) {
                     <p role="alert"></p></form>`;
                 const form=dialog.querySelector('form');
                 for(const key of ['code','name','country','currency'])form.elements[key].value=c[key];
-                form.querySelector('[type=button]').onclick=()=>dialog.close();
+                const cancel=form.querySelector('[type=button]');
+                cancel.onclick=()=>{if(!cancel.disabled)dialog.close();};
+                dialog.oncancel=e=>{if(cancel.disabled)e.preventDefault();};
                 dialog.onclose=()=>dialog.remove();
                 form.onsubmit=async e=>{
                     e.preventDefault();
                     const save=form.querySelector('.selected');
                     if(save.disabled)return;
-                    save.disabled=true;
+                    save.disabled=cancel.disabled=true;
                     try{
                         await post('clients/'+id,{code:form.elements.code.value,name:form.elements.name.value},'PUT');
                         dialog.close();
@@ -266,7 +268,7 @@ async function mount(host) {
                     }catch(err){
                         form.querySelector('p').textContent=err.message.startsWith('HTTP 409')?
                             window.panelText('El código ya existe.'):err.message;
-                    }finally{save.disabled=false;}
+                    }finally{save.disabled=cancel.disabled=false;}
                 };
                 dialog.showModal();
             };
@@ -375,6 +377,7 @@ async function mount(host) {
                 const old=labeled.find(c=>c.id===id&&!c.is_active);
                 if(old){
                     const option=new Option(old.name,id);
+                    option.setAttribute('translate','no');
                     option.dataset.legacy='';
                     option.disabled=true;
                     f.client_id.add(option);
@@ -433,7 +436,7 @@ async function mount(host) {
                 <fieldset data-upload-map hidden></fieldset>
                 <button class="selected" disabled>Vista previa</button></form><section></section>`;
             const form=$('form'), f=form.elements, result=$('section');
-            let revision=0,mapping;
+            let revision=0,mapping,ruleId;
             const holder=$('[data-upload-map]'), preview=$('form button.selected');
             function clear(){revision++;result.replaceChildren();}
             form.oninput=clear;
@@ -454,7 +457,8 @@ async function mount(host) {
                     preview.disabled=!mapping?.valid();
                 };
                 mapping=null;
-                mapping=mappingEditor(area,{kind,file,spec:rule?JSON.parse(rule.spec_json):{},probe,change});
+                ruleId=rule?.id;
+                mapping=mappingEditor(area,{kind,file,ruleId,spec:rule?JSON.parse(rule.spec_json):{},probe,change});
             }
             f.file.onchange=f.kind.onchange=f.rule_version_id.onchange=detect;
             f.client_id.onchange=()=>{
@@ -474,8 +478,8 @@ async function mount(host) {
                 if(mapping.changed()){
                     data.delete('rule_version_id');
                     data.set('override',JSON.stringify(mapping.value()));
-                }
-                if (!data.get('rule_version_id')) data.delete('rule_version_id');
+                }else if(ruleId)data.set('rule_version_id',ruleId);
+                else data.delete('rule_version_id');
                 const p=await post('imports/preview',data);
                 if (seq!==revision) return;
                 result.innerHTML=summary(p)+

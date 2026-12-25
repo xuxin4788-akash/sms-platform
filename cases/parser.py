@@ -205,12 +205,17 @@ def field_aliases(field):
     return [norm(field), *map(norm, ALIASES[field].split('|'))]
 
 
-def headers(data, filename, spec, kind=None):
+def headers(data, filename, spec, kind=None, case_aliases=None):
     """Return only a bounded header projection. Never include sample rows."""
     require(0 < len(data) <= LIMIT and (kind is None or kind in KIND_FIELDS))
     sheets = []
     target = spec.get('header_row')
-    case_names = set(field_aliases('external_case_id'))
+    case_names = field_aliases('external_case_id')
+    if case_aliases:
+        names = [case_aliases] if isinstance(case_aliases, str) else case_aliases
+        case_names = [norm(name) for name in names if norm(name)] + case_names
+        # CSV delimiter scoring and header detection must recognize the same names.
+        spec = dict(spec, columns={'external_case_id': case_names})
     best, index, previous_width = [], None, 0
     with closing(stream(data, filename, spec, sheets)) as rows:
         for i, cells in enumerate(islice(rows, target or 15), 1):
@@ -240,7 +245,8 @@ def headers(data, filename, spec, kind=None):
     fields = KIND_FIELDS[kind] if kind else ALIASES
     suggested = {}
     for field in sorted(fields):
-        for alias in field_aliases(field):
+        candidates = case_names if field == 'external_case_id' else field_aliases(field)
+        for alias in candidates:
             if alias in positions:
                 suggested[field] = positions[alias]
                 break
@@ -256,8 +262,10 @@ def records(data, filename, spec, kind=None):
     for field in sorted(fields & mapping.keys()):
         aliases = mapping[field]
         explicit[field] = [norm(v) for v in (aliases if isinstance(aliases, list) else [aliases])]
-    defaults = {k: field_aliases(k) for k in sorted(fields - mapping.keys())}
+    automatic = fields - mapping.keys() - set(spec.get('ignored_columns', ()))
+    defaults = {k: field_aliases(k) for k in sorted(automatic)}
     case_aliases = explicit.get('external_case_id', defaults.get('external_case_id'))
+    require(case_aliases)
     header = None
     count = 0
     for i, cells in enumerate(stream(data, filename, spec), 1):

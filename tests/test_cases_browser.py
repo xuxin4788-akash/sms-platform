@@ -181,18 +181,38 @@ class CasesBrowser(unittest.TestCase):
                                                    buffer=buf.getvalue()))
             p.select_option('[data-opt=sheet_name]', 'Cobros')
             expect(p.locator('[data-column=paid_amount]')).to_have_value('Pago')
-            p.select_option('[data-opt=sheet_name]', '')
+            p.set_input_files('[data-sample]', dict(name='test.csv', mimeType='text/csv',
+                                                   buffer=b'Caso,DeudaX\nB,5'))
+            expect(p.locator('[data-opt=sheet_name]')).to_be_disabled()
+            expect(p.locator('[data-map] pre')).not_to_contain_text('sheet_name')
             expect(p.locator('[data-map-status]')).to_be_empty()
             p.fill('.case-panel input[name=name]', 'Mapping')
             p.click('.case-panel form button.selected')
             p.click('[data-action=activate]')
             expect(p.locator('.case-panel .case-scroll tbody')).to_contain_text('Activo')
             p.click('[data-id=upload]')
+            # The active mapping expects tramo. A missing optional column switches to override.
+            p.set_input_files('.case-panel input[type=file]', dict(
+                name='partial.csv', mimeType='text/csv', buffer=b'caso,DeudaX,agente,Saldo\nB,42,missing,99'))
+            notice = p.locator('[data-map-notice]')
+            expect(notice).to_contain_text('bucket')
+            expect(notice).to_be_visible()
+            preview = '.case-panel article > section'
+            p.click('.case-panel form button.selected')
+            expect(p.locator(preview)).to_contain_text('99.00')
+            expect(p.locator('[data-column=total_due]')).to_have_value('Saldo')
+            p.select_option('[data-column=total_due]', '')
+            p.click('.case-panel form button.selected')
+            expect(p.locator(preview)).to_contain_text('42.00')
+            expect(p.locator(preview)).not_to_contain_text('99.00')
             p.set_input_files(
                 '.case-panel input[type=file]',
                 dict(name='test.csv', mimeType='text/csv', buffer=b'caso,DeudaX,agente,tramo\nA,42,missing,S1'),
             )
-            p.click('.case-panel form button')
+            expect(notice).to_be_hidden()
+            with p.expect_response(lambda r: '/imports/preview?' in r.url) as response:
+                p.click('.case-panel form button')
+            self.assertTrue(response.value.json()['rule_version_id'])
             expect(p.locator('select[data-column=principal]')).to_have_value('DeudaX')
             p.click('[data-action=commit]')
             p.click('[data-action=detail]')
@@ -233,6 +253,7 @@ class CasesBrowser(unittest.TestCase):
             expect(panel.locator('[data-mode]')).to_have_count(0)
             expect(panel.locator('.bonus-grid th')).to_have_count(3)
             bucket = panel.locator('select[data-key=bucket]')
+            expect(bucket.locator('option[value=S1]')).to_have_attribute('translate', 'no')
             bucket.select_option('S1')
             panel.locator('[name=client_id]').select_option(index=2)
             expect(bucket).to_have_value('')
@@ -321,6 +342,7 @@ class CasesBrowser(unittest.TestCase):
             expect(panel.locator('[name=client_id]')).not_to_contain_text('Demo')
             panel.locator('tr').filter(has_text='Interval - copia').locator('[data-action=view]').click()
             expect(panel.locator('[name=client_id] option:checked')).to_contain_text('(Inactivo)')
+            expect(panel.locator('[name=client_id] option:checked')).to_have_attribute('translate', 'no')
             expect(panel.locator('form > button.selected')).to_be_disabled()
             p.click('#payroll-home')
             p.click('[data-op=bonus-rules]')

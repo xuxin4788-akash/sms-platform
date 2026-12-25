@@ -59,11 +59,15 @@ def mapping(s):
     require(
         set(s)
         <= set(
-            'columns sheet_name header_row skip_summary_rows date_formats decimal_sep default_currency bucket_ranges repayment_dedup_fields match_extension'.split()
+            'columns ignored_columns sheet_name header_row skip_summary_rows date_formats decimal_sep default_currency bucket_ranges repayment_dedup_fields match_extension'.split()
         )
     )
     cols = s.get('columns', {})
     require(isinstance(cols, dict) and set(cols) <= FIELDS)
+    ignored = s.get('ignored_columns', [])
+    require(isinstance(ignored, list) and len(ignored) <= len(FIELDS))
+    require(all(isinstance(k, str) and k in FIELDS and k not in cols for k in ignored))
+    require(len(set(ignored)) == len(ignored))
     for v in cols.values():
         if isinstance(v, list):
             require(0 < len(v) <= 30)

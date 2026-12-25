@@ -427,8 +427,15 @@ def install(app, get_db, login_required):
             require(re.fullmatch('[0-9]{1,5}', body['header_row']))
             spec['header_row'] = int(body['header_row'])
             require(1 <= spec['header_row'] <= 50000)
-        response = jsonify(parser.headers(file.read(parser.LIMIT + 1), file.filename,
-                                          spec, body.get('kind') or None))
+        case_aliases = None
+        if body.get('rule_version_id'):
+            version = one(db, team, 'case_rule_versions', body['rule_version_id'])
+            require(version['kind'] == 'import_mapping')
+            saved = rules.validate('import_mapping', version['spec_json'])
+            case_aliases = saved.get('columns', {}).get('external_case_id')
+        response = jsonify(parser.headers(
+            file.read(parser.LIMIT + 1), file.filename, spec, body.get('kind') or None, case_aliases
+        ))
         response.headers['Cache-Control'] = 'private, no-store'
         return response
 

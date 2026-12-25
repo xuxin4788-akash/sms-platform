@@ -28,14 +28,15 @@ export function conflict(columns,kind){
 
 export function resolveColumns(spec,kind,{headers,suggested}){
     const selected={}, used=new Set();
+    const eligible=fields(kind).filter(key=>!spec.ignored_columns?.includes(key));
     const byName=new Map(headers.map(v=>[normalize(v),v]));
-    for(const key of fields(kind)){
+    for(const key of eligible){
         const names=aliases(spec.columns?.[key]);
         if(!names.length)continue;
         selected[key]=names.map(n=>byName.get(normalize(n))).find(Boolean)||'';
         used.add(selected[key]);
     }
-    for(const key of fields(kind)){
+    for(const key of eligible){
         if(!(key in selected)&&suggested[key]&&!used.has(suggested[key]))selected[key]=suggested[key];
     }
     return selected;
@@ -43,10 +44,51 @@ export function resolveColumns(spec,kind,{headers,suggested}){
 
 export function serialize(spec,columns,kind){
     const result={...spec,columns:{}};
+    const ignored=[];
     for(const key of fields(kind)){
         if(aliases(columns[key]).length)result.columns[key]=columns[key];
+        else if(spec.ignored_columns?.includes(key))ignored.push(key);
     }
+    if(ignored.length)result.ignored_columns=ignored;
+    else delete result.ignored_columns;
     return result;
+}
+
+// Keep the saved rule immutable. The probe may run repeatedly as the sheet changes.
+export function mappingState(spec,kind){
+    const original=spec.columns||{}, authored={...original};
+    const edits={...spec}, ignored=new Set(spec.ignored_columns);
+    let columns={...original}, dirty=false, unmatched=[];
+    function detect(info,sheet){
+        if(!sheet)delete edits.sheet_name;
+        const matches=resolveColumns({columns:authored,ignored_columns:[...ignored]},kind,info);
+        columns=kind?matches:{...matches,...authored};
+        if(kind){
+            const saved=resolveColumns(spec,kind,info);
+            unmatched=fields(kind).filter(k=>original[k]&&!saved[k]);
+        }
+    }
+    function select(key,value){
+        dirty=true;
+        columns[key]=authored[key]=value;
+        if(value)ignored.delete(key);
+        else if(kind)ignored.add(key);
+    }
+    function value(){
+        // A missing explicit alias must not fall back to a similarly named built-in column.
+        return serialize({...edits,ignored_columns:[...ignored,...unmatched]},columns,kind);
+    }
+    function draft(resolved){
+        const merged={...original};
+        for(const key of fields(kind)){
+            const actual=resolved.columns[key];
+            if(!actual)delete merged[key];
+            else if(!aliases(original[key]).some(a=>normalize(a)===normalize(actual)))merged[key]=actual;
+        }
+        return serialize({...resolved,ignored_columns:[...ignored,...unmatched]},merged);
+    }
+    return {edits,detect,select,value,draft,get columns(){return columns;},
+        get unmatched(){return unmatched;},changed:()=>dirty||unmatched.length>0};
 }
 
 const composite=['external_case_id','paid_date_ve','paid_amount_micros'];
@@ -54,11 +96,12 @@ const clash='Dos campos usan la misma columna.';
 const duplicate='Hay encabezados duplicados. Corrija el archivo.';
 const missing='Revise los campos obligatorios y la fecha del pago.';
 
-export function mappingEditor(root,{kind='',spec={},probe,change,file}){
+export function mappingEditor(root,{kind='',spec={},probe,change,file,ruleId}){
     const $=q=>root.querySelector(q);
     const upload=!!kind;
-    const original=spec.columns||{};
-    let columns={...original}, dirty=false, generation=0, problem='', pending=false, detected=false;
+    const state=mappingState(spec,kind);
+    const {edits,value}=state;
+    let optionsChanged=false, generation=0, problem='', pending=false, detected=false;
     root.innerHTML=`<legend>Mapa de columnas</legend>
         ${upload?'':'<label>Archivo de muestra<input type="file" accept=".csv,.xlsx" data-sample></label>'}
         <label>Hoja<select data-opt="sheet_name"></select></label>
@@ -68,12 +111,11 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file}){
         <label><input type="checkbox" data-opt="skip_summary_rows">Omitir totales</label>
         <label><input type="checkbox" data-opt="match_extension">Permitir coincidencia por extensión</label>
         ${kind==='assignment'?'':'<label>Deduplicación de pagos<select data-opt="dedup"><option value="">Automático</option><option value="combo">Combinación de caso, día e importe</option><option value="tx">Exigir ID de transacción</option></select></label>'}
-        <p data-map-status role="status"></p><div data-columns></div>
+        <p data-map-status role="status"></p>
+        <p data-map-notice role="status" hidden><span>Columnas de la regla no encontradas. Se usará el mapa visible.</span> <strong translate="no"></strong></p><div data-columns></div>
         ${upload?'':'<details><summary>JSON avanzado</summary><pre translate="no"></pre></details>'}`;
     const opt=key=>$('[data-opt="'+key+'"]');
     const sheet=opt('sheet_name'), row=opt('header_row'), status=$('[data-map-status]');
-    const edits={...spec};
-    const authored={...original};
     const initial={skip_summary_rows:true,...spec,dedup:spec.repayment_dedup_fields?.length===1?'tx':spec.repayment_dedup_fields?'combo':''};
     sheet.add(new Option('Automático',''));
     if(spec.sheet_name)sheet.add(new Option(spec.sheet_name,spec.sheet_name));
@@ -82,8 +124,11 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file}){
         if(el.type==='checkbox')el.checked=!!value;
         else el.value=value??'';
     }
-    const value=()=>serialize(edits,columns,kind);
     function validate(){
+        const {columns,unmatched}=state;
+        const notice=$('[data-map-notice]');
+        notice.hidden=pending||!!problem||!unmatched.length;
+        notice.querySelector('strong').textContent=unmatched.join(', ');
         const invalid=upload&&(!detected||!columns.external_case_id||kind==='repayment'&&
             (!columns.paid_amount||!(columns.paid_at||columns.paid_date_ve)||opt('dedup').value==='tx'&&!columns.external_tx_id));
         const error=problem||(conflict(columns,kind)?clash:invalid?missing:'');
@@ -97,6 +142,7 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file}){
         select.append(option);
     }
     function draw(headers=[]){
+        const {columns}=state;
         const holder=$('[data-columns]');
         holder.replaceChildren();
         if(!upload){
@@ -145,6 +191,7 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file}){
         const data=new FormData();
         data.set('file',sample);
         if(kind)data.set('kind',kind);
+        if(upload&&ruleId)data.set('rule_version_id',ruleId);
         if(sheet.value)data.set('sheet_name',sheet.value);
         if(row.value)data.set('header_row',row.value);
         pending=true;
@@ -163,8 +210,7 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file}){
             sheet.disabled=!info.sheets.length;
             row.placeholder=String(info.header_row);
             problem=info.duplicate_headers.length?window.panelText(duplicate)+' '+info.duplicate_headers.join(' · '):'';
-            const matches=resolveColumns({columns:authored},kind,info);
-            columns=upload?matches:{...matches,...authored};
+            state.detect(info,sheet.value);
             draw(info.headers);
         }catch(err){
             if(seq!==generation)return;
@@ -181,11 +227,10 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file}){
     root.oninput=e=>{
         const el=e.target, key=el.dataset.opt, field=el.dataset.column;
         if(!key&&!field)return;
-        dirty=true;
+        if(key)optionsChanged=true;
         if(field){
             const names=upload?el.value:parseAliases(el.value);
-            columns[field]=names.length===1&&!upload?names[0]:names;
-            authored[field]=columns[field];
+            state.select(field,names.length===1&&!upload?names[0]:names);
         }else if(key==='dedup'){
             if(el.value)edits.repayment_dedup_fields=el.value==='tx'?['external_tx_id']:composite;
             else delete edits.repayment_dedup_fields;
@@ -200,15 +245,5 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file}){
     draw();
     if(upload)read();
     else validate();
-    function draft(resolved){
-        // Keep aliases and the other import scope when saving a combined rule.
-        const merged={...original};
-        for(const key of fields(kind)){
-            const actual=resolved.columns[key];
-            if(!actual)delete merged[key];
-            else if(!aliases(original[key]).some(a=>normalize(a)===normalize(actual)))merged[key]=actual;
-        }
-        return {...resolved,columns:merged};
-    }
-    return {value,draft,valid:()=>!pending&&!validate(),changed:()=>dirty};
+    return {value,draft:state.draft,valid:()=>!pending&&!validate(),changed:()=>optionsChanged||state.changed()};
 }

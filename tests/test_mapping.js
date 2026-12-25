@@ -33,3 +33,55 @@ test('existing rule aliases take precedence over built-in suggestions',async()=>
     assert.deepEqual(resolveColumns(spec,'assignment',probe),{external_case_id:'ID CASO',principal:'Saldo'});
     assert.deepEqual(resolveColumns(spec,'repayment',probe),{external_case_id:'ID CASO',paid_date_ve:'paid_date',paid_amount:'Pago'});
 });
+
+test('clearing a suggestion survives probes and drafts, selecting it again restores it',async()=>{
+    const {mappingState,resolveColumns}=await tools;
+    const spec={columns:{external_case_id:['Caso','Ref'],paid_amount:'Pago'},ignored_columns:['paid_at']};
+    const probe={headers:['Caso','Saldo'],suggested:{external_case_id:'Caso',total_due:'Saldo'}};
+    const state=mappingState(spec,'assignment');
+    state.detect(probe,'');
+    assert.equal(state.changed(),false);
+    assert.equal(state.columns.total_due,'Saldo');
+    state.select('total_due','');
+    assert.equal(state.changed(),true);
+    assert.deepEqual(state.value().ignored_columns,['total_due']);
+    assert.equal(resolveColumns(state.value(),'assignment',probe).total_due,undefined);
+    state.detect(probe,'');
+    assert.equal(state.columns.total_due,undefined);
+    const draft=state.draft(state.value());
+    assert.deepEqual(draft.columns,spec.columns);
+    assert.deepEqual(draft.ignored_columns,['total_due','paid_at']);
+    state.select('total_due','Saldo');
+    assert.equal(state.value().ignored_columns,undefined);
+    assert.deepEqual(state.draft(state.value()).ignored_columns,['paid_at']);
+    assert.deepEqual(spec.ignored_columns,['paid_at']);
+});
+
+test('only missing columns of this import scope require override and a notice',async()=>{
+    const {mappingState}=await tools;
+    const spec={columns:{external_case_id:'Caso',phone:'Contacto',paid_at:'Fecha'}};
+    const state=mappingState(spec,'assignment');
+    state.detect({headers:['Caso','Contacto'],suggested:{}},'');
+    assert.deepEqual(state.unmatched,[]);
+    assert.equal(state.changed(),false);
+    state.detect({headers:['Caso','Teléfono'],suggested:{phone:'Teléfono'}},'');
+    assert.deepEqual(state.unmatched,['phone']);
+    assert.equal(state.changed(),true);
+    assert.deepEqual(state.value(),{columns:{external_case_id:'Caso'},ignored_columns:['phone']});
+    state.select('phone','Teléfono');
+    assert.equal(state.value().ignored_columns,undefined);
+    assert.equal(state.value().columns.phone,'Teléfono');
+});
+
+test('switching from XLSX to CSV clears the saved sheet without changing the original',async()=>{
+    const {mappingState}=await tools;
+    const spec={sheet_name:'Pagos',ignored_columns:['paid_at']};
+    const state=mappingState(spec,'');
+    const probe={headers:['Fecha'],suggested:{paid_at:'Fecha'}};
+    state.detect(probe,'Pagos');
+    assert.equal(state.value().sheet_name,'Pagos');
+    state.detect(probe,'');
+    assert.equal(state.value().sheet_name,undefined);
+    assert.equal(state.columns.paid_at,undefined);
+    assert.equal(spec.sheet_name,'Pagos');
+});

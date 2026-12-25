@@ -1,5 +1,6 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  "Columnas de la regla no encontradas. Se usará el mapa visible.": "原规则部分字段未匹配到表头，将按当前界面映射预览。",
   "Mostrar inactivos": "显示已停用",
   "(Inactivo)": "（已停用）",
   "Cuentas activas": "在用工作账号",

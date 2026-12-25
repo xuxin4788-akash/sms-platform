@@ -126,6 +126,11 @@ class Cases(base.PolicyTest):
             db.rollback()
         for invalid in [
             {'unknown': 0},
+            {'ignored_columns': 'phone'},
+            {'ignored_columns': ['phone', 'phone']},
+            {'ignored_columns': ['bad']},
+            {'ignored_columns': [123]},
+            {'ignored_columns': ['phone'], 'columns': {'phone': 'Celular'}},
             {'header_row': True},
             {'columns': {'bad': 'name'}},
             {'sheet_name': 'x' * 33000},
@@ -402,6 +407,30 @@ class Cases(base.PolicyTest):
 
         upload(b'Caso,Saldo\nA,1',action='preview',status=400,
                mapping='{"columns":{"principal":"Caso"}}')
+
+        custom = call('rules', dict(spec, spec={'columns': {'external_case_id': ['Mi clave', 'ExpX']}}), 201)
+        custom_csv = b'Big;report;title;line\nExpX;Saldo\nsecret;10'
+        custom_header = probe(custom_csv, rule_version_id=custom['id'])
+        self.assertEqual(custom_header['header_row'], 2)
+        self.assertEqual(custom_header['suggested']['external_case_id'], 'ExpX')
+        self.assertEqual(custom_header['headers'], ['ExpX', 'Saldo'])
+        self.assertNotIn('secret', str(custom_header))
+        probe(custom_csv, rule_version_id=custom['id'], header_row='3', status=400)
+        probe(custom_csv, rule_version_id=custom['id'], who='other', status=403)
+        scoring['dpd_weights']['M0'] = 1
+        other_rule = call('rules', dict(spec, kind='priority_scoring', spec=scoring), 201)
+        probe(custom_csv, rule_version_id=other_rule['id'], status=400)
+        self.assertEqual(probe(custom_csv, external_case_id='ExpX')['header_row'], 1)
+
+        ignored = upload(b'Caso,phone,Saldo\nignore-phone,invalid,invalid', action='preview',
+                         override='{"ignored_columns":["phone","total_due"]}')
+        self.assertEqual(ignored['valid_rows'], 1)
+        self.assertEqual(ignored['mapping']['columns'], {'external_case_id': 'Caso'})
+        paid = upload(b'Caso,paid_at,paid_date_ve,Pago\nshared,2026-01-01,2026-01-08,15',
+                      'repayment', 'preview', override='{"ignored_columns":["paid_at"]}')
+        self.assertNotIn('paid_at', paid['mapping']['columns'])
+        self.assertEqual(paid['preview'][0]['paid_date_ve'], '2026-01-08')
+        self.assertEqual(paid['mapping']['ignored_columns'], ['paid_at'])
 
         for condition in ('is_active=0', "is_active=1,deleted_at='2026-02-15'"):
             with a.app.app_context():

@@ -108,12 +108,17 @@ export function editor(root,stages,client,check){
     const chooser=trial.querySelector('select');
     field(trial,'sample').value='0';
     let available=[];
+    function stageOption(name,code){
+        const option=new Option(name,code);
+        option.setAttribute('translate','no');
+        return option;
+    }
     function populate(el,selected,history=false){
         const select=field(el,'bucket');
         select.replaceChildren(new Option('— Seleccione etapa —',''));
-        for(const [code,name] of available)select.add(new Option(name,code));
+        for(const [code,name] of available)select.add(stageOption(name,code));
         if(selected&&history&&!available.some(([code])=>code===selected)){
-            select.add(new Option(selected+' '+window.panelText('(Histórico / Inactiva)'),selected));
+            select.add(stageOption(selected+' '+window.panelText('(Histórico / Inactiva)'),selected));
         }
         select.value=selected;
         if(select.selectedIndex<0)select.selectedIndex=0;
@@ -138,7 +143,7 @@ export function editor(root,stages,client,check){
             const {bucket,country}=context(el);
             const title=[client.selectedOptions[0]?.text,bucket||'—',window.panelText(countries[country])].join(' · ');
             el.querySelector('strong').textContent=title;
-            return new Option(title);
+            return stageOption(title,title);
         }));
         chooser.selectedIndex=Math.max(0,Math.min(selected,blocks.children.length-1));
         trialLabel();
