@@ -99,6 +99,8 @@ def upload(db,row,check):
             WHERE id=? AND used_at IS NULL AND object_key IS NULL AND expires_at>?""",
             (key,mime,size,sha,now,row['id'],now)).rowcount:
             raise StaffError(409,EXPIRED)
+        attachments.audit(db,row['profile_id'],row['created_by'],FIELD)
+        db.commit()
     except Exception:
         db.rollback()
         try:
@@ -106,7 +108,6 @@ def upload(db,row,check):
         except Exception:
             current_app.logger.warning("Failed to clean up uncommitted verification photo")
         raise
-    db.commit()
     return jsonify(ok=True)
 
 

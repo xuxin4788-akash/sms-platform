@@ -1,4 +1,4 @@
-"""Install the same additive staff v5 schema in both test database engines."""
+"""Install the same additive staff v6 schema in both test database engines."""
 from pathlib import Path
 
 
@@ -7,8 +7,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy' / 'install-staff.sql'
 
 def contract():
     sql = SCRIPT.read_text().split('-- BEGIN STAFF CONTRACT')[1].split('-- END STAFF CONTRACT')[0]
-    if not all(name in sql for name in ('staff_handover_log','staff_handover_team_day','version=5','staff_capture_tokens','staff_capture_profile')):
-        raise RuntimeError('Incomplete staff v5 contract')
+    if not all(name in sql for name in ('staff_handover_log','staff_handover_team_day','version=6','staff_change_attachments','staff_correction_one_active','staff_change_identity_pending','staff_capture_tokens','staff_capture_profile')):
+        raise RuntimeError('Incomplete staff v6 contract')
     return sql
 
 
@@ -87,7 +87,14 @@ def _install(db):
         for name,kind in fields.items():
             if name not in existing(table):
                 db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {kind}')
+        additions = script.split('photo_captured_at TIMESTAMP,',1)[1].split('\n);',1)[0]
+        for line in additions.strip().splitlines():
+            column = line.strip().rstrip(',')
+            if column.split()[0] not in existing(table):
+                db.execute(f'ALTER TABLE {table} ADD COLUMN {column}')
+        db.execute(next(line for line in script.splitlines() if line.startswith('CREATE INDEX IF NOT EXISTS staff_change_identity_pending ')))
         _check_capture(db.conn, fields)
+        _check_corrections(db.conn, script)
         db.execute('''CREATE TRIGGER IF NOT EXISTS staff_keep_owner BEFORE UPDATE ON staff_profiles
             WHEN OLD.recruiter_id IS NOT NEW.recruiter_id OR OLD.invite_link_id IS NOT NEW.invite_link_id
             BEGIN SELECT RAISE(ABORT,'Immutable recruitment attribution'); END''')
@@ -106,10 +113,26 @@ def _check_capture(conn, fields):
     keys = {(r[3],r[2],r[4]) for r in conn.execute('PRAGMA foreign_key_list(staff_capture_tokens)')}
     idx = [(r[2],r[3]) for r in conn.execute('PRAGMA index_xinfo(staff_capture_profile)') if r[5]]
     ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='staff_capture_tokens'").fetchone()[0]
-    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=5
+    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=6
             or "CHECK(purpose='payout_photo')" not in ddl
             or columns('staff_capture_tokens')!=expected or any(requests[k]!=(kind,0) for k,kind in fields.items())
             or not {('id',),('token_hash',),('object_key',)} <= unique
             or keys!={('profile_id','staff_profiles','id'),('team_id','users','id'),('created_by','users','id')}
             or idx!=[('profile_id',0),('created_at',1)]):
         raise RuntimeError('Invalid SQLite capture contract')
+
+
+def _check_corrections(conn, script):
+    def normalized(sql):
+        return ''.join(sql.replace('IF NOT EXISTS', '').split()).lower()
+
+    for name in ('staff_profile_corrections','staff_change_attachments','staff_correction_one_active',
+                 'staff_correction_team','staff_change_identity_pending','staff_change_attachment_field',
+                 'staff_change_attachment_profile'):
+        ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()
+        if not ddl or normalized(ddl[0]) not in normalized(script):
+            raise RuntimeError('Invalid SQLite staff contract: '+name)
+    ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='staff_profile_change_requests'").fetchone()[0]
+    for line in script.split('photo_captured_at TIMESTAMP,',1)[1].split('\n);',1)[0].strip().splitlines():
+        if normalized(line.rstrip(',')) not in normalized(ddl):
+            raise RuntimeError('Invalid SQLite request columns')

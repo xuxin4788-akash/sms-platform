@@ -1,12 +1,13 @@
 import { state } from '../core/state.js';
 
-const titles={resume:'CV',portrait:'Foto del empleado',front:'Frente de cédula',compare:'Comparar identidad'};
+const titles={back:'Reverso de cédula',identity:'Cedula de Identidad',resume:'CV',portrait:'Foto del empleado',front:'Frente de cédula',compare:'Comparar identidad'};
 
 export function preview(dialog,person){
     const viewer=state.user, panel=dialog.querySelector('[data-docs]');
     const fields=person.preview_fields;
-    const keys=['resume','portrait','front'].filter(k=>fields.includes(k));
+    const keys=['resume','portrait','front','back'].filter(k=>fields.includes(k));
     if(fields.includes('identity')) keys.push('compare');
+    if(fields.includes('back'))keys.push('identity');
     panel.innerHTML='<div class="hire-actions">'+keys.map(k=>`<button data-preview="${k}">${titles[k]}</button>`).join('')+
         '</div><div data-media><p>Selecciona un documento para verlo.</p></div>';
     const target=panel.querySelector('[data-media]');
@@ -76,6 +77,11 @@ export function preview(dialog,person){
                 target.innerHTML='<p>Cedula de Identidad</p><strong translate="no"></strong><div class="compare"><img alt="Frente de cédula"><img alt="Foto del empleado"></div>';
                 target.querySelector('strong').textContent=id;
                 target.querySelectorAll('img').forEach((img,i)=>img.src=[front,portrait][i].url);
+                return;
+            }
+            if(key==='identity'){
+                const value=await load(key,signal);
+                if(!signal.aborted&&dialog.open&&viewer===state.user)target.textContent=value;
                 return;
             }
             const {url,pdf}=await load(key,signal);

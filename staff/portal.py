@@ -1,10 +1,7 @@
 """Scoped read models and atomic changes for the employee portal and roster."""
 from datetime import datetime, timedelta
 from io import BytesIO
-import json
-import re
 import secrets
-from uuid import uuid4
 
 from flask import g, jsonify, request, session
 from werkzeug.security import check_password_hash
@@ -13,15 +10,14 @@ import business_policy
 from auth.passwords import hash_password
 from core.spreadsheet import attachment
 from database.locks import lock_users
-from . import accounts, application, attachments, rate_limit, risk, workflow
+from . import accounts, application, rate_limit, risk, workflow
 from .bindings import close_bindings
 from .directory import teams, leaders
 from .risk import StaffError
 from .workflow import integer, text
-from . import capture, reviews
+from . import capture, reviews, changes as requests_api
+from .profile import current_user, finish, missing_fields, modify, own, payload, request_values, safe_changes
 
-EDITABLE = {'email','contact_phone','residence_state','power_backup','power_backup_other',
-            'payout_account',*application.QUESTIONS}
 BASIC = ('id','number','full_name','contact_phone','country','enabled')
 PERSONAL = (*BASIC, 'payout_account','confirmed_at','resigned_at','portal_access_until',*application.COLUMNS)
 DAY = timedelta(hours=4)
@@ -46,122 +42,6 @@ def history(db,p):
     return dict(binding_history=items,report_link_scope=scope)
 
 
-def payload():
-    data = request.get_json(silent=True)
-    if not isinstance(data,dict) or (request.content_length or 0)>16384:
-        raise StaffError()
-    return data
-
-
-def validate(p,data):
-    if not data or data.keys()-EDITABLE:
-        raise StaffError()
-    result = application.validate(data,p)
-    if 'payout_account' in data:
-        val = data['payout_account']
-        if not isinstance(val,str) or not re.fullmatch('[0-9]{0,32}',val):
-            raise StaffError()
-        result['payout_account'] = val
-    result.pop('phone_hash',None)
-    return result
-
-
-def modify(db,p,changes):
-    if 'contact_phone' in changes:
-        changes['phone_hash'] = risk.fingerprint('phone',changes['contact_phone'])
-    if 'payout_account' in changes:
-        changes['payout_confirmed_at'] = datetime.utcnow() if changes['payout_account'] else None
-    changes['updated_at'] = datetime.utcnow()
-    fields = ','.join(k+'=?' for k in changes)
-    db.execute(f'UPDATE staff_profiles SET {fields},revision=revision+1 WHERE id=?',(*changes.values(),p['id']))
-
-
-def safe_changes(db,p,data):
-    changes = validate(p,data)
-    phone,identity = risk.hashes(db,p)
-    if 'contact_phone' in changes:
-        phone = risk.fingerprint('phone',changes['contact_phone'])
-    risk.check(db,phone,identity,p['country'],changes.get('contact_phone',p['contact_phone']))
-    return changes
-
-
-def missing_fields(db,p):
-    documents = {r['field'] for r in db.execute("""
-        SELECT field FROM staff_documents WHERE profile_id=?
-        UNION SELECT field FROM staff_attachments WHERE profile_id=? AND deleted_at IS NULL
-          AND field IN ('front','portrait')""",(p['id'],p['id'])).fetchall()}
-    missing = []
-    if not p['identity_hash'] or 'identity' not in documents:
-        missing.append('identity')
-    missing.extend(k for k in ('front','portrait') if k not in documents)
-    missing.extend(k for k in ('email','residence_state') if not (p[k] or '').strip())
-    other = (p['power_backup_other'] or '').strip()
-    if not other:
-        if p['power_backup'] in ('other','["other"]'):
-            missing.append('power_backup_other')
-        elif not json.loads((p['power_backup'] or '').strip() or '[]'):
-            missing.append('power_backup')
-    return missing
-
-
-def identity_taken(db,pid,digest):
-    if db.execute('SELECT 1 FROM staff_profiles WHERE identity_hash=? AND id<>? LIMIT 1',
-                  (digest,pid)).fetchone():
-        return True
-    # Only profiles without an indexed fingerprint need the legacy encrypted lookup.
-    legacy = db.execute("""SELECT p.id,p.phone_hash,p.identity_hash FROM staff_profiles p
-        JOIN staff_documents d ON d.profile_id=p.id AND d.field='identity'
-        WHERE (p.identity_hash IS NULL OR p.identity_hash='') AND p.id<>?""",(pid,)).fetchall()
-    return any(risk.hashes(db,row)[1]==digest for row in legacy)
-
-
-def completion(db,p,data):
-    missing = set(missing_fields(db,p))
-    photos = missing & {'front','portrait'}
-    if not missing:
-        raise StaffError(409)
-    if set(request.files)!=photos or any(len(request.files.getlist(k))!=1 for k in photos):
-        raise StaffError()
-    values = dict(data)
-    if 'power_backup' in missing and values.get('power_backup')==['other']:
-        values['power_backup'] = []
-    required = missing - photos
-    if 'power_backup' in missing and values.get('power_backup_other'):
-        required.add('power_backup_other')
-        values.setdefault('power_backup',[])
-    if set(values)!=required:
-        raise StaffError()
-    identity = values.pop('identity',None)
-    if 'power_backup_other' in missing:
-        # A legacy "other" marker represents a free-text answer, not a named option.
-        application.power([],values['power_backup_other'])
-        changes = {'power_backup_other':values.pop('power_backup_other').strip()}
-    else:
-        changes = {}
-    if values:
-        changes.update(validate(p,values))
-    _,known = risk.hashes(db,p)
-    digest = known
-    if identity is not None:
-        digest = application.validate({'identity':identity},p)['identity_hash']
-        if known and known!=digest:
-            raise risk.BlockedApplicant()
-        changes['identity_hash'] = digest
-    risk.risk_lock(db)
-    if db.execute('SELECT 1 FROM staff_blacklist WHERE source_profile_id=? AND lifted_at IS NULL',
-                  (p['id'],)).fetchone():
-        raise risk.BlockedApplicant()
-    if identity is not None and identity_taken(db,p['id'],digest):
-        raise risk.BlockedApplicant()
-    return changes
-
-
-def finish(db,p,event,note='',status=200,**result):
-    workflow.log(db,p,p['stage'],event,g.user['id'],note)
-    db.commit()
-    return jsonify(ok=True,**result),status
-
-
 def last_day(p):
     if p['portal_access_until']:
         until = datetime.fromisoformat(str(p['portal_access_until']))
@@ -177,52 +57,39 @@ def view(p):
     return result
 
 
-def request_values(raw):
-    values = json.loads(raw)
-    if 'power_backup' in values:
-        value = values['power_backup']
-        if isinstance(value,str):
-            value = json.loads(value or '[]')
-        values['power_backup'] = value or []
-    return values
-
-
 def requests_for(db,where,args):
-    rows = db.execute(f"""SELECT c.id,c.profile_id,c.previous_json,c.changes_json,c.status,c.note,c.review_note,
-        c.created_at,c.reviewed_at,c.photo_object_key IS NOT NULL AS has_photo,c.photo_captured_at,p.number,p.full_name FROM staff_profile_change_requests c
+    rows = db.execute(f"""SELECT c.request_kind,c.correction_id,o.reason AS correction_reason,
+        c.identity_hash IS NOT NULL AS has_identity_change,c.id,c.profile_id,c.previous_json,c.changes_json,
+        c.status,c.note,c.review_note,c.created_at,c.reviewed_at,c.photo_object_key IS NOT NULL AS has_photo,
+        c.photo_captured_at,p.number,p.full_name,p.country,p.contact_phone,p.phone_hash,
+        COALESCE(c.identity_hash,p.identity_hash) AS identity_hash,a.field
+        FROM staff_profile_change_requests c
+        LEFT JOIN staff_profile_corrections o ON o.id=c.correction_id AND o.profile_id=c.profile_id
+        LEFT JOIN staff_change_attachments a ON a.request_id=c.id AND a.profile_id=c.profile_id
         JOIN staff_profiles p ON p.id=c.profile_id AND c.team_id=p.team_id
-        WHERE {where} ORDER BY c.created_at DESC""",args).fetchall()
-    return [{**{k:r[k] for k in r.keys() if not k.endswith('_json')},
-             'has_photo':bool(r['has_photo']),'photo_captured_at':reviews.local(r['photo_captured_at']),
-             'changes':request_values(r['changes_json']),'previous':request_values(r['previous_json'])} for r in rows]
-
-
-def current_user(db):
-    row = db.execute("""SELECT * FROM users WHERE id=? AND session_token=? AND role=?
-        AND is_active=1 AND deleted_at IS NULL""",(g.user['id'],g.user['session_token'],g.user['role'])).fetchone()
-    if not row:
-        raise StaffError(403)
-    return dict(row)
-
-
-def own(db,write=True):
-    uid = g.user['id']
-    if g.user['role']!='staff_member':
-        raise StaffError(403)
-    if write:
-        lock_users(db,uid)
-        if current_user(db)['must_change_password'] and request.endpoint!='portal_password':
-            raise StaffError(403)
-    row = db.execute('SELECT id FROM staff_profiles WHERE portal_user_id=?',(uid,)).fetchone()
-    if not row or not accounts.eligible(db,uid):
-        raise StaffError(403)
-    person = workflow.profile(db,row['id'],write)
-    if person['resigned_at'] and db.execute("""SELECT 1 FROM staff_review_log
-            WHERE profile_id=? AND action='resign' AND actor=target_lead_id""",(person['id'],)).fetchone():
-        if request.endpoint not in ('portal_password','portal_me','portal_payroll'):
-            raise StaffError(403)
-        person['read_only'] = True
-    return person
+        WHERE p.stage='confirmed' AND {where} ORDER BY c.created_at DESC,c.id,a.field""",args).fetchall()
+    public = ('id','profile_id','number','full_name','request_kind','correction_id','correction_reason',
+              'status','note','review_note','created_at','reviewed_at')
+    items,checks = [],[]
+    for r in rows:
+        if not items or items[-1]['id']!=r['id']:
+            values = request_values(r['changes_json'])
+            items.append(dict({k:r[k] for k in public},attachment_fields=[],
+                              has_identity_change=bool(r['has_identity_change']),has_photo=bool(r['has_photo']),
+                              photo_captured_at=reviews.local(r['photo_captured_at']),
+                              changes=values,previous=request_values(r['previous_json'])))
+            if g.user['role'] in ('admin','team_admin'):
+                phone = values.get('contact_phone')
+                checks.append(dict(id=r['id'],country=r['country'],identity_hash=r['identity_hash'],
+                                   contact_phone=phone or r['contact_phone'],
+                                   phone_hash=risk.fingerprint('phone',phone) if phone else r['phone_hash']))
+        if r['field']:
+            items[-1]['attachment_fields'].append(r['field'])
+    if checks:
+        alerts = risk.alerts(db,checks)
+        for item in items:
+            item['blacklist_alert'] = alerts[item['id']]
+    return items
 
 
 ACTIVE = "(p.enabled=1 AND p.resigned_at IS NULL)"
@@ -267,6 +134,7 @@ def filters(team,lead=False):
             ('payout',{'filled':"p.payout_account<>''",'empty':"p.payout_account=''"}),
             ('portal',{'created':'p.portal_user_id IS NOT NULL','missing':'p.portal_user_id IS NULL',
                        'must_change':PASSWORD_PENDING,'expired':'p.portal_access_until<=?'}),
+            ('correction',{'open':'o.id IS NOT NULL'}),
             ('pending',{'yes':'c.id IS NOT NULL'})):
             value = args.get(key,'all')
             if value!='all':
@@ -337,6 +205,7 @@ def install(app,get_db,login_required,permissions):
             raise StaffError(409,'Actualice los datos / 绑定已变更，请刷新')
         return fresh,bindings
 
+    requests_api.install(app,get_db,login_required,managed)
     capture.install(app,get_db,login_required,own,managed,current_user)
 
     @app.post('/api/staff-portal/password')
@@ -369,105 +238,15 @@ def install(app,get_db,login_required,permissions):
             FROM users t LEFT JOIN users l ON l.id=? AND l.team_creator_id=t.id WHERE t.id=?""",
             (p['lead_id'],p['team_id'])).fetchone()
         missing = missing_fields(db,p)
-        return jsonify(**view(p),read_only=p.get('read_only',False),team_name=info['team_name'],lead_name=info['lead_name'],
-                       missing_fields=[] if p.get('read_only') else missing,has_portrait='portrait' not in missing,
-                       requests=requests_for(db,'c.profile_id=?',(p['id'],)))
-
-    @app.post('/api/staff-portal/complete-profile')
-    @login_required
-    def portal_complete():
-        db = get_db()
-        p = own(db,False)
-        data = attachments.form_data(completion=True)
-        completion(db,p,data)
-        db.rollback()
-
-        def persist():
-            fresh = own(db)
-            if fresh['id']!=p['id'] or fresh['revision']!=p['revision']:
-                raise StaffError(409)
-            # Serialize the global duplicate check against concurrent intake and blacklist edits.
-            if 'identity' in data:
-                risk.risk_lock(db,True)
-            changes = completion(db,fresh,data)
-            if 'identity' in data and not db.execute(
-                    "SELECT 1 FROM staff_documents WHERE profile_id=? AND field='identity'",(p['id'],)).fetchone():
-                application.save_identity(db,p['id'],data['identity'],g.user['id'])
-            hits = risk.inspect_hits(db,fresh['country'],fresh['contact_phone'],fresh['phone_hash'],
-                                     changes.get('identity_hash') or risk.hashes(db,fresh)[1])
-            modify(db,fresh,changes)
-            workflow.log_hits(db,fresh,g.user['id'],hits)
-            workflow.log(db,fresh,fresh['stage'],'profile_first_complete',g.user['id'],'')
-
-        attachments.upload(db,p['id'],g.user['id'],persist)
-        return jsonify(ok=True)
-
-    @app.post('/api/staff-portal/payout')
-    @login_required
-    def portal_payout():
-        db,data = get_db(),payload()
-        p = own(db)
-        if p['country']=='ve':
-            raise StaffError(400,'Se requiere foto y revisión / 需实时拍照并提交审核')
-        if p['payout_account']:
-            raise StaffError(409)
-        if data.pop('confirmed',None) is not True or set(data)!={'payout_account'}:
-            raise StaffError()
-        changes = validate(p,data)
-        if not changes['payout_account']:
-            if p['country']!='bo':
-                raise StaffError()
-            return jsonify(ok=True)
-        modify(db,p,changes)
-        return finish(db,p,'payout_first_set')
-
-    @app.post('/api/staff-portal/change-requests')
-    @login_required
-    def portal_request():
-        db,data = get_db(),payload()
-        p = own(db)
-        note = text(data,'note')
-        data.pop('note',None)
-        cid = data.pop('capture_id',None)
-        confirmed = data.pop('confirmed',None)
-        changes = data['changes'] if set(data)=={'changes'} else data
-        if not isinstance(changes,dict) or any(not isinstance(k,str) for k in changes):
-            raise StaffError()
-        if 'payout_account' in changes:
-            if p['country']=='ve':
-                if not changes['payout_account']:
-                    raise StaffError()
-                capture.require_active(p)
-                if missing_fields(db,p):
-                    raise StaffError(409,'Complete su ficha / 请先补齐档案')
-            elif not p['payout_account']:
-                raise StaffError(409,'Registra primero tu Binance ID / 请先首次录入 Binance ID')
-            if confirmed is not True:
-                raise StaffError()
-        checked = safe_changes(db,p,changes)
-        keys = set(checked)
-        previous = {k:p[k] for k in keys}
-        if previous==checked:
-            raise StaffError()
-        rid = uuid4().hex
-        if not db.execute("""INSERT INTO staff_profile_change_requests
-            (id,profile_id,team_id,requested_by,status,changes_json,previous_json,note,created_at)
-            VALUES (?,?,?,?,'pending',?,?,?,?) ON CONFLICT DO NOTHING""",
-            (rid,p['id'],p['team_id'],g.user['id'],json.dumps(changes),json.dumps(previous),note,datetime.utcnow())).rowcount:
-            raise StaffError(409)
-        if 'payout_account' in changes and p['country']=='ve':
-            capture.consume(db,p,cid,rid)
-        return finish(db,p,'change_requested',status=201,id=rid)
-
-    @app.post('/api/staff-portal/change-requests/<rid>/cancel')
-    @login_required
-    def portal_cancel(rid):
-        db = get_db()
-        p = own(db)
-        if not db.execute("""UPDATE staff_profile_change_requests SET status='canceled',reviewed_at=?
-             WHERE profile_id=? AND id=? AND status='pending'""",(datetime.utcnow(),p['id'],rid)).rowcount:
-            raise StaffError(409)
-        return finish(db,p,'change_canceled')
+        records = requests_for(db,'c.profile_id=?',(p['id'],))
+        pending = next((r for r in records if r['status']=='pending'),None)
+        rejected = next((r for r in records if r['status']=='rejected' and r['request_kind']=='first_complete'),None)
+        readonly = bool(p['resigned_at'] or not p['enabled'])
+        return jsonify(**view(p),read_only=readonly,team_name=info['team_name'],lead_name=info['lead_name'],
+                       missing_fields=[] if readonly else missing,has_portrait='portrait' not in missing,
+                       requests=records,pending_request=pending,active_correction=requests_api.open_order(db,p),
+                       rejected_completion=dict(changes=rejected['changes'],review_note=rejected['review_note'])
+                       if rejected and missing and not readonly else None)
 
     @app.get('/api/staff/lead-roster')
     @login_required
@@ -500,10 +279,11 @@ def install(app,get_db,login_required,permissions):
     joins = """ FROM staff_profiles p LEFT JOIN users u ON u.id=p.portal_user_id
         LEFT JOIN users l ON l.id=p.lead_id AND l.team_creator_id=p.team_id
         LEFT JOIN users r ON r.id=p.recruiter_id AND r.team_creator_id=p.team_id
+        LEFT JOIN staff_profile_corrections o ON o.profile_id=p.id AND o.team_id=p.team_id AND o.status='open'
         LEFT JOIN staff_profile_change_requests c ON c.profile_id=p.id AND c.team_id=p.team_id AND c.status='pending'
         WHERE """
     columns = f"""SELECT {FLAGS},p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,p.training_issued_at,p.confirmed_at,
-        p.portal_user_id,p.portal_access_until,u.must_change_password,p.payout_account,c.id AS pending,
+        p.portal_user_id,p.portal_access_until,u.must_change_password,p.payout_account,c.id AS pending,o.id IS NOT NULL AS correction_open,
         l.username AS lead_name,r.id AS recruiter_id,{workflow.RECRUITER_NAME} AS recruiter_name"""
 
     @app.get('/api/staff/roster/import-template')
@@ -581,11 +361,11 @@ def install(app,get_db,login_required,permissions):
         sql = joins+where
         totals = f"""SELECT count(CASE WHEN {PASSWORD_PENDING} THEN 1 END) password_pending,
             count(CASE WHEN {IDENTITY_MISSING} THEN 1 END) identity_missing,count(*) total,coalesce(sum(p.enabled),0) active,
-            count(c.id) pending,count(p.portal_user_id) created,count(NULLIF(p.payout_account,'')) filled"""
+            count(o.id) correction_open,count(c.id) pending,count(p.portal_user_id) created,count(NULLIF(p.payout_account,'')) filled"""
         summary = dict(db.execute(totals+sql,args).fetchone())
         all_rows = db.execute(totals+joins+"p.stage='confirmed' AND p.team_id=?",(team,)).fetchone()
         total = all_rows['total']
-        team_summary = dict(password_pending=all_rows['password_pending'],identity_missing=all_rows['identity_missing'],
+        team_summary = dict(correction_open=all_rows['correction_open'],password_pending=all_rows['password_pending'],identity_missing=all_rows['identity_missing'],
                             active=all_rows['active'],resigned=total-all_rows['active'],pending=all_rows['pending'],
                             payout_empty=total-all_rows['filled'],portal_missing=total-all_rows['created'])
         page = max(1,min(1000000,request.args.get('page',1,type=int)))
@@ -601,7 +381,7 @@ def install(app,get_db,login_required,permissions):
         return jsonify(team_id=team,teams=choices,leads=leaders(db,team),page=page,page_size=size,
                        recruiters=[dict(r) for r in recruiters],
                        team_summary=team_summary,filtered_total=summary['total'],can_export=can_export(db,team),
-                       profiles=[dict(r,**flags(r),**{k:reviews.local(r[k]) for k in reviews.DATES},blacklist_alert=alerts.get(r['id']),expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
+                       profiles=[dict(r,correction_open=bool(r['correction_open']),**flags(r),**{k:reviews.local(r[k]) for k in reviews.DATES},blacklist_alert=alerts.get(r['id']),expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
 
     @app.route('/api/staff/roster/<pid>',methods=['GET','PUT'])
     @login_required
@@ -614,7 +394,7 @@ def install(app,get_db,login_required,permissions):
             owner = dict(recruiter) if recruiter else dict(recruiter_id=None,recruiter_name=None)
             details = view(p)
             details.update({k:reviews.local(p[k]) for k in reviews.DATES})
-            return jsonify(**owner,**details,**history(db,p),blacklist_alert=risk.alerts(db,[p])[pid],notes=p['notes'],revision=p['revision'],lead_id=p['lead_id'],
+            return jsonify(active_correction=requests_api.open_order(db,p),**owner,**details,**history(db,p),blacklist_alert=risk.alerts(db,[p])[pid],notes=p['notes'],revision=p['revision'],lead_id=p['lead_id'],
                            portal_user_id=p['portal_user_id'],expired=accounts.expired(p),resign_reason=p['resign_reason'],
                            requests=requests_for(db,"c.profile_id=? AND c.status='pending'",(pid,)))
         data = payload()
@@ -701,6 +481,7 @@ def install(app,get_db,login_required,permissions):
             if not isinstance(ids,list) or any(type(i) is not int for i in ids) or sorted(ids)!=sorted(bindings):
                 raise StaffError(409,'Actualice los datos / 绑定已变更，请刷新')
         now = datetime.utcnow()
+        requests_api.close_all(db,p,now)
         close_bindings(db,list(bindings.values()),g.user['id'],'resigned')
         modify(db,p,dict(enabled=0,resigned_at=now,resigned_by=g.user['id'],resign_reason=reason,
                          portal_access_until=accounts.deadline(now,by_lead=by_lead)))
@@ -723,32 +504,3 @@ def install(app,get_db,login_required,permissions):
         db = get_db()
         team,_ = options(db,g.user)
         return jsonify(requests=requests_for(db,"c.team_id=? AND c.status='pending'",(team,)))
-
-    @app.post('/api/staff/change-requests/<rid>/review')
-    @login_required
-    def review_change(rid):
-        db,data = get_db(),payload()
-        if g.user['role'] not in ('admin','team_admin'):
-            raise StaffError(403)
-        row = db.execute('SELECT * FROM staff_profile_change_requests WHERE id=?',(rid,)).fetchone()
-        if not row:
-            raise StaffError(404)
-        p,_ = managed(db,row['profile_id'],True)
-        decision = data.get('action')
-        if decision not in ('approve','reject'):
-            raise StaffError()
-        note = text(data,'note',decision=='reject')
-        status = 'approved' if decision=='approve' else 'rejected'
-        if not db.execute("""UPDATE staff_profile_change_requests SET status=?,review_note=?,reviewed_by=?,reviewed_at=?
-            WHERE id=? AND team_id=? AND status='pending'""",(status,note,g.user['id'],datetime.utcnow(),rid,p['team_id'])).rowcount:
-            raise StaffError(409)
-        if status=='approved':
-            if any(p[k]!=v for k,v in json.loads(row['previous_json']).items()):
-                raise StaffError(409)
-            changes = json.loads(row['changes_json'])
-            if 'payout_account' in changes and p['country']=='ve':
-                capture.require_active(p)
-                if not row['photo_object_key'] or not changes['payout_account']:
-                    raise StaffError(409,'Solicite una nueva foto / 请重新拍照申请')
-            modify(db,p,safe_changes(db,p,changes))
-        return finish(db,p,'change_'+status,note)

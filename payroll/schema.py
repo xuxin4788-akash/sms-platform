@@ -23,12 +23,12 @@ def init(db, *, runtime=False):
         "AND name IN ('payroll_periods','payroll_entries','payroll_daily_items')"
     ).fetchone():
         raise ValueError('Database owner must first clean up legacy payroll v1 tables')
-    for module, v in [('staff', 5), ('cases', 2)]:
+    for module, versions in [('staff', (5, 6)), ('cases', (2,))]:
         if (
             db.execute(
                 "SELECT max(version) AS v FROM module_migrations WHERE module=?", (module,)
             ).fetchone()['v']
-            != v
+            not in versions
         ):
             raise ValueError('Missing ' + module)
     ddl = sql.split('-- BEGIN PAYROLL\n')[1].split('-- END PAYROLL\n')[0]

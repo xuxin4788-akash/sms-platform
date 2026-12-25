@@ -36,7 +36,7 @@ def sweep(db,store,now,stop=None):
                 removed += 1
             else:
                 db.rollback()
-    return removed + _sweep_captures(db,store,now,stop)
+    return removed + _sweep_captures(db,store,now,stop) + _sweep_changes(db,store,now,stop)
 
 
 # Any application, even a canceled one, permanently protects its verification photo.
@@ -69,6 +69,7 @@ def _sweep_captures(db,store,now,stop):
                 db.rollback()
                 continue
             key = token['object_key']
+            db.rollback()  # Expired tokens cannot be consumed. Never hold locks across OSS calls.
             try:
                 store.delete(storage.checked_key(dict(token,field='payout_photo',version=key.rsplit('/',1)[-1])))
             except Exception:
@@ -91,3 +92,44 @@ def daily(application,stop,previous):
         with application.app.app_context():
             sweep(application.get_db(),storage.backend(),now,stop)
     return day
+
+
+_STALE = """promoted_at IS NULL AND deleted_at IS NULL
+    AND EXISTS (SELECT 1 FROM staff_profile_change_requests r
+        WHERE r.id=staff_change_attachments.request_id AND r.status IN ('rejected','canceled')
+        AND r.reviewed_at<=?)
+    AND NOT EXISTS (SELECT 1 FROM staff_attachments a WHERE a.object_key=staff_change_attachments.object_key)"""
+
+
+def _sweep_changes(db,store,now,stop):
+    cutoff = now-timedelta(days=60)
+    cursor = ''
+    removed = 0
+    while not stop or not stop.is_set():
+        rows = db.execute(f"""SELECT id FROM staff_change_attachments WHERE {_STALE}
+            AND id>? ORDER BY id LIMIT 25""",(cutoff,cursor)).fetchall()
+        db.rollback()
+        if not rows:
+            break
+        for item in rows:
+            if stop and stop.is_set():
+                return removed
+            cursor = item['id']
+            if db.db_type=='postgres':
+                db.execute('SELECT id FROM staff_change_attachments WHERE id=? FOR UPDATE',(cursor,)).fetchone()
+            else:
+                db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f'SELECT * FROM staff_change_attachments WHERE id=? AND {_STALE}',(cursor,cutoff)).fetchone()
+            # Rejected/canceled requests are terminal. A resubmission always has fresh keys.
+            db.rollback()
+            if not row:
+                continue
+            try:
+                store.delete(storage.checked_key(row))
+            except Exception:
+                logging.warning('Staged attachment cleanup failed for %s',cursor)
+                continue
+            removed += db.execute(f"""UPDATE staff_change_attachments SET deleted_at=?
+                WHERE id=? AND object_key=? AND {_STALE}""",(now,cursor,row['object_key'],cutoff)).rowcount
+            db.commit()
+    return removed

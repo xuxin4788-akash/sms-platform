@@ -110,3 +110,9 @@ dialog.sheet-import [role=alert] {color:#b42318}
 .payout-compare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65rem;margin:.8rem 0}
 .payout-compare img{display:block;width:100%;height:clamp(10rem,24vw,22rem);object-fit:contain;background:#e8eef4;border-radius:8px}
 .change-card:has(.payout-compare){border-left:4px solid #df8517;padding-left:.9rem}
+.roster-scroll tr.staff-pending-review td{background:#fff9db}
+.hire .staff-review,.hire [data-summary] button.staff-review{display:inline-block;color:#8a5300;background:#fff0b3;border:1px solid #f0c36d;border-radius:6px;padding:3px 7px;margin:3px;font-size:13px}
+.hire .change-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.hire .change-pair :is(img,iframe){width:100%;height:clamp(12rem,32vw,25rem);object-fit:contain;border:0;background:#edf2f7}
+.hire.roster summary{cursor:pointer;font-weight:600;padding:10px 0}
+.hire.roster output{display:block;font-weight:bold;overflow-wrap:anywhere}

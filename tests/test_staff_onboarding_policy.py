@@ -1330,7 +1330,10 @@ class EmployeePortal(base.PolicyTest):
             db.commit()
         for field in ('portrait','resume'):
             self.assertEqual(clients['boss'].get(S+'/'+pid+'/attachments/'+field).status_code,200)
-        call('boss',S+'/'+pid+'/attachments/front',status=403)
+        self.assertEqual(clients['boss'].get(S+'/'+pid+'/attachments/front').status_code,200)
+        call('boss',S+'/'+pid+'/attachments/identity')
+        for who in ('lead','other','work'):
+            call(who,S+'/'+pid+'/attachments/front',status=403)
         call('boss',export,status=403)
         self.assertFalse(call('boss',R)['can_export'])
         with a.app.app_context():
@@ -1346,13 +1349,17 @@ class EmployeePortal(base.PolicyTest):
         enter(second)
         call('staff',K,status=403)
         call('staff',K,dict(lead_id=ids['lead'],code='Q'),403)
-        call('staff',P+'/change-requests',dict(confirmed=True,changes=dict(payout_account='1')),409)
+        call('staff',P+'/change-requests',dict(changes=dict(identity='AB1234')),400)
+        call('staff',P+'/change-requests',dict(changes=dict(front='bad')),400)
         info=call('staff',P+'/me')
         for field in ('recruiter_id','recruiter_name'):
             self.assertNotIn(field,str(info))
         self.assertEqual((info['team_name'],info['lead_name'],info['has_portrait']),('boss','lead',True))
-        call('staff',P+'/payout',dict(confirmed=True,payout_account=''))
-        call('staff',P+'/payout',dict(confirmed=True,payout_account='0009'))
+        call('staff',P+'/payout',dict(confirmed=True,payout_account=''),400)
+        call('staff',P+'/payout',dict(confirmed=True,payout_account='0009'),400)
+        rid=call('staff',P+'/change-requests',dict(confirmed=True,changes=dict(payout_account='0009')),201)['id']
+        self.assertFalse(call('staff',P+'/me')['payout_account'])
+        call('boss',S+'/change-requests/'+rid+'/review',dict(action='approve'))
         with patch('staff.rate_limit.minute',return_value=999):
             call('staff',login,dict(portal='employee',username=number,password='123456'))
             for bad in ('12345678','abcabcabc','123456',' 123456a','abcdef1 '):
@@ -1445,7 +1452,7 @@ class EmployeePortal(base.PolicyTest):
         self.assertNotIn('object_key',str(item))
         call('boss',S+'/change-requests/'+rid+'/review',dict(action='approve'))
         self.assertEqual(call('staff',P+'/me')['payout_account'],'0123')
-        call('staff',changes,dict(full_name='Unsafe'),400)
+        call('staff',changes,dict(full_name='1234'),400)
         call('staff',changes,dict(payout_account='456'),400)
         call('staff',changes,dict(confirmed=1,changes=dict(payout_account='456')),400)
         call('staff',changes,dict(confirmed=True,payout_account='456',capture_id=cid),410)
@@ -1453,6 +1460,19 @@ class EmployeePortal(base.PolicyTest):
             for _ in range(20):
                 self.assertEqual(mobile.get(ticket['url']).status_code,410)
             self.assertEqual(mobile.get(ticket['url']).status_code,429)
+        order_url=path+'/correction'
+        params=dict(revision=call('boss',path)['revision'],reason='Verificar',fields=['payout_account'])
+        for who in ('other','lead','hr','coach','staff'):
+            call(who,order_url,params,403)
+        call('boss',order_url,dict(params,fields=['team_id']),400)
+        cid=call('root',order_url,params,201)['id']
+        fix=P+'/corrections/'+cid+'/submit'
+        call('staff',fix,dict(confirmed=True,payout_account='456'),400)
+        request_id=call('staff',fix,dict(confirmed=True,payout_account='456',capture_id=direct()),201)['id']
+        call('boss',order_url+'/cancel',{},409)
+        call('staff',changes+'/'+request_id+'/cancel',{})
+        call('boss',order_url+'/cancel',{})
+        self.assertIsNone(call('staff',P+'/me')['active_correction'])
         rid=call('staff',changes,dict(confirmed=True,payout_account='456',capture_id=direct()),201)['id']
         fresh=direct()
         call('staff',changes,dict(confirmed=True,payout_account='789',capture_id=fresh),409)
@@ -1471,7 +1491,7 @@ class EmployeePortal(base.PolicyTest):
         self.assertEqual(counts['password_pending'],call('boss',R+'?portal=must_change')['filtered_total'])
         self.assertEqual(counts['identity_missing'],call('boss',R+'?identity=missing')['filtered_total'])
         self.assertEqual({k:v for k,v in counts.items() if k not in ('password_pending','identity_missing')},
-                         dict(active=4,resigned=0,pending=1,payout_empty=2,portal_missing=0))
+                         dict(active=4,resigned=0,correction_open=0,pending=1,payout_empty=2,portal_missing=0))
         self.assertEqual(page['profiles'][0]['lead_name'],'lead')
         call('boss',review,dict(action='approve'))
         self.assertEqual(call('staff',P+'/me')['payout_account'],'001234')
@@ -1536,8 +1556,15 @@ class EmployeePortal(base.PolicyTest):
         call('boss',path,dict(revision=call('boss',path)['revision'],full_name='New Name'),method='PUT')
         call('boss',path+'/revoke-access',{},409)
         self.assertEqual(call('staff','/api/auth/me')['user']['full_name'],'New Name')
+        param=dict(reason='Completar',fields=['resume'],revision=call('boss',path)['revision'])
+        call('boss',order_url,dict(param,revision=param['revision']+1),409)
+        call('boss',order_url,param,201)
         row=call('boss',path)
+        self.assertTrue(row['active_correction'])
         call('boss',path+'/resign',dict(revision=row['revision'],reason='Retiro'))
+        self.assertIsNone(call('boss',path)['active_correction'])
+        call('staff',changes,dict(email='disabled@example.org'),403)
+        call('boss',order_url,dict(param,revision=call('boss',path)['revision']),403)
         self.assertEqual(call('boss',path)['binding_history'][0]['end_reason'],'resigned')
         self.assertTrue(call('staff',P+'/me')['last_day'])
         with a.app.app_context():
@@ -1591,6 +1618,9 @@ class EmployeePortal(base.PolicyTest):
         url=mine+'/'+fresh+'/resign'
         def entry():
             return call('lead',mine+'?q=A-082')['profiles'][0]
+        order=R+'/'+fresh+'/correction'
+        cid=call('boss',order,dict(revision=entry()['revision'],fields=['email'],reason='Correo'),201)['id']
+        rid=call('staff',P+'/corrections/'+cid+'/submit',dict(email='edit@example.org'),201)['id']
         person=entry()
         self.assertEqual(person['accounts'],[dict(account_id=ids['work'],username='work')])
         body=dict(reason='Fin',revision=person['revision'],account_ids=[ids['work']])
@@ -1642,6 +1672,8 @@ class EmployeePortal(base.PolicyTest):
         call('staff',P+'/change-requests',dict(email='other@example.org'),403)
         with a.app.app_context():
             db=a.get_db()
+            self.assertEqual(db.execute("SELECT status FROM staff_profile_change_requests WHERE id=?",(rid,)).fetchone()['status'],'canceled')
+            self.assertEqual(db.execute("SELECT status FROM staff_profile_corrections WHERE id=?",(cid,)).fetchone()['status'],'canceled')
             row=db.execute("SELECT * FROM staff_profiles WHERE id=?",(fresh,)).fetchone()
             self.assertEqual((row['enabled'],row['resigned_by']),(0,ids['lead']))
             self.assertEqual(datetime.fromisoformat(str(row['portal_access_until'])),now+timedelta(days=7))
@@ -1904,6 +1936,9 @@ class LegacyRoster(base.PolicyTest):
         self.assertEqual(c.post(complete).status_code,403)
         form = dict(email='eva@example.org',residence_state='Beni',power_backup='Mini UPS',identity='BO－９，９９９')
         self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),payout_account='001')).status_code,400)
+        self.assertEqual(bo_user.post(portal+'change-requests',data={'front':photos()['front']}).status_code,400)
+        self.assertEqual(c.post(roster+'/'+result['items'][1]['id']+'/correction',json=dict(
+            revision=c.get(roster+'/'+result['items'][1]['id']).json['revision'],fields=['payout_account'],reason='Pago')).status_code,400)
         with patch('staff.storage.backend',side_effect=risk.StaffError(503)):
             self.assertEqual(bo_user.post(complete,data=dict(form,**photos())).status_code,503)
         self.enterContext(patch('staff.storage.backend',return_value=store))
@@ -1916,17 +1951,71 @@ class LegacyRoster(base.PolicyTest):
             self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),identity=identity)).status_code,status)
         self.assertFalse(store.objects)
         response = bo_user.post(complete,data=dict(form,**photos()))
-        self.assertEqual(response.status_code,200,response.json)
+        self.assertEqual(response.status_code,201,response.json)
         self.assertEqual(response.headers['Cache-Control'],'private, no-store')
-        self.assertNotIn(b'BO9999',response.data)
-        self.assertNotIn(b'blacklist',response.data)
-        me = bo_user.get('/api/staff-portal/me')
-        self.assertEqual(me.status_code,200)
+        pid_bo=result['items'][2]['id']
+        detail=roster+'/'+pid_bo
+        change='/api/staff/change-requests/'
+        rid=response.json['id']
+        me=bo_user.get(portal+'me')
         self.assertNotIn(b'blacklist',me.data)
-        self.assertEqual(c.get('/api/staff/roster/'+result['items'][2]['id']).json['blacklist_alert']['fields'],['identity'])
+        self.assertNotIn(b'BO9999',me.data)
+        self.assertTrue(me.json['pending_request']['has_identity_change'])
+        self.assertEqual(me.json['pending_request']['attachment_fields'],['front','portrait'])
+        self.assertEqual(missing(bo_user),common|{'identity','email'})
+        self.assertTrue(outstanding('pending=yes'))
+        self.assertEqual(bo_user.post(complete,data=dict(form,**photos())).status_code,409)
+        queue=c.get(detail)
+        for secret in (b'BO9999',b'object_key',b'ciphertext',b'identity_hash',b'sha256'):
+            self.assertNotIn(secret,queue.data)
+        self.assertEqual(queue.json['requests'][0]['blacklist_alert']['fields'],['identity'])
+        self.assertEqual(c.get(change+rid+'/identity').json['value'],'BO9999')
+        self.assertEqual(c.get(change+rid+'/attachments/front').status_code,200)
+        for outsider in (bo_user,client(other),client(lead)):
+            for suffix in ('/identity','/attachments/front'):
+                self.assertEqual(outsider.get(change+rid+suffix).status_code,403)
+        for field in ('identity','front'):
+            self.assertEqual(client(other).get('/api/staff/'+pid_bo+'/attachments/'+field).status_code,403)
+        self.assertEqual(c.post(change+rid+'/review',json=dict(action='approve')).status_code,409)
         with a.app.app_context():
-            self.assertTrue(a.get_db().execute("SELECT 1 FROM staff_review_log WHERE action='blacklist_hit' AND profile_id=?",
-                                               (result['items'][2]['id'],)).fetchone())
+            db=a.get_db()
+            self.assertTrue(db.execute("SELECT 1 FROM staff_review_log WHERE action='blacklist_hit' AND profile_id=?",(pid_bo,)).fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM staff_documents WHERE profile_id=?",(pid_bo,)).fetchone())
+            db.execute("UPDATE staff_blacklist SET lifted_at=CURRENT_TIMESTAMP,lifted_by=?,lift_reason='QA' WHERE id='blocked'",(team,))
+            db.commit()
+        other=dict(form,residence_state='Lara')
+        self.assertEqual(ve.post(complete,data=dict(other,**photos())).status_code,409)
+        reject=dict(action='reject',request_correction=True,correction_fields=sorted(missing(bo_user)),note='Otra foto')
+        self.assertEqual(c.post(change+rid+'/review',json=reject).status_code,200)
+        self.assertTrue(outstanding('correction=open'))
+        order=bo_user.get(portal+'me').json['active_correction']
+        fix=portal+'corrections/'+order['id']+'/submit'
+        self.assertEqual(bo_user.post(portal+'change-requests',json=dict(email='test@example.org')).status_code,409)
+        self.assertEqual(bo_user.post(fix,json=dict(email='test@example.org')).status_code,400)
+        def correct():
+            response=bo_user.post(fix,data=dict(form,**photos()))
+            self.assertEqual(response.status_code,201,response.json)
+            return response.json['id']
+        retry=correct()
+        self.assertEqual(bo_user.post(portal+'change-requests/'+retry+'/cancel').status_code,200)
+        self.assertEqual(bo_user.get(portal+'me').json['active_correction'],order)
+        rid2=correct()
+        self.assertEqual(c.post(change+rid2+'/review',json=reject).status_code,200)
+        with a.app.app_context():
+            db=a.get_db()
+            self.assertEqual(db.execute("SELECT status FROM staff_profile_corrections WHERE id=?",(order['id'],)).fetchone()['status'],'superseded')
+        order=bo_user.get(portal+'me').json['active_correction']
+        fix=portal+'corrections/'+order['id']+'/submit'
+        retry=correct()
+        with patch('staff.storage.backend',side_effect=AssertionError):
+            self.assertEqual(c.post(change+retry+'/review',json=dict(action='approve')).status_code,200)
+        from staff.retention import sweep
+        from datetime import datetime,timedelta
+        with a.app.app_context():
+            db=a.get_db()
+            self.assertEqual(sweep(db,store,datetime.utcnow()+timedelta(days=59)),0)
+            self.assertEqual(sweep(db,store,datetime.utcnow()+timedelta(days=61)),6)
+            self.assertEqual(sweep(db,store,datetime.utcnow()+timedelta(days=62)),0)
         self.assertEqual(missing(bo_user),set())
         self.assertFalse(outstanding('identity=missing'))
         self.assertFalse(outstanding('portal=must_change'))
@@ -1943,11 +2032,37 @@ class LegacyRoster(base.PolicyTest):
                 WHERE profile_id=? AND action='profile_first_complete'""",(row['id'],)).fetchone())
             db.execute("UPDATE staff_profiles SET identity_hash=? WHERE number='A-011'",(risk.fingerprint('identity','VE4444'),))
             db.commit()
+        def update():
+            response=bo_user.post(portal+'change-requests',data=dict(
+                payload=json.dumps(dict(full_name='Eva López')),portrait=photos()['portrait'],
+                resume=(BytesIO(b'%PDF-1.4\n%%EOF'),'resume.pdf')))
+            self.assertEqual(response.status_code,201,response.json)
+            return change+response.json['id']+'/review'
+        review=update()
+        with a.app.app_context():
+            db=a.get_db()
+            self.assertEqual(sweep(db,store,datetime.utcnow()+timedelta(days=100)),0)
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE staff_attachments SET version='changed' WHERE profile_id=? AND field='portrait'",(pid_bo,))
+            db.commit()
+        self.assertEqual(c.post(review,json=dict(action='approve')).status_code,409)
+        self.assertEqual(c.post(review,json=dict(action='reject',note='Actualizar')).status_code,200)
+        self.assertEqual(c.post(update(),json=dict(action='approve')).status_code,200)
+        with a.app.app_context():
+            db=a.get_db()
+            names=db.execute("SELECT p.full_name,u.full_name AS username FROM staff_profiles p JOIN users u ON u.id=p.portal_user_id WHERE p.id=?",(pid_bo,)).fetchone()
+            self.assertEqual((names['full_name'],names['username']),('Eva López','Eva López'))
+            self.assertEqual(db.execute("SELECT count(*) n FROM staff_attachments WHERE profile_id=? AND deleted_at IS NULL",(pid_bo,)).fetchone()['n'],3)
         fields = dict(form,residence_state='Lara')
         self.assertEqual(ve.post(complete,data=dict(fields,**photos(),payout_account='00123')).status_code,400)
         self.assertEqual(ve.post(complete,data=dict(fields,**photos())).status_code,409)
         fields['identity']='VE4444'
-        self.assertEqual(ve.post(complete,data=dict(fields,**photos())).status_code,200)
+        def approve_completion(member):
+            request_id=member.get(portal+'me').json['pending_request']['id']
+            self.assertEqual(c.post(change+request_id+'/review',json=dict(action='approve')).status_code,200)
+        self.assertEqual(ve.post(complete,data=dict(fields,**photos())).status_code,201)
+        approve_completion(ve)
         self.assertFalse(missing(ve))
 
         # Existing ciphertext must not be replaced, even when the fingerprint is missing.
@@ -1969,7 +2084,12 @@ class LegacyRoster(base.PolicyTest):
         self.assertEqual(supplement(email='new@example.com'),400)
         self.assertEqual(supplement(power_backup_other=''),400)
         with patch('staff.storage.backend',side_effect=AssertionError):
-            self.assertEqual(supplement(),200)
+            self.assertEqual(supplement(),201)
+            with a.app.app_context():
+                db=a.get_db()
+                db.execute("UPDATE staff_blacklist SET lifted_at=CURRENT_TIMESTAMP,lifted_by=?,lift_reason='QA' WHERE id='bl'",(team,))
+                db.commit()
+            approve_completion(manual_user)
         self.assertFalse(missing(manual_user))
         with a.app.app_context():
             db = a.get_db()
@@ -1991,6 +2111,21 @@ class StaffV5Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db)
                 db.commit()
+            db.execute('DROP TABLE staff_change_attachments')
+            db.execute('DROP INDEX staff_change_identity_pending')
+            for col in ('identity_hash','identity_ciphertext','correction_id','request_kind','previous_meta_json'):
+                db.execute('ALTER TABLE staff_profile_change_requests DROP COLUMN '+col)
+            db.execute('DROP TABLE staff_profile_corrections')
+            db.execute("DELETE FROM module_migrations WHERE module='staff' AND version=6")
+            db.execute("""INSERT INTO staff_profile_change_requests
+                (id,profile_id,team_id,requested_by,status,changes_json,previous_json,created_at)
+                SELECT 'v5','old',id,id,'pending','{}','{}',CURRENT_TIMESTAMP FROM users WHERE role='admin' LIMIT 1""")
+            db.commit()
+            for _ in range(2):
+                schema.init(db)
+                db.commit()
+            old=db.execute("SELECT * FROM staff_profile_change_requests WHERE id='v5'").fetchone()
+            self.assertEqual((old['request_kind'],old['previous_meta_json'],old['correction_id']),('self_change','{}',None))
             db.execute('DROP TABLE staff_capture_tokens')
             for col in ('object_key','mime','size_bytes','sha256','captured_at'):
                 db.execute('ALTER TABLE staff_profile_change_requests DROP COLUMN photo_'+col)
@@ -1999,7 +2134,7 @@ class StaffV5Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db)
                 db.commit()
-            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],5)
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],6)
             self.assertEqual(db.execute("SELECT number FROM staff_profiles WHERE id='old'").fetchone()['number'],'OLD')
             self.assertFalse(db.execute("SELECT 1 FROM staff_handover_log").fetchone())
             install(db)
@@ -2015,6 +2150,9 @@ class StaffV5Upgrade(base.PolicyTest):
                                   'DROP INDEX staff_handover_team_day',
                                   'GRANT DELETE ON staff_capture_tokens TO sms_runtime',
                                   'DROP INDEX staff_capture_profile',
+                                  'DROP INDEX staff_correction_one_active',
+                                  'GRANT DELETE ON staff_change_attachments TO sms_runtime',
+                                  'GRANT TRIGGER ON staff_profile_corrections TO sms_runtime',
                                   'ALTER TABLE staff_handover_log DROP CONSTRAINT staff_handover_log_actor_id_fkey'):
                     db.execute(statement)
                     with self.assertRaises(Exception):

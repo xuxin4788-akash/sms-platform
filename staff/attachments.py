@@ -84,7 +84,12 @@ def submit(db,data,owner,actor,revalidate,link=None):
     return upload(db,pid,actor,create)
 
 
-def upload(db,pid,actor,persist):
+def audit(db,pid,actor,field,operation='save'):
+    db.execute("""INSERT INTO staff_document_log(profile_id,actor,operation,field,occurred_at)
+                  VALUES (?,?,?,?,?)""",(pid,actor,operation,field,datetime.utcnow()))
+
+
+def upload(db,pid,actor,persist,*,request_id=None):
     """Caller checks the exact file set. Revalidate and commit only after private uploads."""
     store = storage.backend() if request.files else None
     files = {k:normalize(k,request.files[k]) for k in request.files}
@@ -99,6 +104,13 @@ def upload(db,pid,actor,persist):
                 raise StaffError(503,storage.UNAVAILABLE) from None
         persist()
         for field,meta in uploaded.items():
+            if actor is not None:
+                audit(db,pid,actor,field)
+            if request_id:
+                db.execute("""INSERT INTO staff_change_attachments
+                    (id,request_id,profile_id,field,storage,object_key,mime,size_bytes,sha256,version,uploaded_by,uploaded_at)
+                    VALUES (?,?,?,?,'oss',?,?,?,?,?,?,?)""",(uuid4().hex,request_id,pid,field,*meta,actor,datetime.utcnow()))
+                continue
             db.execute("""INSERT INTO staff_attachments
                 (id,profile_id,field,storage,object_key,mime,size_bytes,sha256,version,uploaded_by,uploaded_at)
                 VALUES (?,?,?,'oss',?,?,?,?,?,?,?)""",(uuid4().hex,pid,field,*meta,actor,datetime.utcnow()))
@@ -127,7 +139,7 @@ def allowed(db,user,p,permissions):
         return basic | sensitive | {'back'}
     team = uid if role=='team_admin' else user['team_creator_id']
     if role=='team_admin' and stage=='confirmed':
-        return basic if p['team_id'] in {t['id'] for t in teams(db,user,permissions)} else set()
+        return basic | sensitive | {'back'} if p['team_id'] in {t['id'] for t in teams(db,user,permissions)} else set()
     if not business_policy.onboarding_enabled(db,team):
         return set()
     if role=='hr_recruiter' and p['recruiter_id']==uid and stage not in ('lead_review','final_review'):

@@ -194,6 +194,16 @@ CREATE TABLE IF NOT EXISTS staff_document_log (
 INSERT INTO module_migrations(module,version) VALUES ('staff',1) ON CONFLICT(module,version) DO NOTHING;
 INSERT INTO module_migrations(module,version) VALUES ('staff',2) ON CONFLICT(module,version) DO NOTHING;
 CREATE UNIQUE INDEX IF NOT EXISTS staff_portal_user ON staff_profiles(portal_user_id) WHERE portal_user_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS staff_profile_corrections (
+    id TEXT PRIMARY KEY NOT NULL, profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
+    team_id INTEGER NOT NULL REFERENCES users(id), requested_by INTEGER NOT NULL REFERENCES users(id),
+    status TEXT NOT NULL CHECK(status IN ('open','submitted','resolved','canceled','superseded')),
+    fields_json TEXT NOT NULL, reason TEXT NOT NULL CHECK(length(trim(reason))>0),
+    created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL,
+    closed_at TIMESTAMP, closed_by INTEGER REFERENCES users(id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS staff_correction_one_active ON staff_profile_corrections(profile_id) WHERE status IN ('open','submitted');
+CREATE INDEX IF NOT EXISTS staff_correction_team ON staff_profile_corrections(team_id,status,created_at DESC);
 CREATE TABLE IF NOT EXISTS staff_profile_change_requests (
     id TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
     team_id INTEGER NOT NULL REFERENCES users(id), requested_by INTEGER NOT NULL REFERENCES users(id),
@@ -201,8 +211,25 @@ CREATE TABLE IF NOT EXISTS staff_profile_change_requests (
     changes_json TEXT NOT NULL, previous_json TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
     reviewed_by INTEGER REFERENCES users(id), review_note TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMP NOT NULL, reviewed_at TIMESTAMP,
-    photo_object_key TEXT, photo_mime TEXT, photo_size_bytes BIGINT, photo_sha256 TEXT, photo_captured_at TIMESTAMP
+    photo_object_key TEXT, photo_mime TEXT, photo_size_bytes BIGINT, photo_sha256 TEXT, photo_captured_at TIMESTAMP,
+    request_kind TEXT NOT NULL DEFAULT 'self_change' CONSTRAINT staff_change_request_kind CHECK(request_kind IN ('self_change','first_complete','correction')),
+    correction_id TEXT REFERENCES staff_profile_corrections(id),
+    identity_ciphertext TEXT,
+    identity_hash TEXT,
+    previous_meta_json TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS staff_change_attachments (
+    id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL REFERENCES staff_profile_change_requests(id),
+    profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
+    field TEXT NOT NULL CHECK(field IN ('front','portrait','resume')),
+    storage TEXT NOT NULL CHECK(storage='oss'), object_key TEXT NOT NULL UNIQUE,
+    mime TEXT NOT NULL, size_bytes BIGINT NOT NULL, sha256 TEXT NOT NULL, version TEXT NOT NULL,
+    uploaded_by INTEGER NOT NULL REFERENCES users(id), uploaded_at TIMESTAMP NOT NULL,
+    promoted_at TIMESTAMP, deleted_at TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS staff_change_attachment_field ON staff_change_attachments(request_id,field);
+CREATE INDEX IF NOT EXISTS staff_change_attachment_profile ON staff_change_attachments(profile_id,uploaded_at DESC);
+
 CREATE UNIQUE INDEX IF NOT EXISTS staff_change_one_pending ON staff_profile_change_requests(profile_id) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS staff_change_queue ON staff_profile_change_requests(team_id,status,created_at DESC);
 INSERT INTO module_migrations(module,version) VALUES ('staff',3) ON CONFLICT(module,version) DO NOTHING;
@@ -232,6 +259,7 @@ CREATE TABLE IF NOT EXISTS staff_capture_tokens (
 );
 CREATE INDEX IF NOT EXISTS staff_capture_profile ON staff_capture_tokens(profile_id,created_at DESC);
 INSERT INTO module_migrations(module,version) VALUES ('staff',5) ON CONFLICT(module,version) DO NOTHING;
+INSERT INTO module_migrations(module,version) VALUES ('staff',6) ON CONFLICT(module,version) DO NOTHING;
 -- END SHARED SCHEMA
 -- PG INVARIANTS
 ALTER TABLE staff_profile_change_requests
@@ -239,9 +267,18 @@ ALTER TABLE staff_profile_change_requests
     ADD COLUMN IF NOT EXISTS photo_mime TEXT,
     ADD COLUMN IF NOT EXISTS photo_size_bytes BIGINT,
     ADD COLUMN IF NOT EXISTS photo_sha256 TEXT,
-    ADD COLUMN IF NOT EXISTS photo_captured_at TIMESTAMP;
+    ADD COLUMN IF NOT EXISTS photo_captured_at TIMESTAMP,
+    ADD COLUMN IF NOT EXISTS request_kind TEXT NOT NULL DEFAULT 'self_change',
+    ADD COLUMN IF NOT EXISTS correction_id TEXT REFERENCES staff_profile_corrections(id),
+    ADD COLUMN IF NOT EXISTS identity_ciphertext TEXT,
+    ADD COLUMN IF NOT EXISTS identity_hash TEXT,
+    ADD COLUMN IF NOT EXISTS previous_meta_json TEXT NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS staff_change_identity_pending ON staff_profile_change_requests(identity_hash) WHERE status='pending' AND identity_hash IS NOT NULL;
 DO $constraints$
 BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='staff_profile_change_requests'::regclass AND conname='staff_change_request_kind') THEN
+        ALTER TABLE staff_profile_change_requests ADD CONSTRAINT staff_change_request_kind CHECK(request_kind IN ('self_change','first_complete','correction'));
+    END IF;
     IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='staff_lead_codes'::regclass AND conname='staff_code_chars') THEN
         ALTER TABLE staff_lead_codes ADD CONSTRAINT staff_code_chars CHECK(code ~ '^[A-Z0-9]{1,8}$');
     END IF;
@@ -256,6 +293,8 @@ END $owner$;
 CREATE OR REPLACE TRIGGER staff_keep_owner BEFORE UPDATE ON staff_profiles
 FOR EACH ROW EXECUTE FUNCTION staff_keep_owner();
 -- END PG INVARIANTS
+REVOKE ALL ON staff_profile_corrections, staff_change_attachments FROM PUBLIC,sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON staff_profile_corrections, staff_change_attachments TO sms_runtime;
 REVOKE ALL ON staff_capture_tokens FROM PUBLIC,sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON staff_capture_tokens TO sms_runtime;
 REVOKE ALL ON staff_profile_change_requests FROM PUBLIC,sms_runtime;
@@ -272,8 +311,8 @@ GRANT SELECT, INSERT ON staff_handover_log TO sms_runtime;
 DO $contract$
 DECLARE problem text;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=5)
-       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>5) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=6)
+       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>6) THEN
         RAISE EXCEPTION 'Unexpected staff migration version';
     END IF;
     IF (SELECT array_agg(attname::text||':'||format_type(atttypid,atttypmod)||
@@ -327,13 +366,58 @@ BEGIN
        OR has_database_privilege('sms_runtime',current_database(),'CREATE') THEN
         RAISE EXCEPTION 'Invalid append-only staff handover contract';
     END IF;
+    IF EXISTS (SELECT FROM (VALUES
+        ('staff_correction_one_active','staff_profile_corrections',true,'(profile_id)','(status = ANY (ARRAY[''open''::text, ''submitted''::text]))'),
+        ('staff_correction_team','staff_profile_corrections',false,'(team_id, status, created_at DESC)',''),
+        ('staff_change_identity_pending','staff_profile_change_requests',false,'(identity_hash)','((status = ''pending''::text) AND (identity_hash IS NOT NULL))'),
+        ('staff_change_attachment_field','staff_change_attachments',true,'(request_id, field)',''),
+        ('staff_change_attachment_profile','staff_change_attachments',false,'(profile_id, uploaded_at DESC)','')
+    ) e(idx,rel,uniq,keys,pred) WHERE NOT EXISTS (
+        SELECT FROM pg_index WHERE indexrelid=to_regclass('public.'||idx) AND indrelid=to_regclass('public.'||rel)
+        AND indisvalid AND indisready AND indisunique=uniq AND indimmediate
+        AND split_part(pg_get_indexdef(indexrelid),' WHERE ',1) LIKE '%'||keys
+        AND coalesce(pg_get_expr(indpred,indrelid),'')=pred))
+    OR EXISTS (SELECT FROM (VALUES
+        ('staff_profile_change_requests','FOREIGN KEY (correction_id) REFERENCES staff_profile_corrections(id)'),
+        ('staff_profile_change_requests','CHECK ((request_kind = ANY (ARRAY[''self_change''::text, ''first_complete''::text, ''correction''::text])))'),
+        ('staff_profile_corrections','PRIMARY KEY (id)'),
+        ('staff_profile_corrections','FOREIGN KEY (profile_id) REFERENCES staff_profiles(id)'),
+        ('staff_profile_corrections','FOREIGN KEY (team_id) REFERENCES users(id)'),
+        ('staff_profile_corrections','FOREIGN KEY (requested_by) REFERENCES users(id)'),
+        ('staff_profile_corrections','FOREIGN KEY (closed_by) REFERENCES users(id)'),
+        ('staff_profile_corrections','CHECK ((status = ANY (ARRAY[''open''::text, ''submitted''::text, ''resolved''::text, ''canceled''::text, ''superseded''::text])))'),
+        ('staff_profile_corrections','CHECK ((length(TRIM(BOTH FROM reason)) > 0))'),
+        ('staff_change_attachments','PRIMARY KEY (id)'),
+        ('staff_change_attachments','UNIQUE (object_key)'),
+        ('staff_change_attachments','CHECK ((storage = ''oss''::text))'),
+        ('staff_change_attachments','CHECK ((field = ANY (ARRAY[''front''::text, ''portrait''::text, ''resume''::text])))'),
+        ('staff_change_attachments','FOREIGN KEY (request_id) REFERENCES staff_profile_change_requests(id)'),
+        ('staff_change_attachments','FOREIGN KEY (profile_id) REFERENCES staff_profiles(id)'),
+        ('staff_change_attachments','FOREIGN KEY (uploaded_by) REFERENCES users(id)')
+    ) e(rel,def) WHERE NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('public.'||rel)
+        AND convalidated AND pg_get_constraintdef(oid)=def))
+    OR EXISTS (SELECT FROM pg_attribute WHERE attnum>0 AND NOT attisdropped AND (
+        attrelid IN ('public.staff_profile_corrections'::regclass,'public.staff_change_attachments'::regclass)
+        OR (attrelid='public.staff_profile_change_requests'::regclass AND attname IN
+        ('request_kind','correction_id','identity_ciphertext','identity_hash','previous_meta_json')))
+        AND (attnotnull<>(attname NOT IN ('closed_at','closed_by','deleted_at','promoted_at','correction_id','identity_ciphertext','identity_hash'))
+        OR format_type(atttypid,atttypmod)<>CASE WHEN attname IN ('team_id','requested_by','closed_by','uploaded_by') THEN 'integer'
+        WHEN right(attname,3)='_at' THEN 'timestamp without time zone' WHEN attname='size_bytes' THEN 'bigint' ELSE 'text' END))
+    OR (SELECT count(*) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum
+        WHERE adrelid='public.staff_profile_change_requests'::regclass AND
+        ((attname='request_kind' AND pg_get_expr(adbin,adrelid)='''self_change''::text')
+        OR (attname='previous_meta_json' AND pg_get_expr(adbin,adrelid)='''{}''::text')))<>2 THEN
+        RAISE EXCEPTION 'Invalid staff v6 correction contract';
+    END IF;
     WITH expected(rel,cols,rights) AS (VALUES
+        ('staff_profile_corrections','id profile_id team_id requested_by status fields_json reason created_at updated_at closed_at closed_by','SELECT INSERT UPDATE'),
+        ('staff_change_attachments','id request_id profile_id field storage object_key mime size_bytes sha256 version uploaded_by uploaded_at promoted_at deleted_at','SELECT INSERT UPDATE'),
         ('staff_capture_tokens','id token_hash profile_id team_id created_by purpose expires_at used_at object_key mime size_bytes sha256 captured_at created_at','SELECT INSERT UPDATE'),
         ('staff_handover_log','id team_id lead_id work_date_ve event_type account_id from_profile_id to_profile_id actor_id checked_in password_rotated note occurred_at','SELECT INSERT'),
         ('staff_review_log','id profile_id from_stage to_stage action actor note target_team_id target_lead_id issued_number occurred_at','SELECT INSERT'),
         ('staff_apply_rate','bucket window_id hits','SELECT INSERT UPDATE'),
         ('staff_invite_links','id country token_hash recruiter_id label source max_uses used_count expires_at revoked_at created_at','SELECT INSERT UPDATE'),
-        ('staff_profile_change_requests','id profile_id team_id requested_by status changes_json previous_json note reviewed_by review_note created_at reviewed_at photo_object_key photo_mime photo_size_bytes photo_sha256 photo_captured_at','SELECT INSERT UPDATE'),
+        ('staff_profile_change_requests','id profile_id team_id requested_by status changes_json previous_json note reviewed_by review_note created_at reviewed_at photo_object_key photo_mime photo_size_bytes photo_sha256 photo_captured_at request_kind correction_id identity_ciphertext identity_hash previous_meta_json','SELECT INSERT UPDATE'),
         ('staff_lead_codes','lead_id country code next_seq updated_by updated_at','SELECT INSERT UPDATE'),
         ('staff_sequences','seq_key next_val','SELECT INSERT UPDATE'),
         ('staff_blacklist','id phone_hash identity_hash full_name source_profile_id reason created_by created_at lifted_at lifted_by lift_reason','SELECT INSERT UPDATE'),
@@ -348,6 +432,7 @@ BEGIN
     SELECT rel INTO problem FROM expected e
     WHERE NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid=to_regclass('public.'||rel)
                       AND c.relkind='r' AND NOT c.relrowsecurity)
+       OR has_any_column_privilege('sms_runtime',to_regclass('public.'||rel),'REFERENCES')
        OR EXISTS (SELECT FROM unnest(string_to_array(cols,' ')) col
                   WHERE NOT EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=to_regclass('public.'||rel)
                       AND a.attname=col AND a.attnum>0 AND NOT a.attisdropped))
@@ -362,7 +447,7 @@ BEGIN
         SELECT FROM pg_attribute WHERE attrelid='public.users'::regclass AND attname='must_change_password' AND attnotnull AND NOT attisdropped)
        OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_lead_codes'::regclass AND contype='p'
            AND pg_get_constraintdef(oid)='PRIMARY KEY (lead_id, country)') THEN
-        RAISE EXCEPTION 'Invalid staff v5 runtime or portal contract';
+        RAISE EXCEPTION 'Invalid staff v6 runtime or portal contract';
     END IF;
     IF (SELECT count(*) FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass
         AND convalidated AND contype='c' AND conname IN ('staff_stage','staff_confirmed','staff_disabled','staff_trained',
