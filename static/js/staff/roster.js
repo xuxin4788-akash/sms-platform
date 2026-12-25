@@ -97,7 +97,7 @@ function editor(p,leads){
         <label>Otro<input name="power_backup_other" maxlength="120" value="${esc(p.power_backup_other)}"></label>
         ${save}</form>`;
 }
-function onEdit(host,p,send){
+function onEdit(host,p,send,photo=null){
     const form=host.querySelector('[data-edit]');
     bind(form,async data=>{
         if('repeat_payout' in data && 'payout_account' in data && data.payout_account!==p.payout_account && data.payout_account!==data.repeat_payout)
@@ -113,8 +113,15 @@ function onEdit(host,p,send){
         for(const k of Object.keys(questions))data[k]=data[k]===''?null:Number(data[k]);
         const changes=Object.fromEntries(Object.entries(data).filter(([k,v])=>JSON.stringify(p[k]??'')!==JSON.stringify(v??'')));
         if(!Object.keys(changes).length)throw Error(t('Sin cambios'));
-        if('payout_account' in changes&&!confirm(t(verify)))return;
-        await send(changes);
+        let captureId;
+        if('payout_account' in changes){
+            if(photo){
+                captureId=photo();
+                if(!changes.payout_account||!captureId)throw Error(t('Verifica el ID y toma una foto.'));
+            }
+            if(!confirm(t(verify)))return;
+        }
+        await send(changes,captureId);
     });
 }
 const fields={...names,payout_account:'Binance ID'};
@@ -195,13 +202,10 @@ async function personal(root){
     if(completion)bindCompletion(root,completion);
     else if(!p.read_only){
         const photo=mountCapture(root,api);
-        onEdit(root,p,async changes=>{
-            const confirmed='payout_account' in changes;
-            const capture_id=confirmed?photo():undefined;
-            if(confirmed&&(!capture_id||!changes.payout_account))throw Error(t('Verifica el ID y toma una foto.'));
-            await post(portal+'change-requests',{changes,confirmed,capture_id});
+        onEdit(root,p,async (changes,capture_id)=>{
+            await post(portal+'change-requests',{changes,confirmed:'payout_account' in changes,capture_id});
             await personal(root);
-        });
+        },photo);
     }
     const cancel=root.querySelector('[data-cancel]');
     if(cancel)cancel.onclick=async()=>{

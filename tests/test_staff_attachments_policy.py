@@ -249,3 +249,49 @@ class AttachmentPolicy(base.PolicyTest):
                     ('staff_blacklist','1=1',1),('staff_document_log',"operation='view' AND field='identity'",4)]:
                 self.assertEqual(db.execute(f'SELECT count(*) AS n FROM {table} WHERE {condition}').fetchone()['n'],n)
             self.assertTrue(db.execute("SELECT 1 FROM staff_document_log WHERE operation='denied'").fetchone())
+
+
+class CaptureRetention(base.PolicyTest):
+    def check_policy(self,a):
+        store = Memory()
+        now = datetime(2026,6,10,4)
+        cutoff = now-timedelta(days=7)
+        pid = 'a'*32
+        with a.app.app_context():
+            db = a.get_db()
+            uid = db.execute("SELECT id FROM users WHERE role='admin' LIMIT 1").fetchone()['id']
+            db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,enabled,created_by,created_at)
+                VALUES (?,'RET-1','Test',?,1,?,?)""",(pid,uid,uid,cutoff))
+            def token(name,expires,used=None,field='payout_photo'):
+                key = storage.object_key(pid,field,f'{len(store.objects):032x}')
+                store.put(key,b'encrypted')
+                db.execute("""INSERT INTO staff_capture_tokens(id,token_hash,profile_id,team_id,created_by,
+                    purpose,expires_at,used_at,object_key,mime,size_bytes,sha256,captured_at,created_at)
+                    VALUES (?,?,?,?,?,'payout_photo',?,?,?,'image/jpeg',9,'digest',?,?)""",
+                    (name,name,pid,uid,uid,expires,used,key,expires,expires))
+                return key
+
+            expired = token('expired',cutoff)
+            older = token('replaced',cutoff-timedelta(days=1),cutoff)
+            token('recent',cutoff+timedelta(microseconds=1))
+            token('wrong-prefix',cutoff,field='portrait')
+            for status in ('pending','approved','rejected','canceled'):
+                key = token(status,cutoff,cutoff)
+                db.execute("""INSERT INTO staff_profile_change_requests
+                    (id,profile_id,team_id,requested_by,status,changes_json,previous_json,created_at,photo_object_key)
+                    VALUES (?,?,?,?,?,'{}','{}',?,?)""",(status,pid,uid,uid,status,cutoff,key))
+            db.commit()
+            expected = set(store.objects)-{expired,older}
+            with patch.object(store,'delete',side_effect=OSError),self.assertLogs(level='WARNING'):
+                self.assertEqual(retention.sweep(db,store,now),0)
+            with self.assertLogs(level='WARNING'):
+                self.assertEqual(retention.sweep(db,store,now),2)
+                self.assertEqual(retention.sweep(db,store,now),0)
+            self.assertEqual(set(store.objects),expected)
+            rows = {r['id']:r for r in db.execute('SELECT * FROM staff_capture_tokens').fetchall()}
+            self.assertEqual(len(rows),8)
+            for name,stamp in [('expired',now),('replaced',cutoff)]:
+                self.assertEqual(datetime.fromisoformat(str(rows[name]['used_at'])),stamp)
+                for field in ('object_key','mime','size_bytes','sha256'):
+                    self.assertIsNone(rows[name][field])
+            self.assertEqual({r['object_key'] for r in rows.values() if r['object_key']},expected)

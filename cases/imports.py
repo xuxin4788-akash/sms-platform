@@ -83,7 +83,7 @@ def issue(batch, num, code, row=None, date_only=False):
 def plan(db, batch, data, spec, currency):
     team, kind = batch['team_id'], batch['kind']
     payment = kind == 'repayment'
-    stream = parser.records(data, batch['filename'], spec)
+    stream = parser.records(data, batch['filename'], spec, kind=kind)
     mapping = rules.validate('import_mapping', next(stream))
     cols = mapping['columns']
     if payment:

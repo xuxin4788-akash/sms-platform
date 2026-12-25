@@ -335,6 +335,31 @@ class Cases(base.PolicyTest):
         self.assertEqual(recipients()['D5'], ('old', None))
         self.assertEqual(recipients()['D6'], ('old', ids['lead1']))
 
+        # One active rule serves both sheets. Explicit columns own their indices.
+        columns = dict(principal='Saldo',paid_date_ve='paid_date',paid_amount='Cobrado')
+        shared = call('rules',dict(spec,client_id=cid,spec=dict(columns=columns)),201)
+        call('rules/'+shared['id']+'/activate',{})
+        for kind,raw,expected in [
+            ('assignment',b'Caso,Saldo\nshared,150\n',dict(principal='Saldo')),
+            ('repayment',b'Caso,Cobrado,paid_date\nshared,10,2026-01-07\n',
+             dict(paid_amount='Cobrado',paid_date_ve='paid_date')),
+        ]:
+            for action in ('preview','commit'):
+                result = upload(raw,kind,action)
+                self.assertEqual(result['rule_version_id'],shared['id'])
+                self.assertEqual(result['valid_rows'],1)
+                if action=='preview':
+                    self.assertEqual(result['mapping']['columns'],dict(expected,external_case_id='Caso'))
+        self.assertEqual(sql("SELECT principal_micros FROM case_assignments WHERE external_case_id='shared'")[0]['principal_micros'],150000000)
+        self.assertEqual(sql("SELECT paid_date_ve FROM case_repayments WHERE external_case_id='shared'")[0]['paid_date_ve'],'2026-01-07')
+        upload(b'Caso,Saldo,Saldo\nA,1,2',action='preview',status=400)
+        upload(b'Caso,Capital\nA,1',action='preview',status=400)
+        upload(b'Caso,Saldo\nA,1',action='preview',status=400,
+               mapping='{"columns":{"principal":"Saldo","total_due":"Saldo"}}')
+
+        upload(b'Caso,Saldo\nA,1',action='preview',status=400,
+               mapping='{"columns":{"principal":"Caso"}}')
+
         for condition in ('is_active=0', "is_active=1,deleted_at='2026-02-15'"):
             with a.app.app_context():
                 db = a.get_db()

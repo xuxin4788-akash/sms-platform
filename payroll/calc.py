@@ -221,7 +221,10 @@ def spans(rows, key):
     return result
 
 
-def daily(day, cc, bindings, history, rates, decision, details, bounds):
+def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=None):
+    # Keep the full calendar but never project open bindings or bonuses beyond VE today.
+    if day > (as_of or today().isoformat()):
+        bindings, details = (), []
     lo, hi = bounds
     cutoff = lo + timedelta(hours=9, minutes=30)
     overlap = [
@@ -262,6 +265,7 @@ def daily(day, cc, bindings, history, rates, decision, details, bounds):
 def ledger(db, team, period, person=None, *, portal=False):
     """Calculate one shared day model without materializing periods or pay rows."""
     lo, hi = period['date_from'], period['date_to']
+    as_of = today().isoformat()
     start, end = ve_day_utc_bounds(lo, hi)
     people = {person['id']: person} if person else payroll_people(db, team)
     hints = dict(unmatched_count=0, unassigned_stage_count=0)
@@ -319,7 +323,7 @@ def ledger(db, team, period, person=None, *, portal=False):
         days = []
         for day in dates:
             item = daily(
-                day, cc, bindings[pid], history, rates, rulings.get((pid, day)), earned[pid][day], bounds[day]
+                day, cc, bindings[pid], history, rates, rulings.get((pid, day)), earned[pid][day], bounds[day], as_of
             )
             mark = marks.get((pid, day), {})
             config = settings.get((item['stage_id'], cc), {})

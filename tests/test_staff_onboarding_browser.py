@@ -738,6 +738,15 @@ class ReviewBrowser(unittest.TestCase):
             ven.click(submit)
             expect(ven.locator('[data-edit] [role=alert]')).to_contain_text('no coinciden')
             ven.fill('[data-edit] [name=repeat_payout]','001234')
+            prompts=[]
+            def unexpected_prompt(dialog):
+                prompts.append(dialog.type)
+                dialog.dismiss()
+            ven.on('dialog',unexpected_prompt)
+            ven.click(submit)
+            expect(ven.locator('[data-edit] [role=alert]')).to_contain_text('Verifica el ID y toma una foto.')
+            ven.remove_listener('dialog',unexpected_prompt)
+            self.assertEqual(prompts,[])
             with ven.expect_response('**/payout-capture/token') as issued:
                 ven.click('[data-scan]')
             expect(ven.locator('[data-capture] canvas')).to_be_visible()

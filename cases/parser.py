@@ -14,6 +14,12 @@ from .rules import DATES, MAX, label, require
 
 LIMIT = 10 * 1024**2
 SERIAL = re.compile(r'[0-9]{1,7}(?:\.[0-9]{1,14})?')
+COMMON = {'external_case_id', 'raw_agent_ref', 'currency'}
+KIND_FIELDS = {
+    'assignment': COMMON | {'debtor_name', 'phone', 'identity', 'dpd', 'bucket', 'principal',
+                            'total_due', 'assigned_date', 'due_date'},
+    'repayment': COMMON | {'external_tx_id', 'paid_amount', 'paid_at', 'paid_date_ve'},
+}
 ALIASES = {
     'external_case_id': 'case id|case|loan id|contrato|id caso|caso|credito|expediente|案件编号|案件号|合同号',
     'debtor_name': 'name|debtor|nombre|cliente|deudor|姓名|债务人',
@@ -189,13 +195,16 @@ def excel_rows(sheet, book):
             yield row
 
 
-def records(data, filename, spec):
-    require(0 < len(data) <= LIMIT)
+def records(data, filename, spec, kind=None):
+    require(0 < len(data) <= LIMIT and (kind is None or kind in KIND_FIELDS))
     mapping = spec.get('columns', {})
-    choices = {}
-    for field in sorted(ALIASES.keys() | mapping.keys()):
-        aliases = mapping.get(field, [field] + ALIASES.get(field, '').split('|'))
-        choices[field] = [norm(v) for v in (aliases if isinstance(aliases, list) else [aliases]) if norm(v)]
+    fields = KIND_FIELDS[kind] if kind else ALIASES.keys() | mapping.keys()
+    explicit = {}
+    for field in sorted(fields & mapping.keys()):
+        aliases = mapping[field]
+        explicit[field] = [norm(v) for v in (aliases if isinstance(aliases, list) else [aliases])]
+    defaults = {k: [norm(k), *map(norm, ALIASES[k].split('|'))] for k in sorted(fields - mapping.keys())}
+    case_aliases = explicit.get('external_case_id', defaults.get('external_case_id'))
     header = None
     count = 0
     for i, cells in enumerate(stream(data, filename, spec), 1):
@@ -205,17 +214,23 @@ def records(data, filename, spec):
             if i != spec.get('header_row', i):
                 continue
             names = [norm(text(v)) for v in cells]
-            header = {}
-            for field, aliases in choices.items():
-                for alias in aliases:
-                    if alias in names:
-                        require(names.count(alias) == 1)
-                        header[field] = names.index(alias)
-                        break
-            if 'external_case_id' not in header:
-                header = None
+            positions = {v: j for j, v in enumerate(names) if v}
+            # Ignore title rows. Once a case ID identifies the header, reject ambiguity.
+            if not any(v in positions for v in case_aliases):
                 continue
-            require(len(header) == len(set(header.values())) and mapping.keys() <= header.keys())
+            require(len(positions) == sum(bool(v) for v in names))
+            header = {}
+            for field, aliases in explicit.items():
+                index = next((positions[v] for v in aliases if v in positions), None)
+                require(index is not None and index not in header.values())
+                header[field] = index
+            reserved = set(header.values())
+            for field, aliases in defaults.items():
+                for alias in aliases:
+                    if alias in positions and positions[alias] not in reserved:
+                        header[field] = positions[alias]
+                        break
+            require('external_case_id' in header and len(header) == len(set(header.values())))
             width = len(cells)
             yield dict(spec, header_row=i, columns={k: label(text(cells[j])) for k, j in header.items()})
             continue

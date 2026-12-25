@@ -36,6 +36,49 @@ def sweep(db,store,now,stop=None):
                 removed += 1
             else:
                 db.rollback()
+    return removed + _sweep_captures(db,store,now,stop)
+
+
+# Any application, even a canceled one, permanently protects its verification photo.
+_ORPHAN = """object_key IS NOT NULL AND expires_at<=? AND NOT EXISTS (
+    SELECT 1 FROM staff_profile_change_requests r WHERE r.photo_object_key=staff_capture_tokens.object_key)"""
+
+
+def _sweep_captures(db,store,now,stop):
+    cutoff = now-timedelta(days=7)
+    cursor = ''
+    removed = 0
+    while not stop or not stop.is_set():
+        rows = db.execute(f"""SELECT id FROM staff_capture_tokens WHERE {_ORPHAN}
+            AND id>? ORDER BY id LIMIT 25""",(cutoff,cursor)).fetchall()
+        db.rollback()
+        if not rows:
+            break
+        for row in rows:
+            if stop and stop.is_set():
+                return removed
+            cursor = row['id']
+            # Serialize with capture.consume, then recheck references under a fresh snapshot.
+            if db.db_type=='postgres':
+                db.execute('SELECT id FROM staff_capture_tokens WHERE id=? FOR UPDATE',(cursor,)).fetchone()
+            else:
+                db.execute('BEGIN IMMEDIATE')
+            token = db.execute(f"""SELECT profile_id,object_key FROM staff_capture_tokens
+                WHERE id=? AND {_ORPHAN}""",(cursor,cutoff)).fetchone()
+            if not token:
+                db.rollback()
+                continue
+            key = token['object_key']
+            try:
+                store.delete(storage.checked_key(dict(token,field='payout_photo',version=key.rsplit('/',1)[-1])))
+            except Exception:
+                db.rollback()
+                logging.warning('Staff verification photo cleanup failed for capture %s',cursor)
+                continue
+            removed += db.execute(f"""UPDATE staff_capture_tokens SET object_key=NULL,mime=NULL,
+                size_bytes=NULL,sha256=NULL,used_at=COALESCE(used_at,?)
+                WHERE id=? AND object_key=? AND {_ORPHAN}""",(now,cursor,key,cutoff)).rowcount
+            db.commit()
     return removed
 
 

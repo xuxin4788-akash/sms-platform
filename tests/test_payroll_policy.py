@@ -538,6 +538,30 @@ class Incentives(base.PolicyTest):
             json=dict(stage_id='s', country='bo', daily_base_micros=5, effective_from='2026-01-01'),
         )
         self.assertEqual(day('bo')['base_micros'], 5)
+        from datetime import date
+        from unittest.mock import patch
+        path = 'employees/bo/days'
+        closed = get(path)
+        with patch('payroll.calc.today', return_value=date(2026, 1, 7)):
+            current = get(path)
+            half = c.get('/api/payroll/' + path + '?cycle=semimonthly&period=2026-01-H1').json
+            self.assertEqual(groups()['bo']['period_points_target_hundredths'], 700)
+            self.assertEqual(groups()['bo']['actual_points_hundredths'], 450)
+            for result in (current, half):
+                entry = result['entry']
+                self.assertEqual((entry['base_total_micros'],entry['payable_days_halves'],
+                                  entry['actual_points_hundredths']), (15,6,450))
+                future = [d for d in result['items'] if d['work_date_ve']>'2026-01-07']
+                self.assertEqual(len(future), 4 if result is current else 8)
+                empty = dict(bound=0,account_count=0,account_username='',stage_id=None,stage_code='',
+                             client_code='',unbound_today=0,unbind_time_ve='',unbind_ruling='none',
+                             rate_micros=0,base_micros=0,bonus_micros=0,bonus_detail=[],factor=0,
+                             points_hundredths=0,tl_bonus_micros=0)
+                for item in future:
+                    self.assertEqual({k:item[k] for k in empty},empty)
+        with patch('payroll.calc.today', return_value=date(2026, 1, 11)):
+            self.assertEqual(get(path),closed)
+            self.assertEqual(closed['entry']['base_total_micros'],35)
         for state in ('absent', 'off'):
             put('marks', dict(mark, attendance=state))
             d = day('bo')
