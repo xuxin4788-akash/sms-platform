@@ -86,6 +86,13 @@ export function parseExcel(text,metric,country){
     return stairs(rows,metric);
 }
 
+export function stageOptions(stages,client){
+    const active=stages.filter(s=>s.is_active&&s.client_active&&(!client||s.client_id===client));
+    if(!client)return [...new Set(active.map(s=>s.code))].sort().map(code=>[code,code]);
+    return active.sort((a,b)=>a.sort_order-b.sort_order||a.code.localeCompare(b.code))
+        .map(s=>[s.code,s.name&&s.name!==s.code?s.code+' · '+s.name:s.code]);
+}
+
 export function editor(root,stages,client,check){
     const countries={ve:'Venezuela · USDT',bo:'Bolivia · BOB'};
     const choices=opts=>Object.entries(opts).map(([key,v])=>`<option value="${key}">${v}</option>`).join('');
@@ -93,16 +100,28 @@ export function editor(root,stages,client,check){
     const button=(action,text)=>`<button type="button" data-edit="${action}">${text}</button>`;
     const field=(el,key)=>el.querySelector(`[data-key="${key}"]`);
     const value=(el,key)=>field(el,key).value.trim();
-    root.innerHTML=`<datalist id="active-stages"></datalist><div data-blocks></div>
+    root.innerHTML=`<p data-empty-stages hidden>Agregue etapas activas en Clientes.</p><div data-blocks></div>
         ${button('add','Agregar regla')}
         <div data-trial><strong>Simulación</strong><select aria-label="Regla"></select>
         <label><span></span>${input('sample')}</label></div>`;
     const blocks=root.querySelector('[data-blocks]'),trial=root.querySelector('[data-trial]');
     const chooser=trial.querySelector('select');
     field(trial,'sample').value='0';
+    let available=[];
+    function populate(el,selected,history=false){
+        const select=field(el,'bucket');
+        select.replaceChildren(new Option('— Seleccione etapa —',''));
+        for(const [code,name] of available)select.add(new Option(name,code));
+        if(selected&&history&&!available.some(([code])=>code===selected)){
+            select.add(new Option(selected+' '+window.panelText('(Histórico / Inactiva)'),selected));
+        }
+        select.value=selected;
+        if(select.selectedIndex<0)select.selectedIndex=0;
+    }
     function catalog(){
-        root.querySelector('datalist').replaceChildren(...stages.filter(s=>s.client_id===client.value&&s.is_active&&s.client_active)
-            .map(s=>new Option(s.name,s.code)));
+        available=stageOptions(stages,client.value);
+        root.querySelector('[data-empty-stages]').hidden=available.length>0;
+        for(const el of blocks.children)populate(el,value(el,'bucket'));
     }
     function context(el){
         return Object.fromEntries(['bucket','country','metric'].map(k=>[k,value(el,k)]));
@@ -169,14 +188,15 @@ export function editor(root,stages,client,check){
         el.innerHTML=`<div class="bonus-bar"><strong translate="no"></strong>
             <label>Indicador<select data-key="metric">${choices(metrics)}</select></label>
             ${button('duplicate','Duplicar')}${button('paste','Pegar Excel')}${button('remove','Quitar regla')}</div>
-            <div class="bonus-context"><label>Etapa o tramo<input data-key="bucket" list="active-stages" maxlength="120"></label>
+            <div class="bonus-context"><label>Etapa o tramo<select data-key="bucket" required></select></label>
             <label>País del empleado<select data-key="country">${choices(countries)}</select></label>
             ${button('bounds','Editar límites')}</div>
             <div class="bonus-grid"><table><thead><tr><th>Meta</th><th>Bonus/Fine</th><th>TL</th></tr></thead>
             <tbody data-rows></tbody></table></div>
             ${button('tier','+ Agregar tramo')}<span data-warning aria-live="polite"></span>`;
         blocks.append(el);
-        for(const k of ['bucket','country','metric'])field(el,k).value=e[k];
+        populate(el,e.bucket,true);
+        for(const k of ['country','metric'])field(el,k).value=e[k];
         replace(el,e.tiers,!isStaircase(e.tiers,e.metric));
         return el;
     }
@@ -217,7 +237,7 @@ export function editor(root,stages,client,check){
         const text=e.clipboardData.getData('text/plain');
         if(!text.includes('\t'))return;
         e.preventDefault();
-        const el=e.target.closest('fieldset');
+        const el=e.target.closest('.bonus-card');
         try{applyPaste(el,text);}catch(err){el.querySelector('[data-warning]').textContent=err.message;}
     };
     root.onclick=e=>{
@@ -230,7 +250,7 @@ export function editor(root,stages,client,check){
                 case 'duplicate':{
                     const copy=block(read(el));
                     el.after(copy);
-                    field(copy,'bucket').select();
+                    field(copy,'bucket').focus();
                     break;
                 }
                 case 'remove':el.remove();break;
@@ -251,7 +271,7 @@ export function editor(root,stages,client,check){
     };
     root.oninput=e=>{
         if(e.target.closest('dialog'))return;
-        const el=e.target.closest('fieldset');
+        const el=e.target.closest('.bonus-card');
         if(el){
             sync(el);
             if(['country','bucket','metric'].includes(e.target.dataset.key))titles();
@@ -263,8 +283,8 @@ export function editor(root,stages,client,check){
     return {
         entries:()=>[...blocks.children].map(context),
         load(text){
-            catalog();
             blocks.replaceChildren();
+            catalog();
             if(text)deserialize(text).forEach(block);else block();
             chooser.selectedIndex=0;
             titles();

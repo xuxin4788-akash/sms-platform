@@ -111,6 +111,9 @@ class Cases(base.PolicyTest):
         spec = dict(
             kind='import_mapping', name='Map', spec={'columns': {'external_case_id': ['Caso', 'Loan']}}
         )
+        call('clients/' + cid, dict(is_active=False), method='PUT')
+        call('rules', dict(spec, client_id=cid), 409)
+        call('clients/' + cid, dict(is_active=True), method='PUT')
         first, second = [call('rules', spec, 201) for _ in range(2)]
         self.assertEqual(second['version'], 2)
         call('rules/' + first['id'] + '/activate', {})
@@ -163,11 +166,51 @@ class Cases(base.PolicyTest):
         ).encode()
         upload(csv, status=403, who='other')
         upload(b'bad', filename='bad.xlsx', status=400)
+        def probe(raw=csv, filename='sheet.csv', status=200, who='boss', **opts):
+            return call('imports/headers', dict(file=(BytesIO(raw), filename), **opts), status, who)
+
+        with patch('cases.routes.lock_users') as locks:
+            header = probe(kind='assignment')
+            locks.assert_not_called()
+        self.assertEqual(header['sheets'], [])
+        self.assertEqual(header['header_row'], 2)
+        self.assertEqual(header['suggested']['total_due'], 'Saldo')
+        for secret in ('V123456', '1234567890', 'foreign'):
+            self.assertNotIn(secret, str(header))
+        probe(who='agent', status=403)
+        probe(team_id=ids['other'], status=403)
+        for row in ('0', '50001', '3', '1.1'):
+            probe(header_row=row, status=400)
+        probe(kind='unknown', status=400)
+        probe(b'Custom,ClientX\nSecret,Alice', header_row='2', status=400)
+        probe(b'Custom,ClientX', header_row='99', status=400)
+        probe(b'Alice,04123456789', status=400)
+        probe(b'case,' + b'a,' * 256, status=400)
+        self.assertEqual(probe(b'Title,Report\nRef,Debt,AgentX\nx,y,z')['header_row'], 2)
+        self.assertEqual(probe(b'Title\nRef;Debt\nx;y')['headers'], ['Ref', 'Debt'])
+        self.assertEqual(probe(b'Case ID,case_id,Amount')['duplicate_headers'], ['Case ID'])
+        from openpyxl import Workbook
+        book = Workbook()
+        book.active.append(['Caso', 'Nombre'])
+        sheet = book.create_sheet('Pagos')
+        sheet.append(['Reporte'])
+        sheet.append(['Caso', 'Monto', 'Fecha', 'Saldo'])
+        sheet.append(['Secret', 30, '2025-01-01', 50])
+        stream = BytesIO()
+        book.save(stream)
+        xlsx = stream.getvalue()
+        self.assertEqual(probe(xlsx, 'x.xlsx')['sheets'], ['Sheet', 'Pagos'])
+        result = probe(xlsx, 'x.xlsx', sheet_name='Pagos', header_row='2', kind='repayment')
+        self.assertEqual(result['sheet_name'], 'Pagos')
+        self.assertEqual(result['suggested'], dict(external_case_id='Caso', paid_amount='Monto', paid_at='Fecha'))
+        self.assertNotIn('Secret', str(result))
+        probe(xlsx, 'x.xlsx', sheet_name='missing', status=400)
         prev = upload(csv, action='preview')
         self.assertEqual(prev['mapping']['header_row'], 2)
         self.assertNotIn('V123456', str(prev))
         self.assertFalse(sql('SELECT id FROM case_import_batches'))
         batch = upload(csv)
+        self.assertEqual(call('clients')['clients'][0]['batch_count'], 1)
         self.assertEqual(
             [
                 batch[k]
@@ -504,6 +547,7 @@ class Analytics(base.PolicyTest):
             db.commit()
         self.assertEqual(assign([u1, u2], first, '2024-01-01')['changed'], 2)
         self.assertEqual(assign([u1, u2], first, '2024-01-02')['changed'], 0)
+        self.assertEqual(req('clients')['clients'][0]['active_account_count'], 2)
         self.assertEqual([r['account_count'] for r in req('stages')['stages']], [0, 2])
         account = req('account-stages?q=u1&stage_id=' + first)['accounts'][0]
         self.assertEqual(

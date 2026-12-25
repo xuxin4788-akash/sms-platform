@@ -2192,3 +2192,27 @@ dialog.sms-check { margin:auto; width:min(920px,96vw); max-height:92dvh; border:
 html[data-portal=employee] #quick-sms-fab,#login-form[hidden],#wrong-portal[hidden]{display:none!important}
 .portal-switch{display:block;text-align:center;margin-top:18px;color:#244da7}
 html[data-portal=employee] .login-logo h1{font-size:1.35rem}
+
+/* Client maintenance and import column mapping */
+.case-panel .client-edit { width:min(560px,94vw); }
+.case-panel .client-edit label { flex:1 1 200px; }
+.case-panel .client-edit input:read-only { background:#f1f5f9; color:#52647a; }
+.case-panel :is([data-map],[data-upload-map]) { background:#f6faff; }
+.case-panel :is([data-map],[data-upload-map]) > div {
+    display:flex; flex-wrap:wrap; align-items:end; gap:14px; width:100%; min-width:0;
+}
+.case-panel [data-columns],.case-panel [data-map] details { width:100%; min-width:0; }
+.case-panel [data-columns] :is(section,details) {
+    margin:6px 0; padding:14px; border:1px solid #dbe4ef; background:white; border-radius:9px;
+}
+.case-panel [data-columns] :is(section,details[open]) {
+    display:grid; grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr)); gap:12px;
+}
+.case-panel [data-columns] :is(strong,summary,small) { grid-column:1/-1; }
+.case-panel [data-columns] label { min-width:0; }
+.case-panel [data-column] { width:100%; min-width:0; }
+.case-panel [data-columns] strong,.case-panel summary { color:#204783; }
+.case-panel summary { cursor:pointer; font-weight:600; }
+.case-panel [data-map-status] { width:100%; overflow-wrap:anywhere; color:#a11b1b; font-weight:600; }
+.case-panel [data-map-status]:empty { display:none; }
+.case-panel button:disabled { opacity:.55; cursor:not-allowed; }

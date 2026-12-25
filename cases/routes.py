@@ -312,11 +312,21 @@ def install(app, get_db, login_required):
     @route('clients/<cid>', ('PUT',))
     def case_clients(db, team, body, cid=None):
         if request.method in ('GET', 'HEAD'):
+            now = datetime.utcnow()
             return jsonify(
                 clients=[
                     dict(r)
                     for r in db.execute(
-                        'SELECT * FROM case_clients WHERE team_id=? ORDER BY code', (team,)
+                        """SELECT c.*,
+                        (SELECT count(DISTINCT h.account_id) FROM case_account_stages h
+                         JOIN case_stages s ON s.team_id=h.team_id AND s.id=h.stage_id
+                         JOIN users u ON u.id=h.account_id AND u.team_creator_id=h.team_id
+                         WHERE h.team_id=c.team_id AND s.client_id=c.id AND h.started_at<=?
+                         AND (h.ended_at IS NULL OR h.ended_at>?) AND u.role='team_member'
+                         AND u.is_active=1 AND u.deleted_at IS NULL) AS active_account_count,
+                        (SELECT count(*) FROM case_import_batches b
+                         WHERE b.team_id=c.team_id AND b.client_id=c.id) AS batch_count
+                        FROM case_clients c WHERE c.team_id=? ORDER BY c.code""", (now, now, team)
                     ).fetchall()
                 ]
             )
@@ -378,8 +388,8 @@ def install(app, get_db, login_required):
                 ]
             )
         cid = body.get('client_id') or None
-        if cid:
-            one(db, team, 'case_clients', cid)
+        if cid and not one(db, team, 'case_clients', cid)['is_active']:
+            return jsonify(error='Cliente inactivo / 甲方已停用'), 409
         spec = rules.validate(body['kind'], body.get('spec', body.get('spec_json')))
         if spec.get('mode') == 'interval':
             check_interval_version(db, team, cid, spec, body.get('previous_version_id'))
@@ -406,6 +416,21 @@ def install(app, get_db, login_required):
         )
         db.execute('UPDATE case_rule_versions SET is_active=1 WHERE team_id=? AND id=?', (team, rid))
         return jsonify(ok=True)
+
+    @route('imports/headers', readonly=True)
+    def case_headers(db, team, body):
+        file = request.files['file']
+        spec = {}
+        if body.get('sheet_name'):
+            spec['sheet_name'] = label(body['sheet_name'])
+        if body.get('header_row'):
+            require(re.fullmatch('[0-9]{1,5}', body['header_row']))
+            spec['header_row'] = int(body['header_row'])
+            require(1 <= spec['header_row'] <= 50000)
+        response = jsonify(parser.headers(file.read(parser.LIMIT + 1), file.filename,
+                                          spec, body.get('kind') or None))
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
 
     @route('imports/preview', readonly=True)
     def case_preview(db, team, body):

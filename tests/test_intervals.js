@@ -88,3 +88,13 @@ test('custom bounds, gaps and open endpoints remain editable without conversion'
     assert.equal(isStaircase([start,{min:'3',min_op:'>=',max:''}],metric),false);
     assert.equal(isStaircase([start],metric),false);
 });
+
+test('stage catalog orders each client and deduplicates active team codes',async()=>{
+    const {stageOptions}=await tools;
+    const stage=(client_id,code,sort_order=0,name=code)=>({client_id,code,name,sort_order,is_active:true,client_active:true});
+    const stages=[stage('a','A',1),stage('a','B',0,'Beta'),stage('b','A'),stage('b','C'),
+        {...stage('a','D'),is_active:false},{...stage('c','E'),client_active:false}];
+    assert.deepEqual(stageOptions(stages,'a'),[['B','B · Beta'],['A','A']]);
+    assert.deepEqual(stageOptions(stages,''),[['A','A'],['B','B'],['C','C']]);
+    assert.deepEqual(stageOptions(stages,'c'),[]);
+});

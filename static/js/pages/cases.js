@@ -1,5 +1,6 @@
 import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {smsText} from '../core/i18n.js';
+import {mappingEditor} from './mapping.js';
 import {editor,conflicts,duplicateMessage,fingerprint,orderError} from './intervals.js';
 import {api} from '../core/api.js';
 import {escapeHtml} from '../core/format.js';
@@ -7,7 +8,7 @@ import {state} from '../core/state.js';
 
 const esc = value => escapeHtml(String(value ?? '')).replaceAll('"','&quot;').replaceAll("'",'&#39;');
 const templates = {
-    import_mapping:{columns:{external_case_id:['Caso','Case ID']},skip_summary_rows:true},
+    import_mapping:{columns:{},skip_summary_rows:true},
     priority_scoring:{dpd_weights:{M0:1},amount_weights:{small:1,medium:2,large:3},no_touch_days_bonus:0,promise_overdue_bonus:0},
     bonus_tiers:{metric:'recovery_rate',buckets:{M0:[{min:0,max:10000,rate_bps:200,flat_bonus_micros:0}]}}
 };
@@ -21,8 +22,8 @@ const options = rows => rows.map(r=>`<option translate="no" value="${esc(r.id)}"
 const table = (heads,rows) => `<div class="case-scroll"><table><thead><tr>${heads.map(h=>`<th>${h}</th>`).join('')}</tr></thead>
     <tbody>${rows.map(row=>'<tr>'+row.map(cell=>'<td>'+cell+'</td>').join('')+'</tr>').join('')}</tbody></table></div>`;
 const badge = text => `<span class="badge" data-ui>${text}</span>`;
-const summary = b => table(['Filas','Válidas','Duplicadas','Inválidas','Sin vincular','Total (micros)'],
-    [[b.total_rows,b.valid_rows,b.duplicate_rows,b.error_rows,b.unmatched_rows,esc(b.total_amount_micros)]]);
+const summary = b => table(['Filas','Válidas','Duplicadas','Inválidas','Sin vincular','Total'],
+    [[b.total_rows,b.valid_rows,b.duplicate_rows,b.error_rows,b.unmatched_rows,money(b.total_amount_micros)]]);
 const tabs = {clients:'Clientes',rules:'Reglas',upload:'Importar',history:'Lotes',
     performance:'Rendimiento y bonos'};
 
@@ -58,7 +59,7 @@ function bonusTable(data,download) {
         table([lead?'Líder':'Gestor',data.stage_source==='account_stage'?'Etapa':'Tramo','País','Casos','Importe asignado','Pagos','Cobrado','Recuperación','Recup. cant.','Bono estimado'],rows);
 }
 
-async function analyticsView(view,tab,clients,rules,team,actions) {
+async function analyticsView(view,tab,clients,rules,team,actions,stages) {
     const kind='bonus_tiers';
     view.innerHTML=`<form>
         <label>Cliente<select name="client_id" required>${options(clients)}</select></label>
@@ -67,7 +68,7 @@ async function analyticsView(view,tab,clients,rules,team,actions) {
         <label>País del empleado<select name="country"><option value="">Todos</option><option value="ve">Venezuela</option><option value="bo">Bolivia</option></select></label>
         <label>Agrupar por<select name="group_by"><option value="staff">Gestor</option><option value="lead">Líder</option></select></label>
         <label>Criterio<select name="stage_source"><option value="account_stage">Por etapa de cuenta</option><option value="case_bucket">Por tramo del caso</option></select></label>
-        <label>Etapa o tramo<input name="bucket" maxlength="120"></label>
+        <label>Etapa o tramo<span data-filter></span></label>
         <label>Regla<select name="rule_version_id"></select></label>
         <button class="selected">Consultar</button></form><section aria-live="polite"></section>`;
     const form=view.querySelector('form'), f=form.elements, results=view.querySelector('section');
@@ -76,8 +77,21 @@ async function analyticsView(view,tab,clients,rules,team,actions) {
         f.rule_version_id.innerHTML='<option value="">Regla activa</option>'+options(
             choices.map(r=>({...r,name:r.name+' · v'+r.version})));
     }
+    function buckets(){
+        const filter=form.querySelector('[data-filter]');
+        if(f.stage_source.value==='case_bucket'){
+            filter.innerHTML='<input name="bucket" maxlength="120">';
+            return;
+        }
+        const rows=stages.filter(s=>s.client_id===f.client_id.value)
+            .map(s=>({id:s.code,name:s.code+(s.is_active?'':' '+window.panelText('(Inactivo)'))}));
+        filter.innerHTML='<select name="bucket"><option value="">Todas</option>'+options(rows)+
+            '<option value="SIN_ETAPA">SIN_ETAPA</option></select>';
+    }
     versions();
-    f.client_id.onchange=versions;
+    buckets();
+    f.stage_source.onchange=buckets;
+    f.client_id.onchange=()=>{versions();buckets();};
     let revision=0;
     form.oninput=()=>{revision++;results.replaceChildren();};
     async function query() {
@@ -113,7 +127,7 @@ async function mount(host) {
         <p role="alert"></p><article></article></section>`;
     const panel=host.querySelector('.case-panel'), team=panel.querySelector('select'), alert=panel.querySelector('[role=alert]');
     if(shortcut&&teams.some(t=>String(t.id)===route.get('team')))team.value=route.get('team');
-    let active='clients', busy=false;
+    let active='clients', busy=false,showInactive=false;
     async function run(fn) {
         if (busy) return;
         busy=true;
@@ -134,7 +148,9 @@ async function mount(host) {
         const post=(path,body={},method='POST')=>api(base+path+suffix,{method,body});
         const $=selector=>view.querySelector(selector);
         const {clients}=await get('clients');
-        const clientName=id=>esc(clients.find(c=>c.id===id)?.name);
+        const labeled=clients.map(c=>({...c,name:c.name+(c.is_active?'':' '+window.panelText('(Inactivo)'))}));
+        const clientName=id=>esc(labeled.find(c=>c.id===id)?.name);
+        const probe=data=>post('imports/headers',data);
         const actions={};
         view.onclick=e=>{
             const b=e.target.closest('button[data-action]');
@@ -145,7 +161,7 @@ async function mount(host) {
             run(()=>actions.save(Object.fromEntries(new FormData(e.target))));
         };
         if (tab==='performance') {
-            await analyticsView(view,tab,clients,(await get('rules')).rules,team.value,actions);
+            await analyticsView(view,tab,labeled,(await get('rules')).rules,team.value,actions,(await get('stages')).stages);
         } else if (tab==='clients') {
             const {stages}=await get('stages');
             const list=id=>stages.filter(s=>s.client_id===id&&s.is_active).map(s=>esc(s.code)).join(', ');
@@ -157,9 +173,10 @@ async function mount(host) {
                 <label>Moneda<input name="currency" placeholder="MXN" required pattern="[A-Za-z]{3}"></label>
                 <button class="selected">Crear cliente</button>
                 <fieldset><legend>Etapas</legend><div data-initial></div>${button('+ Agregar etapa','add')}</fieldset></form>
-                ${button('Importar clientes y etapas','importClients')}`+
-                table(['Código','Cliente','País','Moneda','Estado','Etapas','Acciones'],clients.map(c=>[
-                    esc(c.code),esc(c.name),esc(c.country),esc(c.currency),badge(c.is_active?'Activo':'Inactivo'),list(c.id)||'—',
+                ${button('Importar clientes y etapas','importClients')}
+                <label><input type="checkbox" data-inactive ${showInactive?'checked':''}>Mostrar inactivos</label>`+
+                table(['Código','Cliente','País','Moneda','Estado','Etapas','Cuentas activas','Lotes','Acciones'],clients.filter(c=>showInactive||c.is_active).map(c=>[
+                    esc(c.code),esc(c.name),esc(c.country),esc(c.currency),badge(c.is_active?'Activo':'Inactivo'),list(c.id)||'—',c.active_account_count,c.batch_count,button('Editar','edit',c.id)+
                     button('Etapas','manage',c.id)+button(c.is_active?'Desactivar':'Activar','toggle',c.id)]));
             actions.add=()=>$('[data-initial]').insertAdjacentHTML('beforeend','<div class="stage-row">'+row()+button('Quitar','remove')+'</div>');
             actions.remove=(_,b)=>b.parentElement.remove();
@@ -217,8 +234,48 @@ async function mount(host) {
                 dialog.onclose=()=>{dialog.remove();if(changed)run(()=>render(tab));};
                 dialog.showModal();
             };
+            $('[data-inactive]').onchange=e=>{
+                showInactive=e.target.checked;
+                run(()=>render(tab));
+            };
+            actions.edit=id=>{
+                const c=clients.find(c=>c.id===id);
+                const dialog=document.createElement('dialog');
+                dialog.className='stage-manager client-edit';
+                panel.append(dialog);
+                dialog.innerHTML=`<h2>Editar cliente</h2><form>
+                    <label>Código<input name="code" maxlength="120" required></label>
+                    <label>Cliente<input name="name" maxlength="120" required></label>
+                    <label>País<input name="country" readonly></label>
+                    <label>Moneda<input name="currency" readonly></label>
+                    <button class="selected">Guardar</button><button type="button">Cancelar</button>
+                    <p role="alert"></p></form>`;
+                const form=dialog.querySelector('form');
+                for(const key of ['code','name','country','currency'])form.elements[key].value=c[key];
+                form.querySelector('[type=button]').onclick=()=>dialog.close();
+                dialog.onclose=()=>dialog.remove();
+                form.onsubmit=async e=>{
+                    e.preventDefault();
+                    const save=form.querySelector('.selected');
+                    if(save.disabled)return;
+                    save.disabled=true;
+                    try{
+                        await post('clients/'+id,{code:form.elements.code.value,name:form.elements.name.value},'PUT');
+                        dialog.close();
+                        await run(()=>render(tab));
+                    }catch(err){
+                        form.querySelector('p').textContent=err.message.startsWith('HTTP 409')?
+                            window.panelText('El código ya existe.'):err.message;
+                    }finally{save.disabled=false;}
+                };
+                dialog.showModal();
+            };
             actions.toggle=async id=>{
-                await post('clients/'+id,{is_active:!clients.find(c=>c.id===id).is_active},'PUT');
+                const c=clients.find(c=>c.id===id);
+                const warning=window.panelText('No podrá importar archivos, asignar etapas ni crear reglas. Se conservan el rendimiento y la nómina. Puede reactivar el cliente en cualquier momento.');
+                const count=c.active_account_count;
+                if(c.is_active&&!confirm(c.name+'\n'+warning+(count?'\n'+window.panelText('Cuentas activas')+' · '+count:'')))return;
+                await post('clients/'+id,{is_active:!c.is_active},'PUT');
                 await render(tab);
             };
         } else if (tab==='rules') {
@@ -234,11 +291,12 @@ async function mount(host) {
             }
             const latest=new Map([...owners].map(([key,r])=>[key,r.id]));
             let previous=null,source=new Set();
-            view.innerHTML=`<form><label>Cliente<select name="client_id"><option value="">Todo el equipo</option>${options(clients)}</select></label>
+            view.innerHTML=`<form><label>Cliente<select name="client_id"><option value="">Todo el equipo</option>${options(clients.filter(c=>c.is_active))}</select></label>
                 <label>Tipo<select name="kind">${Object.keys(templates).map(k=>`<option value="${k}">${kinds[k]}</option>`).join('')}</select></label>
                 <label>Nombre<input name="name" required maxlength="120"></label>
                 <strong data-classic hidden>JSON clásico</strong>
-                <div data-editor hidden></div>
+                <fieldset data-editor hidden></fieldset>
+                <fieldset data-map hidden></fieldset>
                 <textarea name="spec" translate="no" spellcheck="false" rows="12" required></textarea>
                 ${button('Formatear JSON','format')}<button class="selected">Guardar nueva versión</button>
                 <output aria-live="polite"></output></form>`+
@@ -249,7 +307,8 @@ async function mount(host) {
             const f=$('form').elements;
             const classic=$('[data-classic]'), root=$('[data-editor]');
             const ui=editor(root,(await get('stages')).stages,f.client_id,check);
-            let timer,revision=0;
+            const map=$('[data-map]');
+            let mapping,timer,revision=0;
             function predecessor(){
                 return previous&&(previous.client_id||'')===f.client_id.value?previous.id:null;
             }
@@ -264,7 +323,9 @@ async function mount(host) {
                     alert.textContent='';
                     delete alert.dataset.duplicate;
                 }
-                if(!classic.hidden||(!root.hidden&&ui.entries().some(e=>!e.bucket))){
+                const invalid=mapping&&!mapping.valid();
+                $('form > button.selected').disabled=!!invalid||!!f.client_id.querySelector('[data-legacy]');
+                if(invalid||!classic.hidden||(!root.hidden&&ui.entries().some(e=>!e.bucket))){
                     $('output').textContent='';
                     return;
                 }
@@ -277,7 +338,7 @@ async function mount(host) {
                 $('output').textContent='…';
                 timer=setTimeout(async()=>{
                     try {
-                        const body={kind:f.kind.value,spec:f.spec.value};
+                        const body={kind:f.kind.value,spec:mapping?mapping.value():f.spec.value};
                         const payload=root.hidden?body:
                             `{"kind":"bonus_tiers","spec":${ui.spec()},"sample":${ui.sample()}}`;
                         const r=await post('rules/validate',payload);
@@ -293,11 +354,15 @@ async function mount(host) {
                 const bonus=kind==='bonus_tiers';
                 const visual=bonus&&(!raw||spec.mode==='interval');
                 classic.hidden=!(bonus&&!visual);
-                root.hidden=!visual;
-                f.spec.hidden=visual;
-                f.spec.required=!visual;
+                root.hidden=root.disabled=!visual;
+                map.hidden=map.disabled=kind!=='import_mapping';
+                const area=document.createElement('div');
+                map.replaceChildren(area);
+                mapping=map.hidden?null:mappingEditor(area,{spec,probe,change:check});
+                f.spec.hidden=visual||!!mapping;
+                f.spec.required=!f.spec.hidden;
                 f.spec.readOnly=!classic.hidden;
-                $('[data-action=format]').hidden=bonus;
+                $('[data-action=format]').hidden=bonus||!!mapping;
                 $('form > button.selected').hidden=!classic.hidden;
                 f.kind.value=kind;
                 f.spec.value=visual?'':raw||pretty(spec);
@@ -305,7 +370,21 @@ async function mount(host) {
                 (visual?$('[data-trial]'):$('form')).append($('output'));
                 check();
             }
-            f.client_id.onchange=check;
+            function selectClient(id){
+                f.client_id.querySelector('[data-legacy]')?.remove();
+                const old=labeled.find(c=>c.id===id&&!c.is_active);
+                if(old){
+                    const option=new Option(old.name,id);
+                    option.dataset.legacy='';
+                    option.disabled=true;
+                    f.client_id.add(option);
+                }
+                f.client_id.value=id||'';
+            }
+            f.client_id.onchange=()=>{
+                f.client_id.querySelector('[data-legacy]')?.remove();
+                check();
+            };
             f.kind.onchange=()=>{
                 previous=null;
                 source=new Set();
@@ -317,7 +396,7 @@ async function mount(host) {
                 const r=rules.find(x=>x.id===id);
                 previous=!copy&&intervals.has(id)?r:null;
                 source=new Set(copy?intervals.get(id):[]);
-                f.client_id.value=r.client_id||'';
+                selectClient(r.client_id);
                 f.name.value=copy?r.name.slice(0,112)+' - copia':r.name;
                 edit(r.kind,JSON.parse(r.spec_json),r.spec_json);
                 f.name.focus();
@@ -329,7 +408,11 @@ async function mount(host) {
                     alert.dataset.duplicate='1';
                     throw Error(smsText(duplicateMessage,'同甲方、同阶段、同员工国家不可保存两套规则，请修改甲方、阶段或员工国家中的至少一项'));
                 }
-                if(!classic.hidden)return;
+                if(!classic.hidden||f.client_id.querySelector('[data-legacy]'))return;
+                if(mapping){
+                    if(!mapping.valid())return;
+                    data.spec=mapping.value();
+                }
                 if(!root.hidden)data.spec=ui.spec();
                 if(predecessor())data.previous_version_id=predecessor();
                 await post('rules',data);
@@ -347,33 +430,61 @@ async function mount(host) {
                 <label>Fecha de negocio (VE)<input type="date" name="business_date"></label>
                 <label>Mapa de columnas<select name="rule_version_id"></select></label>
                 <label class="drop">Arrastre un archivo CSV o XLSX (10 MB máx.)<input type="file" required name="file" accept=".csv,.xlsx"></label>
-                <button class="selected">Vista previa</button></form><section></section>`;
+                <fieldset data-upload-map hidden></fieldset>
+                <button class="selected" disabled>Vista previa</button></form><section></section>`;
             const form=$('form'), f=form.elements, result=$('section');
-            let revision=0;
+            let revision=0,mapping;
+            const holder=$('[data-upload-map]'), preview=$('form button.selected');
             function clear(){revision++;result.replaceChildren();}
             form.oninput=clear;
+            function detect(){
+                clear();
+                preview.disabled=true;
+                const file=f.file.files[0], kind=f.kind.value;
+                const area=document.createElement('div');
+                holder.replaceChildren(area);
+                holder.hidden=!file;
+                if(!file)return;
+                const matches=rules.filter(r=>r.kind==='import_mapping'&&r.is_active);
+                const rule=f.rule_version_id.value?rules.find(r=>r.id===f.rule_version_id.value):
+                    matches.find(r=>r.client_id===f.client_id.value)||matches.find(r=>!r.client_id);
+                const change=()=>{
+                    if(!area.isConnected)return;
+                    clear();
+                    preview.disabled=!mapping?.valid();
+                };
+                mapping=null;
+                mapping=mappingEditor(area,{kind,file,spec:rule?JSON.parse(rule.spec_json):{},probe,change});
+            }
+            f.file.onchange=f.kind.onchange=f.rule_version_id.onchange=detect;
             f.client_id.onchange=()=>{
                 clear();
                 f.rule_version_id.innerHTML='<option value="">Regla activa o detección automática</option>'+
                     options(rules.filter(r=>r.kind==='import_mapping'&&(!r.client_id||r.client_id===f.client_id.value))
                         .map(r=>({id:r.id,name:r.name+' · v'+r.version+(r.is_active?' ✓':'')})));
+                detect();
             };
             f.client_id.onchange();
             $('.drop').ondragover=e=>e.preventDefault();
-            $('.drop').ondrop=e=>{e.preventDefault();clear();f.file.files=e.dataTransfer.files;};
+            $('.drop').ondrop=e=>{e.preventDefault();clear();f.file.files=e.dataTransfer.files;detect();};
             actions.save=async()=>{
                 clear();
+                if(!mapping?.valid())return;
                 const seq=revision,data=new FormData(form);
+                if(mapping.changed()){
+                    data.delete('rule_version_id');
+                    data.set('override',JSON.stringify(mapping.value()));
+                }
                 if (!data.get('rule_version_id')) data.delete('rule_version_id');
                 const p=await post('imports/preview',data);
                 if (seq!==revision) return;
-                result.innerHTML=summary(p)+'<h3>Mapa de columnas</h3><pre>'+esc(pretty(p.mapping))+'</pre>'+
+                result.innerHTML=summary(p)+
                     button('Guardar mapa como regla','draft')+
-                    table(['Fila','Caso','Fecha','Moneda','Monto (micros)','Estado'],p.preview.map(r=>[
+                    table(['Fila','Caso','Fecha','Moneda','Monto','Estado'],p.preview.map(r=>[
                         r.row_num,esc(r.external_case_id),esc(r.assigned_date||r.paid_date_ve),esc(r.currency),
-                        esc(r.paid_amount_micros??r.total_due_micros??r.principal_micros),badge(results[r.result])]))+
+                        r.result==='invalid_row'?'—':money(r.paid_amount_micros??r.total_due_micros??r.principal_micros??0),badge(results[r.result])]))+
                     button('Confirmar importación','commit');
-                actions.draft=()=>render('rules',{cid:data.get('client_id'),mapping:p.mapping});
+                actions.draft=()=>render('rules',{cid:data.get('client_id'),mapping:mapping.draft(p.mapping)});
                 actions.commit=async()=>{
                     if (seq!==revision) return;
                     data.set('business_date',p.business_date);

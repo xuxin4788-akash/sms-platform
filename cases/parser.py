@@ -1,9 +1,11 @@
 """Bounded streams. No raw spreadsheet cells in exceptions returned to clients."""
 
 import csv
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO, StringIO
+from itertools import islice
 import re
 import unicodedata
 from zipfile import ZipFile
@@ -98,7 +100,7 @@ def stamp(raw, formats=DATES):
     return date.astimezone(timezone.utc).replace(tzinfo=None), date.astimezone(VE_TZ).date().isoformat()
 
 
-def _stream(data, filename, spec):
+def _stream(data, filename, spec, sheets=None):
     if filename.lower().endswith('.csv'):
         try:
             content = data.decode('utf-8-sig')
@@ -110,12 +112,14 @@ def _stream(data, filename, spec):
         names = {norm(a) for a in ([aliases] if isinstance(aliases, str) else aliases)}
 
         def score(separator):
-            for i, row in enumerate(csv.reader(StringIO(content), delimiter=separator), 1):
-                if i > spec.get('header_row', 15):
-                    break
-                if i == spec.get('header_row', i) and any(norm(v) in names for v in row):
-                    return len(row)
-            return 0
+            width = 0
+            rows = csv.reader(StringIO(content), delimiter=separator)
+            for i, row in enumerate(islice(rows, spec.get('header_row', 15)), 1):
+                if i == spec.get('header_row', i):
+                    width = max(width, len(row))
+                    if any(norm(v) in names for v in row):
+                        return (True, len(row))
+            return (False, width)
 
         delimiter = max(',;', key=score)
         yield from csv.reader(StringIO(content, newline=''), delimiter=delimiter, strict=True)
@@ -127,6 +131,8 @@ def _stream(data, filename, spec):
             require(sum(f.file_size for f in archive.infolist()) <= 64 * 1024**2)
         book = load_workbook(BytesIO(data), read_only=True, data_only=True, keep_links=False)
         try:
+            if sheets is not None:
+                sheets.extend(ws.title for ws in book.worksheets)
             sheet = book[spec['sheet_name']] if 'sheet_name' in spec else book.worksheets[0]
             yield from excel_rows(sheet, book)
         finally:
@@ -195,6 +201,53 @@ def excel_rows(sheet, book):
             yield row
 
 
+def field_aliases(field):
+    return [norm(field), *map(norm, ALIASES[field].split('|'))]
+
+
+def headers(data, filename, spec, kind=None):
+    """Return only a bounded header projection. Never include sample rows."""
+    require(0 < len(data) <= LIMIT and (kind is None or kind in KIND_FIELDS))
+    sheets = []
+    target = spec.get('header_row')
+    case_names = set(field_aliases('external_case_id'))
+    best, index, previous_width = [], None, 0
+    with closing(stream(data, filename, spec, sheets)) as rows:
+        for i, cells in enumerate(islice(rows, target or 15), 1):
+            require(len(cells) <= 256)
+            row = [text(v) for v in cells if text(v)]
+            identified = any(norm(v) in case_names for v in row)
+            if target and i != target:
+                # Refuse attempts to use a later detail row as a header.
+                require(not identified)
+                previous_width = max(previous_width, len(row))
+                continue
+            if target:
+                require(identified or previous_width < 2 or len(row) > previous_width)
+            if target or identified or len(row) > len(best):
+                best, index = row, i
+            if target or identified:
+                break
+    require(best and index is not None)
+    positions, duplicates = {}, []
+    for value in best:
+        key = norm(label(value))
+        require(key and not re.search(r'@|(?:\d[ .()+-]*){7}|[\r\n]', value))
+        require(not re.fullmatch(r'[\d., /:+-]+', value))
+        if key in positions and positions[key] not in duplicates:
+            duplicates.append(positions[key])
+        positions.setdefault(key, value)
+    fields = KIND_FIELDS[kind] if kind else ALIASES
+    suggested = {}
+    for field in sorted(fields):
+        for alias in field_aliases(field):
+            if alias in positions:
+                suggested[field] = positions[alias]
+                break
+    return dict(sheets=sheets, sheet_name=spec.get('sheet_name') or (sheets[0] if sheets else ''),
+                header_row=index, headers=best, duplicate_headers=duplicates, suggested=suggested)
+
+
 def records(data, filename, spec, kind=None):
     require(0 < len(data) <= LIMIT and (kind is None or kind in KIND_FIELDS))
     mapping = spec.get('columns', {})
@@ -203,7 +256,7 @@ def records(data, filename, spec, kind=None):
     for field in sorted(fields & mapping.keys()):
         aliases = mapping[field]
         explicit[field] = [norm(v) for v in (aliases if isinstance(aliases, list) else [aliases])]
-    defaults = {k: [norm(k), *map(norm, ALIASES[k].split('|'))] for k in sorted(fields - mapping.keys())}
+    defaults = {k: field_aliases(k) for k in sorted(fields - mapping.keys())}
     case_aliases = explicit.get('external_case_id', defaults.get('external_case_id'))
     header = None
     count = 0
@@ -309,9 +362,9 @@ def clean(row, kind, spec, day, currency):
     )
 
 
-def stream(data, filename, spec):
+def stream(data, filename, spec, sheets=None):
     # XLSX parsers can raise XML/zip/invalid-style exceptions with cell contents.
     try:
-        yield from _stream(data, filename, spec)
+        yield from _stream(data, filename, spec, sheets)
     except Exception:
         raise ValueError('invalid spreadsheet') from None
