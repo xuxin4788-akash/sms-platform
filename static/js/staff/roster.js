@@ -1,3 +1,4 @@
+import {schedule} from './schedule.js';
 import {mountCapture} from './capture.js';
 import {canEditCodes,codeEditor,warning,warningBar} from './workbench.js';
 import {downloadSheet,importDialog} from '../core/spreadsheet.js';
@@ -461,7 +462,9 @@ export async function mount(container,page){
     root.innerHTML=`${lead?'<h1 data-lead-title>Mi equipo</h1><p>Solo empleados a tu cargo · Hora de Venezuela</p><p role="status"></p>':'<h1>Nómina de empleados</h1>'}
         <form><div class="hire-actions">
         ${!lead&&state.user.role==='admin'?'<label>Equipo<select name="team_id"></select></label>':''}
-        ${lead?'<button type="button" data-work>Cuentas de trabajo</button>':`<button type="button" data-tab="list"><span>Nómina</span></button>
+        <button type="button" data-tab="schedule">${lead?t('Horario semanal'):t('Horarios y aprobaciones')}
+        ${lead?'':'<b data-duty-count>0</b>'}</button>
+        ${lead?'<button type="button" data-tab="list">Mi equipo</button><button type="button" data-work>Cuentas de trabajo</button>':`<button type="button" data-tab="list"><span>Nómina</span></button>
         <button type="button" data-tab="queue"><span>Solicitudes de cambio</span> <b data-badge>0</b></button>
         ${canEditCodes(state.user)?'<button type="button" data-lead-codes disabled>Códigos de líderes</button>':''}
         <button type="button" data-work>Cuentas de trabajo</button>`}</div>
@@ -483,7 +486,7 @@ export async function mount(container,page){
     const form=root.querySelector('form'),area=root.querySelector('[data-results]'),error=root.querySelector('[role=alert]');
     const fields=form.elements,download=form.querySelector('[data-export]');
     if(shortcut&&fields.team_id)fields.team_id.add(new Option(requestedTeam,requestedTeam));
-    let generation=0,queue=false;
+    let generation=0,queue=false,weekly=false;
     function reset(status='active'){
         for(const k of ['country','lead_id','recruiter_id','payout','portal','identity','pending','correction'])if(fields[k])fields[k].value='all';
         fields.status.value=status;
@@ -513,8 +516,8 @@ export async function mount(container,page){
         const valid=()=>seq===generation&&root.isConnected;
         const params=new URLSearchParams(new FormData(form));
         params.set('page',n);
-        form.querySelector('[data-filters]').hidden=queue;
-        form.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',(b.dataset.tab==='queue')===queue));
+        for(const el of form.querySelectorAll('[data-filters],[data-summary],[data-warnings]'))el.hidden=queue||weekly;
+        form.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.tab===(weekly?'schedule':queue?'queue':'list')));
         const upload=form.querySelector('[data-import]');
         const codes=form.querySelector('[data-lead-codes]');
         if(codes)codes.disabled=true;
@@ -525,6 +528,9 @@ export async function mount(container,page){
         try{
             const data=await api(staff+(lead?'lead-roster':'roster')+'?'+params);
             if(!valid())return;
+            const badge=form.querySelector('[data-duty-count]');
+            if(badge)badge.textContent=data.team_summary?.duty_pending||0;
+            if(weekly)return schedule(area,data.team_id,lead,badge);
             const {profiles,leads}=data;
             if(!lead){
                 const {team_id,lead_id}=fields;
@@ -626,9 +632,11 @@ export async function mount(container,page){
             }
         }catch(e){error.textContent=e.message;}
     };
-    if(!lead){
-        form.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{queue=b.dataset.tab==='queue';load();});
-    }
+    form.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
+        queue=b.dataset.tab==='queue';
+        weekly=b.dataset.tab==='schedule';
+        load();
+    });
     form.querySelector('[data-reset]').onclick=()=>{reset();load();};
     form.onsubmit=e=>{e.preventDefault();load();};
     form.onchange=e=>{

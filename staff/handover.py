@@ -8,6 +8,7 @@ from auth.passwords import hash_batch
 from core.time_utils import VE_TZ
 from watch.activity import enabled, stop_at
 from .risk import StaffError
+from .duty import status_for, SCHEDULE_ENFORCE_FROM
 
 
 def clock():
@@ -68,17 +69,22 @@ def overdue_no_checkin(db, teams, now):
         rows = db.execute(f"""SELECT b.id AS binding_id,b.account_id,b.profile_id,p.team_id,
             coalesce(nullif(trim(t.full_name),''),t.username) AS team_name,
             coalesce(nullif(trim(l.full_name),''),l.username) AS lead_name,
-            u.username,p.number AS employee_number,p.full_name
+            u.username,p.number AS employee_number,p.full_name,p.confirmed_at,s.status
             FROM staff_bindings b JOIN staff_profiles p ON p.id=b.profile_id
             JOIN users u ON u.id=b.account_id AND u.team_creator_id=p.team_id
+            LEFT JOIN staff_duty_schedules s ON s.profile_id=p.id AND s.team_id=p.team_id AND s.work_date_ve=?
             JOIN users t ON t.id=p.team_id LEFT JOIN users l ON l.id=p.lead_id
             WHERE p.team_id IN ({marks}) AND p.stage='confirmed' AND b.ended_at IS NULL
             AND b.started_at<? AND u.role='team_member' AND u.is_active=1 AND u.deleted_at IS NULL
-            ORDER BY p.team_id,p.number,b.account_id""", (*watched, cutoff)).fetchall()
+            ORDER BY p.team_id,p.number,b.account_id""", (day, *watched, cutoff)).fetchall()
         if not rows:
             continue
         hits = first_marks(db, watched, now)
         for row in rows:
+            row = dict(row)
+            status = status_for(row.pop('confirmed_at'),day,row.pop('status'))
+            if day>=SCHEDULE_ENFORCE_FROM and status!='duty':
+                continue
             ms = hits.get((row['team_id'],row['account_id']))
             if ms is None or ms > limit:
                 result['items'].append(dict(row,late_checkin_ve=mark_time(ms) if ms is not None else None))
@@ -143,7 +149,7 @@ def end_rows(db, batch, actor, reason, now):
         raise StaffError(409, 'Actualice los datos / 绑定已变更，请刷新')
 
 
-def rotate(db, rows, actor, event, now, prepared, hits, note=''):
+def rotate(db, rows, actor, event, now, prepared, hits, note='', *, receipt=False):
     receipts = []
     for row, (plain, digest) in zip(rows, prepared, strict=True):
         account = row['account_id']
@@ -157,7 +163,7 @@ def rotate(db, rows, actor, event, now, prepared, hits, note=''):
         ):
             raise StaffError(409)
         record(db, row, actor, event, now, account in hits, note)
-        if actor is not None and not note:
+        if actor is not None and receipt:
             receipts.append(dict(account_id=account, username=row['username'], password=plain))
     stop_at(db, [r['account_id'] for r in rows], int(now.replace(tzinfo=timezone.utc).timestamp() * 1000))
     return receipts

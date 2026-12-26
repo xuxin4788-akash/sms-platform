@@ -13,7 +13,7 @@ function bound(metric,n){
     return decimal(n,2)+'%';
 }
 const days=n=>decimal(BigInt(n)*5n,1);
-const rulings={pending:'Por confirmar',none:'Sin descuento · 100%',half:'Medio día · 50%',full:'Descuento total · 0%'};
+const rulings={pending:'Por confirmar',none:'Sin descuento · 100%',half:'Media jornada (sin bonos)',full:'Ausencia (sin pago)'};
 const metrics={collected_amount:'Cobrado',collected_count:'Pagos',amount_recovery_rate:'Recuperación (%)',count_recovery_rate:'Recup. cant. (%)'};
 const payModes={points:'Por puntos',protected:'Protección por días'};
 const baseLabel=cycle=>cycle==='weekly'?'Base semanal':'Base mensual';

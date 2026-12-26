@@ -366,7 +366,9 @@ def install(app,get_db,login_required,permissions):
         summary = dict(db.execute(totals+sql,args).fetchone())
         all_rows = db.execute(totals+joins+"p.stage='confirmed' AND p.team_id=?",(team,)).fetchone()
         total = all_rows['total']
-        team_summary = dict(correction_open=all_rows['correction_open'],password_pending=all_rows['password_pending'],identity_missing=all_rows['identity_missing'],
+        duty_pending = db.execute("""SELECT count(*) AS n FROM staff_duty_change_requests
+            WHERE team_id=? AND status='pending'""",(team,)).fetchone()['n']
+        team_summary = dict(duty_pending=duty_pending,correction_open=all_rows['correction_open'],password_pending=all_rows['password_pending'],identity_missing=all_rows['identity_missing'],
                             active=all_rows['active'],resigned=total-all_rows['active'],pending=all_rows['pending'],
                             payout_empty=total-all_rows['filled'],portal_missing=total-all_rows['created'])
         page = max(1,min(1000000,request.args.get('page',1,type=int)))
@@ -483,6 +485,8 @@ def install(app,get_db,login_required,permissions):
                 raise StaffError(409,'Actualice los datos / 绑定已变更，请刷新')
         now = datetime.utcnow()
         requests_api.close_all(db,p,now)
+        db.execute("""UPDATE staff_duty_change_requests SET status='canceled',reviewed_at=?,reviewed_by=?
+            WHERE profile_id=? AND status='pending'""",(now,g.user['id'],pid))
         close_bindings(db,list(bindings.values()),g.user['id'],'resigned')
         modify(db,p,dict(enabled=0,resigned_at=now,resigned_by=g.user['id'],resign_reason=reason,
                          portal_access_until=accounts.deadline(now,by_lead=by_lead)))

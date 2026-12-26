@@ -69,7 +69,7 @@ def validate(db, user, permissions, team, items, previous=None):
     return rows
 
 
-def unbind(db, user, permissions, team, items, action):
+def unbind(db, user, permissions, team, items, action, write_ruling, *, ruling=None, note=''):
     lead = user['role'] == 'data_agent'
     if (
         user['role'] not in ('admin', 'team_admin', 'data_agent')
@@ -127,6 +127,17 @@ def unbind(db, user, permissions, team, items, action):
         if not lead and action != 'reject':
             alerts = {a['binding_id']: a['late_checkin_ve']
                       for a in h.overdue_no_checkin(db, [team], now)['items']}
+        journal_note = ''
+        required = action=='approve' or (not lead and action=='release' and now>=h.boundary(now)[1]
+                                         and any(r['id'] not in alerts for r in rows))
+        if not isinstance(note,str) or not note.isprintable() or len(note.strip())>200:
+            raise StaffError()
+        if required:
+            if ruling not in ('none','half','full'):
+                raise StaffError()
+            journal_note = f'[{ruling}] {note.strip()}'.rstrip()
+            for pid in sorted({r['profile_id'] for r in rows if action=='approve' or r['id'] not in alerts}):
+                write_ruling(db, team, pid, h.boundary(now)[0], ruling, uid, now)
         if confirming:
             for item in items:
                 bid = item['binding']
@@ -159,7 +170,8 @@ def unbind(db, user, permissions, team, items, action):
                 reason = 'no_checkin_unbind' if absent else event
                 close_bindings(db, [r['id'] for r in subset], uid, reason, now=now)
                 # For absences the journal reflects the 09:30 snapshot, even after late arrival.
-                receipts.extend(h.rotate(db, subset, uid, reason, now, passwords, {} if absent else hits))
+                receipts.extend(h.rotate(db, subset, uid, reason, now, passwords, {} if absent else hits,
+                                         journal_note if not absent or action=='approve' else '', receipt=True))
     response = private(jsonify(ok=True, requested=requested, rotated_passwords=receipts))
     db.commit()
     return response

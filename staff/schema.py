@@ -1,4 +1,4 @@
-"""Install the same additive staff v6 schema in both test database engines."""
+"""Install the same additive staff v7 schema in both test database engines."""
 from pathlib import Path
 
 
@@ -7,8 +7,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy' / 'install-staff.sql'
 
 def contract():
     sql = SCRIPT.read_text().split('-- BEGIN STAFF CONTRACT')[1].split('-- END STAFF CONTRACT')[0]
-    if not all(name in sql for name in ('staff_handover_log','staff_handover_team_day','version=6','staff_change_attachments','staff_correction_one_active','staff_change_identity_pending','staff_capture_tokens','staff_capture_profile')):
-        raise RuntimeError('Incomplete staff v6 contract')
+    if not all(name in sql for name in ('staff_duty_schedules','staff_duty_change_requests','staff_duty_one_pending','staff_handover_log','staff_handover_team_day','version=7','staff_change_attachments','staff_correction_one_active','staff_change_identity_pending','staff_capture_tokens','staff_capture_profile')):
+        raise RuntimeError('Incomplete staff v7 contract')
     return sql
 
 
@@ -35,6 +35,9 @@ def init(db):
 
 def _install(db):
     script = SCRIPT.read_text()
+    if db.db_type == 'sqlite':
+        script = script.replace("~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'",
+                                "GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'")
     schema = script.split('-- BEGIN SHARED SCHEMA')[1].split('-- END SHARED SCHEMA')[0]
     before, upgrade = schema.split('-- BEGIN PG UPGRADE')
     pg, after = upgrade.split('-- END PG UPGRADE')
@@ -76,6 +79,13 @@ def _install(db):
             db.execute(f'INSERT INTO staff_profiles_v3({keys}) SELECT {keys} FROM staff_profiles')
             db.execute('DROP TABLE staff_profiles')
             db.execute('ALTER TABLE staff_profiles_v3 RENAME TO staff_profiles')
+    if db.db_type == 'sqlite':
+        old = db.conn.execute("SELECT sql FROM sqlite_master WHERE name='staff_handover_log'").fetchone()
+        if old and 'schedule_unbind' not in old[0]:
+            db.execute('ALTER TABLE staff_handover_log RENAME TO staff_handover_v6')
+            db.execute(next(q for q in after.split(';') if 'CREATE TABLE IF NOT EXISTS staff_handover_log' in q))
+            db.execute('INSERT INTO staff_handover_log SELECT * FROM staff_handover_v6')
+            db.execute('DROP TABLE staff_handover_v6')
     apply(after)
 
     if db.db_type == 'postgres':
@@ -113,7 +123,7 @@ def _check_capture(conn, fields):
     keys = {(r[3],r[2],r[4]) for r in conn.execute('PRAGMA foreign_key_list(staff_capture_tokens)')}
     idx = [(r[2],r[3]) for r in conn.execute('PRAGMA index_xinfo(staff_capture_profile)') if r[5]]
     ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='staff_capture_tokens'").fetchone()[0]
-    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=6
+    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=7
             or "CHECK(purpose='payout_photo')" not in ddl
             or columns('staff_capture_tokens')!=expected or any(requests[k]!=(kind,0) for k,kind in fields.items())
             or not {('id',),('token_hash',),('object_key',)} <= unique
@@ -126,7 +136,8 @@ def _check_corrections(conn, script):
     def normalized(sql):
         return ''.join(sql.replace('IF NOT EXISTS', '').split()).lower()
 
-    for name in ('staff_profile_corrections','staff_change_attachments','staff_correction_one_active',
+    for name in ('staff_duty_schedules','staff_duty_change_requests','staff_duty_team_day',
+                 'staff_duty_one_pending','staff_duty_req_team','staff_profile_corrections','staff_change_attachments','staff_correction_one_active',
                  'staff_correction_team','staff_change_identity_pending','staff_change_attachment_field',
                  'staff_change_attachment_profile'):
         ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()

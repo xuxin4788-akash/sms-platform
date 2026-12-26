@@ -639,3 +639,20 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             return Response(buf.getvalue().encode('utf-8-sig'), mimetype='text/csv',
                             headers={'Content-Disposition':f'attachment; filename="{key}-{member}.csv"'})
         return jsonify(rows=result, total=rows[0]['total'] if rows else 0)
+
+
+def directory_owners(db, ids):
+    if not ids:
+        return {}
+    rows = db.execute(f"""SELECT m.id,m.team_creator_id,
+        min(CASE WHEN l.subject_id IS NOT NULL THEN d.username END) AS leader,
+        max(CASE WHEN a.capability='training_account' AND a.subject_id=a.team_id THEN 1 ELSE 0 END) AS pool
+        FROM users m JOIN access_grants a ON a.team_id=m.team_creator_id AND a.resource=CAST(m.id AS TEXT)
+        LEFT JOIN users d ON d.id=a.subject_id AND d.team_creator_id=a.team_id
+          AND d.role='data_agent' AND d.is_active=1 AND d.deleted_at IS NULL
+          AND a.capability IN ('read_sms','read_mail','read_voice')
+        LEFT JOIN access_grants l ON l.subject_id=d.id AND l.team_id=a.team_id
+          AND l.capability='group_lead' AND l.resource=''
+        WHERE m.role='team_member' AND m.id IN ({','.join('?' for _ in ids)})
+        GROUP BY m.id,m.team_creator_id""", tuple(ids)).fetchall()
+    return {(r['id'], r['team_creator_id']): (r['leader'] or '', bool(r['pool'])) for r in rows}

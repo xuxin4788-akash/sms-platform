@@ -287,6 +287,12 @@ class Payroll(base.PolicyTest):
         for decision, total in [('full', 5), ('none', 12), ('half', 8)]:
             req('rulings', dict(rule, ruling=decision), method='PUT')
             self.assertEqual(req(path + week)['entry']['base_total_micros'], total)
+            d=req(path + half)['items'][5]
+            if decision!='none':
+                self.assertEqual((d['bonus_micros'],d['bonus_detail'],d['rank_bonus_micros'],
+                                  d['rank_candidate'],d['tl_bonus_micros']),(0,[],0,False,0))
+            else:
+                self.assertEqual(d['bonus_micros'],10)
         self.assertEqual(req(path + half)['items'][5]['base_micros'], 3)
         change = dict(
             profile_id='ve', work_date_ve='2026-01-06', kind='allowance', amount_micros=4, reason='=Travel'
@@ -300,7 +306,7 @@ class Payroll(base.PolicyTest):
             req('adjustments', dict(change, **invalid), 400)
         req('adjustments', change)
         did = req('adjustments', dict(change, kind='deduction', amount_micros=1, reason='Late'))['id']
-        self.assertEqual(req(path + week)['entry']['net_total_micros'], 31)
+        self.assertEqual(req(path + week)['entry']['net_total_micros'], 21)
         self.assertEqual(req(path + week)['items'], req(path + half)['items'][4:11])
         void = 'adjustments/' + did + '/void'
         login('admin')
@@ -311,14 +317,14 @@ class Payroll(base.PolicyTest):
         login('boss')
         req(void, {})
         req(void, {}, 409)
-        self.assertEqual(req(path + week)['entry']['net_total_micros'], 32)
+        self.assertEqual(req(path + week)['entry']['net_total_micros'], 22)
         req('rates', dict(stage_id='s', country='ve', daily_base_micros=9, effective_from='2026-01-06'))
-        self.assertEqual(req(path + week)['entry']['net_total_micros'], 33)
+        self.assertEqual(req(path + week)['entry']['net_total_micros'], 23)
         req('rates', dict(stage_id='s', country='ve', daily_base_micros=7, effective_from='2026-01-06'))
         self.assertEqual(req(path + week)['entry']['deduction_excess_micros'], 0)
         extra = req('adjustments', dict(change, kind='deduction', amount_micros=40))['id']
         entry = req(path + week)['entry']
-        self.assertEqual((entry['net_total_micros'], entry['deduction_excess_micros']), (0, 8))
+        self.assertEqual((entry['net_total_micros'], entry['deduction_excess_micros']), (0, 18))
         file = req('export' + week)
         self.assertEqual(file.headers['Cache-Control'], 'private, no-store')
         self.assertIn('2026-W02', file.headers['Content-Disposition'])
@@ -329,7 +335,7 @@ class Payroll(base.PolicyTest):
         self.assertEqual(book.worksheets[-1].max_row, 15)
         for sheet in book.worksheets[:2]:
             self.assertEqual(sheet['O1'].value, 'Descuento excedente')
-        self.assertEqual(book.active['O2'].value, '0.000008')
+        self.assertEqual(book.active['O2'].value, '0.000018')
         req('adjustments/' + extra + '/void', {})
         tpl = load_workbook(BytesIO(req('rates/template').data))
         ws = tpl.active
@@ -358,10 +364,13 @@ class Payroll(base.PolicyTest):
         update("UPDATE staff_bindings SET ended_at=NULL WHERE id='two'")
         self.assertFalse(req(path + week)['items'][1]['unbound_today'])
         req('rulings', rule, 409, 'PUT')
-        for reason,stamp in [('morning_unbind','13:30:00'),('no_checkin_unbind','15:01:01')]:
+        for reason,stamp in [('morning_unbind','13:30:00'),('schedule_missing_unbind','04:00:01'),('schedule_off_unbind','04:01:00'),('no_checkin_unbind','15:01:01')]:
             update("UPDATE staff_bindings SET end_reason=?,ended_at=? WHERE id='two'",reason,'2026-01-06 '+stamp)
             item = req(path + week)['items'][1]
             self.assertEqual((item['base_micros'],item['unbound_today'],item['unbind_ruling']),(0,0,'none'))
+        self.assertEqual((item['attendance'],item['bonus_micros'],item['points_hundredths']),('absent',0,0))
+        req('marks', dict(profile_id='ve',work_date_ve='2026-01-06',attendance='present'),method='PUT')
+        self.assertEqual(req(path + week)['items'][1]['attendance'],'present')
         update("UPDATE staff_bindings SET end_reason='approved_unbind',ended_at='2026-01-06 22:17:00' WHERE id='two'")
         self.assertTrue(req(path + week)['items'][1]['unbound_today'])
         update(
@@ -395,7 +404,7 @@ class Payroll(base.PolicyTest):
             datetime.utcnow(),
             datetime.utcnow() + timedelta(days=1),
         )
-        self.assertEqual(req(portal + week)['entry']['net_total_micros'], 32)
+        self.assertEqual(req(portal + week)['entry']['net_total_micros'], 22)
         req('/api/staff-portal/payout-capture/token', {}, status=403)
         update("UPDATE staff_profiles SET portal_access_until='2025-01-01' WHERE id='ve'")
         req(portal, status=401)
@@ -529,6 +538,16 @@ class Incentives(base.PolicyTest):
                     points_weight_hundredths=150,
                 ),
             )
+        target = dict(profile_id='ve', work_date_ve='2026-01-06')
+        put('marks', dict(target, rank_type='top1'))
+        for ruling, points, rank in [('half',150,0), ('full',0,0), ('none',150,33)]:
+            put('rulings',dict(target,ruling=ruling))
+            item=get('employees/ve/days')['items'][1]
+            self.assertEqual((item['points_hundredths'],item['rank_bonus_micros']),(points,rank))
+            if not rank:
+                self.assertFalse(item['rank_candidate'])
+                self.assertEqual((item['bonus_detail'],item['tl_bonus_micros']),([],0))
+        put('marks',dict(target,rank_type=''))
         self.assertTrue(groups()['bo']['missing_config'])
         config = dict(
             lead_id=ids['lead'],

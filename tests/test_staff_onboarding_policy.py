@@ -1494,7 +1494,7 @@ class EmployeePortal(base.PolicyTest):
         self.assertEqual(counts['password_pending'],call('boss',R+'?portal=must_change')['filtered_total'])
         self.assertEqual(counts['identity_missing'],call('boss',R+'?identity=missing')['filtered_total'])
         self.assertEqual({k:v for k,v in counts.items() if k not in ('password_pending','identity_missing')},
-                         dict(active=4,resigned=0,correction_open=0,pending=1,payout_empty=2,portal_missing=0))
+                         dict(active=4,resigned=0,correction_open=0,duty_pending=0,pending=1,payout_empty=2,portal_missing=0))
         self.assertEqual(page['profiles'][0]['lead_name'],'lead')
         call('boss',review,dict(action='approve'))
         self.assertEqual(call('staff',P+'/me')['payout_account'],'001234')
@@ -2146,7 +2146,7 @@ class StaffV5Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db)
                 db.commit()
-            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],6)
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],7)
             self.assertEqual(db.execute("SELECT number FROM staff_profiles WHERE id='old'").fetchone()['number'],'OLD')
             self.assertFalse(db.execute("SELECT 1 FROM staff_handover_log").fetchone())
             install(db)
@@ -2159,6 +2159,12 @@ class StaffV5Upgrade(base.PolicyTest):
                 db.execute(contract)
                 db.commit()
                 for statement in ('GRANT UPDATE ON staff_handover_log TO sms_runtime',
+                                  'GRANT DELETE ON staff_duty_schedules TO sms_runtime',
+                                  'GRANT TRUNCATE ON staff_duty_change_requests TO sms_runtime',
+                                  'DROP INDEX staff_duty_one_pending',
+                                  'DROP INDEX staff_duty_team_day',
+                                  'DROP INDEX staff_duty_req_team',
+                                  'ALTER TABLE staff_duty_change_requests DROP CONSTRAINT staff_duty_change_requests_reason_check',
                                   'DROP INDEX staff_handover_team_day',
                                   'GRANT DELETE ON staff_capture_tokens TO sms_runtime',
                                   'DROP INDEX staff_capture_profile',

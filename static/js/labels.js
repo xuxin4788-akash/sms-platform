@@ -1,5 +1,12 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  'Horario semanal': '周排班表',
+  'Horarios y aprobaciones': '排班与审批',
+  'Media jornada (sin bonos)': '半勤（半天底薪·奖金全扣）',
+  'Ausencia (sin pago)': '缺勤（底薪与奖金全扣）',
+  'Desvinculación por horario': '排班自动解绑',
+  'Empleado / Líder': '绑定员工 / 组长',
+  'Buscar por usuario, número de empleado o líder...': '搜索用户名、员工工号或组长…',
   'Nombre de la regla': '规则名称',
   'Cambiar cuenta': '切换账号',
   'Volver a Admin': '切回总管理员',

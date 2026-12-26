@@ -117,6 +117,9 @@ class ScannerAndLogs(unittest.TestCase):
                 patch.object(Path,'touch') as touch, \
                 patch.object(work_watch.time,'sleep',side_effect=[None]*5+[StopIteration]) as sleep:
             with self.assertRaises(StopIteration):
-                work_watch.serve(app,lambda:db,None,None)
+                checks = []
+                work_watch.serve(app,lambda:db,None,None,
+                                 enforce=lambda connection: checks.append((connection,sleep.call_count)))
+            self.assertEqual(checks,[(db,i) for i in range(6)])
             self.assertEqual(ticks,[0,3,5])
             self.assertEqual(touch.call_count,3)

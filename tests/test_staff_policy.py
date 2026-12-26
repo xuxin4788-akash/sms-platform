@@ -66,7 +66,8 @@ class Staff(base.PolicyTest):
         self.assertEqual(write('request',**details),200)
         self.assertEqual(write('approve','manager',**decision),409)
         decision['pending'] = read('manager')['profiles'][1]['bindings'][0]['pending']
-        self.assertEqual(write('approve','manager',**decision),200)
+        self.assertEqual(write('approve','manager',**decision),400)
+        self.assertEqual(write('approve','manager',**decision,ruling='none'),200)
         self.assertEqual(write('bind',profile=p2['id'],account=accounts[0]),200)
         self.assertEqual(write('approve','manager',**decision),409)
         self.assertEqual(clients['work0'].get('/api/auth/me').status_code,401)
@@ -78,7 +79,8 @@ class Staff(base.PolicyTest):
         self.assertEqual(len(read()['profiles']),1)
         last = read()['profiles'][0]['bindings'][0]
         remaining = dict(profile=p['id'],account=last['account_id'],binding=last['id'])
-        self.assertEqual(write('release','manager',**remaining),200)
+        self.assertEqual(write('release','manager',**remaining),400)
+        self.assertEqual(write('release','manager',**remaining,ruling='full'),200)
         self.assertEqual(write('release','manager',**remaining),409)
         # Removing an account in the manager's roster is itself an approved change.
         def roster(who, members, is_lead):
@@ -184,6 +186,8 @@ class Handovers(base.PolicyTest):
             def user(name,role,team=None):
                 return db.execute("""INSERT INTO users(username,role,team_creator_id,password_hash,session_token)
                     VALUES (?,?,?,'x','fixture') RETURNING id""",(name,role,team)).fetchone()['id']
+            from test_payroll_policy import install
+            install(db)
             team=user('boss','team_admin')
             lead=user('lead','data_agent',team)
             peer=user('peer','data_agent',team)
@@ -218,8 +222,8 @@ class Handovers(base.PolicyTest):
                          **({'pending':b['pending']} if b['pending'] else {}))
                     for p in leader.get(url).json['profiles'] for b in p['bindings']]
 
-        def submit(actor,rows,action='release',status=200):
-            res=actor.post(batch,json=dict(team=team,action=action,items=rows))
+        def submit(actor,rows,action='release',status=200,**options):
+            res=actor.post(batch,json=dict(team=team,action=action,items=rows,**options))
             self.assertEqual(res.status_code,status,res.data)
             if status==200:
                 self.assertEqual(res.headers['Cache-Control'],'private, no-store')
@@ -256,7 +260,17 @@ class Handovers(base.PolicyTest):
         pending=items()[:2]
         self.assertTrue(all(i['pending'] for i in pending))
         submit(leader,pending,'approve',403)
-        verify(submit(owner,pending,'approve'),2)
+        submit(owner,pending,'approve',400)
+        submit(owner,pending,'approve',400,ruling='invalid')
+        submit(owner,pending,'approve',400,ruling='none',note='x\ny')
+        verify(submit(owner,pending,'approve',ruling='half',note=' test '),2)
+        with a.app.app_context():
+            db=a.get_db()
+            row=db.execute("SELECT * FROM staff_handover_log WHERE event_type='approved_unbind'").fetchone()
+            self.assertEqual(row['note'],'[half] test')
+            rulings=db.execute("SELECT profile_id,ruling,ruled_by FROM payroll_unbind_rulings WHERE team_id=?",(team,)).fetchall()
+            self.assertEqual({(r['profile_id'],r['ruling'],r['ruled_by']) for r in rulings},
+                             {(r['profile'],'half',team) for r in pending})
         self.assertEqual(client(peer).get(log).json['rows'],[])
         self.assertEqual(leader.get(log+'?lead_id='+str(peer)).status_code,403)
         self.assertEqual(leader.get(log+'/export').status_code,403)

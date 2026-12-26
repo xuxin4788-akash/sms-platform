@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import business_policy
 from . import stages as account_stages
 import access_policy
+from staff.attribution import current_numbers
 import work_watch
 import sms_numbers
 import sms_audit
@@ -254,18 +255,29 @@ def install(app, deps):
             if not business_policy.onboarding_enabled(get_db(),current['id']):
                 clauses.append("u.role NOT IN ('hr_recruiter','trainer')")
         role = request.args.get('role', '').strip()
-        search = request.args.get('search', '').strip()
+
         if role in ('group-lead', 'data_agent'):
             clauses.append("u.role = 'data_agent'")
             clauses.append(_DIRECTORY_LEAD if role == 'group-lead' else 'NOT ' + _DIRECTORY_LEAD)
         elif role:
             clauses.append("u.role = ?")
             params.append(role)
-        if search:
-            clauses.append("(LOWER(u.username) LIKE LOWER(?) OR LOWER(u.full_name) LIKE LOWER(?))")
-            params.extend([f'%{search}%'] * 2)
         return " WHERE " + " AND ".join(clauses) + " ORDER BY u.created_at DESC, u.id DESC", params
 
+
+    def _directory_rows(db, rows):
+        ids = [r['id'] for r in rows if r['role']=='team_member']
+        numbers = current_numbers(db, ids)
+        owners = access_policy.directory_owners(db, ids)
+        search = request.args.get('search', '').strip().casefold()
+        for row in rows:
+            key = row['id'], row['team_creator_id']
+            number, training = numbers.get(key, ('', False))
+            leader, pool = owners.get(key, ('', False))
+            if not search or any(search in (v or '').casefold() for v in
+                                 (row['username'], row['full_name'], number, leader)):
+                yield dict(row, bound_employee_number=number, bound_employee_training=training,
+                           bound_lead_name=leader, in_training_pool=pool)
 
     @app.route('/api/users', methods=['GET'])
     @manager_required
@@ -291,8 +303,7 @@ def install(app, deps):
         users = db.execute(base_select + where, params).fetchall()
 
         result = []
-        for u in users:
-            ud = dict(u)
+        for ud in _directory_rows(db, users):
             ud['role_label'] = 'Líder de grupo' if ud['group_lead'] else ROLE_LABELS.get(ud['role'], ud['role'])
             ud['country'] = normalize_country(ud.get('country'))
             ud['country_label'] = COUNTRY_LABELS.get(ud['country'], '') if ud['country'] else ''
@@ -849,7 +860,7 @@ def install(app, deps):
         _agent_choices=_agent_choices,
         _agent_selection=_agent_selection,
         _archive_user=_archive_user,
-        _directory_filter=_directory_filter,
+        _directory_filter=_directory_filter, _directory_rows=_directory_rows,
         _live_username_keys=_live_username_keys,
         _save_agent_selection=_save_agent_selection,
         _team_available_for_assignment=_team_available_for_assignment,

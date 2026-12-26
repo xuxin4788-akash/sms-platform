@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from flask import g, jsonify, request
 
-from . import application, risk, handover, shift_api, reviews
+from . import application, risk, handover, shift_api, reviews, schedule
 from .bindings import release
 from .directory import TRAINING, directory, leaders, teams
 from access_policy import lead_members
@@ -23,7 +23,7 @@ FIELDS = {
 }
 
 
-def install(app, get_db, login_required, lock, permissions):
+def install(app, get_db, login_required, lock, permissions, write_ruling):
     @app.get('/api/staff/bindings/no-checkin-alerts')
     @app.get('/api/staff/handover-log')
     @app.get('/api/staff/handover-log/export')
@@ -82,17 +82,20 @@ def install(app, get_db, login_required, lock, permissions):
         if not isinstance(data,dict) or not isinstance(data.get('action'),str):
             return invalid
         action, team = data['action'], data.get('team')
+        options = {}
+        if not training and not lead and action in ('release','approve'):
+            options = {k:data.pop(k) for k in ('ruling','note') if k in data}
         if request.path.endswith(('/batch-unbind','/unbind')):
             if set(data)!={'team','action','items'} or action not in ('release','request','approve','confirm_absence'):
                 return invalid
-            return shift_api.unbind(db,user,permissions,team,data['items'],action)
+            return shift_api.unbind(db,user,permissions,team,data['items'],action,write_ruling,**options)
         extra = {'phone','identity'} & data.keys() if action=='create' else set()
         if lead and not training and action in ('release','request') and 'pending' in data:
             extra.add('pending')
         if action not in FIELDS or set(data)-extra != FIELDS[action] | {'team','action'}:
             return invalid
         if not training and action in ('release','request','approve','reject'):
-            return shift_api.unbind(db,user,permissions,team,[{k:data[k] for k in FIELDS[action]|extra}],action)
+            return shift_api.unbind(db,user,permissions,team,[{k:data[k] for k in FIELDS[action]|extra}],action,write_ruling,**options)
         if training:
             if action not in ('bind','release'):
                 return denied
@@ -187,6 +190,13 @@ def install(app, get_db, login_required, lock, permissions):
         elif action=='bind':
             if not training and not profile['enabled']:
                 return denied
+            day = handover.boundary(now)[0]
+            if not training and day>=schedule.SCHEDULE_ENFORCE_FROM:
+                status = schedule.effective_status(db,profile,day)
+                if status=='off':
+                    raise risk.StaffError(409,'Hoy tiene descanso programado / 今日排班休息，不可绑定工作账户')
+                if not status:
+                    raise risk.StaffError(409,'Sin horario aprobado para hoy / 今日未排班，请组长提交补报审批后再绑定')
             risk.check_profile(db,profile)
             slots = {r['slot'] for r in db.execute(
                 'SELECT slot FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',(pid,)).fetchall()}

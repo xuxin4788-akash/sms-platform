@@ -1,0 +1,367 @@
+"""Weekly schedules. Serialize edits and releases on the same team and lead locks."""
+
+from collections import Counter
+from datetime import date, datetime, timedelta
+from uuid import uuid4
+
+from flask import g, jsonify, request
+
+from auth.session import actor_lock_ids, verify_actor
+from database.locks import lock_users
+from . import handover as h
+from .directory import teams, leaders
+from watch.activity import enabled
+from .duty import SCHEDULE_ENFORCE_FROM, status_for
+from .risk import StaffError
+
+
+def effective_status(db, profile_row, work_date_ve):
+    p = profile_row
+    row = db.execute(
+        """SELECT status FROM staff_duty_schedules
+        WHERE team_id=? AND profile_id=? AND work_date_ve=?""",
+        (p['team_id'], p['id'], work_date_ve),
+    ).fetchone()
+    return status_for(p['confirmed_at'], work_date_ve, row['status'] if row else None)
+
+
+def calendar(now, week=None):
+    today = h.local(now).date()
+    monday = today - timedelta(days=today.weekday())
+    transition = today.isoformat() < SCHEDULE_ENFORCE_FROM
+    try:
+        start = date.fromisoformat(week) if week else monday
+    except (ValueError, TypeError):
+        raise StaffError() from None
+    if start.weekday() or not 2 <= start.year <= 9998:
+        raise StaffError()
+    offset = (start - monday).days
+    direct = transition and offset in (0, 7) or offset == 7 and today.weekday() >= 4
+    return dict(
+        today=today.isoformat(),
+        week=start.isoformat(),
+        transition=transition,
+        direct=direct,
+        dates=[(start + timedelta(days=i)).isoformat() for i in range(7)],
+    )
+
+
+def save(db, team, pid, day, status, now):
+    db.execute(
+        """INSERT INTO staff_duty_schedules
+        (team_id,profile_id,work_date_ve,status,updated_by,updated_at) VALUES (?,?,?,?,?,?)
+        ON CONFLICT(team_id,profile_id,work_date_ve) DO UPDATE SET
+        status=excluded.status,updated_by=excluded.updated_by,updated_at=excluded.updated_at""",
+        (team, pid, day, status, g.user['id'], now),
+    )
+
+
+ACTIVE = "stage='confirmed' AND enabled=1 AND resigned_at IS NULL"
+
+
+def matrix(db, team, lead, info):
+    args = (team, lead) if lead else (team,)
+    scope = ' AND p.lead_id=?' if lead else ''
+    people = db.execute(
+        f"""SELECT p.id,p.number,p.full_name,p.confirmed_at,p.lead_id
+        FROM staff_profiles p WHERE p.team_id=? AND {ACTIVE}{scope} ORDER BY p.number""",
+        args,
+    ).fetchall()
+    dates = info['dates']
+    previous = [(date.fromisoformat(d) - timedelta(days=7)).isoformat() for d in dates]
+    entries = db.execute(
+        f"""SELECT s.profile_id,s.work_date_ve,s.status FROM staff_duty_schedules s
+        JOIN staff_profiles p ON p.id=s.profile_id AND p.team_id=s.team_id
+        WHERE p.team_id=?{scope} AND s.work_date_ve BETWEEN ? AND ?""",
+        (*args, previous[0], dates[-1]),
+    ).fetchall()
+    explicit = {(r['profile_id'], r['work_date_ve']): r['status'] for r in entries}
+    filled, totals, counts = Counter(), Counter(), Counter()
+    result = []
+    for person in people:
+        p = dict(person)
+        confirmed = p.pop('confirmed_at')
+        cells = [status_for(confirmed, day, explicit.get((p['id'], day))) for day in previous + dates]
+        p.update(previous=cells[:7], statuses=cells[7:])
+        result.append(p)
+        totals[p['lead_id']] += 7
+        filled[p['lead_id']] += sum(bool(v) for v in cells[7:])
+        counts.update(d for d, v in zip(dates, cells[7:]) if v == 'duty')
+    progress = (
+        [] if lead else [dict(l, filled=filled[l['id']], total=totals[l['id']]) for l in leaders(db, team)]
+    )
+    requests = db.execute(
+        """SELECT r.id,r.profile_id,r.work_date_ve,r.previous_status,r.requested_status,
+        r.reason,r.status,r.review_note,p.number,l.username FROM staff_duty_change_requests r
+        JOIN staff_profiles p ON p.id=r.profile_id AND r.team_id=p.team_id
+        JOIN users l ON l.id=r.lead_id WHERE r.team_id=? AND """
+        + (
+            "r.requested_by=? AND p.lead_id=r.lead_id AND (r.status='pending' OR r.work_date_ve BETWEEN ? AND ?)"
+            if lead
+            else "r.status='pending'"
+        )
+        + " ORDER BY r.requested_at DESC",
+        (*args, dates[0], dates[-1]) if lead else args,
+    ).fetchall()
+    return jsonify(
+        **info,
+        team_id=team,
+        people=result,
+        progress=progress,
+        counts=[counts[d] for d in dates],
+        requests=[dict(r) for r in requests],
+    )
+
+
+def body():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise StaffError()
+    return data
+
+
+def note(value, required=False):
+    if not isinstance(value, str) or '\x00' in value or not int(required) <= len(value.strip()) <= 500:
+        raise StaffError()
+    return value.strip()
+
+
+def install(app, get_db, login_required, permissions):
+    def authorize(db, team, lead=None, *, write=False):
+        u = g.user
+        if (
+            u['role'] not in ('admin', 'team_admin', 'data_agent')
+            or type(team) != int
+            or not 0 < team < 2**31
+        ):
+            raise StaffError(403)
+        if write:
+            lock_users(db, *actor_lock_ids(u), team, lead)
+            fresh = verify_actor(db, u)
+            if not fresh:
+                raise StaffError(403)
+            u = dict(fresh)
+        if team not in {t['id'] for t in teams(db, u, permissions)}:
+            raise StaffError(403)
+
+    @app.get('/api/staff/schedule')
+    @login_required
+    def schedule_view():
+        db, u = get_db(), g.user
+        lead = u['role'] == 'data_agent'
+        default = u['team_creator_id'] if lead else u['id']
+        team = request.args.get('team_id', type=int) if 'team_id' in request.args else default
+        authorize(db, team)
+        now = h.clock()
+        week = request.args.get('week')
+        if week == 'next':
+            week = (date.fromisoformat(calendar(now)['week']) + timedelta(days=7)).isoformat()
+        return matrix(db, team, u['id'] if lead else None, calendar(now, week))
+
+    @app.put('/api/staff/schedule')
+    @app.post('/api/staff/schedule/requests')
+    @login_required
+    def schedule_submit():
+        db, u = get_db(), g.user
+        if u['role'] != 'data_agent':
+            raise StaffError(403)
+        data = body()
+        team, uid = data.get('team_id', u['team_creator_id']), u['id']
+        direct = request.method == 'PUT'
+        items = data.get('items')
+        if not isinstance(items, list) or not 1 <= len(items) <= 7000:
+            raise StaffError()
+        reason = '' if direct else note(data.get('reason'), True)
+        authorize(db, team, uid, write=True)
+        now = h.clock()
+        people = {
+            r['id']: r
+            for r in db.execute(
+                f"""SELECT id,team_id,confirmed_at FROM staff_profiles
+            WHERE team_id=? AND lead_id=? AND {ACTIVE}""",
+                (team, uid),
+            ).fetchall()
+        }
+        pending = {
+            (r['profile_id'], r['work_date_ve'])
+            for r in db.execute(
+                "SELECT profile_id,work_date_ve FROM staff_duty_change_requests WHERE team_id=? AND status='pending'",
+                (team,),
+            ).fetchall()
+        }
+        seen = set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise StaffError()
+            pid, day, status = (item.get(k) for k in ('profile_id', 'work_date_ve', 'status'))
+            if not isinstance(pid, str) or pid not in people:
+                raise StaffError(403)
+            try:
+                d = date.fromisoformat(day)
+            except (ValueError, TypeError):
+                raise StaffError() from None
+            if day != d.isoformat() or status not in ('duty', 'off') or (pid, day) in seen:
+                raise StaffError()
+            seen.add((pid, day))
+            if calendar(now, (d - timedelta(days=d.weekday())).isoformat())['direct'] != direct:
+                raise StaffError(409, 'Horario bloqueado o ventana modificada / 排班窗口已变化，请刷新')
+            if (pid, day) in pending:
+                raise StaffError(409, 'Solicitud pendiente / 已有待审申请')
+            if direct:
+                save(db, team, pid, day, status, now)
+            else:
+                previous = effective_status(db, people[pid], day)
+                if previous == status:
+                    raise StaffError(409, 'Sin cambios / 排班未变化')
+                db.execute(
+                    """INSERT INTO staff_duty_change_requests
+                    (id,team_id,profile_id,lead_id,work_date_ve,previous_status,requested_status,
+                     reason,requested_by,requested_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (uuid4().hex, team, pid, uid, day, previous, status, reason, uid, now),
+                )
+        db.commit()
+        return jsonify(ok=True)
+
+    @app.post('/api/staff/schedule/requests/<rid>/cancel')
+    @login_required
+    def schedule_cancel(rid):
+        return decide(rid, cancel=True)
+
+    @app.post('/api/staff/schedule/requests/<rid>/review')
+    @login_required
+    def schedule_review(rid):
+        return decide(rid, cancel=False)
+
+    def decide(rid, *, cancel):
+        db, u = get_db(), g.user
+        if cancel != (u['role'] == 'data_agent'):
+            raise StaffError(403)
+        sql = 'SELECT * FROM staff_duty_change_requests WHERE id=?'
+        old = db.execute(sql, (rid,)).fetchone()
+        if not old or (cancel and old['requested_by'] != u['id']):
+            raise StaffError(403)
+        team = old['team_id']
+        authorize(db, team, old['lead_id'], write=True)
+        r = db.execute(sql + (' FOR UPDATE' if db.db_type == 'postgres' else ''), (rid,)).fetchone()
+        if not r or r['status'] != 'pending' or r['lead_id'] != old['lead_id'] or r['team_id'] != team:
+            raise StaffError(409)
+        data = {} if cancel else body()
+        status = (
+            'canceled'
+            if cancel
+            else {'approve': 'approved', 'reject': 'rejected'}.get(str(data.get('action')))
+        )
+        if not status:
+            raise StaffError()
+        now = h.clock()
+        if status == 'approved':
+            p = db.execute(
+                f"""SELECT id,team_id,confirmed_at FROM staff_profiles
+                WHERE id=? AND team_id=? AND lead_id=? AND {ACTIVE}""",
+                (r['profile_id'], team, r['lead_id']),
+            ).fetchone()
+            if not p or effective_status(db, p, r['work_date_ve']) != r['previous_status']:
+                raise StaffError(409)
+            save(db, team, p['id'], r['work_date_ve'], r['requested_status'], now)
+        db.execute(
+            """UPDATE staff_duty_change_requests SET status=?,reviewed_by=?,reviewed_at=?,
+            review_note=? WHERE id=?""",
+            (status, u['id'], now, note(data.get('review_note', '')), rid),
+        )
+        db.commit()
+        return jsonify(ok=True)
+
+
+_BINDINGS = """SELECT b.id,b.profile_id,b.account_id,b.started_at,p.team_id,p.lead_id,
+    p.confirmed_at,s.status FROM staff_bindings b JOIN staff_profiles p ON p.id=b.profile_id
+    JOIN users m ON m.id=b.account_id AND m.team_creator_id=p.team_id AND m.role='team_member'
+    LEFT JOIN staff_duty_schedules s ON s.profile_id=p.id AND s.team_id=p.team_id AND s.work_date_ve=?
+    WHERE b.ended_at IS NULL AND p.stage='confirmed' AND p.enabled=1 AND p.resigned_at IS NULL"""
+
+
+def _release_reason(row, day, cutoff, now, monitored, hits):
+    status = status_for(row['confirmed_at'], day, row['status'])
+    if status != 'duty':
+        return 'schedule_off' if status else 'schedule_missing'
+    if (
+        now >= cutoff
+        and row['team_id'] in monitored
+        and datetime.fromisoformat(str(row['started_at'])) < cutoff
+        and (row['team_id'], row['account_id']) not in hits
+    ):
+        return 'auto_0940'
+    return None
+
+
+def enforce_daily(db, now=None):
+    """Worker-only. One short transaction per binding. Busy accounts retry next tick."""
+    now = now or h.clock()
+    day, morning = h.boundary(now)
+    if day < SCHEDULE_ENFORCE_FROM:
+        return 0
+    cutoff = morning + timedelta(minutes=10)
+    rows = db.execute(_BINDINGS, (day,)).fetchall()
+    watched = set()
+    if rows and now >= cutoff:
+        # Batch-read live policies. Revalidate each candidate after locking.
+        settings = db.execute(
+            """SELECT b.uid,b.settings FROM business_access b JOIN users u ON u.id=b.uid
+            WHERE b.team_id=b.uid AND u.role='team_admin' AND u.is_active=1 AND u.deleted_at IS NULL"""
+        ).fetchall()
+        watched = {r['uid'] for r in settings if enabled(r['settings'])} & {r['team_id'] for r in rows}
+    hits = h.first_marks(db, sorted(watched), cutoff) if watched else {}
+    db.rollback()
+    total = 0
+    for old in rows:
+        if not _release_reason(old, day, cutoff, now, watched, hits):
+            continue
+        team, account = old['team_id'], old['account_id']
+        ids = sorted({team, account, old['lead_id']} - {None})
+        prepared = h.credentials(1)
+        try:
+            suffix = ''
+            if db.db_type == 'postgres':
+                locked = db.execute(
+                    'SELECT id FROM users WHERE id=ANY(?) ORDER BY id FOR UPDATE SKIP LOCKED', (ids,)
+                ).fetchall()
+                if len(locked) != len(ids):
+                    continue
+                suffix = ' FOR UPDATE OF b,p SKIP LOCKED'
+            else:
+                lock_users(db, *ids)
+            row = db.execute(_BINDINGS + ' AND b.id=?' + suffix, (day, old['id'])).fetchone()
+            if not row or any(row[k] != old[k] for k in ('account_id', 'profile_id', 'team_id', 'lead_id')):
+                continue
+            live = now >= cutoff and h.monitored(db, team)
+            reason = _release_reason(
+                row,
+                day,
+                cutoff,
+                now,
+                [team] if live else [],
+                h.first_marks(db, [team], cutoff) if live else {},
+            )
+            if not reason:
+                continue
+            absent = reason == 'auto_0940'
+            db.execute(
+                """UPDATE staff_requests SET decided_at=?,decided_by=NULL,decision='approve'
+                WHERE binding_id=? AND decision IS NULL""",
+                (now, row['id']),
+            )
+            h.end_rows(db, [row['id']], None, 'no_checkin_unbind' if absent else reason + '_unbind', now)
+            h.rotate(
+                db,
+                [row],
+                None,
+                'no_checkin_unbind' if absent else 'schedule_unbind',
+                now,
+                prepared,
+                {},
+                reason,
+            )
+            db.commit()
+            total += 1
+        finally:
+            db.rollback()
+    return total

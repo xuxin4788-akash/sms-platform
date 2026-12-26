@@ -90,6 +90,10 @@ class Switch(base.PolicyTest):
             enter(key)
             self.assertEqual(c.get(ME).json['user']['id'],ids[key])
             self.assertEqual(c.post('/api/auth/password',json={}).status_code,403)
+            if key=='lead':
+                with patch('staff.handover.clock',return_value=datetime(2027,1,1,5)):
+                    self.locked(a,{ids['admin'],team,ids[key]},lambda:c.put('/api/staff/schedule',
+                        json={'items':[dict(profile_id='ve',work_date_ve='2027-01-04',status='duty')]}),200)
             leave(key)
 
         token = "SELECT session_token,last_login_at,last_login_ip FROM users WHERE username='one'"

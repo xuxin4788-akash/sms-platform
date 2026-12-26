@@ -25,6 +25,17 @@ def version(db):
     )
 
 
+def write_ruling(db, team, pid, day, ruling, uid, now):
+    if version(db):
+        db.execute(
+            """INSERT INTO payroll_unbind_rulings
+            (id,team_id,profile_id,work_date_ve,ruling,ruled_by,ruled_at) VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(team_id,profile_id,work_date_ve) DO UPDATE SET ruling=excluded.ruling,
+            ruled_by=excluded.ruled_by,ruled_at=excluded.ruled_at""",
+            (uuid4().hex, team, pid, day, ruling, uid, now),
+        )
+
+
 def can_export(db, team):
     return (
         g.user['role'] == 'admin' or business_policy.allowed(business_policy.load(db, team), 'export') is True
@@ -195,6 +206,10 @@ def install(app, get_db, login_required):
             (team, pid, day),
         ).fetchone()
         prior = dict(old) if old else {}
+        # Editing just ACTA or rank must not silently undo an automatic absence.
+        if 'attendance' not in data and not prior:
+            records, _ = calc.ledger(db, team, dict(date_from=day, date_to=day), person)
+            prior['attendance'] = records[0]['items'][0]['attendance']
         attendance = data.get('attendance', prior.get('attendance', 'present'))
         rank = data.get('rank_type', prior.get('rank_type', ''))
         require(attendance in ('present', 'off', 'absent') and rank in ('', 'top1', 'top2'))
@@ -366,13 +381,7 @@ def install(app, get_db, login_required):
         records, _ = calc.ledger(db, team, dict(date_from=day, date_to=day), person)
         if not records[0]['items'][0]['unbound_today']:
             raise calc.Conflict('Sin desvinculación en esta fecha / 当天没有解绑记录')
-        db.execute(
-            """INSERT INTO payroll_unbind_rulings
-            (id,team_id,profile_id,work_date_ve,ruling,ruled_by,ruled_at) VALUES (?,?,?,?,?,?,?)
-            ON CONFLICT(team_id,profile_id,work_date_ve) DO UPDATE SET ruling=excluded.ruling,
-            ruled_by=excluded.ruled_by,ruled_at=excluded.ruled_at""",
-            (uuid4().hex, team, person['id'], day, ruling, g.user['id'], datetime.utcnow()),
-        )
+        write_ruling(db,team,person['id'],day,ruling,g.user['id'],datetime.utcnow())
         return dict(ok=True)
 
     @route('adjustments', ('POST',))

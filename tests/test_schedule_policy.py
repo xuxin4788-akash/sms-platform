@@ -1,0 +1,278 @@
+"""Real policy and worker transactions on both disposable engines."""
+
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+import test_access_policy as base
+from test_payroll_policy import seed
+from staff import schedule, handover, schema
+
+
+def client(a, uid):
+    c = a.app.test_client()
+    with c.session_transaction() as session:
+        session.update(user_id=uid, session_token='pay')
+    return c
+
+
+class Duty(base.PolicyTest):
+    def check_policy(self, a):
+        ids = seed(a)
+        team = ids['boss']
+        lead, boss, outside, admin = [client(a, ids[k]) for k in ('lead', 'boss', 'other', 'admin')]
+        url = '/api/staff/schedule'
+        queue = url + '/requests'
+        clock = self.enterContext(patch('staff.handover.clock', return_value=datetime(2026, 12, 30, 5)))
+        item = dict(profile_id='ve', work_date_ve='2027-01-01', status='off')
+        for c in (lead, boss, admin):
+            r = c.get(url + '?team_id=' + str(team))
+            self.assertEqual(r.status_code, 200, r.data)
+            self.assertEqual(r.headers['Cache-Control'], 'private, no-store')
+            self.assertTrue(r.json['transition'] and r.json['direct'])
+        self.assertEqual(outside.get(url + '?team_id=' + str(team)).status_code, 403)
+        self.assertEqual(boss.put(url, json=dict(items=[item])).status_code, 403)
+        self.assertEqual(lead.put(url, json=dict(items=[item])).status_code, 200)
+        self.assertEqual(
+            lead.put(url, json=dict(items=[dict(item, profile_id='outside')])).status_code, 403
+        )
+        clock.return_value = datetime(2027, 1, 1, 4)
+        self.assertFalse(lead.get(url).json['transition'])
+        self.assertEqual(lead.put(url, json=dict(items=[item])).status_code, 409)
+        next_day = dict(item, work_date_ve='2027-01-04')
+        for value in ('duty', 'off'):
+            if value == 'off':
+                clock.return_value = datetime(2027, 1, 4, 3, 59, 59)  # Sunday, 23:59:59 VE
+            self.assertEqual(
+                lead.put(url, json=dict(items=[dict(next_day, status=value)])).status_code, 200
+            )
+        self.assertEqual(boss.get(url + '?week=2027-01-04').json['progress'][0]['filled'], 1)
+        clock.return_value = datetime(2027, 1, 4, 4)
+        self.assertEqual(lead.put(url, json=dict(items=[next_day])).status_code, 409)
+        request = dict(items=[dict(next_day, status='duty')], reason='swap')
+        for reason in ('', 'x' * 501):
+            self.assertEqual(lead.post(queue, json=dict(request, reason=reason)).status_code, 400)
+        self.assertEqual(lead.post(queue, json=dict(request, items=[next_day])).status_code, 409)
+        for action in ('cancel', 'reject', 'approve'):
+            self.assertEqual(lead.post(queue, json=request).status_code, 200)
+            self.assertEqual(lead.post(queue, json=request).status_code, 409)
+            rid = queue + '/' + boss.get(url).json['requests'][0]['id']
+            for c in (outside, lead):
+                self.assertEqual(c.post(rid + '/review', json=dict(action='approve')).status_code, 403)
+            if action == 'cancel':
+                self.assertEqual(lead.post(rid + '/cancel').status_code, 200)
+            else:
+                self.assertEqual(
+                    boss.post(rid + '/review', json=dict(action=action, review_note='OK')).status_code, 200
+                )
+            self.assertEqual(lead.post(rid + '/cancel').status_code, 409)
+        self.assertEqual(boss.get(url).json['counts'][0], 1)
+        self.assertEqual(lead.post(queue, json=dict(request, items=[next_day])).status_code, 200)
+        self.assertEqual(
+            boss.post(
+                '/api/staff/roster/ve/resign', json=dict(revision=1, reason='QA', account_ids=[])
+            ).status_code,
+            200,
+        )
+        self.assertEqual(boss.get(url).json['requests'], [])
+        with a.app.app_context():
+            db = a.get_db()
+            p = dict(id='new', team_id=team, confirmed_at='2027-01-04 03:59:59')
+            self.assertEqual(schedule.effective_status(db, p, '2027-01-03'), 'duty')
+            self.assertIsNone(schedule.effective_status(db, p, '2027-01-04'))
+            self.assertIsNone(schedule.effective_status(db, p, '2027-01-02'))
+
+
+class Releases(base.PolicyTest):
+    def check_policy(self, a):
+        ids = seed(a)
+        team = ids['boss']
+        pid = 'a' * 32
+        lead = client(a, ids['lead'])
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute(
+                """INSERT INTO staff_profiles(id,number,full_name,team_id,lead_id,enabled,created_by,created_at)
+                VALUES (?,'X-001','QA',?,?,1,?,CURRENT_TIMESTAMP)""",
+                (pid, team, ids['lead'], team),
+            )
+            for cap in a.access_policy.MEMBER_BUNDLE:
+                db.execute(
+                    "INSERT INTO access_grants VALUES (?,?,?,?)", (ids['lead'], team, cap, str(ids['one']))
+                )
+            db.execute("UPDATE staff_bindings SET ended_at=NULL WHERE id='two'")
+            db.execute(
+                """INSERT INTO staff_duty_schedules VALUES (?,'ve','2027-01-01','off',?,CURRENT_TIMESTAMP)""",
+                (team, team),
+            )
+            db.execute(
+                """INSERT INTO staff_requests(id,binding_id,requested_by,requested_at)
+                   VALUES ('r','two',?,CURRENT_TIMESTAMP)""",
+                (ids['lead'],),
+            )
+            db.commit()
+        clock = self.enterContext(patch('staff.handover.clock', return_value=datetime(2027, 1, 1, 3, 59)))
+
+        def bind():
+            return lead.post(
+                '/api/staff', json=dict(action='bind', team=team, profile=pid, account=ids['one'])
+            )
+
+        self.assertEqual(bind().status_code, 200)
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertEqual(schedule.enforce_daily(db), 0)
+            clock.return_value = datetime(2027, 1, 1, 4)
+            if db.db_type == 'postgres':
+                import psycopg2
+
+                other = psycopg2.connect(a.app.config['DATABASE_URL'])
+                try:
+                    with other.cursor() as cur:
+                        cur.execute('SELECT id FROM users WHERE id=%s FOR UPDATE', (team,))
+                        self.assertEqual(schedule.enforce_daily(db), 0)
+                finally:
+                    other.close()
+            self.assertEqual(schedule.enforce_daily(db), 3)
+            self.assertEqual(schedule.enforce_daily(db), 0)
+            self.assertEqual(
+                db.execute("SELECT decision FROM staff_requests WHERE id='r'").fetchone()['decision'],
+                'approve',
+            )
+            logs = db.execute(
+                "SELECT * FROM staff_handover_log WHERE event_type='schedule_unbind'"
+            ).fetchall()
+            self.assertEqual({r['note'] for r in logs}, {'schedule_missing', 'schedule_off'})
+            self.assertTrue(
+                all(
+                    r['actor_id'] is None and r['password_rotated'] == 1 and not r['checked_in']
+                    for r in logs
+                )
+            )
+            self.assertFalse(
+                db.execute(
+                    "SELECT id FROM users WHERE role='team_member' AND session_token IS NOT NULL"
+                ).fetchall()
+            )
+            self.assertEqual(bind().status_code, 409)
+            db.execute(
+                "INSERT INTO staff_duty_schedules VALUES (?,?,'2027-01-01','off',?,CURRENT_TIMESTAMP)",
+                (team, pid, team),
+            )
+            db.commit()
+            self.assertEqual(bind().status_code, 409)
+            db.execute("UPDATE staff_duty_schedules SET status='duty' WHERE profile_id=?", (pid,))
+            db.commit()
+            self.assertEqual(bind().status_code, 200)
+            cutoff = datetime(2027, 1, 1, 13, 40)
+            self.assertEqual(schedule.enforce_daily(db, cutoff), 0)
+            db.execute("""UPDATE business_access SET settings='{"work_watch":true}' WHERE uid=?""", (team,))
+            db.execute("UPDATE staff_bindings SET ended_at=NULL WHERE id='three'")
+            db.execute(
+                "INSERT INTO staff_duty_schedules VALUES (?,'bo','2027-01-01','duty',?,CURRENT_TIMESTAMP)",
+                (team, team),
+            )
+            ms = int(cutoff.replace(tzinfo=timezone.utc).timestamp() * 1000)
+            db.execute(
+                "INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')", (ids['three'], team, ms, ms)
+            )
+            db.commit()
+            self.assertEqual(handover.overdue_no_checkin(db, [team], cutoff)['count'], 2)
+            db.execute("UPDATE staff_duty_schedules SET status='off' WHERE profile_id='bo'")
+            self.assertEqual(handover.overdue_no_checkin(db, [team], cutoff)['count'], 1)
+            db.rollback()
+            self.assertEqual(schedule.enforce_daily(db, datetime(2027, 1, 1, 13, 39)), 0)
+            before = db.execute("SELECT password_hash FROM users WHERE id=?", (ids['one'],)).fetchone()[
+                'password_hash'
+            ]
+            self.assertEqual(schedule.enforce_daily(db, cutoff), 1)
+            self.assertEqual(schedule.enforce_daily(db, cutoff), 0)
+            after = db.execute("SELECT password_hash FROM users WHERE id=?", (ids['one'],)).fetchone()[
+                'password_hash'
+            ]
+            self.assertNotEqual(before, after)
+            log = db.execute(
+                "SELECT * FROM staff_handover_log WHERE event_type='no_checkin_unbind'"
+            ).fetchone()
+            self.assertEqual((log['note'], log['actor_id'], log['checked_in']), ('auto_0940', None, 0))
+            self.assertEqual(
+                db.execute('SELECT id FROM staff_bindings WHERE ended_at IS NULL').fetchone()['id'], 'three'
+            )
+
+
+class Accounts(base.PolicyTest):
+    def check_policy(self, a):
+        ids = seed(a)
+        team = ids['boss']
+        with a.app.app_context():
+            db = a.get_db()
+            for name in ('three', 'one'):
+                db.execute(
+                    "INSERT INTO access_grants VALUES (?,?,'read_sms',?)",
+                    (ids['lead'], team, str(ids[name])),
+                )
+            db.execute(
+                "INSERT INTO access_grants VALUES (?,?,'training_account',?)", (team, team, str(ids['two']))
+            )
+            db.execute(
+                """INSERT INTO staff_profiles(id,training_number,full_name,stage,enabled,recruiter_id,created_by,created_at)
+                VALUES ('t','TR-0006','Secret','in_training',0,?,?,CURRENT_TIMESTAMP)""",
+                (ids['lead'], team),
+            )
+            db.execute(
+                """INSERT INTO staff_bindings(id,profile_id,account_id,slot,bound_by,started_at)
+                 VALUES ('b','t',?,1,?,CURRENT_TIMESTAMP)""",
+                (ids['two'], team),
+            )
+            db.commit()
+
+        def users(c, q=''):
+            return {u['username']: u for u in c.get('/api/users?search=' + q).json['users']}
+
+        c = client(a, team)
+        self.assertEqual(set(users(c, 'bo-001')), {'three'})
+        self.assertEqual(set(users(c, 'LEAD')), {'three', 'one', 'lead'})
+        self.assertEqual(users(c, 'TR-0006')['two']['bound_employee_training'], True)
+        self.assertTrue(users(c)['two']['in_training_pool'])
+        self.assertFalse(users(c)['lead']['bound_employee_number'])
+        self.assertFalse(users(client(a, ids['other']), 'bo-001'))
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_profiles SET team_id=? WHERE id='bo'", (ids['other'],))
+            db.execute("UPDATE users SET is_active=0 WHERE id=?", (ids['lead'],))
+            db.commit()
+        self.assertFalse(users(c, 'bo-001'))
+        self.assertFalse(users(c)['three']['bound_lead_name'])
+
+
+class Upgrade(base.PolicyTest):
+    def check_policy(self, a):
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("DELETE FROM module_migrations WHERE module='staff' AND version=7")
+            db.execute('DROP TABLE staff_duty_schedules')
+            db.execute('DROP TABLE staff_duty_change_requests')
+            old = (
+                schema.SCRIPT.read_text()
+                .split('CREATE TABLE IF NOT EXISTS staff_handover_log (', 1)[1]
+                .split(';', 1)[0]
+            )
+            db.execute('DROP TABLE staff_handover_log')
+            db.execute('CREATE TABLE staff_handover_log (' + old.replace(",'schedule_unbind'", ''))
+            db.execute("""INSERT INTO staff_handover_log
+                (id,team_id,account_id,work_date_ve,event_type,note,occurred_at)
+                SELECT 'log',id,id,'2026-12-31','morning_unbind','old',CURRENT_TIMESTAMP
+                FROM users WHERE role='admin' LIMIT 1""")
+            before = dict(db.execute('SELECT * FROM staff_handover_log').fetchone())
+            db.commit()
+            for _ in range(2):
+                schema.init(db)
+                db.commit()
+                self.assertEqual(
+                    [dict(r) for r in db.execute('SELECT * FROM staff_handover_log').fetchall()], [before]
+                )
+            self.assertEqual(
+                db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()[
+                    'v'
+                ],
+                7,
+            )

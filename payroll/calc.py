@@ -171,7 +171,7 @@ def calculate_bonus(client, rule, spec, cc, bucket, part):
     )
 
 
-def bonuses(db, team, lo, hi, people, hints, marks):
+def bonuses(db, team, lo, hi, people, hints, marks, excluded):
     percentages = {}
     performance = defaultdict(list)
     result = defaultdict(lambda: defaultdict(list))
@@ -232,7 +232,7 @@ def bonuses(db, team, lo, hi, people, hints, marks):
                     candidate=False,
                 )
                 performance[pid, d].append(row)
-                if marks.get((pid, d), {}).get('attendance', 'present') != 'present':
+                if (pid, d) in excluded:
                     continue
                 if key != stages.UNASSIGNED:
                     best.setdefault((d, key), []).append(row)
@@ -280,7 +280,7 @@ def spans(rows, key):
     return result
 
 
-def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=None):
+def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=None, attendance=None):
     # Keep the full calendar but never project open bindings or bonuses beyond VE today.
     if day > (as_of or today().isoformat()):
         bindings, details = (), []
@@ -289,7 +289,7 @@ def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=No
     overlap = [
         (end, r) for start, end, r in bindings
         if start < hi and end > lo and not (
-            end < hi and (r['end_reason'] == 'no_checkin_unbind'
+            end < hi and (r['end_reason'] in ('no_checkin_unbind','schedule_off_unbind','schedule_missing_unbind')
                           or (r['end_reason'] == 'morning_unbind' and end <= cutoff))
         )
     ]
@@ -301,9 +301,15 @@ def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=No
     sid = stage['stage_id'] if stage else None
     rate = next((v for d, v in rates[sid, cc] if d <= day), 0) if active else 0
     ruling = (decision or 'pending') if last else 'none'
+    if not attendance and not active and any(lo<=end<hi and row['end_reason']=='no_checkin_unbind'
+                                              for _,end,row in bindings):
+        attendance = 'absent'
+    if attendance=='absent' or ruling in ('half','full'):
+        details = []
     factor = {'full': 0, 'half': 1}.get(ruling, 2) if active else 0
     return dict(
         work_date_ve=day,
+        attendance=attendance or 'present',
         bound=int(bool(active)),
         account_count=len({b['account_id'] for b in active}),
         account_username=', '.join(dict.fromkeys(b['username'] for b in active)),
@@ -360,7 +366,6 @@ def ledger(db, team, period, person=None, *, portal=False, as_of=None):
         (r['profile_id'], r['work_date_ve']): dict(r)
         for r in db.execute('SELECT * FROM payroll_daily_marks' + scope, params).fetchall()
     }
-    earned, performance, percentages = bonuses(db, team, lo, hi, people, hints, marks)
     rulings = {
         (r['profile_id'], r['work_date_ve']): r['ruling']
         for r in db.execute('SELECT * FROM payroll_unbind_rulings' + scope, params).fetchall()
@@ -376,18 +381,30 @@ def ledger(db, team, period, person=None, *, portal=False, as_of=None):
     first = calendar_day(lo)
     dates = [(first + timedelta(days=i)).isoformat() for i in range((calendar_day(hi) - first).days + 1)]
     bounds = {day: tuple(map(datetime.fromisoformat, ve_day_utc_bounds(day, day))) for day in dates}
+    # Determine eligibility before calculating winners. Removing a bonus afterwards
+    # would still let an ineligible person displace the next ranked employee.
+    models = {}
+    excluded = set()
+    for pid, person_row in people.items():
+        for day in dates:
+            key = pid, day
+            model = daily(day, person_row['country'], bindings[pid], history, rates,
+                          rulings.get(key), [], bounds[day], as_of, marks.get(key, {}).get('attendance'))
+            models[key] = model
+            if model['unbind_ruling'] in ('half','full') or day > as_of or model['attendance']!='present':
+                excluded.add(key)
+    earned, performance, percentages = bonuses(db, team, lo, hi, people, hints, marks, excluded)
     entries = []
     for pid, p in sorted(people.items(), key=lambda pair: (pair[1]['number'] or '', pair[0])):
         cc = p['country']
         days = []
         for day in dates:
-            item = daily(
-                day, cc, bindings[pid], history, rates, rulings.get((pid, day)), earned[pid][day], bounds[day], as_of
-            )
+            item = models[pid, day]
+            details = earned[pid][day]
+            item.update(bonus_detail=details, bonus_micros=signed(sum(h['bonus_micros'] for h in details)))
             mark = marks.get((pid, day), {})
             config = settings.get((item['stage_id'], cc), {})
             item.update(
-                attendance=mark.get('attendance', 'present'),
                 acta_halves=mark.get('acta_halves', 0),
                 rank_type=mark.get('rank_type', ''),
                 rank_bonus_micros=mark.get('rank_bonus_micros', 0),
@@ -397,7 +414,9 @@ def ledger(db, team, period, person=None, *, portal=False, as_of=None):
                 top2_micros=config.get('top2_micros', 0),
             )
             item['rank_candidate'] = any(r['candidate'] for r in item['performance'])
-            if item['attendance'] != 'present':
+            if item['unbind_ruling'] in ('half','full') or day > as_of:
+                item.update(rank_bonus_micros=0, rank_type='', rank_candidate=False, bonus_detail=[], bonus_micros=0)
+            if item['attendance'] != 'present' or item['unbind_ruling']=='full':
                 item.update(base_micros=0, bonus_micros=0, factor=0, points_hundredths=0)
             item['tl_bonus_micros'] = commission(item, cc, percentages) if p['lead_id'] else 0
             item['adjustments'] = changes[pid, day]

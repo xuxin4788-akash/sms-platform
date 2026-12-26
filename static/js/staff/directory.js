@@ -78,6 +78,26 @@ export function openStaff(initialTeam) {
             body.inert = team.disabled = $('[data-refresh]').disabled = false;
         }
     }
+    function adjudicate(action, fields, title) {
+        const d=document.createElement('dialog');
+        d.className='hire';
+        d.innerHTML=`<form><h3>${esc(title)}</h3>
+            ${[['none',t('Jornada completa','正常出勤（不扣薪）')],
+               ['half',t('Media jornada (sin bonos)','半勤（半天底薪，奖金全扣）')],
+               ['full',t('Ausencia (sin pago)','缺勤（扣除当日全部底薪与奖金）')]]
+              .map(([v,label])=>`<p><label><input type="radio" name="ruling" required value="${v}">${label}</label></p>`).join('')}
+            <label>${t('Nota','备注')}<input name="note" maxlength="200"></label>
+            <button type="button">${t('Cancelar','取消')}</button><button class="primary">${t('Confirmar','确认')}</button></form>`;
+        body.append(d);
+        d.onclose=()=>d.remove();
+        d.querySelector('button').onclick=()=>d.close();
+        d.querySelector('form').onsubmit=e=>{
+            e.preventDefault();
+            d.close();
+            save(action,{...fields,...Object.fromEntries(new FormData(e.target))});
+        };
+        d.showModal();
+    }
     function receipt(rows) {
         const d=document.createElement('dialog');
         d.className='hire';
@@ -108,7 +128,7 @@ export function openStaff(initialTeam) {
         }
     }
     function showJournal(){
-        const events={same_day_assign:'Asignación',morning_unbind:'Desvinculación matutina',
+        const events={schedule_unbind:t('Desvinculación por horario','排班自动解绑'),same_day_assign:'Asignación',morning_unbind:'Desvinculación matutina',
             no_checkin_unbind:'Sin entrada a las 09:30',approved_unbind:'Desvinculación autorizada'};
         body.innerHTML=`<form class="hire-actions">
             <label>Desde<input type="date" name="date_from" value="${data.work_date_ve}" required></label>
@@ -119,7 +139,7 @@ export function openStaff(initialTeam) {
             <input name="q" placeholder="${t('Número, nombre o cuenta','工号、姓名或账号')}"><button>Consultar</button>
             ${data.can_export?'<button type="button" data-export>Exportar Excel</button>':''}</form>
             <div class="table-container"><table><thead><tr><th>Hora VE</th><th>Líder</th><th>Empleado</th>
-            <th>Cuenta</th><th>Evento</th><th>Operador</th><th>Entrada</th><th>Clave renovada</th></tr></thead><tbody></tbody></table></div>`;
+            <th>Cuenta</th><th>Evento</th><th>Operador</th><th>Entrada</th><th>Clave renovada</th><th>${t('Nota','备注')}</th></tr></thead><tbody></tbody></table></div>`;
         const form=$('form'), table=$('tbody');
         let seq=0;
         async function load(download=false){
@@ -136,7 +156,7 @@ export function openStaff(initialTeam) {
                 for(const r of rows){
                     const row=table.insertRow();
                     for(const v of [r.time_ve,r.leader,r.number+' · '+r.full_name,r.username,events[r.event_type],
-                        r.actor||t('Sistema','系统'),r.checked_in?'✓':'—',r.password_rotated?'✓':'—'])
+                        r.actor||t('Sistema','系统'),r.checked_in?'✓':'—',r.password_rotated?'✓':'—',r.note])
                         row.insertCell().textContent=v||'—';
                 }
                 if(!rows.length)table.insertRow().insertCell().textContent=t('Sin resultados','暂无记录');
@@ -161,6 +181,8 @@ export function openStaff(initialTeam) {
             const button=$(approve?'[data-approve]':'[data-batch]');
             const missing=picked.filter(c=>c.alert).length;
             const notice=missing?t(' · Sin sueldo base por ausencia: ',' · 缺卡绑定不计当日底薪：')+missing:'';
+            if(!lead && (approve || (!data.morning && missing<picked.length)))
+                return adjudicate(approve?'approve':'release',{items:picked.map(c=>c.item)},button.textContent+' · '+picked.length+notice);
             if(!confirm(button.textContent+' · '+picked.length+notice+'?'))return;
             if(missing===picked.length)confirmAbsence(picked);
             else save(approve?'approve':lead?'request':'release',{items:picked.map(c=>c.item)});
@@ -288,8 +310,11 @@ export function openStaff(initialTeam) {
                     const absence=alerts.get(b.id);
                     const notice=absence&&k!=='reject'?t(' · Sin sueldo base por ausencia',' · 缺卡绑定不计当日底薪')+
                         (absence.late_checkin_ve?' · '+absence.late_checkin_ve+' VE':''):'';
-                    if (!confirm(labels[k]+' · '+p.number+' / '+b.username+notice+'?'))return;
                     const item={profile:p.id,account:b.account_id,binding:b.id,...(b.pending?{pending:b.pending}:{})};
+                    const title=labels[k]+' · '+p.number+' / '+b.username+notice;
+                    if(!training&&!lead&&(k==='approve'||(k==='release'&&!data.morning&&!absence)))
+                        return adjudicate(k,item,title);
+                    if (!confirm(title+'?'))return;
                     if(notice)save('confirm_absence',{items:[{...item,late_checkin_ve:absence.late_checkin_ve}]});
                     else save(k,item);
                 };

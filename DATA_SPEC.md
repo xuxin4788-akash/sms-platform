@@ -626,11 +626,21 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - sms.impersonation 记录 IMPERSONATE_START 与 IMPERSONATE_END。来源 IP 优先采用 Nginx 覆写的 X-Real-IP。silent 为默认且不得携带非空备注，note 另记写操作的方法、路由模板、状态和双方身份。手动切回与退出登录仅记结束事件。备注单行最多 200 字，禁止输入敏感信息。日志不采集请求体、查询参数、密码、证件或令牌。业务审计按当前操作身份记录。
 - 分案规则表单和列表统一使用 Nombre de la regla（规则名称），联系人与员工继续使用 Nombre（姓名）。
 
-### 员工入职 staff v6
+### 员工入职 staff v7
+
+#### 账号归属与周排班
+
+- `#/users` 的「绑定员工 / 组长」替代姓名列，编辑框保留姓名。GET /api/users 先限制角色和团队，批量关联当前未结束的绑定及本队有效组长授权。仅 team_member 显示 bound_employee_number（正式工号或培训号）、bound_employee_training、bound_lead_name（用户名）和 in_training_pool。正式档案按团队、在训按招聘人所属团队核对。无绑定时仍显示已分配组长或培训池。列表与按筛选导出均可按用户名、工号、培训号、组长名搜索。
+- staff v7 新增 staff_duty_schedules 和 staff_duty_change_requests。前者按团队、员工、VE 日期唯一，后者同员工同日只允许一条 pending。sms_runtime 对两表仅有 SELECT、INSERT、UPDATE，对 staff_handover_log 仍只有 SELECT、INSERT。时间戳存 naive UTC，业务日与窗口均为 America/Caracas。
+- GET /api/staff/schedule 按 team_id 和周一 week（YYYY-MM-DD，省略取本周，next 取下周）查询。具备员工管理、报表和 group_lead 权限的组长仅看本人在职正式员工和本人申请。本队具 users 和 manage 的 team_admin 或 admin 查看进度、每日在岗数、矩阵及待审队列。排班响应 private, no-store。
+- 组长 PUT 同一路径提交 items，每项含 profile_id、work_date_ve、status（duty 或 off）。2027-01-01 00:00 VE 前可直接反复保存本周和下周，之后仅周五零点至周日结束可直编下周。其余周通过 POST /api/staff/schedule/requests 提交单日或多日调整和 1–500 字 reason。组长可 POST requests/<rid>/cancel 撤回。管理员 POST requests/<rid>/review 提交 action=approve 或 reject 和可选 review_note。批准时复核在职、团队、组长和原排班并立即写入，驳回保留原值。离职同步撤销待审申请。
+- 显式排班优先。无记录且已正式入职的，从 confirmed_at 对应 VE 入职日至该周日默认连续值班，其他空白为漏填。2027-01-01 VE 起仅值班可绑定正式账号，休息和漏填返回 409，培训不受影响。09:30 提醒只检查有效值班员工。
+- 同日起，sms-work-watch 每轮独立扫描。00:00 起释放在职正式员工的休息或漏填绑定，分别记 schedule_off_unbind、schedule_missing_unbind，交接事件 schedule_unbind。09:40 起仅对启用 work_watch 团队的值班账号，若绑定早于 09:40 且当日零点至 09:40（含）无打卡和业务活动，则记 no_checkin_unbind、auto_0940。按用户 ID 升序锁定后复核，PG 跳过忙锁下轮重试。自动释放批准悬空申请，随机改密、清会话、停止监控并记系统交接，不返回明文密码。
+- 管理员批准解绑、09:30 起直接解绑非缺卡账号时必填 ruling，可附不含控制字符的 200 字以内 note。裁定按人日同事务写 payroll_unbind_rulings 并在交接备注记录 [none]、[half] 或 [full]。未安装工资模块时跳过工资写入。缺卡确认仍走 confirm_absence。
 
 #### 正式员工资料审核与整改
 
-- 由数据库所有者显式运行 `deploy/install-staff.sql`，保留 staff 1–5 并登记 6。只扩展员工模块，cases v2、payroll v3 的结构和权限不变，两者兼容 staff v5/v6。新增 staff_profile_corrections 和 staff_change_attachments，sms_runtime 仅有 SELECT、INSERT、UPDATE。原变更申请默认 self_change，无须批量回写。仅变更申请通过 correction_id 引用整改单。
+- 由数据库所有者显式运行 `deploy/install-staff.sql`，保留 staff 1–6 并登记 7。只扩展员工模块，cases v2、payroll v3 的结构和权限不变，两者兼容 staff v5/v6/v7。新增 staff_profile_corrections 和 staff_change_attachments，sms_runtime 仅有 SELECT、INSERT、UPDATE。原变更申请默认 self_change，无须批量回写。仅变更申请通过 correction_id 引用整改单。
 - 仅 confirmed 且 enabled=1、未离职的员工可提交。每人最多一个 open/submitted 整改单和一条 pending 申请。花名册黄色优先，表示已提交待审核。无待审时，未改密、缺证件或有 open 整改单显示红色，其他行白底。correction=open 筛选待整改员工。组长页不提供整改或审批信息。
 - admin 和具有 users、manage 的本队 team_admin 可查看正式证件号、正面、个人照、简历及旧版背面，可按需查看待审证件和附件，审批与发起整改。本队具有上述权限的 team_admin 也可通过 POST /api/staff/<profile>/documents 直接覆写正式员工证件号。保存须同源、核对 X-Work-User、锁后验证团队和 confirmed 状态、匹配 version 和 revision，并校验全局黑名单及跨团队证件指纹唯一性。团队管理员不能通过该接口写入照片。禁止用旧照片接口覆盖 OSS 附件。保存和查看均记 staff_document_log。待审证件按档案、申请和字段绑定密文，独立保存 HMAC，列表仅给出变更标记和附件字段名。不得在文本、备注或日志中填写证件号。
 - 管理员携带 revision、非空字段集和原因发起 open 整改，可取消未提交的要求。员工须按要求一次提交全部项目，转 submitted。撤回申请恢复 open。审核通过转 resolved，驳回须填写原因，普通驳回转 canceled，要求再次整改时旧单转 superseded 并新建 open 单。管理员或组长办理离职时同事务取消全部未结申请和整改单。
@@ -648,7 +658,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - v3 升级由所有者在 deploy/install-staff.sql 中登记 staff 4。仅新增 staff_handover_log 和 staff_handover_team_day 索引，不回填历史。运行账号仅能 SELECT、INSERT。occurred_at 为无时区 UTC，work_date_ve 为 America/Caracas 自然日。流水保存团队、组长、工作账号、来源或目标档案、操作人、打卡快照、改密标记和备注，不保存明文密码。
 - 正式分号记 same_day_assign。组长在 VE 09:30 前可直接解绑本组账号，记 morning_unbind。09:30 起转为待审批申请。管理员直接解绑或批准通常记 approved_unbind，当日符合下述缺卡条件则记 no_checkin_unbind。正式解绑、随机密码散列更新、会话失效和流水在同一事务提交。人工解绑或批准仅在本次响应交付新密码。培训绑定不适用。
 - VE 09:30 起，仅对开启 work_watch 的团队查询严格早于当天 09:30 生效且仍有效的正式绑定。当天 00:00 至 09:30（含两端）未签到、无活动记录的工作账号按账号计数。补签显示最早迟到时间，仍保留提醒，一键勾选跳过已补签账号。管理员和有本队员工管理权限的团队管理员可见侧栏角标、数据面板与绑定页双重红色提醒。按 VE 自然日重新计算，不回填旧记录。
-- 提醒仅读取数据，后台不解绑、不改密。管理员确认时在锁内复查，缺卡解绑记实际操作人、checked_in=0、password_rotated=1，适用 no_checkin_unbind 当日底薪排除规则。横幅批量确认会一并批准所选待审解绑申请，补签状态已变时整批拒绝并要求刷新。
+- 09:30 提醒只读，09:40 起另按排班规则执行。管理员确认时在锁内复查，缺卡解绑记实际操作人、checked_in=0、password_rotated=1，适用 no_checkin_unbind 当日底薪排除规则。横幅批量确认会一并批准所选待审解绑申请，补签状态已变时整批拒绝并要求刷新。
 
 - 老员工导入沿用花名册管理权限，模板无须导出权限，按当前团队实时列出有效组长和各国代号。每批 1–500 行，先保留手填工号并只向前推进对应序列，再按文件行序自动发号。全局风险校验、正式档案、证件加密、个人账号与 legacy_import 审核记录在同一事务提交。非空 Binance ID 按文本保留前导零，首次登录必须改密。任一行失败时整批回滚，含序号。
 
@@ -669,7 +679,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - action=approved 包括初审通过、确认培训、培训通过和转正式，returned 包括各阶段退回，rejected 为拒绝，all 同时包含其他允许的流程动作。date_from 和 date_to 按委内自然日取起始日零点至结束日次日零点的左闭右开区间。q 匹配姓名、培训号、工号或备注。记录展示档案当前状态和当前里程碑时间，事件时间与该次发号取自原日志。
 - training_confirm 首次写 training_issued_at，lead_approve 或 final_confirm 首次写 confirmed_at，已有值保留。存库为 naive UTC，候选人和审核记录由前端转换至 America/Caracas，花名册列表、详情和 nomina.xlsx 直接返回委内时间，精确到秒。空值不推算、不回填。
 - admin 和具备 users、manage 的本队 team_admin 可通过 PUT /api/staff/roster/<pid> 携带 revision 更正两项时间。接受委内日期（当天零点）或日期加时分、时分秒，日期与时间用 T 或空格分隔。空串或 null 清除，仅校验并更新提交字段，合并后入职不得早于培训。事务内向 staff_review_log 追加 edit_dates，记录操作者及修改前后的委内时间，不改原审核记录。入职时间仍参与既有绑定归属判断，更正时应核对实际入职日。
-- 仅系统管理员按 (lead_id, country) 设置全球唯一代号。新代号为 1–2 位大写 ASCII 字母或数字，旧代码保留至 8 位。正式工号 X-YYY 按国家独立行锁计数，从 1 或指定的更高起点起，至少三位补零，超过 999 顺延。修改代号保留序号下界，忽略中间空缺并跳过重名登录名。离职永久占号。配置代号时扫描历史最大号，手工补录命中本队有效代号的高序号时同步推进计数器。日常发号锁定计数器，按精确工号及有效登录名逐号检查冲突。
+- 系统管理员和开启入职且具备花名册权限的本队 team_admin 按 (lead_id, country) 设置全球唯一代号。新代号为 1–2 位大写 ASCII 字母或数字，旧代码保留至 8 位。正式工号 X-YYY 按国家独立行锁计数，从 1 或指定的更高起点起，至少三位补零，超过 999 顺延。修改代号保留序号下界，忽略中间空缺并跳过重名登录名。离职永久占号。配置代号时扫描历史最大号，手工补录命中本队有效代号的高序号时同步推进计数器。日常发号锁定计数器，按精确工号及有效登录名逐号检查冲突。
 - 审核与花名册详情仅展示同团队工作账号绑定历史，按委内瑞拉自然日汇总。员工历史操作记录链接跳至 `#/agent-report?accounts=…&start=…&end=…&team=…&staff=…`，日期固定、成员预筛，只有系统管理员可指定团队。查询依旧需要综合报表授权，链接不扩权。按日预筛不会裁剪日内分钟。
 - 独立 `#/staff-roster` 只向系统管理员和具有 users、manage 的本队管理员开放。按团队、状态、国家、组长、收款、账号、待审、关键词筛选分页，支持 revision 编辑、补开、重置、注销在职状态与审批。更换组长前先解绑。正式员工照片和简历按花名册权限访问，不依赖招聘开关。team_summary 为本团队全部正式档案的全局计数，filtered_total 按筛选统计。审批队列按团队集中展示。仅管理员或另具 export 权限的花名册管理者可按当前筛选导出发薪核对 XLSX，不受分页限制，包含工号、姓名、国家、组长、状态、个人号保留截止日、Binance ID、电话、招聘 RH、培训开始时间及入职时间，均按文本写入。
 - `#/lead-staff`（我的员工）仅限启用员工管理并具备 group_lead、数据与报表权限的在职 data_agent。GET /api/staff/lead-roster 只查本团队且 lead_id 为本人的 confirmed 档案。返回 ID、工号、姓名、电话、国家、在职状态、revision、委内入职及离职时间、离职原因和按账号 ID 排序的当前绑定工作账号。禁止下发证件、邮箱、收款资料、黑名单告警及审批单。
@@ -709,7 +719,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 ### 安装和访问
 
-- 依赖 staff v5/v6。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在同一事务内新装八张表或将 v1 阶段字典升级至 v2，在 `module_migrations` 保留版本 1 并登记版本 2。升级保留历史阶段 ID、分配记录和原规则版本。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
+- 依赖 staff v5/v6/v7。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在同一事务内新装八张表或将 v1 阶段字典升级至 v2，在 `module_migrations` 保留版本 1 并登记版本 2。升级保留历史阶段 ID、分配记录和原规则版本。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
 - `#/case-imports`、`#/users` 的阶段管理 与 `/api/cases/*` 共用授权。系统管理员必须选择团队，可跨团队逐一管理。团队管理员仅能操作自己的团队，要求账号启用未归档、`business_access` 归属一致、`case_import === true` 且具备 manage（沿用现有缺省授权）。仅系统管理员能在团队 Permisos 开关，沿用 access_history 审计。关闭后保留所有批次与版本。普通员工、组长、招聘和培训无权访问。
 - 所有查询按团队隔离，甲方代码在团队内唯一。甲方可编辑代号和名称，停用后默认隐藏，可重新启用。停用后拒绝新导入、新阶段分配及为该甲方新建规则（POST /api/cases/rules 返回 409），保留历史批次、规则、业绩与工资。币种和国家在创建时确定，避免旧金额更换口径。导入不写入通讯录、员工档案、发送流水或计费表，也不触发发送。
 
@@ -775,7 +785,7 @@ cases v2 沿用原有权限和既有数据。系统管理员必须指定团队�
 
 ### 存储与访问
 
-- 本模块提供实时查询，不做结算或转账。依赖 staff v5/v6 和 cases v2。由数据库所有者显式执行 `deploy/install-payroll.sql`，在单事务内支持新装及 v1、v2 升级。module_migrations 保留 payroll 1、2，登记 3。已有组长配置默认为 points，金额原值不变，不回填出勤。重复安装保留各版本记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对七表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
+- 本模块提供实时查询，不做结算或转账。依赖 staff v5/v6/v7 和 cases v2。由数据库所有者显式执行 `deploy/install-payroll.sql`，在单事务内支持新装及 v1、v2 升级。module_migrations 保留 payroll 1、2，登记 3。已有组长配置默认为 points，金额原值不变，不回填出勤。重复安装保留各版本记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对七表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
 - admin 指定团队，team_admin 须为本队活跃管理员且有 case_import、manage。写操作按用户 ID 升序锁操作人与团队并复验会话和授权。团队导出（含日薪模板）还要求 export。员工端要求有效 staff_member、完成首登改密、未拉黑并在 staff 允许的访问期限内，仅展示本人，隐藏作废项、调整 ID 和内部操作人。响应禁止缓存。
 - 每个 stage=confirmed 的员工每个 VE 日显示一行，包括无业务日及离职员工。时间戳存 naive UTC，业务日使用 America/Caracas。按周为 ISO 周一至周日（YYYY-Www），按半月为 1–15 日和 16 日至月末（YYYY-MM-H1/H2）。提供含本期在内的最近 26 期，也支持指定对齐起止日期，最多 16 天。周期只用于筛选，不创建周期实体或工资快照。同一天在两种查询中读取相同的绑定、裁定、调整和业务数据。**历史显示会随生效标准、激活规则、档案、绑定、阶段、委案、回款、裁定和调整变化。** 如需保留某次查询结果，可导出当次工作簿。
 
@@ -785,7 +795,7 @@ cases v2 沿用原有权限和既有数据。系统管理员必须指定团队�
 
 - payroll_daily_rates 以团队、阶段、员工国家及生效日唯一，按不晚于业务日的最新标准计日薪，缺标准为 0。模板只列本队活跃甲方下有启用账号在用的活跃阶段。按当前正式绑定员工国家列行，没有绑定员工时列 VE、BO 两行。导入最多 500 行，跳过空新日薪，按甲方代码、阶段代码、国家和生效日校验，不接受同批重复键或公式。金额非负且最多六位小数。整批通过才写入，同键覆盖。
 - VE 日的 UTC 半开区间为 [lo,hi)。只计 confirmed_at 之后（含该时刻）的正式绑定，confirmed_at 为空时兼容历史记录。要求 started_at < hi 且 ended_at 为空或大于 lo。多账号按绑定开始时间倒序取首个有重叠阶段的账号，阶段按开始时间最新优先。每人每日最多一份底薪，无绑定日为 0。
-- 当日 09:30 VE 及之前的 morning_unbind 和当日 no_checkin_unbind（包括延迟执行）对应绑定不计当日底薪、不触发裁定，其他绑定与此前日期独立计算。只统计其余重叠绑定中 lo < ended_at < hi 的最晚解绑时间，零点结束不触发次日裁定。payroll_unbind_rulings 以团队、档案及 VE 日期唯一，记录裁定人和 UTC 时间。仅实际解绑日可更新，否则返回 409。无记录 pending 暂按全额计并显示待确认。none、half、full 分别为不扣、扣半、全扣，计 2、1、0 个半天，半薪按日薪 micros 整除 2。
+- 当日 09:30 VE 及之前的 morning_unbind 和当日 no_checkin_unbind、schedule_off_unbind、schedule_missing_unbind（包括延迟执行）对应绑定不计当日底薪、不触发裁定，其他绑定与此前日期独立计算。只统计其余重叠绑定中 lo < ended_at < hi 的最晚解绑时间，零点结束不触发次日裁定。payroll_unbind_rulings 以团队、档案及 VE 日期唯一，记录裁定人和 UTC 时间。仅实际解绑日可更新，否则返回 409。无记录 pending 暂按全额计并显示待确认。none、half、full 分别为不扣、扣半、全扣，计 2、1、0 个半天，半薪按日薪 micros 整除 2。half 保留阶段积分，full 积分为零。两者均扣除绩效奖、排名奖和对应组长提成，不参与排名比较。no_checkin_unbind 当日无其他有效绑定且无显式考勤记录时默认 absent，底薪、奖金、排名奖与积分均为零，可在薪资页覆盖考勤。
 
 ### 奖金与调整
 

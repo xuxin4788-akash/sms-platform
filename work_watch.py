@@ -39,6 +39,6 @@ def busy(db):
     return scanner.busy(db)
 
 
-def serve(app, get_db, routes, parse_time):
+def serve(app, get_db, routes, parse_time, *, enforce=None):
     from watch import scanner
-    return scanner.serve(app, get_db, routes, parse_time, is_busy=busy, tick=scan)
+    return scanner.serve(app, get_db, routes, parse_time, is_busy=busy, tick=scan, enforce=enforce)

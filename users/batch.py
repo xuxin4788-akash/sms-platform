@@ -572,6 +572,8 @@ def install(app, deps, accounts):
             FROM users u LEFT JOIN users c ON u.team_creator_id=c.id
             LEFT JOIN business_access b ON b.uid=u.id
         """ + where, params).fetchall()
+            if directory:
+                rows = accounts._directory_rows(db, rows)
             channels = {r['id']:r for r in db.execute('SELECT id,name,country FROM sms_api_configs').fetchall()} if current_user['role']=='admin' else {}
             result = []
             for row in rows:

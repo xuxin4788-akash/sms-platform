@@ -180,6 +180,8 @@ class GroupLeadBrowser(unittest.TestCase):
             page.locator('dialog tbody',has_text='Pendiente').wait_for()
             manager.click('dialog [data-refresh]')
             manager.click('[data-action=approve]')
+            manager.check('dialog input[value=none]')
+            manager.click('dialog form button.primary')
             manager.locator('dialog [data-dismiss]').wait_for()
             manager.locator('dialog [data-pick]').wait_for(state='detached')
             manager.click('dialog [data-dismiss]')

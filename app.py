@@ -36,7 +36,7 @@ from reports import api as reports_api
 from mailer import api as mailer_api
 from voice import api as voice_api
 from sms import api as sms_api
-from staff import api as staff_api
+from staff import api as staff_api, schedule as staff_schedule
 from cases import routes as case_routes
 from payroll import routes as payroll_routes
 from staff import schema as staff_schema
@@ -247,7 +247,7 @@ def add_cache_headers(response):
         response.headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'"
         return response
     if request.path in ('/', '/home', '/login', '/panel', '/empleado') or request.path.startswith('/api/'):
-        if (request.path.startswith(('/api/payroll/','/api/staff-portal/','/api/staff/roster','/api/staff/change-requests','/api/staff/lead-roster'))
+        if (request.path.startswith(('/api/payroll/','/api/staff-portal/','/api/staff/roster','/api/staff/change-requests','/api/staff/lead-roster','/api/staff/schedule'))
                 or request.endpoint in ('staff_archive','staff_retention','staff_candidates','staff_review','staff_directory','training_accounts','trainer_passwords','lead_password','case_stage_export','case_client_template')
                 or request.path in ('/api/voice/cdr-recording', '/api/agent/voice/cdr-recording')):
             response.headers['Cache-Control'] = 'private, no-store'
@@ -710,7 +710,7 @@ _publish_names(_reports, """
     _settlement_report _quality_voice_gaps _quality_touches _admin_team_rows
 """)
 
-staff_api.install(app, get_db, login_required, admin_required, lock_user_row, _resolve_user_permissions)
+staff_api.install(app, get_db, login_required, admin_required, lock_user_row, _resolve_user_permissions, payroll_routes.write_ruling)
 case_routes.install(app, get_db, login_required)
 payroll_routes.install(app, get_db, login_required)
 work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
@@ -735,7 +735,7 @@ if __name__ == '__main__' and sys.argv[1:]:
     with app.app_context():
         sys.exit(cli.main(sys.argv[1:], prepare=_prepare_database, get_db=get_db,
                           audit_routes=audit_member_routes, audit_infinity=_audit_infinity,
-                          watch=lambda: work_watch.serve(app, get_db, _real_infin8linx_rows, _parse_cdr_datetime),
+                          watch=lambda: work_watch.serve(app, get_db, _real_infin8linx_rows, _parse_cdr_datetime, enforce=staff_schedule.enforce_daily),
                           scan=lambda: work_watch.scan(get_db(), _real_infin8linx_rows, _parse_cdr_datetime),
                           close=lambda: close_db(None), sync=lambda: report_refresh.scheduled(_sync_services())))
 

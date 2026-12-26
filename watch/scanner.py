@@ -185,7 +185,7 @@ def busy(db):
         AND pid<>pg_backend_pid() AND backend_type='client backend' AND state='active'""").fetchone()['busy']
 
 
-def serve(app, get_db, routes, parse_time, *, is_busy=busy, tick=scan):
+def serve(app, get_db, routes, parse_time, *, is_busy=busy, tick=scan, enforce=None):
     """One foreground worker per shared volume. systemd restarts on error."""
     import fcntl
     root = cache_dir()
@@ -199,6 +199,8 @@ def serve(app, get_db, routes, parse_time, *, is_busy=busy, tick=scan):
             start = time.monotonic()
             with app.app_context():
                 db = get_db()
+                if enforce:
+                    enforce(db)
                 db.execute("SET LOCAL statement_timeout='45s'")
                 db.execute("SET LOCAL lock_timeout='5s'")
                 # Never defer the initial scan or more than two consecutive ticks.

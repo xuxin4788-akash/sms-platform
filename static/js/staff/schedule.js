@@ -1,0 +1,152 @@
+import {api} from '../core/api.js';
+import {smsText as t} from '../core/i18n.js';
+import {escapeHtml} from '../core/format.js';
+
+const url='/api/staff/schedule';
+const esc=v=>escapeHtml(String(v??''));
+const status=v=>v==='duty'?t('Turno','值班'):v==='off'?t('Descanso','休息'):t('Sin horario','漏填');
+const weekDay=i=>t(['Lu','Ma','Mi','Ju','Vi','Sá','Do'][i],'周'+'一二三四五六日'[i]);
+const shifted=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
+
+export async function schedule(area,team,lead,badge){
+    const host=document.createElement('section');
+    host.className='weekly';
+    area.replaceChildren(host);
+    let seq=0,filter='',busy=false;
+    async function load(week){
+        const id=++seq, params=new URLSearchParams();
+        if(team)params.set('team_id',team);
+        if(week)params.set('week',week);
+        host.textContent=t('Cargando…','加载中…');
+        try{
+            const data=await api(url+'?'+params);
+            if(host.isConnected&&seq===id)render(data);
+        }catch(e){if(id===seq)host.textContent=e.message;}
+    }
+    function render(data){
+        const {dates,requests,people,progress,counts}=data;
+        const editable=lead&&data.direct, changes=new Map();
+        const pending=requests.filter(r=>r.status==='pending');
+        if(badge)badge.textContent=pending.length;
+        const key=(p,i)=>p.id+':'+dates[i];
+        const waiting=new Set(pending.map(r=>r.profile_id+':'+r.work_date_ve));
+        const labels={pending:t('Pendiente','待审'),approved:t('Aprobada','已批准'),
+            rejected:t('Rechazada','已驳回'),canceled:t('Cancelada','已撤回')};
+        host.innerHTML=`<div class="hire-actions"><button data-move="-7">← ${t('Anterior','上周')}</button>
+            <strong>${esc(data.week)} — ${esc(dates[6])} · VE</strong>
+            <button data-move="7">${t('Siguiente','下周')} →</button></div>
+            <p class="window">${data.transition?t('Transición hasta el 01/01/2027','过渡期至 2027-01-01')+' · ':''}
+            ${data.direct?t('Edición directa para líderes','组长可直接编辑'):t('Semana cerrada · Cambios con aprobación','已锁定 · 调班需审批')}</p>
+            <p role="alert"></p>
+            ${lead?(editable?`<div class="hire-actions"><button data-copy-week>${t('Copiar semana anterior','套用上周')}</button>
+            <button data-default>${t('Turno de lunes a sábado','周一至周六全员值班')}</button>
+            <button class="primary" data-save-week>${t('Guardar horario','保存排班')}</button></div>`:
+            `<button data-fill>${t('Solicitar turnos faltantes','批量补报漏填值班')}</button>`):
+            `<h3>${t('Progreso por líder · días cubiertos','各组长排班进度 · 已排人日')}</h3>
+            <div class="hire-actions"><select data-filter><option value="">${t('Todos los líderes','全部组长')}</option>
+            ${progress.map(l=>`<option translate="no" value="${Number(l.id)}">${esc(l.username)}</option>`).join('')}</select>
+            ${progress.map(l=>`<span translate="no">${esc(l.username)} · ${l.filled}/${l.total}</span>`).join('')}</div>`}
+            <div class="table-container"><table><thead><tr><th>${t('Empleado','员工')}</th>
+            ${dates.map((d,i)=>`<th>${weekDay(i)} · ${esc(d.slice(5))}${lead?'':`<br>${t('En turno','在岗')} ${counts[i]}`}</th>`).join('')}
+            </tr></thead><tbody></tbody></table></div>
+            <h3>${lead?t('Mis solicitudes','我的申请'):t('Solicitudes pendientes','待审申请')} · ${pending.length}</h3>
+            ${requests.map((r,i)=>`<article><b translate="no">${esc(r.username)} · ${esc(r.number)} · ${esc(r.work_date_ve)}</b>
+            ${status(r.previous_status)} → ${status(r.requested_status)} · ${labels[r.status]}
+            <p translate="no">${esc(r.reason)} ${esc(r.review_note)}</p>
+            ${r.status!=='pending'?'':lead?`<button data-cancel-duty="${i}">${t('Retirar','撤回')}</button>`:
+            `<button data-approve-duty="${i}">${t('Aprobar','批准')}</button>
+            <button data-reject-duty="${i}">${t('Rechazar','驳回')}</button>`}</article>`).join('')}`;
+        const $=s=>host.querySelector(s);
+        const error=$('[role=alert]');
+        async function submit(path,body,method='POST'){
+            if(busy)return;
+            busy=host.inert=true;
+            try{
+                await api(url+path,{method,body});
+                if(host.isConnected)await load(data.week);
+            }catch(e){error.textContent=e.message;}
+            finally{host.inert=busy=false;}
+        }
+        function reason(title,action,items,r){
+            if(items&&!items.length){error.textContent=t('Sin cambios','没有待提交变更');return;}
+            const d=document.createElement('dialog');
+            d.className='hire';
+            d.innerHTML=`<form><h3>${esc(title)}</h3>
+                ${items?`<select name="status"><option value="duty">${status('duty')}</option><option value="off">${status('off')}</option></select>`:''}
+                <label>${items?t('Motivo','原因'):t('Nota','备注')}<textarea name="note" maxlength="500" ${items?'required':''}></textarea></label>
+                <button type="button">${t('Cancelar','取消')}</button><button class="primary">${t('Confirmar','确认')}</button></form>`;
+            host.append(d);
+            d.onclose=()=>d.remove();
+            d.querySelector('button').onclick=()=>d.close();
+            if(items)d.querySelector('select').value=items[0].status;
+            d.querySelector('form').onsubmit=e=>{
+                e.preventDefault();
+                const fields=e.target.elements, note=fields.note.value.trim();
+                if(items&&!note)return;
+                d.close();
+                if(items)submit('/requests',{items:items.map(x=>({...x,status:fields.status.value})),reason:note});
+                else submit('/requests/'+encodeURIComponent(r.id)+'/review',{action,review_note:note});
+            };
+            d.showModal();
+        }
+        function paint(){
+            const body=$('tbody');
+            body.replaceChildren();
+            for(const p of people){
+                if(filter&&String(p.lead_id)!==filter)continue;
+                const row=body.insertRow(), name=row.insertCell();
+                name.translate=false;
+                name.textContent=p.number+' · '+p.full_name;
+                dates.forEach((day,i)=>{
+                    const cell=row.insertCell(), k=key(p,i), v=changes.get(k)?.status||p.statuses[i];
+                    const wait=waiting.has(k);
+                    cell.className=wait?'waiting':v||'missing';
+                    const b=document.createElement(lead?'button':'span');
+                    b.textContent=status(v)+(wait?' · '+labels.pending:'');
+                    b.disabled=wait;
+                    if(lead)b.onclick=()=>{
+                        const item={profile_id:p.id,work_date_ve:day,status:v==='duty'?'off':'duty'};
+                        if(!editable)return reason(p.number+' · '+day,null,[item]);
+                        changes.set(k,item);
+                        paint();
+                    };
+                    cell.append(b);
+                });
+            }
+        }
+        function bulk(fn){
+            const result=[];
+            for(const p of people)dates.forEach((day,i)=>{
+                const v=fn(p,i);
+                if(v&&!waiting.has(key(p,i))){
+                    const item={profile_id:p.id,work_date_ve:day,status:v};
+                    if(editable)changes.set(key(p,i),item);
+                    result.push(item);
+                }
+            });
+            paint();
+            return result;
+        }
+        if(editable){
+            $('[data-copy-week]').onclick=()=>bulk((p,i)=>p.previous[i]);
+            $('[data-default]').onclick=()=>bulk((p,i)=>i===6?'off':'duty');
+            $('[data-save-week]').onclick=()=>{
+                if(!changes.size){error.textContent=t('Sin cambios','没有待提交变更');return;}
+                submit('',{items:[...changes.values()]},'PUT');
+            };
+        }else if(lead){
+            $('[data-fill]').onclick=()=>reason(t('Completar semana','补报本周'),null,bulk((p,i)=>!p.statuses[i]&&'duty'));
+        }else{
+            $('[data-filter]').value=filter;
+            $('[data-filter]').onchange=e=>{filter=e.target.value;paint();};
+        }
+        for(const b of host.querySelectorAll('[data-move]'))b.onclick=()=>load(shifted(data.week,Number(b.dataset.move)));
+        for(const b of host.querySelectorAll('article button'))b.onclick=()=>{
+            const r=requests[Number(Object.values(b.dataset)[0])];
+            if(lead)submit('/requests/'+encodeURIComponent(r.id)+'/cancel',{});
+            else reason(b.textContent+' · '+r.number+' · '+r.work_date_ve,b.hasAttribute('data-approve-duty')?'approve':'reject',null,r);
+        };
+        paint();
+    }
+    await load(lead?null:'next');
+}

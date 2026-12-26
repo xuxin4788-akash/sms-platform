@@ -110,3 +110,17 @@ def payroll_bindings(db, team, start, end):
         (team, end, start),
     ).fetchall()
     return rows
+
+
+def current_numbers(db, ids):
+    """Resolve only live, same-team work assignments. Never expose a person's name."""
+    if not ids:
+        return {}
+    rows = db.execute(f"""SELECT u.id,u.team_creator_id,p.stage,
+        CASE WHEN p.stage='confirmed' THEN p.number ELSE p.training_number END AS number
+        FROM users u JOIN staff_bindings b ON b.account_id=u.id AND b.ended_at IS NULL
+        JOIN staff_profiles p ON p.id=b.profile_id LEFT JOIN users r ON r.id=p.recruiter_id
+        WHERE u.role='team_member' AND u.id IN ({','.join('?' for _ in ids)})
+        AND ((p.stage='confirmed' AND p.team_id=u.team_creator_id)
+          OR (p.stage='in_training' AND r.team_creator_id=u.team_creator_id))""", tuple(ids)).fetchall()
+    return {(r['id'], r['team_creator_id']): (r['number'] or '', r['stage']=='in_training') for r in rows}

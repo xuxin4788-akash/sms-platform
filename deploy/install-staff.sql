@@ -238,7 +238,7 @@ CREATE TABLE IF NOT EXISTS staff_handover_log (
     team_id INTEGER NOT NULL REFERENCES users(id),
     lead_id INTEGER REFERENCES users(id),
     work_date_ve TEXT NOT NULL,
-    event_type TEXT NOT NULL CHECK(event_type IN ('same_day_assign','morning_unbind','no_checkin_unbind','approved_unbind')),
+    event_type TEXT NOT NULL CHECK(event_type IN ('same_day_assign','morning_unbind','no_checkin_unbind','approved_unbind','schedule_unbind')),
     account_id INTEGER NOT NULL REFERENCES users(id),
     from_profile_id TEXT REFERENCES staff_profiles(id),
     to_profile_id TEXT REFERENCES staff_profiles(id),
@@ -260,6 +260,35 @@ CREATE TABLE IF NOT EXISTS staff_capture_tokens (
 CREATE INDEX IF NOT EXISTS staff_capture_profile ON staff_capture_tokens(profile_id,created_at DESC);
 INSERT INTO module_migrations(module,version) VALUES ('staff',5) ON CONFLICT(module,version) DO NOTHING;
 INSERT INTO module_migrations(module,version) VALUES ('staff',6) ON CONFLICT(module,version) DO NOTHING;
+CREATE TABLE IF NOT EXISTS staff_duty_schedules (
+    team_id INTEGER NOT NULL REFERENCES users(id),
+    profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
+    work_date_ve TEXT NOT NULL CHECK(work_date_ve ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
+    status TEXT NOT NULL CHECK(status IN ('duty','off')),
+    updated_by INTEGER NOT NULL REFERENCES users(id),
+    updated_at TIMESTAMP NOT NULL,
+    PRIMARY KEY(team_id,profile_id,work_date_ve)
+);
+CREATE INDEX IF NOT EXISTS staff_duty_team_day ON staff_duty_schedules(team_id,work_date_ve);
+CREATE TABLE IF NOT EXISTS staff_duty_change_requests (
+    id TEXT PRIMARY KEY NOT NULL,
+    team_id INTEGER NOT NULL REFERENCES users(id),
+    profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
+    lead_id INTEGER NOT NULL REFERENCES users(id),
+    work_date_ve TEXT NOT NULL CHECK(work_date_ve ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
+    previous_status TEXT CHECK(previous_status IN ('duty','off')),
+    requested_status TEXT NOT NULL CHECK(requested_status IN ('duty','off')),
+    reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 500),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','canceled')),
+    requested_by INTEGER NOT NULL REFERENCES users(id),
+    requested_at TIMESTAMP NOT NULL,
+    reviewed_by INTEGER REFERENCES users(id),
+    reviewed_at TIMESTAMP,
+    review_note TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS staff_duty_one_pending ON staff_duty_change_requests(profile_id,work_date_ve) WHERE status='pending';
+CREATE INDEX IF NOT EXISTS staff_duty_req_team ON staff_duty_change_requests(team_id,status,requested_at DESC);
+INSERT INTO module_migrations(module,version) VALUES ('staff',7) ON CONFLICT(module,version) DO NOTHING;
 -- END SHARED SCHEMA
 -- PG INVARIANTS
 ALTER TABLE staff_profile_change_requests
@@ -276,6 +305,12 @@ ALTER TABLE staff_profile_change_requests
 CREATE INDEX IF NOT EXISTS staff_change_identity_pending ON staff_profile_change_requests(identity_hash) WHERE status='pending' AND identity_hash IS NOT NULL;
 DO $constraints$
 BEGIN
+    IF EXISTS (SELECT FROM pg_constraint WHERE conrelid='staff_handover_log'::regclass
+               AND conname='staff_handover_log_event_type_check'
+               AND pg_get_constraintdef(oid) NOT LIKE '%schedule_unbind%') THEN
+        ALTER TABLE staff_handover_log DROP CONSTRAINT staff_handover_log_event_type_check,
+            ADD CHECK(event_type IN ('same_day_assign','morning_unbind','no_checkin_unbind','approved_unbind','schedule_unbind'));
+    END IF;
     IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='staff_profile_change_requests'::regclass AND conname='staff_change_request_kind') THEN
         ALTER TABLE staff_profile_change_requests ADD CONSTRAINT staff_change_request_kind CHECK(request_kind IN ('self_change','first_complete','correction'));
     END IF;
@@ -307,12 +342,14 @@ GRANT INSERT ON staff_document_log TO sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON staff_profiles,staff_bindings,staff_requests TO sms_runtime;
 REVOKE ALL ON staff_handover_log FROM PUBLIC,sms_runtime;
 GRANT SELECT, INSERT ON staff_handover_log TO sms_runtime;
+REVOKE ALL ON staff_duty_schedules,staff_duty_change_requests FROM PUBLIC,sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON staff_duty_schedules,staff_duty_change_requests TO sms_runtime;
 -- BEGIN STAFF CONTRACT
 DO $contract$
 DECLARE problem text;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=6)
-       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>6) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=7)
+       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>7) THEN
         RAISE EXCEPTION 'Unexpected staff migration version';
     END IF;
     IF (SELECT array_agg(attname::text||':'||format_type(atttypid,atttypmod)||
@@ -353,7 +390,7 @@ BEGIN
            'FOREIGN KEY (to_profile_id) REFERENCES staff_profiles(id)',
            'CHECK ((checked_in = ANY (ARRAY[0, 1])))',
            'CHECK ((password_rotated = ANY (ARRAY[0, 1])))',
-           'CHECK ((event_type = ANY (ARRAY[''same_day_assign''::text, ''morning_unbind''::text, ''no_checkin_unbind''::text, ''approved_unbind''::text])))'
+           'CHECK ((event_type = ANY (ARRAY[''same_day_assign''::text, ''morning_unbind''::text, ''no_checkin_unbind''::text, ''approved_unbind''::text, ''schedule_unbind''::text])))'
            ]) def WHERE NOT EXISTS (SELECT FROM pg_constraint WHERE convalidated
            AND conrelid='public.staff_handover_log'::regclass AND pg_get_constraintdef(oid)=def))
        OR NOT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('public.staff_handover_team_day')
@@ -367,6 +404,9 @@ BEGIN
         RAISE EXCEPTION 'Invalid append-only staff handover contract';
     END IF;
     IF EXISTS (SELECT FROM (VALUES
+        ('staff_duty_team_day','staff_duty_schedules',false,'(team_id, work_date_ve)',''),
+        ('staff_duty_req_team','staff_duty_change_requests',false,'(team_id, status, requested_at DESC)',''),
+        ('staff_duty_one_pending','staff_duty_change_requests',true,'(profile_id, work_date_ve)','(status = ''pending''::text)'),
         ('staff_correction_one_active','staff_profile_corrections',true,'(profile_id)','(status = ANY (ARRAY[''open''::text, ''submitted''::text]))'),
         ('staff_correction_team','staff_profile_corrections',false,'(team_id, status, created_at DESC)',''),
         ('staff_change_identity_pending','staff_profile_change_requests',false,'(identity_hash)','((status = ''pending''::text) AND (identity_hash IS NOT NULL))'),
@@ -380,6 +420,23 @@ BEGIN
     OR EXISTS (SELECT FROM (VALUES
         ('staff_profile_change_requests','FOREIGN KEY (correction_id) REFERENCES staff_profile_corrections(id)'),
         ('staff_profile_change_requests','CHECK ((request_kind = ANY (ARRAY[''self_change''::text, ''first_complete''::text, ''correction''::text])))'),
+        ('staff_duty_schedules','CHECK ((work_date_ve ~ ''^[0-9]{4}-[0-9]{2}-[0-9]{2}$''::text))'),
+        ('staff_duty_schedules','CHECK ((status = ANY (ARRAY[''duty''::text, ''off''::text])))'),
+        ('staff_duty_schedules','PRIMARY KEY (team_id, profile_id, work_date_ve)'),
+        ('staff_duty_schedules','FOREIGN KEY (team_id) REFERENCES users(id)'),
+        ('staff_duty_schedules','FOREIGN KEY (profile_id) REFERENCES staff_profiles(id)'),
+        ('staff_duty_schedules','FOREIGN KEY (updated_by) REFERENCES users(id)'),
+        ('staff_duty_change_requests','CHECK ((work_date_ve ~ ''^[0-9]{4}-[0-9]{2}-[0-9]{2}$''::text))'),
+        ('staff_duty_change_requests','CHECK ((previous_status = ANY (ARRAY[''duty''::text, ''off''::text])))'),
+        ('staff_duty_change_requests','CHECK ((requested_status = ANY (ARRAY[''duty''::text, ''off''::text])))'),
+        ('staff_duty_change_requests','CHECK (((length(TRIM(BOTH FROM reason)) >= 1) AND (length(TRIM(BOTH FROM reason)) <= 500)))'),
+        ('staff_duty_change_requests','CHECK ((status = ANY (ARRAY[''pending''::text, ''approved''::text, ''rejected''::text, ''canceled''::text])))'),
+        ('staff_duty_change_requests','PRIMARY KEY (id)'),
+        ('staff_duty_change_requests','FOREIGN KEY (team_id) REFERENCES users(id)'),
+        ('staff_duty_change_requests','FOREIGN KEY (profile_id) REFERENCES staff_profiles(id)'),
+        ('staff_duty_change_requests','FOREIGN KEY (lead_id) REFERENCES users(id)'),
+        ('staff_duty_change_requests','FOREIGN KEY (requested_by) REFERENCES users(id)'),
+        ('staff_duty_change_requests','FOREIGN KEY (reviewed_by) REFERENCES users(id)'),
         ('staff_profile_corrections','PRIMARY KEY (id)'),
         ('staff_profile_corrections','FOREIGN KEY (profile_id) REFERENCES staff_profiles(id)'),
         ('staff_profile_corrections','FOREIGN KEY (team_id) REFERENCES users(id)'),
@@ -397,20 +454,27 @@ BEGIN
     ) e(rel,def) WHERE NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('public.'||rel)
         AND convalidated AND pg_get_constraintdef(oid)=def))
     OR EXISTS (SELECT FROM pg_attribute WHERE attnum>0 AND NOT attisdropped AND (
-        attrelid IN ('public.staff_profile_corrections'::regclass,'public.staff_change_attachments'::regclass)
+        attrelid IN ('public.staff_duty_schedules'::regclass,'public.staff_duty_change_requests'::regclass,
+                     'public.staff_profile_corrections'::regclass,'public.staff_change_attachments'::regclass)
         OR (attrelid='public.staff_profile_change_requests'::regclass AND attname IN
         ('request_kind','correction_id','identity_ciphertext','identity_hash','previous_meta_json')))
-        AND (attnotnull<>(attname NOT IN ('closed_at','closed_by','deleted_at','promoted_at','correction_id','identity_ciphertext','identity_hash'))
-        OR format_type(atttypid,atttypmod)<>CASE WHEN attname IN ('team_id','requested_by','closed_by','uploaded_by') THEN 'integer'
+        AND (attnotnull<>(attname NOT IN ('previous_status','reviewed_by','reviewed_at','closed_at','closed_by','deleted_at','promoted_at','correction_id','identity_ciphertext','identity_hash'))
+        OR format_type(atttypid,atttypmod)<>CASE WHEN attname IN ('team_id','lead_id','updated_by','reviewed_by','requested_by','closed_by','uploaded_by') THEN 'integer'
         WHEN right(attname,3)='_at' THEN 'timestamp without time zone' WHEN attname='size_bytes' THEN 'bigint' ELSE 'text' END))
+    OR (SELECT count(*) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum
+        WHERE adrelid='public.staff_duty_change_requests'::regclass AND
+        ((attname='status' AND pg_get_expr(adbin,adrelid)='''pending''::text')
+        OR (attname='review_note' AND pg_get_expr(adbin,adrelid)='''''::text')))<>2
     OR (SELECT count(*) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum
         WHERE adrelid='public.staff_profile_change_requests'::regclass AND
         ((attname='request_kind' AND pg_get_expr(adbin,adrelid)='''self_change''::text')
         OR (attname='previous_meta_json' AND pg_get_expr(adbin,adrelid)='''{}''::text')))<>2 THEN
-        RAISE EXCEPTION 'Invalid staff v6 correction contract';
+        RAISE EXCEPTION 'Invalid staff v7 duty or correction contract';
     END IF;
     WITH expected(rel,cols,rights) AS (VALUES
         ('staff_profile_corrections','id profile_id team_id requested_by status fields_json reason created_at updated_at closed_at closed_by','SELECT INSERT UPDATE'),
+        ('staff_duty_schedules','team_id profile_id work_date_ve status updated_by updated_at','SELECT INSERT UPDATE'),
+        ('staff_duty_change_requests','id team_id profile_id lead_id work_date_ve previous_status requested_status reason status requested_by requested_at reviewed_by reviewed_at review_note','SELECT INSERT UPDATE'),
         ('staff_change_attachments','id request_id profile_id field storage object_key mime size_bytes sha256 version uploaded_by uploaded_at promoted_at deleted_at','SELECT INSERT UPDATE'),
         ('staff_capture_tokens','id token_hash profile_id team_id created_by purpose expires_at used_at object_key mime size_bytes sha256 captured_at created_at','SELECT INSERT UPDATE'),
         ('staff_handover_log','id team_id lead_id work_date_ve event_type account_id from_profile_id to_profile_id actor_id checked_in password_rotated note occurred_at','SELECT INSERT'),
@@ -447,7 +511,7 @@ BEGIN
         SELECT FROM pg_attribute WHERE attrelid='public.users'::regclass AND attname='must_change_password' AND attnotnull AND NOT attisdropped)
        OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_lead_codes'::regclass AND contype='p'
            AND pg_get_constraintdef(oid)='PRIMARY KEY (lead_id, country)') THEN
-        RAISE EXCEPTION 'Invalid staff v6 runtime or portal contract';
+        RAISE EXCEPTION 'Invalid staff v7 runtime or portal contract';
     END IF;
     IF (SELECT count(*) FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass
         AND convalidated AND contype='c' AND conname IN ('staff_stage','staff_confirmed','staff_disabled','staff_trained',

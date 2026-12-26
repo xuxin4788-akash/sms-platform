@@ -116,3 +116,13 @@ dialog.sheet-import [role=alert] {color:#b42318}
 .hire .change-pair :is(img,iframe){width:100%;height:clamp(12rem,32vw,25rem);object-fit:contain;border:0;background:#edf2f7}
 .hire.roster summary{cursor:pointer;font-weight:600;padding:10px 0}
 .hire.roster output{display:block;font-weight:bold;overflow-wrap:anywhere}
+
+.hire.roster .weekly .window,.hire.roster .weekly article{padding:12px 16px;margin:12px 0;border-radius:10px;background:#eff6ff;color:#193f74;overflow-wrap:anywhere}
+.hire.roster .weekly td{white-space:nowrap;text-align:center}
+.hire.roster .weekly td:first-child{text-align:left}
+.hire.roster .weekly td.duty{background:#e0efff;color:#194b87}
+.hire.roster .weekly td.off{background:#e9f7f3;color:#195849}
+.hire.roster .weekly td.waiting{background:#fff0b3;color:#724900}
+.hire.roster .weekly td button{width:100%;background:transparent;color:inherit;border-color:transparent}
+.hire.roster .weekly td button:hover{border-color:#316aba}
+.hire.roster [data-duty-count]:not(:empty){padding:2px 6px;border-radius:12px;background:#dbeafe;color:#164988}
