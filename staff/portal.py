@@ -11,7 +11,7 @@ import business_policy
 from auth.passwords import hash_password
 from core.spreadsheet import attachment
 from database.locks import lock_users
-from . import accounts, application, rate_limit, risk, workflow
+from . import accounts, application, rate_limit, risk, workflow, schedule
 from .bindings import close_bindings
 from .directory import teams, leaders
 from .risk import StaffError
@@ -420,6 +420,7 @@ def install(app,get_db,login_required,permissions):
                     raise StaffError(409,'Desvincule primero / 请先解除工作账户绑定')
                 if lead and lead not in {r['id'] for r in leaders(db,p['team_id'])}:
                     raise StaffError(403)
+                schedule.cancel_pending(db, g.user['id'], datetime.utcnow(), profile_id=pid)
                 extra['lead_id'] = lead
         if 'full_name' in data:
             extra['full_name'] = application.required(data.pop('full_name'),100)
@@ -485,8 +486,7 @@ def install(app,get_db,login_required,permissions):
                 raise StaffError(409,'Actualice los datos / 绑定已变更，请刷新')
         now = datetime.utcnow()
         requests_api.close_all(db,p,now)
-        db.execute("""UPDATE staff_duty_change_requests SET status='canceled',reviewed_at=?,reviewed_by=?
-            WHERE profile_id=? AND status='pending'""",(now,g.user['id'],pid))
+        schedule.cancel_pending(db, g.user['id'], now, profile_id=pid)
         close_bindings(db,list(bindings.values()),g.user['id'],'resigned')
         modify(db,p,dict(enabled=0,resigned_at=now,resigned_by=g.user['id'],resign_reason=reason,
                          portal_access_until=accounts.deadline(now,by_lead=by_lead)))

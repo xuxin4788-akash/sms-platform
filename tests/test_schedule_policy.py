@@ -49,6 +49,11 @@ class Duty(base.PolicyTest):
         clock.return_value = datetime(2027, 1, 4, 4)
         self.assertEqual(lead.put(url, json=dict(items=[next_day])).status_code, 409)
         request = dict(items=[dict(next_day, status='duty')], reason='swap')
+        for day in ('2027-01-03', '2027-01-11', '2027-02-01'):
+            bad = dict(next_day, work_date_ve=day)
+            self.assertEqual(lead.post(queue, json=dict(items=[bad], reason='swap')).status_code, 409)
+        self.assertEqual(lead.get(url + '?week=2027-01-11').status_code, 200)
+        self.assertEqual(boss.get(url).json['requests'], [])
         for reason in ('', 'x' * 501):
             self.assertEqual(lead.post(queue, json=dict(request, reason=reason)).status_code, 400)
         self.assertEqual(lead.post(queue, json=dict(request, items=[next_day])).status_code, 409)
@@ -80,6 +85,62 @@ class Duty(base.PolicyTest):
             self.assertEqual(schedule.effective_status(db, p, '2027-01-03'), 'duty')
             self.assertIsNone(schedule.effective_status(db, p, '2027-01-04'))
             self.assertIsNone(schedule.effective_status(db, p, '2027-01-02'))
+
+
+class SchedulingScope(base.PolicyTest):
+    def check_policy(self, a):
+        from staff import bindings
+        ids = seed(a)
+        team, uid = ids['boss'], ids['lead']
+        lead, boss = client(a, uid), client(a, team)
+        clock = self.enterContext(patch('staff.handover.clock', return_value=datetime(2027, 1, 5, 4)))
+        url = '/api/staff/schedule'
+        queue = url + '/requests'
+        def apply(pid, day='2027-01-05', status='off', expected=200):
+            item = dict(profile_id=pid, work_date_ve=day, status=status)
+            res = lead.post(queue, json=dict(items=[item], reason='test'))
+            self.assertEqual(res.status_code, expected, res.data)
+        def pending():
+            return {r['profile_id']:r['id'] for r in boss.get(url).json['requests']}
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("INSERT INTO staff_duty_schedules VALUES (?,'bo','2027-01-05','duty',?,CURRENT_TIMESTAMP)", (team,uid))
+            db.commit()
+        apply('bo', '2027-01-04', expected=409)
+        apply('bo')
+        review = queue + '/' + pending()['bo'] + '/review'
+        self.assertEqual(boss.post(review, json=dict(action='approve')).status_code, 409)
+        self.assertEqual(boss.get(url).json['counts'][1], 1)
+        clock.return_value = datetime(2027, 1, 6, 4)
+        self.assertEqual(boss.post(review, json=dict(action='approve')).status_code, 409)
+        self.assertEqual(boss.post(review, json=dict(action='reject')).status_code, 200)
+        apply('bo', '2027-01-10')
+        apply('ve', '2027-01-06')
+        review = queue + '/' + pending()['ve'] + '/review'
+        self.assertEqual(boss.post(review, json=dict(action='approve')).status_code, 200)
+        apply('ve', '2027-01-07')
+        self.assertEqual(boss.put('/api/staff/roster/ve',json=dict(revision=1,lead_id=None)).status_code,200)
+        self.assertEqual(set(pending()), {'bo'})
+        for i in (1, 2):
+            pid = str(i)*32
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,lead_id,enabled,created_by,created_at)
+                    VALUES (?,?,'QA',?,?,1,?,CURRENT_TIMESTAMP)""",(pid,'X-'+str(i),team,uid,team))
+                db.commit()
+            apply(pid, '2027-01-06')
+            response = boss.post('/api/staff', json=dict(team=team, action='edit', profile=pid, revision=1,
+                                 full_name='QA', lead_id=uid if i==1 else None, enabled=i==2))
+            self.assertEqual(response.status_code,200,response.data)
+            self.assertEqual(set(pending()), {'bo'})
+        with a.app.app_context():
+            db = a.get_db()
+            bindings.remove_lead(db, uid, team)
+            db.commit()
+            rows = db.execute("SELECT * FROM staff_duty_change_requests WHERE status='canceled'").fetchall()
+            self.assertEqual(len(rows),4)
+            self.assertTrue(all(r['reviewed_by']==team and r['reviewed_at'] for r in rows))
+        self.assertFalse(pending())
 
 
 class Releases(base.PolicyTest):
@@ -132,11 +193,32 @@ class Releases(base.PolicyTest):
                         self.assertEqual(schedule.enforce_daily(db), 0)
                 finally:
                     other.close()
-            self.assertEqual(schedule.enforce_daily(db), 3)
+            db.execute("UPDATE users SET is_active=0 WHERE id=?", (ids['one'],))
+            db.execute("UPDATE users SET deleted_at=CURRENT_TIMESTAMP WHERE id=?", (ids['two'],))
+            db.commit()
+            self.assertEqual([r['account_id'] for r in db.execute(
+                schedule._BINDINGS, ('2027-01-01',)).fetchall()], [ids['three']])
+            db.execute("UPDATE users SET is_active=1 WHERE id=?", (ids['one'],))
+            db.execute("UPDATE users SET deleted_at=NULL WHERE id=?", (ids['two'],))
+            db.commit()
+            original = handover.rotate
+            attempts = []
+            def race(*args):
+                if db.db_type == 'postgres':
+                    for key, value in [('statement_timeout', '15s'), ('lock_timeout', '5s')]:
+                        self.assertEqual(db.execute('SHOW ' + key).fetchone()[key], value)
+                attempts.append(args[1][0]['id'])
+                if len(attempts) == 1:
+                    raise schedule.StaffError(409)
+                return original(*args)
+            with patch.object(handover, 'rotate', side_effect=race), self.assertLogs('staff.schedule'):
+                self.assertEqual(schedule.enforce_daily(db), 2)
+            self.assertEqual(db.execute("SELECT id FROM staff_bindings WHERE ended_at IS NULL").fetchone()['id'], attempts[0])
+            self.assertEqual(schedule.enforce_daily(db), 1)
             self.assertEqual(schedule.enforce_daily(db), 0)
             self.assertEqual(
                 db.execute("SELECT decision FROM staff_requests WHERE id='r'").fetchone()['decision'],
-                'approve',
+                'closed',
             )
             logs = db.execute(
                 "SELECT * FROM staff_handover_log WHERE event_type='schedule_unbind'"
@@ -237,6 +319,13 @@ class Accounts(base.PolicyTest):
         self.assertFalse(users(client(a, ids['other']), 'bo-001'))
         with a.app.app_context():
             db = a.get_db()
+            from staff.attribution import current_numbers
+            from access_policy import directory_owners
+            many = list(range(10000,10800)) + [ids['three']]
+            for lookup in (current_numbers, directory_owners):
+                with patch.object(db, 'execute', wraps=db.execute) as execute:
+                    self.assertIn((ids['three'],team), lookup(db,many))
+                    self.assertEqual([len(c.args[1]) for c in execute.call_args_list], [400,400,1])
             db.execute("UPDATE staff_profiles SET team_id=? WHERE id='bo'", (ids['other'],))
             db.execute("UPDATE users SET is_active=0 WHERE id=?", (ids['lead'],))
             db.commit()

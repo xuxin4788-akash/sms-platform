@@ -187,6 +187,8 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
                 if not db.execute("""UPDATE staff_profiles SET full_name=?,lead_id=?,enabled=?,revision=revision+1
                         WHERE id=? AND revision=?""",(name.strip(),owner,int(data['enabled']),pid,data['revision'])).rowcount:
                     return stale
+                if owner != profile['lead_id'] or not data['enabled']:
+                    schedule.cancel_pending(db, user['id'], now, profile_id=pid)
         elif action=='bind':
             if not training and not profile['enabled']:
                 return denied

@@ -625,8 +625,10 @@ class Incentives(base.PolicyTest):
             self.assertEqual(get(path),closed)
             self.assertEqual(closed['entry']['base_total_micros'],35)
         for state in ('absent', 'off'):
-            put('marks', dict(mark, attendance=state))
+            put('marks', dict(mark, attendance=state, rank_type='top1', rank_bonus_micros=39))
             d = day('bo')
+            self.assertEqual((d['rank_bonus_micros'], d['rank_type'], d['rank_candidate'], d['bonus_detail']),
+                             (0, '', False, []))
             self.assertEqual(
                 (d['bonus_micros'], d['base_micros'], d['tl_bonus_micros'], d['points_hundredths']),
                 (0, 0, 0, 0),

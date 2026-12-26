@@ -181,7 +181,7 @@ export function openStaff(initialTeam) {
             const button=$(approve?'[data-approve]':'[data-batch]');
             const missing=picked.filter(c=>c.alert).length;
             const notice=missing?t(' · Sin sueldo base por ausencia: ',' · 缺卡绑定不计当日底薪：')+missing:'';
-            if(!lead && (approve || (!data.morning && missing<picked.length)))
+            if(!lead && missing<picked.length && (approve || !data.morning))
                 return adjudicate(approve?'approve':'release',{items:picked.map(c=>c.item)},button.textContent+' · '+picked.length+notice);
             if(!confirm(button.textContent+' · '+picked.length+notice+'?'))return;
             if(missing===picked.length)confirmAbsence(picked);
@@ -312,7 +312,7 @@ export function openStaff(initialTeam) {
                         (absence.late_checkin_ve?' · '+absence.late_checkin_ve+' VE':''):'';
                     const item={profile:p.id,account:b.account_id,binding:b.id,...(b.pending?{pending:b.pending}:{})};
                     const title=labels[k]+' · '+p.number+' / '+b.username+notice;
-                    if(!training&&!lead&&(k==='approve'||(k==='release'&&!data.morning&&!absence)))
+                    if(!training&&!lead&&!absence&&(k==='approve'||(k==='release'&&!data.morning)))
                         return adjudicate(k,item,title);
                     if (!confirm(title+'?'))return;
                     if(notice)save('confirm_absence',{items:[{...item,late_checkin_ve:absence.late_checkin_ve}]});

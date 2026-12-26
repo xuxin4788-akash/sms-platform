@@ -633,10 +633,10 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - `#/users` 的「绑定员工 / 组长」替代姓名列，编辑框保留姓名。GET /api/users 先限制角色和团队，批量关联当前未结束的绑定及本队有效组长授权。仅 team_member 显示 bound_employee_number（正式工号或培训号）、bound_employee_training、bound_lead_name（用户名）和 in_training_pool。正式档案按团队、在训按招聘人所属团队核对。无绑定时仍显示已分配组长或培训池。列表与按筛选导出均可按用户名、工号、培训号、组长名搜索。
 - staff v7 新增 staff_duty_schedules 和 staff_duty_change_requests。前者按团队、员工、VE 日期唯一，后者同员工同日只允许一条 pending。sms_runtime 对两表仅有 SELECT、INSERT、UPDATE，对 staff_handover_log 仍只有 SELECT、INSERT。时间戳存 naive UTC，业务日与窗口均为 America/Caracas。
 - GET /api/staff/schedule 按 team_id 和周一 week（YYYY-MM-DD，省略取本周，next 取下周）查询。具备员工管理、报表和 group_lead 权限的组长仅看本人在职正式员工和本人申请。本队具 users 和 manage 的 team_admin 或 admin 查看进度、每日在岗数、矩阵及待审队列。排班响应 private, no-store。
-- 组长 PUT 同一路径提交 items，每项含 profile_id、work_date_ve、status（duty 或 off）。2027-01-01 00:00 VE 前可直接反复保存本周和下周，之后仅周五零点至周日结束可直编下周。其余周通过 POST /api/staff/schedule/requests 提交单日或多日调整和 1–500 字 reason。组长可 POST requests/<rid>/cancel 撤回。管理员 POST requests/<rid>/review 提交 action=approve 或 reject 和可选 review_note。批准时复核在职、团队、组长和原排班并立即写入，驳回保留原值。离职同步撤销待审申请。
+- 组长 PUT 同一路径提交 items，每项含 profile_id、work_date_ve、status（duty 或 off）。2027-01-01 00:00 VE 前可直接反复保存本周和下周，之后仅周五零点至周日结束可直编下周。仅已锁定的本周可申请，日期限 VE 当日至周日，不得提前占用下周直编窗口。通过 POST /api/staff/schedule/requests 提交单日或多日调整和 1–500 字 reason。组长可 POST requests/<rid>/cancel 撤回。管理员 POST requests/<rid>/review 提交 action=approve 或 reject 和可选 review_note。批准时复核在职、团队、组长和原排班并立即写入，驳回保留原值。过期申请不得批准。批准当日休息前须先解除所有活跃工作账号绑定。转组、停用、离职或撤销组长时同步取消相关待审申请，记录处理时间及操作人。
 - 显式排班优先。无记录且已正式入职的，从 confirmed_at 对应 VE 入职日至该周日默认连续值班，其他空白为漏填。2027-01-01 VE 起仅值班可绑定正式账号，休息和漏填返回 409，培训不受影响。09:30 提醒只检查有效值班员工。
-- 同日起，sms-work-watch 每轮独立扫描。00:00 起释放在职正式员工的休息或漏填绑定，分别记 schedule_off_unbind、schedule_missing_unbind，交接事件 schedule_unbind。09:40 起仅对启用 work_watch 团队的值班账号，若绑定早于 09:40 且当日零点至 09:40（含）无打卡和业务活动，则记 no_checkin_unbind、auto_0940。按用户 ID 升序锁定后复核，PG 跳过忙锁下轮重试。自动释放批准悬空申请，随机改密、清会话、停止监控并记系统交接，不返回明文密码。
-- 管理员批准解绑、09:30 起直接解绑非缺卡账号时必填 ruling，可附不含控制字符的 200 字以内 note。裁定按人日同事务写 payroll_unbind_rulings 并在交接备注记录 [none]、[half] 或 [full]。未安装工资模块时跳过工资写入。缺卡确认仍走 confirm_absence。
+- 同日起，sms-work-watch 每轮独立扫描。00:00 起释放在职正式员工的休息或漏填绑定，分别记 schedule_off_unbind、schedule_missing_unbind，交接事件 schedule_unbind。09:40 起仅对启用 work_watch 团队的值班账号，若绑定早于 09:40 且当日零点至 09:40（含）无打卡和业务活动，则记 no_checkin_unbind、auto_0940。按用户 ID 升序锁定后复核，PG 跳过忙锁下轮重试。自动释放仅处理有效且未删除的工作账号，将关联待审申请标为 closed，随机改密、清会话、停止监控并记系统交接，不返回明文密码。
+- 管理员批准非缺卡解绑或 09:30 起直接解绑非缺卡账号时必填 ruling，可附不含控制字符的 200 字以内 note。裁定按人日同事务写 payroll_unbind_rulings 并在交接备注记录 [none]、[half] 或 [full]。未安装工资模块时跳过工资写入。全选缺卡时走 confirm_absence。混合审批中缺卡绑定只记 no_checkin_unbind，不写裁定或裁定备注。
 
 #### 正式员工资料审核与整改
 

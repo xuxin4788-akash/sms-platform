@@ -1,5 +1,5 @@
 """Account lifecycle hooks run inside the caller's transaction."""
-from . import handover
+from . import handover, duty
 from database.locks import lock_users
 from .risk import StaffError
 
@@ -80,6 +80,7 @@ def forget_lead(db, uid):
 
 def remove_lead(db, uid, actor):
     release_roster(db, uid, actor)
+    duty.cancel_pending(db, actor, handover.clock(), lead_id=uid)
     forget_lead(db, uid)
 
 

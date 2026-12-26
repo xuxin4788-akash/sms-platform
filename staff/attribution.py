@@ -114,8 +114,14 @@ def payroll_bindings(db, team, start, end):
 
 def current_numbers(db, ids):
     """Resolve only live, same-team work assignments. Never expose a person's name."""
-    if not ids:
-        return {}
+    ids = tuple(ids)
+    result = {}
+    for start in range(0, len(ids), 400):
+        result.update(_current_numbers(db, ids[start:start + 400]))
+    return result
+
+
+def _current_numbers(db, ids):
     rows = db.execute(f"""SELECT u.id,u.team_creator_id,p.stage,
         CASE WHEN p.stage='confirmed' THEN p.number ELSE p.training_number END AS number
         FROM users u JOIN staff_bindings b ON b.account_id=u.id AND b.ended_at IS NULL

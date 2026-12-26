@@ -26,6 +26,8 @@ export async function schedule(area,team,lead,badge){
     function render(data){
         const {dates,requests,people,progress,counts}=data;
         const editable=lead&&data.direct, changes=new Map();
+        const current=dates.includes(data.today);
+        const canRequest=day=>current&&day>=data.today;
         const pending=requests.filter(r=>r.status==='pending');
         if(badge)badge.textContent=pending.length;
         const key=(p,i)=>p.id+':'+dates[i];
@@ -103,7 +105,7 @@ export async function schedule(area,team,lead,badge){
                     cell.className=wait?'waiting':v||'missing';
                     const b=document.createElement(lead?'button':'span');
                     b.textContent=status(v)+(wait?' · '+labels.pending:'');
-                    b.disabled=wait;
+                    b.disabled=wait||(!editable&&!canRequest(day));
                     if(lead)b.onclick=()=>{
                         const item={profile_id:p.id,work_date_ve:day,status:v==='duty'?'off':'duty'};
                         if(!editable)return reason(p.number+' · '+day,null,[item]);
@@ -135,7 +137,8 @@ export async function schedule(area,team,lead,badge){
                 submit('',{items:[...changes.values()]},'PUT');
             };
         }else if(lead){
-            $('[data-fill]').onclick=()=>reason(t('Completar semana','补报本周'),null,bulk((p,i)=>!p.statuses[i]&&'duty'));
+            $('[data-fill]').hidden=!current;
+            $('[data-fill]').onclick=()=>reason(t('Completar semana','补报本周'),null,bulk((p,i)=>canRequest(dates[i])&&!p.statuses[i]&&'duty'));
         }else{
             $('[data-filter]').value=filter;
             $('[data-filter]').onchange=e=>{filter=e.target.value;paint();};

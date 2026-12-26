@@ -414,7 +414,7 @@ def ledger(db, team, period, person=None, *, portal=False, as_of=None):
                 top2_micros=config.get('top2_micros', 0),
             )
             item['rank_candidate'] = any(r['candidate'] for r in item['performance'])
-            if item['unbind_ruling'] in ('half','full') or day > as_of:
+            if item['unbind_ruling'] in ('half','full') or item['attendance'] != 'present' or day > as_of:
                 item.update(rank_bonus_micros=0, rank_type='', rank_candidate=False, bonus_detail=[], bonus_micros=0)
             if item['attendance'] != 'present' or item['unbind_ruling']=='full':
                 item.update(base_micros=0, bonus_micros=0, factor=0, points_hundredths=0)

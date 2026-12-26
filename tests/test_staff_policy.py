@@ -340,7 +340,8 @@ class Handovers(base.PolicyTest):
         self.assertEqual(len(items()),4)
         self.assertIn(pending,items())
         selected[1]['late_checkin_ve']=late['late_checkin_ve']
-        verify(submit(owner,selected,'confirm_absence'),2)
+        verify(submit(owner,[pending],'approve'),1)
+        verify(submit(owner,selected[1:],'confirm_absence'),1)
         self.assertEqual(owner.get(alerts).json['count'],0)
         with a.app.app_context():
             from payroll.calc import daily
@@ -351,6 +352,8 @@ class Handovers(base.PolicyTest):
                       (datetime(2026,12,24,4),datetime(2026,12,25,4)))
             self.assertEqual((day['base_micros'],day['unbind_ruling']),(0,'none'))
             rows=db.execute("SELECT * FROM staff_handover_log WHERE event_type='no_checkin_unbind'").fetchall()
+            self.assertTrue(all(not r['note'] for r in rows))
+            self.assertFalse(db.execute("SELECT 1 FROM payroll_unbind_rulings WHERE profile_id=?",(pending['profile'],)).fetchone())
             self.assertCountEqual([(r['account_id'],r['checked_in'],r['password_rotated'],r['actor_id']) for r in rows],
                                   [(accounts[3],0,1,team),(accounts[5],0,1,team)])
             self.assertEqual(db.execute("SELECT decision FROM staff_requests WHERE id=?",
@@ -359,3 +362,23 @@ class Handovers(base.PolicyTest):
         self.assertEqual([i['account'] for i in items()],[accounts[2],accounts[4]])
         self.assertEqual(owner.get(log+'/export').status_code,403)
         self.assertEqual(leader.get(url).json['profiles'][1]['bindings'][0]['checkin_time_ve'],'09:30:00')
+
+        # Mixed approval on the following day: only the checked-in account gets a ruling.
+        clock.return_value = datetime(2026,12,25,13,30)
+        with a.app.app_context():
+            db=a.get_db()
+            stamp=ms+86400000
+            db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')",
+                       (accounts[4],team,stamp,stamp))
+            db.commit()
+        self.assertTrue(submit(leader,items())['requested'])
+        mixed=items()
+        submit(owner,mixed,'approve',400)
+        verify(submit(owner,mixed,'approve',ruling='half',note='mixed'),2)
+        with a.app.app_context():
+            db=a.get_db()
+            rows=db.execute("SELECT profile_id,ruling FROM payroll_unbind_rulings WHERE work_date_ve='2026-12-25'").fetchall()
+            self.assertEqual([(r['profile_id'],r['ruling']) for r in rows],[(mixed[1]['profile'],'half')])
+            logs=db.execute("SELECT account_id,note FROM staff_handover_log WHERE event_type='no_checkin_unbind'").fetchall()
+            self.assertTrue(any(r['account_id']==accounts[2] for r in logs))
+            self.assertTrue(all(not r['note'] for r in logs))

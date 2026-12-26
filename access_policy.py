@@ -642,8 +642,14 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
 
 
 def directory_owners(db, ids):
-    if not ids:
-        return {}
+    ids = tuple(ids)
+    result = {}
+    for start in range(0, len(ids), 400):
+        result.update(_directory_owners(db, ids[start:start + 400]))
+    return result
+
+
+def _directory_owners(db, ids):
     rows = db.execute(f"""SELECT m.id,m.team_creator_id,
         min(CASE WHEN l.subject_id IS NOT NULL THEN d.username END) AS leader,
         max(CASE WHEN a.capability='training_account' AND a.subject_id=a.team_id THEN 1 ELSE 0 END) AS pool

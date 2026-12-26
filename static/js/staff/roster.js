@@ -530,7 +530,7 @@ export async function mount(container,page){
             if(!valid())return;
             const badge=form.querySelector('[data-duty-count]');
             if(badge)badge.textContent=data.team_summary?.duty_pending||0;
-            if(weekly)return schedule(area,data.team_id,lead,badge);
+            if(weekly&&lead)return schedule(area,data.team_id,lead,badge);
             const {profiles,leads}=data;
             if(!lead){
                 const {team_id,lead_id}=fields;
@@ -552,6 +552,7 @@ export async function mount(container,page){
                     };
                 }
                 summary(data);
+                if(weekly)return schedule(area,data.team_id,lead,badge);
                 if(queue){
                     const {requests}=await api(staff+'change-requests?team_id='+data.team_id);
                     if(!valid())return;
