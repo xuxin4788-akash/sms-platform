@@ -522,6 +522,12 @@ class StaffRelease(unittest.TestCase):
         self.assertIn(m.t.NEW, export.args)
         self.assertEqual(export.kwargs['data'], b'app.py\0')
         browser = next(c for c in logged.call_args_list if m.QA in c.args[0])
+        options = browser.args[0][:browser.args[0].index(m.QA)]
+        for flag, value in (('--memory', '2048m'), ('--shm-size', '512m'),
+                            ('--cpus', '1'), ('--network', 'none')):
+            with self.subTest(flag=flag):
+                self.assertEqual(options.count(flag), 1)
+                self.assertEqual(options[options.index(flag) + 1], value)
         self.assertIn('test_user_filters', browser.args[0])
         self.assertIn(m.VOICE_SMOKE, browser.args[0])
         shell = browser.args[0][browser.args[0].index('-ec') + 1]
