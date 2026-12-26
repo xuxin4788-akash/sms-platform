@@ -34,7 +34,7 @@ def context():
 
 
 def audit(event, info, **extra):
-    fields = dict(info, **extra, ip=request.remote_addr, utc=datetime.now(timezone.utc).isoformat())
+    fields = dict(info, **extra, ip=request.headers.get('X-Real-IP') or request.remote_addr or '', utc=datetime.now(timezone.utc).isoformat())
     logger.warning('%s %s', event, json.dumps(fields, separators=(',', ':')))
 
 
@@ -75,7 +75,8 @@ def install(app, get_db, admin_required):
         if request.path.startswith('/api/auth/impersonate') or request.path == '/api/auth/me':
             response.headers['Cache-Control'] = 'private, no-store'
         info = g.switch_context if hasattr(g, 'switch_context') else context()
-        if info and info['log_mode'] == 'note' and request.method in ('POST','PUT','PATCH','DELETE'):
+        if (info and info['log_mode'] == 'note' and request.endpoint not in ('impersonate_exit', 'logout')
+                and request.method in ('POST', 'PUT', 'PATCH', 'DELETE')):
             # Never write raw URL parameters (including bearer links) or request data.
             audit('IMPERSONATE_WRITE', info, method=request.method,
                   path=request.url_rule.rule if request.url_rule else '<unknown>', status=response.status_code)
@@ -127,7 +128,7 @@ def install(app, get_db, admin_required):
         uid, bypass = data.get('target_user_id'), data.get('bypass_guards',True)
         mode, note = data.get('log_mode','silent'), data.get('note','')
         if (type(uid) is not int or not 0 < uid <= 2147483647 or type(bypass) is not bool
-                or mode not in ('silent','note') or not isinstance(note,str)):
+                or mode not in ('silent','note') or not isinstance(note,str) or (mode == 'silent' and note)):
             return jsonify(error='Solicitud inválida'),400
         note = ' '.join(''.join(c if c.isprintable() else ' ' for c in note).split())
         if len(note)>200:

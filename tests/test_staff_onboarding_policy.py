@@ -612,20 +612,26 @@ class LeadCodes(base.PolicyTest):
         toggle(True)
         for uid in blocked:
             forbidden(client(uid))
-        forbidden(boss)
         for row in (ve,dict(lead_id=lead,country='bo',code='b2')):
-            self.assertEqual(admin.post(K,json=row).status_code,200)
-        codes=[c for c in admin.get(K).json['codes'] if c['lead_id']==lead]
+            self.assertEqual(boss.post(K,json=row).status_code,200)
+        codes=boss.get(K+'?team_id='+str(other)).json['codes']
         self.assertEqual({(r['lead_id'],r['country'],r['code']) for r in codes},
                          {(lead,'ve','X'),(lead,'bo','B2')})
         self.assertEqual(len(admin.get(K).json['codes']),3)
         for uid in (outside,root,other):
             self.assertEqual(boss.post(K,json=dict(ve,lead_id=uid)).status_code,403)
         for code in ('Z','B2'):
-            conflict=admin.post(K,json=dict(ve,code=code))
+            conflict=boss.post(K,json=dict(ve,code=code))
             self.assertEqual(conflict.status_code,409)
             self.assertEqual(conflict.json,dict(error='Código no disponible / 代号已被占用'))
-        self.assertEqual(admin.post(K,json=dict(ve,next_seq=9)).status_code,409)
+        self.assertEqual(boss.post(K,json=dict(ve,next_seq=9)).status_code,409)
+        from staff import workflow
+        lock=workflow.actor_lock
+        def revoke(db,*args):
+            lock(db,*args)
+            db.execute("UPDATE users SET permissions='[]' WHERE id=?",(team,))
+        with patch.object(workflow,'actor_lock',revoke):
+            self.assertEqual(boss.post(K,json=dict(ve,next_seq=12)).status_code,403)
         toggle(False)
         forbidden(boss)
         self.assertEqual(admin.post(K,json=dict(ve,next_seq=11)).status_code,200)

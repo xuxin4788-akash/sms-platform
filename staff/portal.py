@@ -297,8 +297,7 @@ def install(app,get_db,login_required,permissions):
 
         db = get_db()
 
-        def selected():
-            user = current_user(db)
+        def selected(user):
             if user['role'] not in ('admin', 'team_admin'):
                 raise StaffError(403)
             choices = teams(db, user, permissions)
@@ -311,16 +310,16 @@ def install(app,get_db,login_required,permissions):
                 raise StaffError(403)
             return int(value)
 
-        team = selected()
+        team = selected(g.user)
 
         def recheck():
-            if selected() != team:
+            if selected(current_user(db)) != team:
                 raise StaffError(403)
 
         if request.method != 'POST':
             return importer.template(db, team)
         try:
-            result = importer.import_people(db, team, g.user['id'], request.files.get('file'), recheck)
+            result = importer.import_people(db, team, g.user, request.files.get('file'), recheck)
             db.commit()
             return jsonify(result), 201
         except InvalidSheet as exc:

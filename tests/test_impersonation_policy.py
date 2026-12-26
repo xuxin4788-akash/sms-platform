@@ -1,5 +1,6 @@
 """Exercise signed-cookie delegation in disposable SQLite and PostgreSQL databases."""
 from datetime import datetime, timezone
+import json
 import os
 from unittest.mock import patch
 
@@ -75,13 +76,14 @@ class Switch(base.PolicyTest):
         self.assertEqual(real.get(TARGETS).status_code,403)
         self.assertEqual(real.post(SWITCH,json={'target_user_id':team}).status_code,403)
         for path in (SWITCH,EXIT,TARGETS):
-            result=c.open(path,method='GET' if path==TARGETS else 'POST',headers={'Origin':'https://localhost'})
-            self.assertEqual(result.status_code,403)
-            self.assertNotIn('Access-Control-Allow-Origin',result.headers)
-            self.assertIn('no-store',result.headers['Cache-Control'])
+            for origin in ('https://evil.example', 'capacitor://localhost'):
+                result=c.open(path,method='GET' if path==TARGETS else 'POST',headers={'Origin':origin})
+                self.assertEqual(result.status_code,403)
+                self.assertNotIn('Access-Control-Allow-Origin',result.headers)
+                self.assertIn('no-store',result.headers['Cache-Control'])
         for key in ('admin','super','bo','two','three','outside','closed'):
             enter(key,403)
-        for invalid in (dict(foo=True),dict(log_mode='bad'),dict(note='x'*201),dict(bypass_guards=1)):
+        for invalid in (dict(foo=True),dict(note='silent'),dict(log_mode='bad'),dict(note='x'*201),dict(bypass_guards=1)):
             enter('boss',400,**invalid)
         self.assertEqual([r['id'] for r in c.get(TARGETS+'?q=ve-001&role=staff_member&team_id='+str(team)).json['targets']], [ids['ve']])
         for key in ('hr','coach','custom','lead'):
@@ -115,6 +117,15 @@ class Switch(base.PolicyTest):
             self.assertEqual(c.post('/api/work/shift',json=dict(phase=phase)).status_code,200)
         self.assertEqual(row(token),before)
         leave('one')
+        captures = '/api/staff-portal/payout-capture/'
+        update("UPDATE users SET must_change_password=0 WHERE username='ve'")
+        enter('ve')
+        previous = c.post(captures+'token').json
+        self.upload_locks(a, c, ids, captures+previous['capture_id']+'/photo')
+        previous = c.post(captures+'token').json
+        self.upload_locks(a, a.app.test_client(), ids, '/api/staff/capture/'+previous['token'], public=True)
+        update("UPDATE users SET must_change_password=1 WHERE username='ve'")
+        leave('ve')
         for bypass in (True,False):
             self.assertEqual(enter('ve',bypass_guards=bypass)['redirect'],'/empleado#/my-profile')
             user=c.get(ME).json['user']
@@ -122,21 +133,30 @@ class Switch(base.PolicyTest):
             self.assertEqual(user['must_change_password'],int(not bypass))
             self.assertEqual(c.post('/api/staff-portal/password',json={}).status_code,403)
             self.assertEqual(c.get('/api/staff-portal/me').status_code,200 if bypass else 403)
+            self.assertEqual(c.post(captures+'token').status_code,403)
+            self.assertIsNone(row('SELECT used_at FROM staff_capture_tokens WHERE id=?',previous['capture_id'])['used_at'])
             leave('ve')
 
         with self.assertLogs('sms.impersonation') as log:
+            c.environ_base['HTTP_X_REAL_IP']='192.0.2.7'
             enter('boss',log_mode='note',note='review\n team')
             self.assertEqual(c.get(ME).json['impersonation']['note'],'review team')
             self.assertEqual(c.get(TARGETS).status_code,403)
             enter('one',403)
             self.assertEqual(c.post(EXIT,headers={'X-Work-User':'0'}).status_code,409)
-            self.assertEqual(c.get('/api/staff/lead-codes').status_code,403)
+            codes='/api/staff/lead-codes'
+            self.assertEqual(c.post(codes,json=dict(lead_id=ids['lead'],country='ve',code='X')).status_code,200)
+            self.assertEqual([v['code'] for v in c.get(codes).json['codes']],['X'])
+            self.assertEqual(c.put('/api/role-permissions/team_member',json=dict(menu=[])).status_code,403)
+            self.manager_locks(a,c,ids,update)
             self.assertEqual(c.put('/api/permissions/'+str(team),json={}).status_code,403)
             self.assertEqual(c.post('/api/users',json=dict(username='newqa',password='Secret12345',role='data_agent')).status_code,201)
             self.assertEqual(c.post('/api/cases/clients',json=dict(code='Q',name='QA',country='MX',currency='MXN')).status_code,201)
             self.assertEqual(c.post('/api/payroll/rates',json=dict(stage_id='s',country='ve',daily_base_micros=5,effective_from='2026-01-05')).status_code,200)
             self.team(a,c,ids,row,update)
             leave('boss')
+        self.assertEqual(json.loads(log.records[0].getMessage().split(' ',1)[1])['ip'],'192.0.2.7')
+        self.assertTrue(log.records[-1].getMessage().startswith('IMPERSONATE_END '))
         self.assertIn('IMPERSONATE_WRITE',' '.join(log.output))
         self.assertNotIn('Secret12345',' '.join(log.output))
         self.assertIsNone(row("SELECT session_token FROM users WHERE username='boss'")['session_token'])
@@ -154,8 +174,10 @@ class Switch(base.PolicyTest):
             self.assertFalse(s)
         update("UPDATE users SET session_token='pay' WHERE id=?",ids['admin'])
         c=client(ids['admin'])
-        enter('one')
-        self.assertEqual(c.post('/api/auth/logout').status_code,200)
+        with self.assertLogs('sms.impersonation') as logout:
+            enter('one',log_mode='note')
+            self.assertEqual(c.post('/api/auth/logout').status_code,200)
+        self.assertEqual([r.getMessage().split()[0] for r in logout.records],['IMPERSONATE_START','IMPERSONATE_END'])
         self.assertIsNone(row('SELECT session_token FROM users WHERE id=?',ids['admin'])['session_token'])
         self.assertEqual(row(token),before)
         self.assertEqual(real.get(ME).status_code,200)
@@ -201,3 +223,55 @@ class Switch(base.PolicyTest):
         self.assertEqual(c.put('/api/staff/roster/'+pid,json=dict(revision=1,confirmed_at='2025-01-01')).status_code,403)
         update("UPDATE staff_profiles SET team_id=?,enabled=0,stage='hr_review' WHERE id=?",team,pid)
         self.assertEqual(docs().status_code,403)
+
+    def locked(self, a, expected, operation, status, *, upload=False):
+        # Trace actual PostgreSQL user locks, including verify_actor's rechecks.
+        locks = []
+        execute = a.DBWrapper.execute
+        def trace(db, sql, params=None):
+            if 'FROM users WHERE id = ANY(?) ORDER BY id FOR UPDATE' in sql:
+                locks.append(params[0])
+            return execute(db,sql,params)
+        with patch.object(a.DBWrapper,'execute',trace):
+            response = operation()
+        self.assertEqual(response.status_code,status,response.json)
+        if a.get_db_type()=='postgres':
+            self.assertTrue(locks)
+            self.assertEqual(locks[0],sorted(expected))
+            for group in locks:
+                # Upload rolls back before OSS I/O, so its next lock must also be complete.
+                if upload:
+                    self.assertEqual(group,sorted(expected))
+                else:
+                    self.assertTrue(set(group) <= set(locks[0]))
+
+    def upload_locks(self,a,c,ids,url,public=False):
+        from staff import capture
+        expected = {ids['ve']} if public else {ids['ve'],ids['admin']}
+        meta = ('test/'+url.split('/')[-2], 'image/jpeg', 3, 'a'*64, 'version')
+        with patch.object(capture.attachments,'payout_photo',return_value=()), \
+             patch.object(capture.storage,'seal',return_value=(meta,b'jpg')), \
+             patch.object(capture.storage,'backend'):
+            self.locked(a,expected,lambda:c.post(url),200,upload=True)
+
+    def manager_locks(self,a,c,ids,update):
+        from staff import importer, storage
+        actors = {ids['admin'],ids['boss']}
+        person = dict(lead_id=ids['lead'],lead_name='lead',country='ve',code='stale',row=1)
+        with patch.object(importer,'parse',return_value=[person]),patch.object(importer,'hash_batch',return_value=[]):
+            self.locked(a,actors|{ids['lead']},lambda:c.post('/api/staff/roster/import'),409)
+        path = '/api/users/'+str(ids['one'])+'/policy'
+        self.locked(a,actors|{ids['one']},lambda:c.put(path,json={}),409)
+        from database.locks import lock_users
+        def revoke(db,*uids):
+            lock_users(db,*uids)
+            db.execute("UPDATE users SET session_token=NULL WHERE id=?", (ids['admin'],))
+        with patch('business_policy.lock_users',side_effect=revoke):
+            self.assertEqual(c.put(path,json={}).status_code,403)
+        update("UPDATE staff_bindings SET ended_at=NULL WHERE account_id=?",ids['one'])
+        update('''INSERT INTO staff_profile_change_requests
+            (id,profile_id,team_id,requested_by,status,changes_json,previous_json,created_at,photo_object_key)
+            VALUES ('photo','ve',?,?,'approved','{}','{}',CURRENT_TIMESTAMP,'test/photo')''',ids['boss'],ids['ve'])
+        with patch.object(storage,'read',return_value=(b'jpg','image/jpeg')):
+            self.locked(a,actors|{ids['ve'],ids['one']},
+                        lambda:c.get('/api/staff/change-requests/photo/photo'),200)

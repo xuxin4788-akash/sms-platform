@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from auth.passwords import hash_batch
 from core.spreadsheet import InvalidSheet, read, workbook
+from auth.session import actor_lock_ids
 from database.locks import lock_users
 from . import accounts, application, directory, risk, workflow
 
@@ -228,11 +229,12 @@ def reserve(db, people):
                 raise InvalidSheet([problem(p['row'], 'number', exc.message)], 409) from exc
 
 
-def import_people(db, team, uid, upload, recheck):
+def import_people(db, team, actor, upload, recheck):
+    uid = actor['id']
     people = parse(db, team, upload)
     db.rollback()
     passwords = hash_batch(['123456'] * len(people))
-    lock_users(db, uid, team, *sorted({p['lead_id'] for p in people}))
+    lock_users(db, *actor_lock_ids(actor), team, *(p['lead_id'] for p in people))
     recheck()
     if db.db_type == 'postgres':
         db.execute("SELECT pg_advisory_xact_lock(hashtext('staff_lead_codes'))").fetchone()

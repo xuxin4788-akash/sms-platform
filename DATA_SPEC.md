@@ -622,8 +622,8 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 - GET /api/auth/impersonate/targets 按 q、role、team_id、limit 查询。POST /api/auth/impersonate 仅接受 target_user_id、bypass_guards、log_mode、note。仅真实 admin 可发起，禁止嵌套。仅允许启用且未删除的非管理员，人事和培训员须在启用入职的团队，员工工号须满足 staff.accounts.eligible。切换接口限同源且响应 private, no-store。
 - 签名会话保留总管自己的令牌。/api/auth/me 的 impersonation 在普通模式为 null，切换时返回双方身份、模式、真实班次及改密状态。目标沿用自身角色、团队和菜单，切换不改写目标的令牌、登录时间或 IP。锁后重新核对总管令牌及目标角色、团队、活跃状态，批量操作确认绑定本次切换。总管失效清会话并返回 401，目标失效恢复总管并返回 409 和 impersonation_ended=true。
-- 工号进入 /empleado#/my-profile，其他角色进入 /panel。默认 bypass_guards=true，跳过班次、02:00 下线及首次改密拦截，禁止提交班次。false 保留真实拦截，手动午休不清空任一会话。始终禁止切换态自助改密和自动心跳。POST /api/auth/impersonate/exit 校验目标 X-Work-User，恢复总管视图。切换中退出登录只注销总管令牌。
-- sms.impersonation 记录 IMPERSONATE_START 与 IMPERSONATE_END。silent 为默认，note 另记写操作的方法、路由模板、状态和双方身份。备注单行最多 200 字，禁止输入敏感信息。日志不采集请求体、查询参数、密码、证件或令牌。业务审计按当前操作身份记录。
+- 工号进入 /empleado#/my-profile，其他角色进入 /panel。默认 bypass_guards=true，跳过班次、02:00 下线及首次改密拦截，禁止提交班次。false 保留真实拦截，手动午休不清空任一会话。始终禁止切换态自助改密和自动心跳。未改初始密码的工号即使绕过欢迎页也不能签发拍照令牌，已有令牌保持原状态。POST /api/auth/impersonate/exit 校验目标 X-Work-User，恢复总管视图。切换中退出登录只注销总管令牌。
+- sms.impersonation 记录 IMPERSONATE_START 与 IMPERSONATE_END。来源 IP 优先采用 Nginx 覆写的 X-Real-IP。silent 为默认且不得携带非空备注，note 另记写操作的方法、路由模板、状态和双方身份。手动切回与退出登录仅记结束事件。备注单行最多 200 字，禁止输入敏感信息。日志不采集请求体、查询参数、密码、证件或令牌。业务审计按当前操作身份记录。
 - 分案规则表单和列表统一使用 Nombre de la regla（规则名称），联系人与员工继续使用 Nombre（姓名）。
 
 ### 员工入职 staff v6
@@ -656,7 +656,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - 招聘链接和手工建档选择国家。委内瑞拉 ve 为默认值，居住地限 24 州，玻利维亚 bo 限 9 省。公开申请只继承链接国家。新录身份证号限 64 字符，NFKC 规范化并移除空白、点号、逗号和连字符后须匹配 [A-Za-z0-9]{4,48}。指纹和密文均使用归整后的值，不回填历史记录。保留 v2 的历史指纹归一化和密钥域。
 - 人事初审 hr_review 无工号。培训员在 training_review 核对资料后 training_confirm 发 TR-XXXX，进入 in_training。training_pass 在同一事务释放全部在训绑定，由招聘人确定团队，清空 lead_id 并进入 lead_review。本队团队管理员或系统管理员选择本队有效组长，lead_approve 在一次事务内发正式工号、开个人账号并确认入职，取消终审。淘汰和退回培训必填原因。历史 final_review 仍可由相同角色确认。
 - 开启 staff_onboarding 的 team_admin 可查本队 hr_review、training_review、in_training、lead_review、final_review、rejected 候选人的个人照、简历、证件正反面及证件号。优先核对档案 team_id，仅未分队时按招聘人团队判断。查看写入 staff_document_log，不增加审批动作，不放宽 HR 或培训员权限。
-- GET /api/staff/links 和 /api/staff/invite-links 对上述团队管理员按创建时间倒序返回本人及本队招聘人的链接。POST 可撤销同范围内尚未撤销的链接，代建必须传本队有效 hr_recruiter 的 recruiter_id。人事仅管理自己的链接。组长代号和 /api/permissions/* 仅限 admin。
+- GET /api/staff/links 和 /api/staff/invite-links 对上述团队管理员按创建时间倒序返回本人及本队招聘人的链接。POST 可撤销同范围内尚未撤销的链接，代建必须传本队有效 hr_recruiter 的 recruiter_id。人事仅管理自己的链接。开启入职且具备花名册权限的 team_admin 可通过 /api/staff/lead-codes 查看和配置本队组长代号。/api/permissions/* 与 /api/role-permissions/* 仍仅限 admin。
 - 培训员仅在 training_review 和 in_training（含退回培训）可复核本团队 HR 招入者的自拍照、简历、证件正面和证件号，查看写入 staff_document_log。离开这两个阶段立即关闭全部附件和证件号访问。
 - 审核通过可填反馈，退回或拒绝必填原因，最多 500 字，保存在 staff_review_log.note。在训队列最近一次培训流转为 return_to_training 时，培训员可见 latest_feedback，重新送审或复训后标记消失。详情 events 仅展示入职流程动作、审核人、阶段、发号、时间及反馈。
 - 候选人资料与来源、培训后人员流动均在统计前排除 `source=legacy_import` 的批量导入老员工，明细、汇总、比率和 `rotacion.xlsx` 采用相同范围。来源为空的档案仍可纳入。花名册、工资核算和工作账号绑定不受影响。

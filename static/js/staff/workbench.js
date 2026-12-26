@@ -188,7 +188,7 @@ function changePassword(root,button){
     dialog.showModal();
 }
 
-export const canEditCodes=user=>user.role==='admin';
+export const canEditCodes=user=>user.role==='admin'||(user.role==='team_admin'&&user.staff_onboarding===true&&user.staff_roster===true);
 
 export async function codeEditor(area,fixedTeam){
     const viewer=state.user;
@@ -259,7 +259,7 @@ export function mount(root){
     const viewer=state.user, admin=viewer.role==='admin', hr=viewer.role==='hr_recruiter', trainer=viewer.role==='trainer';
     const menu=admin?['queue','history','links','entry','summary','archive','retention','codes','blocks','directory']:
         hr?['queue','links','entry','summary','archive']:trainer?['queue','history','retention',...(viewer.group_lead && viewer.permissions.includes('agent-report')?['directory']:[])]:
-        viewer.role==='team_admin'?(viewer.staff_roster?['queue','history','links','summary','archive','retention','directory']:['links']):['queue','directory'];
+        viewer.role==='team_admin'?(viewer.staff_roster?['queue','history','links','summary','archive','retention',...(canEditCodes(viewer)?['codes']:[]),'directory']:['links']):['queue','directory'];
     root.innerHTML=`<div class="hire"><h1>Ingreso de personal</h1>
         ${hr?'<button data-password>Cambiar contraseña</button><span aria-live="polite"></span>':''}<div class="hire-actions">
         ${menu.map(k=>`<button data-tab="${k}">${k==='history'&&!trainer?'Historial de revisiones':trainer&&k==='directory'?'Personal y cuentas':k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>

@@ -334,12 +334,29 @@ def install(app,get_db,login_required,admin_required,permissions):
         return jsonify(teams=teams)
 
     @app.route('/api/staff/lead-codes',methods=['GET','POST'])
-    @admin_required
+    @login_required
     def staff_codes():
-        db,actor = get_db(),g.user
-        allowed = {r['id'] for r in flow.teams(db,actor,permissions)}
+        db = get_db()
+        actor = g.user
+        if actor['role'] not in ('admin','team_admin'):
+            raise StaffError(403)
+
+        def scope(user):
+            if user['role']=='team_admin' and not business_policy.onboarding_enabled(db,user['id']):
+                raise StaffError(403)
+            allowed = {r['id'] for r in flow.teams(db,user,permissions)}
+            if user['role']=='team_admin' and user['id'] not in allowed:
+                raise StaffError(403)
+            return allowed
+
+        allowed = scope(actor)
         if request.method=='GET':
-            return jsonify(codes=[dict(r) for r in db.execute('SELECT * FROM staff_lead_codes').fetchall()])
+            if actor['role']=='admin':
+                rows = db.execute('SELECT * FROM staff_lead_codes').fetchall()
+            else:
+                rows = db.execute("""SELECT c.* FROM staff_lead_codes c JOIN users u ON u.id=c.lead_id
+                                     WHERE u.team_creator_id=?""",(actor['id'],)).fetchall()
+            return jsonify(codes=[dict(r) for r in rows])
         data = body()
         lead,nation = integer(data,'lead_id'),application.country(data)
         code = data.get('code')
@@ -351,6 +368,11 @@ def install(app,get_db,login_required,admin_required,permissions):
             raise StaffError(403)
         team = row['team_creator_id']
         flow.actor_lock(db,actor,team,lead)
+        if actor['role']=='team_admin':
+            # Re-read the user's menu override after waiting for the team lock.
+            current = db.execute('SELECT permissions FROM users WHERE id=?',(team,)).fetchone()
+            if not current or team not in scope(dict(actor,permissions=current['permissions'])):
+                raise StaffError(403)
         flow.lead_valid(db,team,lead)
         if db.db_type=='postgres':
             db.execute("SELECT pg_advisory_xact_lock(hashtext('staff_lead_codes'))").fetchone()

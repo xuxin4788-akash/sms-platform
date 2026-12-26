@@ -1,4 +1,5 @@
 """Explicit channel assignments. Missing policy means legacy routing and limits."""
+from auth.session import actor_lock_ids, verify_actor
 from database.locks import lock_users
 import sms_numbers
 import hashlib
@@ -430,7 +431,9 @@ def install(api, archive_report):
         if write:
             before = db.execute('SELECT team_creator_id FROM users WHERE id=?', (uid,)).fetchone()
             parent_id = before['team_creator_id'] if before else None
-            lock_users(db, g.user['id'], parent_id, uid)
+            lock_users(db, *actor_lock_ids(g.user), parent_id, uid)
+            if not verify_actor(db, g.user):
+                return jsonify(error='Acceso denegado'), 403
         row = db.execute("""SELECT id,username,role,team_creator_id,country,extnumber,permissions,
                             is_active FROM users WHERE id=? AND deleted_at IS NULL""", (uid,)).fetchone()
         if not row or row['role'] in ('admin','staff_member'):

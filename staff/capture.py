@@ -7,6 +7,7 @@ from uuid import uuid4
 from flask import current_app, g, jsonify, render_template, request
 
 from core.assets import panel_assets
+from auth.session import actor_lock_ids, impersonating
 from database.locks import lock_users
 from . import accounts, attachments, rate_limit, storage
 from .risk import StaffError
@@ -92,7 +93,8 @@ def upload(db,row,check):
         except Exception:
             raise StaffError(503,storage.UNAVAILABLE) from None
         # Revalidate under the same lock as token replacement and consumption after OSS I/O.
-        lock_users(db,row['created_by'])
+        actors = actor_lock_ids(g.user) if impersonating() and getattr(g, 'user', None) else ()
+        lock_users(db, *actors, row['created_by'])
         check()
         now = datetime.utcnow()
         if not db.execute("""UPDATE staff_capture_tokens SET object_key=?,mime=?,size_bytes=?,sha256=?,captured_at=?
@@ -119,6 +121,8 @@ def install(app,get_db,login_required,own,managed,current_user):
         limit(db,str(g.user['id']))
         p = own(db)
         require_active(p)
+        if current_user(db)['must_change_password'] != 0:
+            raise StaffError(403)
         now = datetime.utcnow()
         expires = now+timedelta(minutes=10)
         cid,token = uuid4().hex,secrets.token_urlsafe(32)
@@ -172,7 +176,6 @@ def install(app,get_db,login_required,own,managed,current_user):
         if not row:
             raise StaffError(404)
         def check():
-            current_user(db)
             if managed(db,row['profile_id'],True)[0]['team_id']!=row['team_id']:
                 raise StaffError(403)
         if managed(db,row['profile_id'])['team_id']!=row['team_id']:
