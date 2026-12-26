@@ -1,4 +1,4 @@
-"""Manual staff v5 -> v6 and payroll v2 -> v3. Run outside the checkout with python3 -IBu."""
+"""Manual staff v5 -> v6 with payroll v3 unchanged. Run outside the checkout with python3 -IBu."""
 
 import argparse
 from datetime import datetime, timezone
@@ -20,11 +20,10 @@ import threading
 import time
 import types
 
-BASE = 'faee55ef11ddc549b613a0204e3eb5147510dff8'
-PREVIOUS_RELEASE = '0a472a0b2b28a40d5ab414698b092438778d43dd'
+BASE = 'a1e0073dbe1497d64a7f1e739b561dc2ea6e0c12'
+PREVIOUS_RELEASE = 'fa41c790f0e594e19b68a2d2c2349fbf3120c8f3'
 TARGET = '0de0f13e7ce1ad82ba45dec2212d8020c57df267'
-PAYROLL_TARGET = 'a1e0073dbe1497d64a7f1e739b561dc2ea6e0c12'
-BASE_SCRIPT = '1f80efa556d245a245574c0ee91855cec4a4b6816a461bb1dd343231e59d19e6'
+BASE_SCRIPT = 'd5a894d5aaf23019b0c3dc1a1bc4c9b01ccb64fb231e07dc1d024d6e481b9bdc'
 PAYROLL_PIN = '509ee3484cc93ec95d75364ffc3f2da09807c4a3def713e522d959a4a68b63ea'
 STAFF_PIN = '9e66859d8f2fca50eb60f9643c7b4deecae27d5aee992e3d62a6f387145b7215'
 SQL_PINS = {
@@ -34,31 +33,9 @@ SQL_PINS = {
 }
 NG_TEMPLATE = 'nginx/templates/default.conf.template'
 NG_PIN = 'f33a56486c6e0436c06609eb77cbde6ba8bd01000508b8898c2ce3693776bd57'
-PAYROLL_RELEASE = 'fa41c790f0e594e19b68a2d2c2349fbf3120c8f3'
 STAFF_TARGET = '9aeea7d318cd1d5631d5b343685d50704d111ea9'
 CHAIN = (
     (PREVIOUS_RELEASE, (
-        'A\tdeploy/release-faee55e.py',
-        'A\ttests/test_release_faee55e.py',
-    )),
-    (PAYROLL_TARGET, (
-        'M\tAGENTS.md',
-        'M\tDATA_SPEC.md',
-        'M\tMODULES.md',
-        'M\tdeploy/check-db-modules.sh',
-        'M\tdeploy/install-payroll.sql',
-        'M\tdeploy/verify-release.sh',
-        'M\tpayroll/calc.py',
-        'M\tpayroll/reports.py',
-        'M\tpayroll/routes.py',
-        'M\tpayroll/schema.py',
-        'M\tstatic/js/labels.js',
-        'M\tstatic/js/pages/payroll.js',
-        'M\ttests/test_payroll.js',
-        'M\ttests/test_payroll_browser.py',
-        'M\ttests/test_payroll_policy.py',
-    )),
-    (PAYROLL_RELEASE, (
         'A\tdeploy/release-a1e0073.py',
         'A\ttests/test_release_a1e0073.py',
     )),
@@ -96,11 +73,11 @@ CHAIN = (
         'M\ttests/test_staff_onboarding_policy.py',
     )),
 )
-STATIC = ('static/css/staff.css', 'static/js/labels.js', 'static/js/pages/payroll.js',
+STATIC = ('static/css/staff.css', 'static/js/labels.js',
           'static/js/staff/preview.js', 'static/js/staff/roster.js')
 PYTHON_FILES = tuple(sorted({entry.split('\t')[1] for _, entries in CHAIN
                              for entry in entries if entry.endswith('.py')}))
-MIGRATIONS = ('staff', 'payroll')
+MIGRATIONS = ('staff',)
 TEMPLATES = ('templates/capture.html', 'templates/index.html')
 # Keep the obsolete tools absent from the inherited image.
 RETIRED = (
@@ -110,8 +87,8 @@ RETIRED = (
 OLD = None  # Bound once per run to the verified production receipt and running trio.
 ROOT = Path('/opt/sms-platform')
 BACKUP = ROOT.parent / 'sms-platform-backup'
-PREFIX = 'staff-v6-payroll-v3-0de0f13-'
-RECEIPT = BACKUP / 'staff-v6-payroll-v3-0de0f13.json'
+PREFIX = 'staff-v6-0de0f13-'
+RECEIPT = BACKUP / 'staff-v6-0de0f13.json'
 MX_SOURCE = Path('/etc/sms-platform/ses-mx-credentials')
 QA = 'sms-local:staff-browser-qa'
 TENANT_PIN = '4016c520d7ee5aba364c9b0f3898ac76d6ac970ed465d087a79d568c6b9290a5'
@@ -163,7 +140,7 @@ def validate_scope(guard):
         h.check(sorted(changes) == sorted(expected), '完整发布清单不符 ' + end[:7])
         start = end
     h.check(start == TARGET, '发布链终点异常')
-    h.check(h.sha(h.ref(PREVIOUS_RELEASE, 'deploy/release-faee55e.py')) == BASE_SCRIPT, '基线脚本摘要不符')
+    h.check(h.sha(h.ref(PREVIOUS_RELEASE, 'deploy/release-a1e0073.py')) == BASE_SCRIPT, '基线脚本摘要不符')
     h.check(paths(':(icase)*.sql') == {f'deploy/install-{m}.sql' for m in SQL_PINS}, '非预期 SQL 差异')
     for module, pin in SQL_PINS.items():
         h.check(h.sha(installer(module)) == pin, module + ' SQL 摘要异常')
@@ -217,7 +194,7 @@ def check_output(out, upgraded):
     for token in (
         '邮箱全部暂停 True',
         '无效索引数 0',
-        f'工资逐日明细账 v{3 if upgraded else 2} 字段、外键、索引与最小权限检查通过',
+        '工资逐日明细账 v3 字段、外键、索引与最小权限检查通过',
         '分案与回款 v2 权限、规则冻结及去重索引检查通过',
         f'档案 v{6 if upgraded else 5} 全部字段、权限及索引契约通过',
         '档案字段、表权限和五项索引检查 True',
@@ -272,7 +249,7 @@ def javascript():
 
 def bind_old():
     global OLD
-    path = BACKUP / 'code-faee55e.json'
+    path = BACKUP / 'payroll-v3-a1e0073.json'
     old = read_signed(path)
     image = old.get('image', '')
     h.check(
@@ -515,12 +492,11 @@ def check_rehearsal():
     h.check(0 <= time.time() - dump.stat().st_mtime <= 86400, '演练备份过期')
     h.check(
         record['image'] == t.NEW
-        and type(record['semimonthly']) is int and record['semimonthly'] >= 0
         and record['versions'] == dict(staff=6, cases=2, payroll=3)
-        and record['baseline'] == dict(staff=5, cases=2, payroll=2)
+        and record['baseline'] == dict(staff=5, cases=2, payroll=3)
         and re.fullmatch(r'[0-9a-f]{64}', record['mail_billing'])
         and record['dump'] == digest == (t.D / 'before.dump.sha256').read_text().split()[0]
-        and record['migration'] == [STAFF_PIN, PAYROLL_PIN] * 2
+        and record['migration'] == [STAFF_PIN, STAFF_PIN]
         and re.fullmatch('16[0-9]{4}', record['pg'])
         and re.fullmatch('[0-9a-f]{64}', record['history']),
         '迁移演练、备份或镜像证据不符',
@@ -938,11 +914,10 @@ def restore_and_verify(out, digest):
                     dump=digest,
                     pg=version.decode(),
                     versions=dict(staff=6, cases=2, payroll=3),
-                    migration=[STAFF_PIN, PAYROLL_PIN] * 2,
+                    migration=[STAFF_PIN, STAFF_PIN],
                     history=before,
-                    baseline=dict(staff=5, cases=2, payroll=2),
+                    baseline=dict(staff=5, cases=2, payroll=3),
                     mail_billing=h.sha(mail_snapshot(query)),
-                    semimonthly=semimonthly(query),
                 )
             ).encode(),
         )
@@ -977,7 +952,7 @@ def capacity(volume=None):
 
 
 def frozen_oid(name):
-    h.check(re.fullmatch('staff_v5_payroll_v2_[0-9a-f]{12}', name), '副本名称异常')
+    h.check(re.fullmatch('staff_v5_[0-9a-f]{12}', name), '副本名称异常')
     return (
         h.sql(f"SELECT oid FROM pg_database WHERE datname='{name}' AND NOT datallowconn;", db='postgres')
         .strip()
@@ -1020,7 +995,7 @@ def freeze(name):
 
 def restore(name, clone):
     verify_frozen(name, clone)
-    failed = name.replace('staff_v5_payroll_v2_', 'staff_v6_payroll_v3_failed_')
+    failed = name.replace('staff_v5_', 'staff_v6_failed_')
     h.check(not h.dbmeta(failed), '失败库命名冲突')
     h.mark('隔离失败库，恢复停写点数据库')
     h.wait_for(h.sessions, 40)
@@ -1067,21 +1042,21 @@ def contracts(query, upgraded):
         h.mark(module + ' runtime 契约')
         query(contract(module, rev), 'sms_runtime')
     query(RUNTIME, 'sms_runtime')
-    versions = query(b"""SELECT max(version) FILTER(WHERE module='staff'),
+    versions = query(b"""SELECT string_agg(version::text, ',' ORDER BY version) FILTER(WHERE module='staff'),
       max(version) FILTER(WHERE module='cases'),max(version) FILTER(WHERE module='payroll'),
       to_regclass('payroll_periods') IS NULL AND to_regclass('payroll_entries') IS NULL
         AND to_regclass('payroll_daily_items') IS NULL FROM module_migrations;""", 'sms_runtime')
-    h.check(versions.strip() == (b'6|2|3|t' if upgraded else b'5|2|2|t'), '模块版本异常或旧 payroll 表残留')
+    h.check(versions.strip() == (b'1,2,3,4,5,6|2|3|t' if upgraded else b'1,2,3,4,5|2|3|t'), '模块版本异常或旧 payroll 表残留')
     if not upgraded:
-        h.check(query(b'''SELECT to_regclass('public.payroll_lead_daily_marks') IS NULL
+        h.check(query(b'''SELECT to_regclass('public.payroll_lead_daily_marks') IS NOT NULL
             AND to_regclass('public.staff_profile_corrections') IS NULL
             AND to_regclass('public.staff_change_attachments') IS NULL
             AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.staff_profile_change_requests'::regclass
               AND attname IN ('correction_id','identity_hash','identity_ciphertext','previous_meta_json','request_kind')
               AND NOT attisdropped)
-            AND NOT EXISTS (
+            AND EXISTS (
             SELECT FROM pg_attribute WHERE attrelid='public.payroll_lead_configs'::regclass
-            AND attname='pay_mode' AND NOT attisdropped);''', 'sms_runtime').strip() == b't', '基线存在意外 v6/v3 结构')
+            AND attname='pay_mode' AND NOT attisdropped);''', 'sms_runtime').strip() == b't', '基线 staff v5 或 payroll v3 结构异常')
 
 
 def offline_modules(cid, out):
@@ -1110,23 +1085,21 @@ def history(query):
     # Audit logs may be INSERT-only for runtime. Do not skip them or grant access.
     catalog = query(b"""SELECT relname,has_table_privilege(current_user,oid,'SELECT')
         FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind='r'
-        AND relname NOT IN ('payroll_lead_daily_marks','staff_change_attachments','staff_profile_corrections')
+        AND relname NOT IN ('staff_change_attachments','staff_profile_corrections')
         ORDER BY relname COLLATE "C";""", 'sms_runtime').decode().splitlines()
     tables = {}
     for line in catalog:
         h.check(re.fullmatch('[a-zA-Z_][a-zA-Z0-9_]*[|][tf]', line), '表名或权限异常')
         tables[line[:-2]] = 'sms_runtime' if line.endswith('|t') else 'sms_user'
-    h.check({'users','payroll_lead_configs','staff_capture_tokens','module_migrations','staff_profiles',
+    h.check({'users','payroll_lead_configs','payroll_lead_daily_marks','staff_capture_tokens','module_migrations','staff_profiles',
              'staff_bindings','payroll_daily_rates','staff_handover_log','staff_profile_change_requests',
              'case_assignments','email_records','sms_records'} <= set(tables), '历史表缺失')
-    h.check(all(tables[k] == 'sms_runtime' for k in ('staff_profile_change_requests','payroll_lead_configs')),
+    h.check(all(tables[k] == 'sms_runtime' for k in ('staff_profile_change_requests','payroll_lead_configs','payroll_lead_daily_marks')),
             '原表读取权限异常')
     projection = {
         'staff_profile_change_requests': 'ROW(id,profile_id,team_id,requested_by,status,changes_json,previous_json,'
             'note,reviewed_by,review_note,created_at,reviewed_at,photo_object_key,photo_mime,photo_size_bytes,'
             'photo_sha256,photo_captured_at)',
-        'payroll_lead_configs': 'ROW(team_id,lead_id,country,cycle_type,effective_from,'
-            'daily_points_target_hundredths,period_base_micros,updated_by,updated_at)',
     }
     result = []
     for role in ('sms_runtime', 'sms_user'):
@@ -1135,7 +1108,7 @@ def history(query):
             continue
         statements = ["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL TIME ZONE 'UTC';"]
         for table in group:
-            where = (" WHERE NOT ((module='payroll' AND version=3) OR (module='staff' AND version=6))"
+            where = (" WHERE NOT (module='staff' AND version=6)"
                      if table == 'module_migrations' else '')
             row = projection.get(table, 'r')
             statements.append(f"""SELECT count(*),encode(sha256(coalesce(string_agg(d,''::bytea ORDER BY d),
@@ -1147,18 +1120,10 @@ def history(query):
     return b'\n'.join(result) + b'\n' + mail_snapshot(query)
 
 
-def semimonthly(query):
-    count = query(b"SELECT count(*) FROM payroll_lead_configs WHERE cycle_type='semimonthly';", 'sms_runtime').strip()
-    h.check(count.isdigit(), '半月配置计数异常')
-    return int(count)
-
-
 def migrate(query, out, *, rehearsal, baseline=None):
     contracts(query, False)
     before = history(query) if rehearsal else baseline
     h.check(bool(before), '缺少停写点历史摘要')
-    count = semimonthly(query)
-    h.print('既有 semimonthly 组长配置数（上线后核对月薪基数）', count)
     stamp = None
     for attempt in range(2 if rehearsal else 1):
         for module in MIGRATIONS:
@@ -1167,9 +1132,7 @@ def migrate(query, out, *, rehearsal, baseline=None):
             h.check(h.sha(data) == SQL_PINS[module], '迁移摘要异常')
             query(data)
         contracts(query, True)
-        added = query(b"""SELECT (SELECT count(*) FROM payroll_lead_daily_marks) +
-            (SELECT count(*) FROM payroll_lead_configs WHERE pay_mode IS DISTINCT FROM 'points') +
-            (SELECT count(*) FROM public.staff_profile_corrections) +
+        added = query(b"""SELECT (SELECT count(*) FROM public.staff_profile_corrections) +
             (SELECT count(*) FROM public.staff_change_attachments) +
             (SELECT count(*) FROM public.staff_profile_change_requests
              WHERE request_kind IS DISTINCT FROM 'self_change' OR previous_meta_json IS DISTINCT FROM '{}'
@@ -1177,11 +1140,10 @@ def migrate(query, out, *, rehearsal, baseline=None):
                       'sms_runtime')
         h.check(added.strip() == b'0', '新增表非空或旧行默认值异常')
         current = query(b"""SELECT module,version,applied_at FROM module_migrations
-            WHERE (module,version) IN (('staff',6),('payroll',3)) ORDER BY module;""", 'sms_runtime')
-        h.check(re.fullmatch(rb'payroll[|]3[|][^\n]+\nstaff[|]6[|][^\n]+\n?', current)
-                and stamp in (None, current), 'v6/v3 迁移登记异常')
+            WHERE module='staff' AND version=6;""", 'sms_runtime')
+        h.check(re.fullmatch(rb'staff[|]6[|][^\n]+\n?', current)
+                and stamp in (None, current), 'staff v6 迁移登记异常')
         stamp = current
-        h.check(semimonthly(query) == count, '半月配置数变化')
         h.mark('历史、邮件与授权计费摘要复核')
         h.check(history(query) == before, '迁移导致历史数据变化')
     return h.sha(before)
@@ -1369,7 +1331,7 @@ def switch(out, baseline, original, mx, online, timing):
     h.check(nginx_image == h.run('docker', 'image', 'inspect', '-f', '{{.Id}}', cfg['image']).decode().strip(),
             'Nginx 标签漂移')
     cfg = dict(cfg, image=nginx_image)
-    name = 'staff_v5_payroll_v2_' + secrets.token_hex(6)
+    name = 'staff_v5_' + secrets.token_hex(6)
     page = 'maintenance-' + name
     proxy = 'probe-' + name
     clone = None
@@ -1405,7 +1367,7 @@ def switch(out, baseline, original, mx, online, timing):
         frozen_history = h.sha(before)
         h.atomic(out / 'history.sha256', frozen_history.encode())
         h.window(600)
-        h.mark('创建禁连 staff v5 / payroll v2 副本')
+        h.mark('创建禁连 staff v5 / payroll v3 副本')
         clone = freeze(name)
         h.print('迁移前禁连副本', name)
         h.atomic(
@@ -1461,8 +1423,7 @@ def switch(out, baseline, original, mx, online, timing):
             h.run(*h.DC, 'stop', '-t', '40', 'app')
             end_maintenance(proxy)
             if clone is not None:
-                # Each installer commits independently. Even a lost response or a
-                # failure between commits must restore the exact pre-DDL clone.
+                # Restore the pre-DDL clone even if the installer response was lost.
                 h.wait_for(h.sessions, 40)
                 restore(name, clone)
                 contracts(live, False)

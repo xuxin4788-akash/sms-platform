@@ -15,7 +15,7 @@ SCRIPT = ROOT / 'deploy/release-0de0f13.py'
 OLD = 'sha256:' + '1' * 64
 
 
-class CombinedRelease(unittest.TestCase):
+class StaffRelease(unittest.TestCase):
     def setUp(self):
         self.m = m = types.ModuleType('manual_release')
         m.__file__ = str(SCRIPT)
@@ -50,24 +50,26 @@ class CombinedRelease(unittest.TestCase):
 
     def test_scope(self):
         m = self.m
-        self.assertEqual(m.BASE, 'faee55ef11ddc549b613a0204e3eb5147510dff8')
+        self.assertEqual(m.BASE, 'a1e0073dbe1497d64a7f1e739b561dc2ea6e0c12')
         self.assertEqual(m.TARGET, '0de0f13e7ce1ad82ba45dec2212d8020c57df267')
-        self.assertEqual(m.RECEIPT.name, 'staff-v6-payroll-v3-0de0f13.json')
-        self.assertEqual(m.PREFIX, f'staff-v6-payroll-v3-{m.TARGET[:7]}-')
+        self.assertEqual(m.MIGRATIONS, ('staff',))
+        self.assertEqual(m.BASE_SCRIPT, 'd5a894d5aaf23019b0c3dc1a1bc4c9b01ccb64fb231e07dc1d024d6e481b9bdc')
+        self.assertEqual(m.RECEIPT.name, 'staff-v6-0de0f13.json')
+        self.assertEqual(m.PREFIX, f'staff-v6-{m.TARGET[:7]}-')
         self.assertTrue(m.parse_args(['--switch','--allow-outside-window']).allow_any_time)
-        self.assertEqual([k[:7] for k,_ in m.CHAIN],['0a472a0','a1e0073','fa41c79','9aeea7d','0de0f13'])
+        self.assertEqual([k[:7] for k,_ in m.CHAIN],['fa41c79','9aeea7d','0de0f13'])
         self.assertIn('staff/changes.py',m.PYTHON_FILES)
         self.assertIn('staff/profile.py',m.PYTHON_FILES)
         self.assertIn('tests/test_payroll.js',m.javascript())
-        self.assertEqual(m.STATIC, ('static/css/staff.css','static/js/labels.js','static/js/pages/payroll.js',
+        self.assertEqual(m.STATIC, ('static/css/staff.css','static/js/labels.js',
                                     'static/js/staff/preview.js','static/js/staff/roster.js'))
-        self.assertIn(b'  payroll/calc.py\n', m.manifest())
+        self.assertIn(b'  payroll/schema.py\n', m.manifest())
         self.assertIn(b'  deploy/install-staff.sql\n', m.manifest())
         self.assertEqual(m.h.sha(m.installer('payroll')), m.PAYROLL_PIN)
 
     def test_old_image_and_receipt(self):
         m = self.m
-        path = self.out / 'code-faee55e.json'
+        path = self.out / 'payroll-v3-a1e0073.json'
 
         def write(**changes):
             receipt = dict(script=m.BASE_SCRIPT, target=m.BASE, EVIDENCE_OK=1, image=OLD)
@@ -77,6 +79,7 @@ class CombinedRelease(unittest.TestCase):
         items = [dict(Image=OLD, State=dict(Running=True, OOMKilled=False), RestartCount=0) for _ in range(3)]
         m.h.inspect = Mock(return_value=items)
         for changes in [dict(image='sha256:'+'2'*64),
+                        dict(target='faee55ef11ddc549b613a0204e3eb5147510dff8'),
                         dict(target=m.TARGET), dict(EVIDENCE_OK=0), dict(image='latest'), dict(script="wrong"), dict(EVIDENCE_OK=True)]:
             write(**changes)
             with self.assertRaises(RuntimeError):
@@ -163,17 +166,18 @@ class CombinedRelease(unittest.TestCase):
         m.public.assert_called_once_with(unittest.mock.ANY, m.TARGET, 'original')
         m.t.observe.assert_called_once()
         m.restore.assert_not_called()
-        self.assertRegex(json.loads((self.out / 'clone.json').read_bytes())['name'], r'^staff_v5_payroll_v2_[0-9a-f]{12}$')
+        self.assertRegex(json.loads((self.out / 'clone.json').read_bytes())['name'], r'^staff_v5_[0-9a-f]{12}$')
 
     def test_preopen_failure_restores_database_before_git_and_web(self):
         calls = self.fail_at('isolate')
         actions = [c[0] for c in calls if c[0] != 'git' or c.args[0] == 'reset']
         self.assertEqual(actions, ['start', 'restore', 'git', 'start'])
+        self.m.h.git.assert_any_call('reset', '--keep', self.m.BASE)
         self.m.h.start_web.assert_called_with(OLD)
         self.m.dbcheck.assert_called_once_with()
         self.m.public.assert_called_once_with(unittest.mock.ANY, self.m.BASE, 'original')
 
-    def test_partial_upgrade_restores_frozen_copy_even_if_payroll_still_v2(self):
+    def test_staff_migration_failure_restores_frozen_copy(self):
         self.fail_at('migrate')
         self.m.restore.assert_called_once()
         self.m.contracts.assert_called_with(self.m.live, False)
@@ -215,18 +219,15 @@ class CombinedRelease(unittest.TestCase):
         with patch.object(m, 'installer', return_value=b'wrong'), self.assertRaisesRegex(RuntimeError, 'SQL'):
             m.validate_scope(guard)
 
-    def test_only_target_staff_and_payroll_can_write(self):
+    def test_only_target_staff_can_write(self):
         m = self.m
         sql = m.h.sql = Mock()
-        target = m.installer('payroll')
+        target = m.installer('staff')
         m.owner(target)
         sql.assert_called_once_with(target, write=True)
         sql.reset_mock()
-        m.owner(m.installer('staff'))
-        sql.assert_called_once_with(m.installer('staff'), write=True)
-        sql.reset_mock()
         m.owner(m.installer('cases'))
-        m.owner(m.installer('payroll', m.BASE))
+        m.owner(m.installer('payroll'))
         m.owner(target, 'sms_runtime')
         m.owner(target + b' ')
         self.assertEqual(sql.call_count, 4)
@@ -244,12 +245,12 @@ class CombinedRelease(unittest.TestCase):
         m.live_oid = Mock(side_effect=['1', '2'])
         m.frozen_oid = Mock(return_value='2')
         m.h.wait_for = Mock()
-        m.restore('staff_v5_payroll_v2_abcdef012345', dict(source='1', oid='2', meta=b'meta'))
+        m.restore('staff_v5_abcdef012345', dict(source='1', oid='2', meta=b'meta'))
         m.h.admin.assert_called_once()
         sql = m.h.admin.call_args.args[0]
         self.assertTrue(sql.startswith('BEGIN;') and sql.endswith('COMMIT'))
-        self.assertIn('RENAME TO staff_v6_payroll_v3_failed_abcdef012345', sql)
-        self.assertIn('staff_v5_payroll_v2_abcdef012345 RENAME TO sms_platform', sql)
+        self.assertIn('RENAME TO staff_v6_failed_abcdef012345', sql)
+        self.assertIn('staff_v5_abcdef012345 RENAME TO sms_platform', sql)
 
 
     def test_frozen_identity_and_metadata(self):
@@ -261,7 +262,7 @@ class CombinedRelease(unittest.TestCase):
             m.h.dbmeta = Mock(return_value=meta)
             m.h.admin = Mock()
             with self.assertRaises(RuntimeError):
-                m.restore('staff_v5_payroll_v2_abcdef012345', clone)
+                m.restore('staff_v5_abcdef012345', clone)
             m.h.admin.assert_not_called()
 
     def test_only_expected_timeout_logging_allowed(self):
@@ -357,25 +358,36 @@ class CombinedRelease(unittest.TestCase):
         m.contracts = Mock()
         def run(data,role='sms_user'):
             if data.startswith(b'SELECT module,version'):
-                return b'payroll|3|t1\nstaff|6|t2\n'
+                return b'staff|6|t2\n'
             return b'0\n'
         query = Mock(side_effect=run)
         m.migrate(query, self.out, rehearsal=True)
         self.assertEqual([c.args[1] for c in m.contracts.call_args_list], [False, True, True])
         self.assertEqual([c.args[0] for c in query.call_args_list if not c.args[0].startswith(b'SELECT')],
-                         [m.installer('staff'),m.installer('payroll')] * 2)
+                         [m.installer('staff')] * 2)
         m.history.side_effect = [b'same', b'same', b'different']
         with self.assertRaisesRegex(RuntimeError, '历史数据变化'):
             m.migrate(query, self.out, rehearsal=True)
 
     def test_contracts_reject_stale_versions_and_residual_schema(self):
         m = self.m
-        for upgraded, version, residual in [(True, b'5|2|2|t', b't'), (False, b'5|2|2|t', b'f'),
-                                            (False, b'5|2|3|t', b't')]:
+        for upgraded, version, residual in [(True, b'1,2,3,4,5|2|3|t', b't'), (False, b'1,2,3,4,5|2|3|t', b'f'),
+                                            (False, b'1,2,3,4,5|2|2|t', b't')]:
             query = Mock(side_effect=[b''] * 4 + [version, residual])
             with self.assertRaises(RuntimeError):
                 m.contracts(query, upgraded)
-        query = Mock(side_effect=[b''] * 4 + [b'6|2|3|t'])
+        query = Mock(side_effect=[b''] * 4 + [b'1,2,3,4,5|2|3|t', b't'])
+        m.contracts(query, False)
+        for i, module in enumerate(('staff', 'cases', 'payroll')):
+            self.assertEqual(query.call_args_list[i].args, (m.contract(module, m.BASE), 'sms_runtime'))
+        guard = query.call_args_list[-1].args[0]
+        self.assertIn(b"payroll_lead_daily_marks') IS NOT NULL", guard)
+        self.assertIn(b"attname='pay_mode'", guard)
+        for table in (b'staff_profile_corrections', b'staff_change_attachments'):
+            self.assertIn(table + b"') IS NULL", guard)
+        for column in (b'correction_id', b'identity_ciphertext', b'identity_hash', b'previous_meta_json', b'request_kind'):
+            self.assertIn(column, guard)
+        query = Mock(side_effect=[b''] * 4 + [b'1,2,3,4,5,6|2|3|t'])
         m.contracts(query, True)
         for i, module in enumerate(('staff','cases','payroll')):
             self.assertEqual(query.call_args_list[i].args, (m.contract(module), 'sms_runtime'))
@@ -424,7 +436,7 @@ class CombinedRelease(unittest.TestCase):
 
     def test_check_only_binds_running_image_and_revalidates_without_switch(self):
         m = self.m
-        receipt = self.out / 'code-faee55e.json'
+        receipt = self.out / 'payroll-v3-a1e0073.json'
         m.h.atomic(receipt, json.dumps(m.sign(dict(script=m.BASE_SCRIPT, target=m.BASE,EVIDENCE_OK=1,image=OLD),receipt)).encode())
         m.h.inspect = Mock(return_value=[dict(Image=OLD,State=dict(Running=True, OOMKilled=False), RestartCount=0) for _ in range(3)])
         m.ports = m.verify_https = Mock()
@@ -510,13 +522,13 @@ class CombinedRelease(unittest.TestCase):
         m.h.atomic(self.out/'before.dump', b'backup')
         digest = m.h.sha(b'backup')
         m.h.atomic(self.out/'before.dump.sha256', digest.encode())
-        record = dict(image=m.t.NEW, semimonthly=3, versions=dict(staff=6,cases=2,payroll=3),
-                      baseline=dict(staff=5,cases=2,payroll=2),mail_billing='b'*64,
-                      dump=digest, migration=[m.STAFF_PIN,m.PAYROLL_PIN]*2, pg='160015', history='a'*64)
+        record = dict(image=m.t.NEW, versions=dict(staff=6,cases=2,payroll=3),
+                      baseline=dict(staff=5,cases=2,payroll=3),mail_billing='b'*64,
+                      dump=digest, migration=[m.STAFF_PIN,m.STAFF_PIN], pg='160015', history='a'*64)
         path = self.out/'rehearsal.json'
         path.write_text(json.dumps(record))
         m.check_rehearsal()
-        for change in (dict(image=OLD), dict(semimonthly=-1), dict(migration=[m.PAYROLL_PIN]),
+        for change in (dict(image=OLD), dict(baseline=dict(staff=5,cases=2,payroll=2)), dict(migration=[m.PAYROLL_PIN]),
                        dict(dump='0'*64), dict(pg='150012'),dict(mail_billing=''),dict(migration=[m.PAYROLL_PIN,m.STAFF_PIN]*2),dict(history='bad')):
             path.write_text(json.dumps(dict(record, **change)))
             with self.assertRaises(RuntimeError):
@@ -594,16 +606,41 @@ class CombinedRelease(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'empleado'):
             m.verify_https(m.TARGET)
 
-    def test_history_keeps_staff_and_projects_original_payroll_columns(self):
+    history_tables = (
+        b'users module_migrations payroll_lead_configs payroll_lead_daily_marks staff_capture_tokens '
+        b'staff_profiles staff_bindings staff_handover_log staff_profile_change_requests '
+        b'case_assignments payroll_daily_rates email_records sms_records'
+    ).split()
+
+    def test_live_migration_rejects_payroll_drift_even_when_counts_match(self):
         m = self.m
-        tables = b'users module_migrations payroll_lead_configs staff_capture_tokens staff_profiles staff_bindings staff_handover_log staff_profile_change_requests case_assignments payroll_daily_rates email_records sms_records'.split()
+        m.contracts = Mock()
+        tables = self.history_tables
+        catalog = b'\n'.join(k + b'|t' for k in tables)
+        rows = [b'1|' + b'a' * 64] * len(tables)
+        mail = b'0|0|0|0|0|0|0\n' + b'f' * 32 + b'\n'
+        frozen = m.history(Mock(side_effect=[catalog, b'\n'.join(rows), mail]))
+        for table in (b'payroll_lead_configs', b'payroll_lead_daily_marks'):
+            with self.subTest(table=table):
+                changed = rows.copy()
+                changed[tables.index(table)] = b'1|' + b'b' * 64
+                query = Mock(side_effect=[b'', b'0', b'staff|6|now', catalog, b'\n'.join(changed), mail])
+                with self.assertRaisesRegex(RuntimeError, '历史数据变化'):
+                    m.migrate(query, self.out, rehearsal=False, baseline=frozen)
+                self.assertEqual([c.args for c in query.call_args_list if len(c.args) == 1],
+                                 [(m.installer('staff'),)])
+
+    def test_history_projects_staff_v5_and_hashes_all_payroll_v3_columns(self):
+        m = self.m
+        tables = self.history_tables
         query = Mock(side_effect=[b'\n'.join(k+b'|t' for k in tables), (b'1|'+b'a'*64+b'\n')*len(tables),
                                   b'0|0|0|0|0|0|0\n'+b'f'*32+b'\n'])
         m.history(query)
         sql = query.call_args_list[1].args[0]
         self.assertIn(b'FROM public."staff_handover_log"', sql)
-        self.assertIn(b'record_send(ROW(team_id,lead_id,country,cycle_type,effective_from,daily_points_target_hundredths,period_base_micros,updated_by,updated_at))', sql)
-        self.assertIn(b"module='payroll' AND version=3", sql)
+        for name in (b'payroll_lead_configs', b'payroll_lead_daily_marks'):
+            self.assertIn(b'record_send(r)) d FROM public."' + name + b'"', sql)
+        self.assertNotIn(b"module='payroll'", sql)
         self.assertIn(b"module='staff' AND version=6",sql)
         self.assertIn(b'ROW(id,profile_id,team_id,requested_by,status,changes_json,previous_json,note,reviewed_by,review_note,created_at,reviewed_at,photo_object_key,photo_mime,photo_size_bytes,photo_sha256,photo_captured_at)',sql)
         self.assertNotIn(b'pay_mode', sql)
@@ -613,26 +650,26 @@ class CombinedRelease(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '非空'):
             m.migrate(Mock(return_value=b'1'), self.out, rehearsal=True)
 
-    def test_already_deployed_a1e0073_is_not_the_authorized_base(self):
+    def test_old_faee55e_is_not_the_authorized_base(self):
         m = self.m
-        m.h.git = Mock(side_effect=[b'main\n', b'a1e0073dbe1497d64a7f1e739b561dc2ea6e0c12\n'])
+        m.h.git = Mock(side_effect=[b'main\n', b'faee55ef11ddc549b613a0204e3eb5147510dff8\n'])
         m.t.deployment_locks = Mock()
         m.bind_old, m.prepare, m.switch = Mock(), Mock(), Mock()
-        with self.assertRaisesRegex(RuntimeError, 'a1e0073'):
+        with self.assertRaisesRegex(RuntimeError, 'faee55e'):
             m.execute(m.parse_args(['--prepare']), Mock())
         m.bind_old.assert_not_called()
         m.prepare.assert_not_called()
         m.switch.assert_not_called()
 
-    def test_second_installer_failure_stops_before_any_post_upgrade_checks(self):
+    def test_staff_installer_failure_stops_before_any_post_upgrade_checks(self):
         m = self.m
         m.contracts = Mock()
         m.history = Mock()
-        query = Mock(side_effect=[b'0', b'', RuntimeError('payroll')])
-        with self.assertRaisesRegex(RuntimeError, 'payroll'):
+        query = Mock(side_effect=RuntimeError('staff'))
+        with self.assertRaisesRegex(RuntimeError, 'staff'):
             m.migrate(query, self.out, rehearsal=False, baseline=b'frozen')
-        self.assertEqual([c.args for c in query.call_args_list[1:]],
-                         [(m.installer('staff'),), (m.installer('payroll'),)])
+        self.assertEqual([c.args for c in query.call_args_list],
+                         [(m.installer('staff'),)])
         m.contracts.assert_called_once_with(query, False)
         m.history.assert_not_called()
 
@@ -640,15 +677,15 @@ class CombinedRelease(unittest.TestCase):
         m = self.m
         m.history = Mock(return_value=b'same')
         m.contracts = Mock()
-        stamp = b'payroll|3|a\nstaff|6|b\n'
-        query = Mock(side_effect=[b'0', b'', b'', b'0', stamp, b'0', b'', b'', b'0',
+        stamp = b'staff|6|b\n'
+        query = Mock(side_effect=[b'', b'0', stamp, b'', b'0',
                                   stamp.replace(b'6|b', b'6|c')])
         with self.assertRaisesRegex(RuntimeError, '登记异常'):
             m.migrate(query, self.out, rehearsal=True)
-        sql, role = query.call_args_list[3].args
+        sql, role = query.call_args_list[1].args
         self.assertEqual(role, 'sms_runtime')
         for clause in (b"request_kind IS DISTINCT FROM 'self_change'", b"previous_meta_json IS DISTINCT FROM '{}'",
-                       b"pay_mode IS DISTINCT FROM 'points'", b'identity_ciphertext IS NOT NULL',
+                       b'public.staff_profile_corrections', b'public.staff_change_attachments', b'identity_ciphertext IS NOT NULL',
                        b'identity_hash IS NOT NULL', b'correction_id IS NOT NULL'):
             self.assertIn(clause, sql)
 
@@ -656,7 +693,7 @@ class CombinedRelease(unittest.TestCase):
         m = self.m
         with self.assertRaisesRegex(RuntimeError, '邮件'):
             m.mail_snapshot(Mock(return_value=b'1|0|1|0|0|0|0\n'+b'f'*32+b'\n'))
-        tables = b'users module_migrations payroll_lead_configs staff_capture_tokens staff_profiles staff_bindings staff_handover_log staff_profile_change_requests case_assignments payroll_daily_rates email_records sms_records'.split()
+        tables = self.history_tables
         row = b'1|'+b'a'*64+b'\n'
         query = Mock(side_effect=[b'\n'.join(k+b'|t' for k in tables)+b'\nstaff_document_log|f',
                                   row*len(tables), row, b'1|1|0|0|0|0|0\n'+b'f'*32+b'\n'])
