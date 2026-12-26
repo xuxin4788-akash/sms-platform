@@ -1,5 +1,6 @@
 """Scoped shift actions and text-only journal downloads."""
 
+from auth.session import actor_lock_ids, verify_actor
 from datetime import date, datetime
 from io import BytesIO
 import re
@@ -26,13 +27,9 @@ def validate(db, user, permissions, team, items, previous=None):
     uid = user['id']
     lead = user['role'] == 'data_agent'
     if previous:
-        lock_users(db, uid, team, *(i['account'] for i in items), *(r['lead_id'] for r in previous))
-        fresh = db.execute(
-            """SELECT * FROM users WHERE id=? AND is_active=1
-            AND deleted_at IS NULL""",
-            (uid,),
-        ).fetchone()
-        if not fresh or any(fresh[k] != user[k] for k in ('session_token', 'role')):
+        lock_users(db, *actor_lock_ids(user), team, *(i['account'] for i in items), *(r['lead_id'] for r in previous))
+        fresh = verify_actor(db, user)
+        if not fresh:
             raise StaffError(403)
         user = dict(fresh)
     if team not in {t['id'] for t in teams(db, user, permissions)}:

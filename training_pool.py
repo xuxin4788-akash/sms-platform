@@ -1,6 +1,7 @@
 """Team-owned training accounts. All mutations serialize on the team and user rows."""
 import secrets
 
+from auth.session import actor_lock_ids, verify_actor
 from flask import g, jsonify, request
 
 import account_grants as grants
@@ -24,10 +25,7 @@ def members(db, team):
 
 def active_actor(db):
     """Recheck identity and session after acquiring the ordered user locks."""
-    row = db.execute("SELECT * FROM users WHERE id=? AND is_active=1 AND deleted_at IS NULL",
-                     (g.user['id'],)).fetchone()
-    if row and all(row[k]==g.user[k] for k in ('role','session_token','team_creator_id')):
-        return dict(row)
+    return verify_actor(db, g.user)
 
 
 def allowed(db, team, actor, permissions):
@@ -118,7 +116,7 @@ def install(app, get_db, manager_required, login_required, permissions, local_ti
         if error:
             return error
         before = grants.pool_ids(db, team)
-        lock_users(db, uid, team, *before, *ids)
+        lock_users(db, *actor_lock_ids(g.user), team, *before, *ids)
         error = save_locked(db, team, active_actor(db), permissions, other_leads, before, previous, ids)
         if error:
             return error
@@ -147,7 +145,7 @@ def install(app, get_db, manager_required, login_required, permissions, local_ti
         db.rollback()
         passwords = [secrets.token_urlsafe(12) if random else password for _ in ids]
         hashes = hash_batch(passwords)
-        lock_users(db,uid,team,*ids)
+        lock_users(db,*actor_lock_ids(g.user),team,*ids)
         actor = active_actor(db)
         if (not actor or 'agent-report' not in permissions(actor) or not business_policy.training_access(db,team)
                 or not set(ids)<=lead_members(db,uid,team)):

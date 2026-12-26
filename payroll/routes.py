@@ -1,10 +1,11 @@
 """Explicit registration. All payroll mutations serialize on the actor and team."""
 
+from auth.session import actor_lock_ids, verify_actor
 from datetime import datetime
 from functools import wraps
 import re
 from uuid import uuid4
-from flask import g, jsonify, request, session, Response
+from flask import g, jsonify, request, Response
 
 import business_policy
 from cases.analytics import portable
@@ -74,12 +75,8 @@ def install(app, get_db, login_required):
                     ):
                         raise PermissionError
                     if write:
-                        lock_users(db, uid, team)
-                        if not db.execute(
-                            """SELECT 1 FROM users WHERE id=? AND role=? AND session_token=?
-                            AND is_active=1 AND deleted_at IS NULL""",
-                            (uid, role, session['session_token']),
-                        ).fetchone():
+                        lock_users(db, *actor_lock_ids(g.user), team)
+                        if not verify_actor(db, g.user, role=role):
                             raise PermissionError
                         if role == 'team_admin' and not business_policy.case_access(db, team):
                             raise PermissionError

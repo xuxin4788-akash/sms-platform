@@ -1246,7 +1246,7 @@ def install(app, deps):
 
 
     @app.route('/api/admin/work-quality', methods=['GET'])
-    @admin_required
+    @manager_required
     def admin_work_quality():
         """Active members only. Window counts share the employee overview queries."""
         db = get_db()
@@ -1258,7 +1258,11 @@ def install(app, deps):
             date_from, date_to = date_to, date_from
 
         stale_days = min(36500, max(1, request.args.get('stale_days', 7, type=int)))
-        team_filter = request.args.get('team', '').strip()
+        scope = g.user['id'] if g.user['role']=='team_admin' else None
+        if scope and not deps.has_page_permission(g.user, 'work-quality'):
+            return jsonify(error='Acceso denegado'),403
+        team_filter = str(scope) if scope else request.args.get('team', '').strip()
+        scoped = (scope,) if scope else ()
         utc_now = datetime.utcnow()
         now = utc_now - timedelta(hours=4)
         now_s = now.strftime('%Y-%m-%d %H:%M:%S')
@@ -1266,21 +1270,23 @@ def install(app, deps):
         lo, hi = ve_day_utc_bounds(date_from, date_to)
         routes = _real_infin8linx_rows()
         people, coverage, windows = access_policy.overview_data(
-            db, None, None, lo, hi, lambda: routes, False, manager=True, counts_only=True)
+            db, None, scope, lo, hi, lambda: routes, False, manager=True, counts_only=True)
         users = db.execute("""SELECT u.id,u.username,u.full_name,u.role,u.team_creator_id,u.extnumber
         FROM users u JOIN users t ON t.id=u.team_creator_id
         WHERE u.role='team_member' AND u.is_active=1 AND u.deleted_at IS NULL
-        AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL ORDER BY u.id""").fetchall()
+        AND t.role='team_admin' AND t.is_active=1 AND t.deleted_at IS NULL"""
+        + (' AND t.id=?' if scope else '') + ' ORDER BY u.id', scoped).fetchall()
         bindings = business_policy.voice_bindings(db)
         users = [dict(dict(u), voice_country=(bindings.get(u['id']) or (None,''))[1])
                  for u in users if u['id'] in people]
         gaps = _quality_voice_gaps(db, users, windows, lo, hi)
         leaders = db.execute("""SELECT id,username,full_name FROM users WHERE role='team_admin'
-                         AND is_active=1 AND deleted_at IS NULL ORDER BY id""").fetchall()
+                         AND is_active=1 AND deleted_at IS NULL""" +
+                         (' AND id=?' if scope else '') + ' ORDER BY id', scoped).fetchall()
         contacts = db.execute("""
-        SELECT id, name, phone, email, created_by, next_follow_up_at, follow_up_note
-        FROM contacts ORDER BY id
-    """).fetchall()
+        SELECT id, name, phone, email, created_by, next_follow_up_at, follow_up_note FROM contacts"""
+        + (' WHERE created_by IN (SELECT id FROM users WHERE team_creator_id=?)' if scope else '')
+        + ' ORDER BY id', scoped).fetchall()
         crows = []
         for c in contacts:
             if c['created_by'] not in people:

@@ -47,7 +47,9 @@ class StaffDocuments(base.PolicyTest):
         with patch.dict(os.environ,STAFF_DOCUMENT_KEY=''):
             self.assertEqual(send('summary').status_code,503)
         with patch.dict(os.environ,STAFF_DOCUMENT_KEY='12'*32):
-            for who in ('boss','lead','observer','worker'):
+            self.assertEqual(send('summary','boss').status_code,200)
+            self.assertEqual(send('view','boss',field='identity').status_code,404)
+            for who in ('lead','observer','worker'):
                 for action in ('summary','view','save'):
                     self.assertEqual(send(action,who,field='identity').status_code,403)
             self.assertEqual(root.post(url,data={'action':'summary'}).status_code,403)
@@ -57,6 +59,9 @@ class StaffDocuments(base.PolicyTest):
             self.assertEqual(send('summary').json['fields'],[])
             out=io.BytesIO()
             Image.new('RGB',(32,32),'blue').save(out,format='JPEG',comment=b'example-metadata')
+            version=send('summary','boss').json
+            self.assertEqual(send('save','boss',version=version['version'],revision=version['revision'],
+                                  front=(io.BytesIO(out.getvalue()),'front.jpg')).status_code,403)
             photos={k:(io.BytesIO(out.getvalue()),'private.jpg') for k in ['portrait','front','back']}
             self.assertEqual(send('save',identity=number,version='',**photos).status_code,200)
             summary=send('summary')

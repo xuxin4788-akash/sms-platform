@@ -2216,3 +2216,14 @@ html[data-portal=employee] .login-logo h1{font-size:1.35rem}
 .case-panel [data-map-status] { width:100%; overflow-wrap:anywhere; color:#a11b1b; font-weight:600; }
 .case-panel [data-map-status]:empty { display:none; }
 .case-panel button:disabled { opacity:.55; cursor:not-allowed; }
+
+.switch-banner {
+    background: #702400; color: white; padding: 8px 16px; font-size: 14px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px; overflow-wrap: anywhere;
+}
+.switch-banner button { margin-left: auto; background: white; color: #702400; }
+#switch-dialog { margin: auto; border: none; border-radius: 14px; padding: 24px; width: min(92vw,480px); }
+#switch-dialog::backdrop { background: #14203880; }
+#switch-dialog form, #switch-dialog fieldset:not([hidden]) { display: grid; gap: 12px; border: none; min-width: 0; }
+#switch-dialog select, #switch-dialog input:not([type=checkbox]) { width: 100%; min-width: 0; padding: 8px; }
+#switch-dialog output { color: #a12a15; }

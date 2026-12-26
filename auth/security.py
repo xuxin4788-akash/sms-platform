@@ -11,7 +11,7 @@ from flask_cors import CORS
 CALLBACKS = frozenset({'voice_cdr_callback', 'voice_cdr_status_callback',
                        'email_sns_callback', 'email_inbound_sns', 'email_unsubscribe'})
 # These routes already prohibit cross-origin reads, even from an allowed origin.
-PRIVATE = r'api/(?:my-extension|users/refill-extensions|extensions|staff-portal/payout-capture/.*|staff(?:/.*)?)$'
+PRIVATE = r'api/(?:auth/impersonate(?:/.*)?|my-extension|users/refill-extensions|extensions|staff-portal/payout-capture/.*|staff(?:/.*)?)$'
 LOCAL = re.compile(r'^https?://(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?$')
 
 
@@ -51,7 +51,9 @@ def configure(app):
 
     @app.before_request
     def protect_writes():
-        if request.method not in ('POST','PUT','PATCH','DELETE'):
+        if request.path.startswith('/api/auth/impersonate') and request.headers.get('Sec-Fetch-Site','same-origin') not in ('same-origin','none'):
+            return jsonify(error='Origen inválido'),403
+        if request.method not in ('POST','PUT','PATCH','DELETE') and not request.path.startswith('/api/auth/impersonate'):
             return
         if request.method=='POST' and request.endpoint in CALLBACKS:
             return

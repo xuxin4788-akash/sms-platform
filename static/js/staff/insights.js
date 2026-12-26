@@ -12,7 +12,7 @@ const metric=(r,k)=>k.endsWith('_rate')||k.startsWith('retention_')?rate(r[k]):
 const table=(headers,rows)=>`<div class="roster-scroll"><table><thead><tr>${headers.map(h=>`<th>${h}</th>`).join('')}</tr></thead>
     <tbody>${rows.map(row=>`<tr>${row.map(value=>`<td>${value}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 
-export async function insights({area,tab,viewer,request,handle,stages,plain,esc,stamp}){
+export async function insights({area,tab,viewer,request,handle,stages,plain,esc,stamp,inspect}){
     const archive=tab==='archive', path=archive?'candidates/archive':'retention-summary';
     const [initial,teams]=await Promise.all([request(path),viewer.role==='admin'?request('targets'):null]);
     const items=initial.items;
@@ -45,7 +45,8 @@ export async function insights({area,tab,viewer,request,handle,stages,plain,esc,
                     <dt>Etiqueta</dt><dd>${plain(i.invite_label)}</dd>
                     <dt>Código de capacitación</dt><dd>${plain(i.training_number)} · ${stamp(i.training_issued_at)}</dd>
                     <dt>Número de empleado</dt><dd>${plain(i.number)} · ${stamp(i.confirmed_at)}</dd>
-                    <dt>Descarte (VE)</dt><dd>${stamp(i.rejected_at)}</dd></dl></details>`,
+                    <dt>Descarte (VE)</dt><dd>${stamp(i.rejected_at)}</dd></dl>
+                    ${viewer.role==='team_admin' && i.stage!=='confirmed'?`<button data-candidate="${esc(i.id)}">Ver adjuntos</button>`:''}</details>`,
                     plain(i.country.toUpperCase()),plain(i.source),plain(i.recruiter_name),stage(i.stage),stage(i.rejected_stage),
                     plain(i.reject_reason),stamp(i.created_at)]));
     }
@@ -65,6 +66,7 @@ export async function insights({area,tab,viewer,request,handle,stages,plain,esc,
     let applied='';
     function render(data){
         results.innerHTML=data.items.length?(archive?archiveView(data):retentionView(data)):'<p>Sin resultados</p>';
+        if(archive)handle('[data-candidate]',d=>inspect(d.candidate));
     }
     render(initial);
     handle('form',async filters=>{

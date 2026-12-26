@@ -662,6 +662,7 @@ _publish_names(_contacts, """
 """)
 
 _reports = reports_api.install(app, SimpleNamespace(
+    has_page_permission=has_page_permission,
     Alignment=Alignment,
     Font=Font,
     OPENPYXL_AVAILABLE=OPENPYXL_AVAILABLE,

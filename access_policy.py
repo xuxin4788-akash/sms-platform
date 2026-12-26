@@ -1,4 +1,5 @@
 """Delegation settings and isolated, read-only Data Agent reports."""
+from auth.session import actor_lock_ids, verify_actor
 from database.locks import lock_users
 from staff.bindings import lock_lifecycle
 import csv
@@ -377,7 +378,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                     return error
                 before = pool_ids(db, team)
                 members = before + ids
-            lock_lifecycle(db, [uid], g.user['id'], team, *members)
+            lock_lifecycle(db, [uid], *actor_lock_ids(g.user), team, *members)
             actor = training_pool.active_actor(db)
             if not actor:
                 if edit_pool:
@@ -503,11 +504,10 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
             return jsonify(error='Contraseña no válida / 密码格式错误'), 400
         db = get_db()
         # Same lock order as assignment changes. Recheck the session after waiting.
-        lock_users(db, uid, team, mid)
+        lock_users(db, *actor_lock_ids(user), team, mid)
         if 'agent-report' not in permissions(user):
             return jsonify(error='Acceso denegado'), 403
-        actor = db.execute('SELECT session_token FROM users WHERE id=?', (uid,)).fetchone()
-        if not actor or actor['session_token'] != user['session_token'] or mid not in lead_members(db,uid,team):
+        if not verify_actor(db, user) or mid not in lead_members(db,uid,team):
             return jsonify(error='Acceso denegado'), 403
         db.execute("UPDATE users SET password_hash=?,session_token=NULL WHERE id=?",
                    (hash_password(password),mid))

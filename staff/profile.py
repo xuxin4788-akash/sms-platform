@@ -1,5 +1,6 @@
 """Shared profile validation, mutation and employee session checks."""
 
+from auth.session import actor_lock_ids, verify_actor
 from datetime import datetime
 import json
 import re
@@ -124,11 +125,7 @@ def request_values(raw):
 
 
 def current_user(db):
-    row = db.execute(
-        """SELECT * FROM users WHERE id=? AND session_token=? AND role=?
-        AND is_active=1 AND deleted_at IS NULL""",
-        (g.user['id'], g.user['session_token'], g.user['role']),
-    ).fetchone()
+    row = verify_actor(db, g.user)
     if not row:
         raise StaffError(403)
     return dict(row)
@@ -139,8 +136,8 @@ def own(db, write=True):
     if g.user['role'] != 'staff_member':
         raise StaffError(403)
     if write:
-        lock_users(db, uid)
-        if current_user(db)['must_change_password'] and request.endpoint != 'portal_password':
+        lock_users(db, *actor_lock_ids(g.user))
+        if current_user(db)['must_change_password'] and not g.impersonate_bypass and request.endpoint != 'portal_password':
             raise StaffError(403)
     row = db.execute('SELECT id FROM staff_profiles WHERE portal_user_id=?', (uid,)).fetchone()
     if not row or not accounts.eligible(db, uid):

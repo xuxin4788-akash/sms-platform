@@ -232,6 +232,8 @@ export function createPage({
                 canEdit = canEdit && actions.manage !== false;
                 var checkbox = canEdit ? '<input type="checkbox" class="user-row-check" data-id="' + u.id + '" data-username="' + escapeHtml(u.username) + '" onchange="onBulkUserSelect()" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;">' : '';
                 var editBtn = canEdit ? '<button class="btn btn-ghost btn-sm btn-icon" onclick="showEditUserModal(' + u.id + ')" title="Editar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg></button>' : '';
+                if(myRole==='admin' && !state.user.impersonation && u.role!=='admin' && u.is_active)
+                    editBtn+='<button class="btn btn-secondary btn-sm" data-impersonate="'+Number(u.id)+'">Cambiar cuenta</button>';
                 var roleBtn = u.role !== 'admin' && u.role !== 'hr_recruiter' && canViewPolicy &&
                     (u.role !== 'trainer' || myRole === 'admin' || (canEdit && actions.data !== false))
                     ? '<button class="btn btn-secondary btn-sm" onclick="showPermModal(' + u.id + ')">Permisos</button>' : '';

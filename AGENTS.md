@@ -14,13 +14,19 @@ A team-oriented SMS marketing management platform with Spanish (es) UI. Built wi
 - **前端渲染**：后端返回 UTC naive 字符串 → 前端 `formatDate`/`parseAppDate`（把 naive 视为 UTC + 追加 Z → `Intl` 以 `APP_TZ='America/Caracas'` 转 VE）；后端已转 VE 的字段（voice 页面）前端**直接展示字符串，不再二次 formatDate**（额外 -4h 会把"当天"显示成前一天）。
 - **定时任务**（auto-clear 等后台循环）按 VE 时间判断执行（`datetime.utcnow()-4h`），不依赖服务器本地。
 
+## 总管理员切换账号与团队权限
+- 仅未切换的真实 admin 可从顶栏、用户列表、花名册切入符合资格的非管理员。保持总管令牌，业务鉴权按目标用户执行。锁定用户时把 `auth.session.actor_lock_ids` 与业务用户合并升序加锁，用 `verify_actor` 同时复核两人。禁止用目标令牌验证总管或改写目标登录状态。
+- 切换态禁止自助改密，不发送自动心跳。默认绕过签到、凌晨下线和首次改密拦截，不得操作班次。真实视角显示原有拦截，午休不得销毁任一会话。两种视角都必须提供切回入口。安全日志始终记录起止，备注模式另记写操作的路由与状态，禁止记录请求体、证件、令牌和密码。
+- 开启入职的 team_admin 可复核本队各阶段候选人附件及证件号，可查询、撤销本队招聘链接并代本队有效 HR 创建。档案团队优先，未分队才查招聘人团队。不得扩大人事及培训权限。正式员工证件直接更新要求本队花名册权限、版本与 revision、全局风险检查及审计。组长代号与 /api/permissions/* 仍只开放给 admin。
+- 工作质检默认开放给 team_admin，尊重显式菜单限制。服务端强制按本队过滤，禁止由客户端选择范围。分案规则的名称使用 Nombre de la regla（规则名称），人名继续用 Nombre（姓名）。
+
 ## 入职分析
 - 候选人来源和留存接口必须在后端限定团队及角色。档案归属优先，未分队按招聘 HR 归属。仅 hr_recruiter 查本人档案时在人事审核后掩码联系方式，仅 trainer 查看已结束培训的留存明细时掩码姓名。admin、team_admin 不脱敏。禁止向留存视图传入联系方式、证件、住址、收款或黑名单信息。导出与 JSON 共用投影，禁止前端自行脱敏或从原始档案另行导出。
 - 按 DATA_SPEC.md 使用委内自然日范围与 UTC 满期时长。跨培训员汇总按档案去重。不得改写档案或审计日志。
 
 ## 入职反馈与档案时间
 - 候选人审核记录按动作白名单投影，禁止把完整审计日志传给培训员。培训队列按本队在审范围，反馈历史还须验证本人经手。团队管理员限定本队，系统管理员可筛选团队。详情事件、队列反馈与历史查询均须排除 blacklist_hit，培训员备注使用脱敏值。所有动态内容转义。
-- 培训确认和正式入职只在对应时间缺失时写入 UTC。花名册及 XLSX 已转委内时间，前端不可再次转换。仅 admin 可在带 revision 的档案更新中更正或清除这两项时间，校验先后顺序并在同一事务追加 edit_dates 审计，禁止回写历史日志。复用 staff v4 现有字段，无需迁移。
+- 培训确认和正式入职只在对应时间缺失时写入 UTC。花名册及 XLSX 已转委内时间，前端不可再次转换。admin 与本队具备 users、manage 的 team_admin 可在带 revision 的正式档案更新中更正或清除这两项时间，校验先后顺序并在同一事务追加 edit_dates 审计，禁止回写历史日志。复用 staff v4 现有字段，无需迁移。
 
 ## 组长辞退
 - 我的员工只向具备员工管理与 group_lead 权限的在职 data_agent 开放本队本人名下的正式档案，按字段白名单返回。不得放开管理员花名册接口或返回证件、邮箱、收款、黑名单及密码。
@@ -167,7 +173,7 @@ Group assignment rule (contacts create/update/import): the target group must pas
 | GET | /api/admin/user-usage | Admin/TeamAdmin | Per-user usage statistics |
 | GET | /api/admin/settlement | Admin | Liquidacion by team and account. SMS, Infinity and email charges plus read-only legacy_cost for prior bills. See DATA_SPEC.md. |
 | GET | /api/activity | User | **Actividad (Consolidado)**: unified per-action detail feed — one row per voice call, per SMS and per email (mixed), with injected `kind`(phone/sms/email), `at`(unified time: initiated_at/sent_at fallback created_at), `account`+`team_name`(via users.team_creator_id → team leader name, "Sin equipo" if none), phone `answered`+`duration_sec`+`country`, email `reply_count`. Filters: `kind`, `date_from`/`date_to`, `team`(team unit = leader+members), `account`, `search`, pagination; `?export=1` → UTF-8-BOM CSV (Tipo,Fecha y hora,Cuenta,Equipo,Destino,Contacto,Resultado,Duracion(s),Con respuesta) capped at `ACTIVITY_EXPORT_MAX_ROWS`. Role scope identical to SMS/email (admin all / team_admin team / member own + team filter clamped). Web panel `#/activity` (menu admin-only, endpoint scope-guarded). Powers the employee-work-monitoring data layer (see DATA_SPEC.md 10.5/10.6). |
-| GET | /api/admin/work-quality | Admin | **Calidad del Trabajo** (process QC / "check employee slacking"): per-account and per-team follow-up frequency + promise punctuality. For each owned contact, last real touch = MAX across sms_records/voice_records (last-10-digit phone key) and email_records (email match), bounded to 180 days, compared to `contacts.next_follow_up_at` (promised next follow-up). Buckets: promised_done (promise passed & touch≥promise), overdue (promise passed, touch<promise/none), upcoming (future promise), no_promise. Activity counts only count the `date_from`/`date_to` window (default today in Venezuela); `stale_days` (default 7) flags contacts with no touch. Risk: red (inactive in window, overdue_rate≥0.3, or stale_rate≥0.5), yellow (any overdue/stale, or no upcoming promise), green otherwise. Returns `{teams, accounts, summary, date_from, date_to, stale_days}`; accounts include up to 50 `overdue_list` rows (contact_id/name/phone/promised_at/overdue_days/note). Supports `team=<team_admin_id>`. Web panel at `#/work-quality` (admin-only). The two promise fields (`next_follow_up_at`, `follow_up_note`) are read/written by the contacts create/update/card/list endpoints (empty datetime clears the promise). |
+| GET | /api/admin/work-quality | Admin / authorized TeamAdmin (own team) | **Calidad del Trabajo** (process QC / "check employee slacking"): per-account and per-team follow-up frequency + promise punctuality. For each owned contact, last real touch = MAX across sms_records/voice_records (last-10-digit phone key) and email_records (email match), bounded to 180 days, compared to `contacts.next_follow_up_at` (promised next follow-up). Buckets: promised_done (promise passed & touch≥promise), overdue (promise passed, touch<promise/none), upcoming (future promise), no_promise. Activity counts only count the `date_from`/`date_to` window (default today in Venezuela); `stale_days` (default 7) flags contacts with no touch. Risk: red (inactive in window, overdue_rate≥0.3, or stale_rate≥0.5), yellow (any overdue/stale, or no upcoming promise), green otherwise. Returns `{teams, accounts, summary, date_from, date_to, stale_days}`; accounts include up to 50 `overdue_list` rows (contact_id/name/phone/promised_at/overdue_days/note). Supports `team=<team_admin_id>`. Web panel at `#/work-quality`. Only admin may select another team. The two promise fields (`next_follow_up_at`, `follow_up_note`) are read/written by the contacts create/update/card/list endpoints (empty datetime clears the promise). |
 | GET/PUT | /api/config/sms | Admin | SMS API config (domain, spid, api_pwd, sender_name) |
 | POST | /api/config/sms/test | Admin | Test API connection (charset check) |
 | GET | /api/config/logs | Admin | Activity logs |
@@ -319,7 +325,7 @@ docker-compose up -d
 - Android packaging: Capacitor 6 loads the production site through `server.url`; `static/js/mobile.js` exposes `window.MobileNative.getContacts()` backed by `@capacitor-community/contacts`, with Web Contact Picker API fallback
 
 ## 员工独立入口
-个人工号仅从 /empleado 登录，管理和工作账号使用 /panel。共用 POST /api/auth/login 限流，密码正确后才判定入口，拒绝时不轮换会话。首次改密前禁止访问个人资料。花名册和我的员工仅对在职者提示未建个人账号或待改密、缺证件指纹或密文或正面照。组长只接收待办布尔值，不得下发证件资料。
+个人工号仅从 /empleado 登录，管理和工作账号使用 /panel。共用 POST /api/auth/login 限流，密码正确后才判定入口，拒绝时不轮换会话。员工本人首次改密前禁止访问个人资料。花名册和我的员工仅对在职者提示未建个人账号或待改密、缺证件指纹或密文或正面照。组长只接收待办布尔值，不得下发证件资料。
 
 ### staff v6 正式员工资料与收款核验
 - 首次补全、员工变更、整改全部先送审。证件号和正面照仅准补缺或按整改单提交。待审证件单独加密，禁止进入日志和列表。admin 与本队具备 users、manage 的 team_admin 可审阅，查看与保存都要审计。花名册黄标等审核、红标等员工，组长不见审核内容。

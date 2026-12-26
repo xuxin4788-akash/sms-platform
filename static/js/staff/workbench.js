@@ -88,6 +88,15 @@ async function review(root,p,refresh){
     const dialog=document.createElement('dialog');
     dialog.className='hire';
     root.append(dialog);
+    if(p.preview_only){
+        dialog.innerHTML=`<div class="hire-row"><h2>${plain(p.full_name)}</h2><button data-close>Cerrar</button></div>
+            <section data-docs></section>`;
+        dialog.querySelector('[data-close]').onclick=()=>dialog.close();
+        dialog.onclose=()=>dialog.remove();
+        dialog.showModal();
+        preview(dialog,p);
+        return;
+    }
     const choices=p.can_review?moves[p.stage]:[];
     const answers=Object.entries(names).filter(([key])=>key in p).map(([k,label])=>{
         const v=p[k];
@@ -179,7 +188,7 @@ function changePassword(root,button){
     dialog.showModal();
 }
 
-export const canEditCodes=user=>user.role==='admin'||(user.role==='team_admin'&&user.staff_onboarding===true);
+export const canEditCodes=user=>user.role==='admin';
 
 export async function codeEditor(area,fixedTeam){
     const viewer=state.user;
@@ -250,7 +259,7 @@ export function mount(root){
     const viewer=state.user, admin=viewer.role==='admin', hr=viewer.role==='hr_recruiter', trainer=viewer.role==='trainer';
     const menu=admin?['queue','history','links','entry','summary','archive','retention','codes','blocks','directory']:
         hr?['queue','links','entry','summary','archive']:trainer?['queue','history','retention',...(viewer.group_lead && viewer.permissions.includes('agent-report')?['directory']:[])]:
-        viewer.role==='team_admin'?['queue','history','summary','archive','retention',...(canEditCodes(viewer)?['codes']:[]),'directory']:['queue','directory'];
+        viewer.role==='team_admin'?(viewer.staff_roster?['queue','history','links','summary','archive','retention','directory']:['links']):['queue','directory'];
     root.innerHTML=`<div class="hire"><h1>Ingreso de personal</h1>
         ${hr?'<button data-password>Cambiar contraseña</button><span aria-live="polite"></span>':''}<div class="hire-actions">
         ${menu.map(k=>`<button data-tab="${k}">${k==='history'&&!trainer?'Historial de revisiones':trainer&&k==='directory'?'Personal y cuentas':k==='summary'&&viewer.role==='team_admin'?'Resumen':tabs[k]}</button>`).join('')}</div>
@@ -320,7 +329,11 @@ export function mount(root){
                 area.innerHTML='<form autocomplete="off"></form>';
                 applicationForm(get('form'),async data=>{await request('candidates',data);refresh();},admin);
             }
-            if(tab==='archive'||tab==='retention')await insights({area,tab,viewer,request,handle,stages,plain,esc,stamp});
+            if(tab==='archive'||tab==='retention')await insights({area,tab,viewer,request,handle,stages,plain,esc,stamp,
+                inspect:async id=>{
+                    const person=await request('candidates/'+id);
+                    if(valid()&&area.isConnected)await review(root,person,refresh);
+                }});
             if(tab==='history'){
                 const teams=admin?(await request('targets')).teams:[];
                 area.innerHTML=`<form class="hire-actions" data-history>
@@ -356,8 +369,10 @@ export function mount(root){
                 get('form').requestSubmit();
             }
             if(tab==='links'){
-                const {links}=await request('links');
-                area.innerHTML=`<form class="hire-actions">${admin?'<label>ID de reclutador<input type="number" min="1" name="recruiter_id" required></label>':''}
+                const {links,recruiters}=await request('links');
+                area.innerHTML=`<form class="hire-actions">${admin?'<label>ID de reclutador<input type="number" min="1" name="recruiter_id" required></label>':hr?'':`
+                    <label>Reclutador<select required name="recruiter_id"><option value="">Seleccionar</option>
+                    ${recruiters.map(u=>`<option translate="no" value="${u.id}">${esc(u.full_name||u.username)} · ${esc(u.username)}</option>`).join('')}</select></label>`}
                     <label>Origen<select name="source" required>
                         <option value="">—</option>
                         <option value="Computrabajo" translate="no">Computrabajo</option>
@@ -416,5 +431,5 @@ export function mount(root){
         } catch {if(area.isConnected) error.textContent=failure;}
     }
     root.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>open(b.dataset.tab));
-    open('queue');
+    open(menu[0]);
 }

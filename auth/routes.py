@@ -24,6 +24,8 @@ import sms_audit
 import sms_numbers
 import string
 import work_watch
+from . import impersonation
+from .session import impersonating
 
 
 def install(app, deps):
@@ -66,7 +68,9 @@ def install(app, deps):
         def decorated(*args, **kwargs):
             if 'user_id' not in session:
                 return jsonify({'error': 'No autorizado'}), 401
-            user_row = work_watch.session_user(get_db(),session['user_id'])
+            user_row, error = impersonation.resolve(get_db())
+            if error:
+                return error
             if not user_row:
                 session.clear()
                 return jsonify({'error': 'Sesion expirada'}), 401
@@ -76,23 +80,28 @@ def install(app, deps):
                 team = user['id'] if user['role']=='team_admin' else user['team_creator_id']
                 if not business_policy.onboarding_enabled(get_db(),team):
                     if user['role'] in STAFF_ROLES:
+                        if impersonating():
+                            impersonation.finish('target_invalid')
+                            return jsonify(error='Cuenta no disponible', impersonation_ended=True),409
                         session.clear()
                     return jsonify(error='Acceso restringido'),403
             # Estrategia B: solo la ultima sesion iniciada es valida.
             # Si el token de la cookie no coincide con el de la base, se invalida.
-            if not user.get('session_token') or session.get('session_token') != user.get('session_token'):
+            if not impersonating() and (not user.get('session_token') or session.get('session_token') != user.get('session_token')):
                 session.clear()
                 return jsonify({'error': 'Sesion invalidada. Se ha iniciado sesion en otro dispositivo.'}), 401
+            if impersonating() and request.endpoint in ('portal_password','change_password','work_pulse'):
+                return jsonify(error='Acceso restringido'),403
             if user['role']=='staff_member':
                 db = get_db()
-                if not accounts.eligible(db,user['id']):
+                if not impersonating() and not accounts.eligible(db,user['id']):
                     db.execute('UPDATE users SET session_token=NULL WHERE id=? AND session_token=?',
                                (user['id'],user['session_token']))
                     db.commit()
                     session.clear()
                     return jsonify(error='Sesión vencida'),401
                 if request.endpoint not in ('get_me','portal_password'):
-                    if user['must_change_password']:
+                    if user['must_change_password'] and not g.impersonate_bypass:
                         return jsonify(error='Cambie la contraseña',code='password_change_required'),403
                     if request.endpoint not in ('portal_payroll','portal_me','portal_complete','portal_correction','portal_payout','portal_request','portal_cancel','capture_token','capture_status','capture_photo','staff_attachment'):
                         return jsonify(error='Acceso restringido'),403
@@ -102,10 +111,14 @@ def install(app, deps):
                     # Sessions issued before this release have a UTC login in users.
                     issued = work_watch.epoch(user['last_login_at']) if user.get('last_login_at') else g.watch_now
                     session['login_ms'] = issued
-                if issued < g.logout_at - work_watch.DAY:
+                if not g.impersonate_bypass and issued < g.logout_at - work_watch.DAY:
+                    if impersonating():
+                        impersonation.finish('shift_expired')
+                        return jsonify(error='Sesión vencida', impersonation_ended=True),409
                     session.clear()
                     return jsonify(error='Sesión vencida a las 02:00 / 已于凌晨 2 点下线'),401
-            session['role'] = user['role']
+            if session.get('role') != user['role']:
+                session['role'] = user['role']
             if user['role'] in STAFF_ROLES:
                 allowed = {'get_me','staff_candidates','staff_review','staff_attachment'}
                 allowed.update({'staff_archive','staff_links','staff_summary','change_password'} if user['role']=='hr_recruiter' else {'staff_targets','staff_retention'})
@@ -124,51 +137,41 @@ def install(app, deps):
             return f(*args, **kwargs)
         return decorated
 
-    def admin_required(f):
+    def restricted(f, roles):
         @wraps(f)
         def decorated(*args, **kwargs):
             if 'user_id' not in session:
-                return jsonify({'error': 'No autorizado'}), 401
-            user_row = get_db().execute("SELECT * FROM users WHERE id=? AND is_active=1 AND deleted_at IS NULL", (session['user_id'],)).fetchone()
-            if not user_row:
+                return jsonify(error='No autorizado'),401
+            user, error = impersonation.resolve(get_db())
+            if error:
+                return error
+            if not user or (not impersonating() and (not user['session_token'] or
+                    session.get('session_token') != user['session_token'])):
                 session.clear()
-                return jsonify({'error': 'Sesion expirada'}), 401
-            user = dict(user_row)
-            if not user.get('session_token') or session.get('session_token') != user.get('session_token'):
-                session.clear()
-                return jsonify({'error': 'Sesion invalidada. Se ha iniciado sesion en otro dispositivo.'}), 401
-            if user['role'] != 'admin':
-                return jsonify({'error': 'Permisos insuficientes'}), 403
+                return jsonify(error='Sesion expirada'),401
+            if user['role'] not in roles:
+                return jsonify(error='Permisos insuficientes'),403
+            if request.headers.get('X-Work-User',str(user['id'])) != str(user['id']):
+                return jsonify(error='Cuenta cambiada'),409
             g.user = user
-            denial = business_policy.guard(get_db(), user)
-            if denial:
-                return denial
-            return f(*args, **kwargs)
+            return business_policy.guard(get_db(), user) or f(*args, **kwargs)
         return decorated
+
+    def admin_required(f):
+        return restricted(f, ('admin',))
 
     def manager_required(f):
-        """Require admin or team_admin role."""
-        @wraps(f)
-        def decorated(*args, **kwargs):
-            if 'user_id' not in session:
-                return jsonify({'error': 'No autorizado'}), 401
-            user_row = get_db().execute("SELECT * FROM users WHERE id=? AND is_active=1 AND deleted_at IS NULL", (session['user_id'],)).fetchone()
-            if not user_row:
-                session.clear()
-                return jsonify({'error': 'Sesion expirada'}), 401
-            user = dict(user_row)
-            if not user.get('session_token') or session.get('session_token') != user.get('session_token'):
-                session.clear()
-                return jsonify({'error': 'Sesion invalidada. Se ha iniciado sesion en otro dispositivo.'}), 401
-            if user['role'] not in ('admin', 'team_admin'):
-                return jsonify({'error': 'Permisos insuficientes'}), 403
-            g.user = user
-            denial = business_policy.guard(get_db(), user)
-            if denial:
-                return denial
-            return f(*args, **kwargs)
-        return decorated
+        return restricted(f, ('admin','team_admin'))
 
+    impersonation.install(app, get_db, admin_required)
+
+    def quality_access(role, pages):
+        # An explicit user menu was already handled. Respect saved role menus
+        # while enabling this new page for teams with legacy user overrides.
+        if role=='team_admin' and 'work-quality' not in pages:
+            menu = _role_menu(role)
+            if menu is None or 'work-quality' in menu:
+                pages.append('work-quality')
 
     def _resolve_user_permissions(user):
         """Resolve a user's effective page-level permission list (mirrors the logic
@@ -229,6 +232,7 @@ def install(app, deps):
         permissions = [p for p in permissions if p not in RETIRED_PAGE_IDS and p not in ADMIN_ONLY_PAGES]
         if uid and business_policy.explicit_menu(get_db(),uid):
             return permissions
+        quality_access(role, permissions)
         for p in AUTO_GRANT_PAGES:
             if p not in permissions:
                 permissions.append(p)
@@ -241,6 +245,8 @@ def install(app, deps):
         try:
             return page in _resolve_user_permissions(user)
         except Exception:
+            if page=='work-quality':
+                return False
             # Failsafe: fall back to default role membership rather than blocking.
             role = (user or {}).get('role')
             try:
@@ -300,6 +306,8 @@ def install(app, deps):
 
     @app.route('/api/auth/login', methods=['POST'])
     def login():
+        if impersonating():
+            return jsonify(error='Salga de la cuenta primero'),403
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict):
             data = {}
@@ -402,6 +410,16 @@ def install(app, deps):
 
     @app.route('/api/auth/logout', methods=['POST'])
     def logout():
+        if impersonating():
+            if request.headers.get('X-Work-User',str(session['user_id'])) != str(session['user_id']):
+                return jsonify(error='Cuenta cambiada'),409
+            db = get_db()
+            db.execute("UPDATE users SET session_token=NULL WHERE id=? AND role='admin' AND session_token=?",
+                       (session['impersonator_id'], session['session_token']))
+            db.commit()
+            impersonation.finish('logout')
+            session.clear()
+            return jsonify(message='Sesion cerrada')
         if session.get('user_id') and request.headers.get('X-Work-Exit')=='manual':
             db = get_db()
             uid = session['user_id']
@@ -420,14 +438,24 @@ def install(app, deps):
     @app.route('/api/auth/me', methods=['GET'])
     @login_required
     def get_me():
+        info = impersonation.context()
+        if info:
+            info.update(real_work_phase=g.watch_phase,
+                        real_must_change_password=bool(g.user.get('must_change_password')))
+            if g.impersonate_bypass:
+                g.watch_enabled, g.logout_at = False, None
+                g.user['must_change_password'] = 0
+        return me_response(info)
+
+    def me_response(switch):
         if g.user['role']=='staff_member':
             info = {k:g.user[k] for k in ('id','username','full_name','role','must_change_password')}
-            return jsonify(user=dict(info,permissions=['my-profile'],sidebar=['my-profile'],
+            return jsonify(impersonation=switch, user=dict(info, impersonation=switch, permissions=['my-profile'],sidebar=['my-profile'],
                                      role_label='Empleado',permsConfigured=True))
         trainer = training_lead(g.user)
         if g.user['role'] in STAFF_ROLES and not trainer:
             info = {k:g.user[k] for k in ('id','username','full_name','role')}
-            return jsonify(user=dict(info, permissions=['staff-onboarding'], sidebar=['staff-onboarding'],
+            return jsonify(impersonation=switch, user=dict(info, impersonation=switch,  permissions=['staff-onboarding'], sidebar=['staff-onboarding'],
                                      staff_onboarding=True, group_lead=False, work_inbox=False, agent_voice=False,
                                      permsConfigured=True, role_label='RR. HH.' if info['role']=='hr_recruiter' else 'Capacitación'))
         if trainer or g.user['role'] == 'data_agent':
@@ -438,7 +466,7 @@ def install(app, deps):
             if trainer:
                 pages = ['staff-onboarding', *pages]
                 menu = pages + (['voice-cdr'] if voice else [])
-            return jsonify(user=dict(id=g.user['id'], username=g.user['username'],
+            return jsonify(impersonation=switch, user=dict(impersonation=switch, id=g.user['id'], username=g.user['username'],
                                 full_name=g.user['full_name'], role=g.user['role'],
                                 staff_onboarding=is_lead and business_policy.onboarding_enabled(get_db(),g.user['team_creator_id']),
                                 group_lead=is_lead, work_inbox=work_watch.inbox_allowed(g.user,is_lead,pages),
@@ -528,6 +556,7 @@ def install(app, deps):
         # Auto-grant newly rolled-out pages (e.g. email) to all non-admin roles,
         # even when an explicit/older permission set is stored. Admin pages excluded.
         if g.user.get('role') != 'admin' and not business_policy.explicit_menu(db,g.user['id']):
+            quality_access(role, permissions)
             for p in AUTO_GRANT_PAGES:
                 if p not in permissions:
                     permissions.append(p)
@@ -568,7 +597,9 @@ def install(app, deps):
         blocked_pages = [page for page, channel in (('send','sms'),('email','mail'))
                          if not business_policy.channel_enabled(db, g.user, channel)]
         return jsonify({
+            'impersonation': switch,
             'user': {
+                'impersonation': switch,
                 'id': g.user['id'],
                 'username': g.user['username'],
                 'full_name': g.user['full_name'],

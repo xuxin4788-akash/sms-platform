@@ -66,7 +66,14 @@ def public(db,token):
     return jsonify(ok=True),201
 
 
-def scoped_owner(db,user,data):
+def scoped_owner(db,user,data,*,link=False):
+    if link and user['role']=='team_admin':
+        owner = integer(data,'recruiter_id')
+        flow.actor_lock(db,user,owner)
+        recruiter(db,owner)
+        if not db.execute('SELECT id FROM users WHERE id=? AND team_creator_id=?',(owner,user['id'])).fetchone():
+            raise StaffError(403)
+        return owner
     if user['role'] not in ('admin','hr_recruiter'):
         raise StaffError(403)
     owner = integer(data,'recruiter_id') if 'recruiter_id' in data else user['id']
@@ -113,30 +120,42 @@ def install(app,get_db,login_required,admin_required,permissions):
                 return jsonify(error='Servicio no disponible'),503
             return jsonify(error='No es posible procesar esta solicitud / 当前无法受理此申请'),(429 if exc.status==429 else 400)
 
-    @app.get('/api/staff/invite-links')
+    @app.route('/api/staff/invite-links',methods=['GET','POST'])
     @app.route('/api/staff/links',methods=['GET','POST'])
     @login_required
     def staff_links():
         db,user = get_db(),g.user
-        if user['role'] not in ('admin','hr_recruiter'):
+        if user['role'] not in ('admin','hr_recruiter','team_admin'):
             raise StaffError(403)
         where,args = ('1=1',()) if user['role']=='admin' else ('recruiter_id=?',(user['id'],))
+        if user['role']=='team_admin':
+            where = '(recruiter_id=? OR recruiter_id IN (SELECT id FROM users WHERE team_creator_id=?))'
+            args = (user['id'],user['id'])
         if request.method=='GET':
             rows = db.execute(f"""SELECT l.id,l.country,l.recruiter_id,l.label,l.source,l.max_uses,
                 l.used_count,l.expires_at,l.revoked_at,l.created_at,{flow.RECRUITER_NAME} AS recruiter_name
                 FROM staff_invite_links l LEFT JOIN users r ON r.id=l.recruiter_id
                 WHERE {where} ORDER BY l.created_at DESC""",args).fetchall()
-            return jsonify(links=[dict(r) for r in rows])
+            recruiters = []
+            if user['role']=='team_admin':
+                recruiters = [dict(r) for r in db.execute("""SELECT id,username,full_name FROM users
+                    WHERE team_creator_id=? AND role='hr_recruiter' AND is_active=1 AND deleted_at IS NULL
+                    ORDER BY username""",(user['id'],)).fetchall()]
+            return jsonify(links=[dict(r) for r in rows], recruiters=recruiters)
         data = body()
         now = datetime.utcnow()
         if 'revoke' in data:
-            flow.actor_lock(db,user)
+            key = text(data,'revoke',True)
+            link = db.execute('SELECT recruiter_id FROM staff_invite_links WHERE id=?',(key,)).fetchone()
+            if not link:
+                raise StaffError(409)
+            flow.actor_lock(db,user,link['recruiter_id'])
             if not db.execute(f"""UPDATE staff_invite_links SET revoked_at=? WHERE id=? AND revoked_at IS NULL
-                              AND {where}""",(now,text(data,'revoke',True),*args)).rowcount:
+                              AND recruiter_id=? AND {where}""",(now,key,link['recruiter_id'],*args)).rowcount:
                 raise StaffError(409)
             db.commit()
             return jsonify(ok=True)
-        owner = scoped_owner(db,user,data)
+        owner = scoped_owner(db,user,data,link=True)
         source = data.get('source')
         label = data.get('label','')
         if source not in ('Computrabajo','Facebook','Recomendado') or not isinstance(label,str):
@@ -185,8 +204,23 @@ def install(app,get_db,login_required,admin_required,permissions):
                     raise StaffError(400,exc.message) from None
                 raise
             return jsonify(id=key,revision=1),201
-        where,args = flow.scope(db,user,permissions)
         role = user['role']
+        if pid and role=='team_admin':
+            # Attachment access alone never grants review history or risk alerts.
+            person = flow.profile(db,pid)
+            fields = attachments.allowed(db,user,person,permissions)
+            if person['stage']=='confirmed' or not fields:
+                raise StaffError(403)
+            reviewer = False
+            if flow.teams(db,user,permissions):
+                where,args = flow.scope(db,user,permissions)
+                reviewer = db.execute(f'SELECT 1 FROM staff_profiles WHERE id=? AND ({where})',
+                                      (pid,*args)).fetchone()
+            if not reviewer:
+                return jsonify(id=pid,full_name=person['full_name'],stage=person['stage'],
+                               preview_fields=sorted(fields),can_review=False,preview_only=True)
+        else:
+            where,args = flow.scope(db,user,permissions)
         if request.args.get('history')=='1' and not pid:
             return jsonify(history=reviews.history(db,user,request.args))
         if not pid and 'recruiter_id' in request.args:
@@ -242,7 +276,7 @@ def install(app,get_db,login_required,admin_required,permissions):
         person = flow.profile(db,pid)
         if role in ('admin','team_admin','trainer'):
             result.update(portal.history(db,person))
-        result['preview_fields'] = sorted(attachments.allowed(db,user,person,permissions)-{'back'})
+        result['preview_fields'] = sorted(attachments.allowed(db,user,person,permissions))
         result['can_review'] = person['stage'] in flow.MOVES and (
             role!='hr_recruiter' or (person['stage']=='hr_review' and bool(person['invite_link_id'])))
         if role in ('team_admin','data_agent','trainer'):
@@ -300,29 +334,12 @@ def install(app,get_db,login_required,admin_required,permissions):
         return jsonify(teams=teams)
 
     @app.route('/api/staff/lead-codes',methods=['GET','POST'])
-    @login_required
+    @admin_required
     def staff_codes():
-        db = get_db()
-        actor = g.user
-        if actor['role'] not in ('admin','team_admin'):
-            raise StaffError(403)
-
-        def scope(user):
-            if user['role']=='team_admin' and not business_policy.onboarding_enabled(db,user['id']):
-                raise StaffError(403)
-            allowed = {r['id'] for r in flow.teams(db,user,permissions)}
-            if user['role']=='team_admin' and user['id'] not in allowed:
-                raise StaffError(403)
-            return allowed
-
-        allowed = scope(actor)
+        db,actor = get_db(),g.user
+        allowed = {r['id'] for r in flow.teams(db,actor,permissions)}
         if request.method=='GET':
-            if actor['role']=='admin':
-                rows = db.execute('SELECT * FROM staff_lead_codes').fetchall()
-            else:
-                rows = db.execute("""SELECT c.* FROM staff_lead_codes c JOIN users u ON u.id=c.lead_id
-                                     WHERE u.team_creator_id=?""",(actor['id'],)).fetchall()
-            return jsonify(codes=[dict(r) for r in rows])
+            return jsonify(codes=[dict(r) for r in db.execute('SELECT * FROM staff_lead_codes').fetchall()])
         data = body()
         lead,nation = integer(data,'lead_id'),application.country(data)
         code = data.get('code')
@@ -334,11 +351,6 @@ def install(app,get_db,login_required,admin_required,permissions):
             raise StaffError(403)
         team = row['team_creator_id']
         flow.actor_lock(db,actor,team,lead)
-        if actor['role']=='team_admin':
-            # Re-read the user's menu override after waiting for the team lock.
-            current = db.execute('SELECT permissions FROM users WHERE id=?',(team,)).fetchone()
-            if not current or team not in scope(dict(actor,permissions=current['permissions'])):
-                raise StaffError(403)
         flow.lead_valid(db,team,lead)
         if db.db_type=='postgres':
             db.execute("SELECT pg_advisory_xact_lock(hashtext('staff_lead_codes'))").fetchone()

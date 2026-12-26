@@ -1,7 +1,8 @@
 """Optional cases integration. Caller owns the user transaction and locks."""
 
+from auth.session import verify_actor
 from datetime import datetime
-from flask import g, jsonify, session
+from flask import g, jsonify
 import business_policy
 from cases import stages
 
@@ -56,14 +57,7 @@ def available(db, team):
 
 
 def authorize(db, team):
-    return (
-        available(db, team)
-        and db.execute(
-            """SELECT 1 FROM users WHERE id=? AND role=? AND session_token=?
-        AND is_active=1 AND deleted_at IS NULL""",
-            (g.user['id'], g.user['role'], session.get('session_token')),
-        ).fetchone()
-    )
+    return available(db, team) and verify_actor(db, g.user)
 
 
 def change(db, team, uid, role, data):

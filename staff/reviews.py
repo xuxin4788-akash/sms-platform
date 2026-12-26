@@ -18,9 +18,9 @@ ACTOR = "COALESCE(NULLIF(TRIM(a.full_name),''),a.username) AS actor_name"
 EVENT = f"e.action,e.from_stage,e.to_stage,e.note,e.issued_number,e.occurred_at,{ACTOR}"
 
 
-def date_fields(user, data):
+def date_fields(user, data, *, roster=False):
     fields = data.keys() & DATES
-    if fields and user['role']!='admin':
+    if fields and user['role']!='admin' and not (roster and user['role']=='team_admin'):
         raise StaffError(403)
     return fields
 

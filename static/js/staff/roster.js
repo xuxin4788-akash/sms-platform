@@ -69,7 +69,7 @@ function password(root,first){
 
 const milestones={training_issued_at:'Inicio de capacitación (VE)',confirmed_at:'Fecha de contratación (VE)'};
 function milestoneFields(p){
-    return Object.entries(milestones).map(([key,title])=>state.user.role==='admin'
+    return Object.entries(milestones).map(([key,title])=>state.user.staff_roster
         ?`<label><span>${title}</span><input type="datetime-local" step="1" name="${key}" value="${esc((p[key]||'').replace(' ','T'))}"></label>`
         :`<div><span>${title}</span><br>${plain(p[key])}</div>`).join('');
 }
@@ -359,7 +359,7 @@ async function detail(root,id,leads,refresh){
     const d=popup(root,`<section><h2>${plain(p.number)} · ${plain(p.full_name)} · ${countries[p.country]}</h2>
         <p data-recruiter-name><span>Reclutador</span> · ${plain(p.recruiter_name)}</p>
         ${warning(p.blacklist_alert)}${activity(p)}
-        <button data-files>Ver adjuntos</button> ${state.user.role==='admin'?'<button data-documents>Documentos</button>':''}
+        <button data-files>Ver adjuntos</button> ${state.user.staff_roster?'<button data-documents>Documentos</button>':''}
         ${correction(p)}${p.requests.map(reviewCard).join('')}
         ${editor(p,leads)}</section><section><h2>Acceso personal</h2>
         ${p.expired?'Acceso vencido':p.portal_user_id?'<button data-op="reset-password">Restablecer contraseña</button>':p.enabled?'<button data-op="portal">Crear cuenta personal</button>':''}
@@ -445,7 +445,8 @@ function table(profiles,lead){
             ${lead?`<td>${p.enabled&&!p.resigned_at?'<button class="danger" data-lead-resign>Registrar baja</button>':'—'}</td>`:`<td>${plain(p.payout_account)} ${p.payout_account?'<button data-copy>Copiar</button>':''}</td>
             <td>${p.expired?'Acceso vencido':!p.portal_user_id?'Sin crear':p.last_day?`<span>Acceso hasta</span> ${p.last_day}`:p.must_change_password?'Cambio obligatorio':'Creado'}</td>
             <td>${p.pending?'<strong class="staff-review">En revisión</strong>':'—'}</td>
-            <td><button data-manage>Gestionar</button> <button data-files>Ver adjuntos</button></td>`}</tr>`).join('')}
+            <td>${state.user.role==='admin'&&!state.user.impersonation&&p.portal_user_id&&!p.expired?
+                `<button data-impersonate="${Number(p.portal_user_id)}">Cambiar cuenta</button>`:''}<button data-manage>Gestionar</button> <button data-files>Ver adjuntos</button></td>`}</tr>`).join('')}
         </tbody></table></div>`;
 }
 

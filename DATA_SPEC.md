@@ -216,7 +216,9 @@ SES 反馈单独记录在 `email_feedback_events`，按 SES 消息、地址和�
 
 ---
 
-## 8. 工作质检 / 流程质检（`/api/admin/work-quality`，admin）
+## 8. 工作质检 / 流程质检（`/api/admin/work-quality`）
+
+admin 可按团队筛选。team_admin 默认获得 work-quality，旧个人菜单按角色补齐，显式个人菜单优先。移除授权后拒绝访问。团队管理员请求一律锁定本人团队，忽略传入的 team，员工、联系人、队长、活动明细和汇总均按本队查询，前端隐藏团队选择。其他角色无权访问。
 
 用途：检查员工是否跟进到位、承诺的下次跟进是否按时兑现（非内容合规质检）。
 
@@ -616,13 +618,21 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 管理员统一统计及 Excel 共用按账户汇总的短信尝试、计费段、金额、今日数量和邮件数据。Excel 首表 Equipos 保留原有 16 列和已归属合计。存在期间或今日未分配短信时，另附 Sin asignar 工作表，与首表相加后核对页面总额。归档员工保留用量，不计当前人数。团队趋势按委内瑞拉最近 30 个自然日统计，UTC 下界包含、上界不含。
 
 
+### 总管理员切换账号
+
+- GET /api/auth/impersonate/targets 按 q、role、team_id、limit 查询。POST /api/auth/impersonate 仅接受 target_user_id、bypass_guards、log_mode、note。仅真实 admin 可发起，禁止嵌套。仅允许启用且未删除的非管理员，人事和培训员须在启用入职的团队，员工工号须满足 staff.accounts.eligible。切换接口限同源且响应 private, no-store。
+- 签名会话保留总管自己的令牌。/api/auth/me 的 impersonation 在普通模式为 null，切换时返回双方身份、模式、真实班次及改密状态。目标沿用自身角色、团队和菜单，切换不改写目标的令牌、登录时间或 IP。锁后重新核对总管令牌及目标角色、团队、活跃状态，批量操作确认绑定本次切换。总管失效清会话并返回 401，目标失效恢复总管并返回 409 和 impersonation_ended=true。
+- 工号进入 /empleado#/my-profile，其他角色进入 /panel。默认 bypass_guards=true，跳过班次、02:00 下线及首次改密拦截，禁止提交班次。false 保留真实拦截，手动午休不清空任一会话。始终禁止切换态自助改密和自动心跳。POST /api/auth/impersonate/exit 校验目标 X-Work-User，恢复总管视图。切换中退出登录只注销总管令牌。
+- sms.impersonation 记录 IMPERSONATE_START 与 IMPERSONATE_END。silent 为默认，note 另记写操作的方法、路由模板、状态和双方身份。备注单行最多 200 字，禁止输入敏感信息。日志不采集请求体、查询参数、密码、证件或令牌。业务审计按当前操作身份记录。
+- 分案规则表单和列表统一使用 Nombre de la regla（规则名称），联系人与员工继续使用 Nombre（姓名）。
+
 ### 员工入职 staff v6
 
 #### 正式员工资料审核与整改
 
 - 由数据库所有者显式运行 `deploy/install-staff.sql`，保留 staff 1–5 并登记 6。只扩展员工模块，cases v2、payroll v3 的结构和权限不变，两者兼容 staff v5/v6。新增 staff_profile_corrections 和 staff_change_attachments，sms_runtime 仅有 SELECT、INSERT、UPDATE。原变更申请默认 self_change，无须批量回写。仅变更申请通过 correction_id 引用整改单。
 - 仅 confirmed 且 enabled=1、未离职的员工可提交。每人最多一个 open/submitted 整改单和一条 pending 申请。花名册黄色优先，表示已提交待审核。无待审时，未改密、缺证件或有 open 整改单显示红色，其他行白底。correction=open 筛选待整改员工。组长页不提供整改或审批信息。
-- admin 和具有 users、manage 的本队 team_admin 可查看正式证件号、正面、个人照、简历及旧版背面，可按需查看待审证件和附件，审批与发起整改。证件直接覆写仍仅 admin。入职前权限不变。保存和查看均记 staff_document_log。待审证件按档案、申请和字段绑定密文，独立保存 HMAC，列表仅给出变更标记和附件字段名。不得在文本、备注或日志中填写证件号。
+- admin 和具有 users、manage 的本队 team_admin 可查看正式证件号、正面、个人照、简历及旧版背面，可按需查看待审证件和附件，审批与发起整改。本队具有上述权限的 team_admin 也可通过 POST /api/staff/<profile>/documents 直接覆写正式员工证件号。保存须同源、核对 X-Work-User、锁后验证团队和 confirmed 状态、匹配 version 和 revision，并校验全局黑名单及跨团队证件指纹唯一性。团队管理员不能通过该接口写入照片。禁止用旧照片接口覆盖 OSS 附件。保存和查看均记 staff_document_log。待审证件按档案、申请和字段绑定密文，独立保存 HMAC，列表仅给出变更标记和附件字段名。不得在文本、备注或日志中填写证件号。
 - 管理员携带 revision、非空字段集和原因发起 open 整改，可取消未提交的要求。员工须按要求一次提交全部项目，转 submitted。撤回申请恢复 open。审核通过转 resolved，驳回须填写原因，普通驳回转 canceled，要求再次整改时旧单转 superseded 并新建 open 单。管理员或组长办理离职时同事务取消全部未结申请和整改单。
 - 首次补全 first_complete、按单整改 correction 和主动变更 self_change 都先进入待审。员工可申请姓名、电话、邮箱、居住地、供电及设备与工作时间问卷、个人照、简历、收款号。证件号、正面照只准补缺或按明确要求整改。供电方式和其他说明为同一整改项。BO 收款首次与修改均须确认后送审，旧 payout 接口返回 400。VE 还须消费实时核验令牌，整改时须有现存或同单提交的个人照供比对。
 - 提交和批准时串行核验跨档案证件指纹、旧密文与其他员工待审指纹。本人黑名单阻断提交，其他命中仅对首次补全和整改允许带脱敏告警送审，审批前必须解除。批准时逐项复核旧文本及证件、附件版本，冲突返回 409。通过后原子更新档案、个人账号姓名、证件密文与指纹、附件引用和 revision。
@@ -645,6 +655,8 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - 由数据库所有者显式运行 `deploy/install-staff.sql`。在事务内登记 staff v3，给 users 增加 must_change_password，给 staff_invite_links、staff_profiles、staff_lead_codes 增加 country（旧记录默认 ve）。staff_profiles 增加 portal_user_id、收款与离职字段。staff_portal_user 部分唯一索引约束一人一号。staff_profile_change_requests 保存变更前值、申请值及审批轨迹，staff_change_one_pending 限每人一条待审。sms_runtime 无 CREATE，新表仅授 SELECT、INSERT、UPDATE。运行时仅核验契约。迁移前排查重名自定义角色 staff_member，须备份并验证可恢复性，旧 v2 镜像的版本契约不接受 v3。
 - 招聘链接和手工建档选择国家。委内瑞拉 ve 为默认值，居住地限 24 州，玻利维亚 bo 限 9 省。公开申请只继承链接国家。新录身份证号限 64 字符，NFKC 规范化并移除空白、点号、逗号和连字符后须匹配 [A-Za-z0-9]{4,48}。指纹和密文均使用归整后的值，不回填历史记录。保留 v2 的历史指纹归一化和密钥域。
 - 人事初审 hr_review 无工号。培训员在 training_review 核对资料后 training_confirm 发 TR-XXXX，进入 in_training。training_pass 在同一事务释放全部在训绑定，由招聘人确定团队，清空 lead_id 并进入 lead_review。本队团队管理员或系统管理员选择本队有效组长，lead_approve 在一次事务内发正式工号、开个人账号并确认入职，取消终审。淘汰和退回培训必填原因。历史 final_review 仍可由相同角色确认。
+- 开启 staff_onboarding 的 team_admin 可查本队 hr_review、training_review、in_training、lead_review、final_review、rejected 候选人的个人照、简历、证件正反面及证件号。优先核对档案 team_id，仅未分队时按招聘人团队判断。查看写入 staff_document_log，不增加审批动作，不放宽 HR 或培训员权限。
+- GET /api/staff/links 和 /api/staff/invite-links 对上述团队管理员按创建时间倒序返回本人及本队招聘人的链接。POST 可撤销同范围内尚未撤销的链接，代建必须传本队有效 hr_recruiter 的 recruiter_id。人事仅管理自己的链接。组长代号和 /api/permissions/* 仅限 admin。
 - 培训员仅在 training_review 和 in_training（含退回培训）可复核本团队 HR 招入者的自拍照、简历、证件正面和证件号，查看写入 staff_document_log。离开这两个阶段立即关闭全部附件和证件号访问。
 - 审核通过可填反馈，退回或拒绝必填原因，最多 500 字，保存在 staff_review_log.note。在训队列最近一次培训流转为 return_to_training 时，培训员可见 latest_feedback，重新送审或复训后标记消失。详情 events 仅展示入职流程动作、审核人、阶段、发号、时间及反馈。
 - 候选人资料与来源、培训后人员流动均在统计前排除 `source=legacy_import` 的批量导入老员工，明细、汇总、比率和 `rotacion.xlsx` 采用相同范围。来源为空的档案仍可纳入。花名册、工资核算和工作账号绑定不受影响。
@@ -656,7 +668,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - GET /api/staff/candidates?history=1 按 occurred_at 倒序，最多 500 条。trainer 仅查本队本人经手档案的审核和反馈，team_admin 仅查本队（含尚未分队的本队招聘档案），admin 可跨队并按 team_id 筛选。退回清空档案归属时保留审核时的团队。其他角色禁止查询。审核记录排除 blacklist_hit、证件、联系方式、收款和账号操作日志，培训员反馈中常见电话、邮箱及证件样式的值脱敏。响应使用 private, no-store。
 - action=approved 包括初审通过、确认培训、培训通过和转正式，returned 包括各阶段退回，rejected 为拒绝，all 同时包含其他允许的流程动作。date_from 和 date_to 按委内自然日取起始日零点至结束日次日零点的左闭右开区间。q 匹配姓名、培训号、工号或备注。记录展示档案当前状态和当前里程碑时间，事件时间与该次发号取自原日志。
 - training_confirm 首次写 training_issued_at，lead_approve 或 final_confirm 首次写 confirmed_at，已有值保留。存库为 naive UTC，候选人和审核记录由前端转换至 America/Caracas，花名册列表、详情和 nomina.xlsx 直接返回委内时间，精确到秒。空值不推算、不回填。
-- 仅 admin 可通过 PUT /api/staff/roster/<pid> 携带 revision 更正两项时间。接受委内日期（当天零点）或日期加时分、时分秒，日期与时间用 T 或空格分隔。空串或 null 清除，仅校验并更新提交字段，合并后入职不得早于培训。事务内向 staff_review_log 追加 edit_dates，记录操作者及修改前后的委内时间，不改原审核记录。入职时间仍参与既有绑定归属判断，更正时应核对实际入职日。
+- admin 和具备 users、manage 的本队 team_admin 可通过 PUT /api/staff/roster/<pid> 携带 revision 更正两项时间。接受委内日期（当天零点）或日期加时分、时分秒，日期与时间用 T 或空格分隔。空串或 null 清除，仅校验并更新提交字段，合并后入职不得早于培训。事务内向 staff_review_log 追加 edit_dates，记录操作者及修改前后的委内时间，不改原审核记录。入职时间仍参与既有绑定归属判断，更正时应核对实际入职日。
 - 仅系统管理员按 (lead_id, country) 设置全球唯一代号。新代号为 1–2 位大写 ASCII 字母或数字，旧代码保留至 8 位。正式工号 X-YYY 按国家独立行锁计数，从 1 或指定的更高起点起，至少三位补零，超过 999 顺延。修改代号保留序号下界，忽略中间空缺并跳过重名登录名。离职永久占号。配置代号时扫描历史最大号，手工补录命中本队有效代号的高序号时同步推进计数器。日常发号锁定计数器，按精确工号及有效登录名逐号检查冲突。
 - 审核与花名册详情仅展示同团队工作账号绑定历史，按委内瑞拉自然日汇总。员工历史操作记录链接跳至 `#/agent-report?accounts=…&start=…&end=…&team=…&staff=…`，日期固定、成员预筛，只有系统管理员可指定团队。查询依旧需要综合报表授权，链接不扩权。按日预筛不会裁剪日内分钟。
 - 独立 `#/staff-roster` 只向系统管理员和具有 users、manage 的本队管理员开放。按团队、状态、国家、组长、收款、账号、待审、关键词筛选分页，支持 revision 编辑、补开、重置、注销在职状态与审批。更换组长前先解绑。正式员工照片和简历按花名册权限访问，不依赖招聘开关。team_summary 为本团队全部正式档案的全局计数，filtered_total 按筛选统计。审批队列按团队集中展示。仅管理员或另具 export 权限的花名册管理者可按当前筛选导出发薪核对 XLSX，不受分页限制，包含工号、姓名、国家、组长、状态、个人号保留截止日、Binance ID、电话、招聘 RH、培训开始时间及入职时间，均按文本写入。

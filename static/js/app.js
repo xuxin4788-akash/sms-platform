@@ -453,6 +453,7 @@ function goLogin() {
 }
 
 function showLogin() {
+    document.getElementById('account-switch')?.remove();
     document.getElementById('login-form').hidden=false;
     document.getElementById('wrong-portal').hidden=true;
     clearAttendance();
@@ -472,6 +473,125 @@ function showLogin() {
     document.getElementById('main-layout').style.display = 'none';
 }
 
+function returnToAdmin() {
+    const hash=sessionStorage.getItem('admin-return') || '';
+    sessionStorage.removeItem('admin-return');
+    history.replaceState(null,'','/panel'+(hash.startsWith('#/')?hash:''));
+    location.reload();
+}
+
+async function exitImpersonation() {
+    try {
+        await api('/api/auth/impersonate/exit',{method:'POST'});
+        returnToAdmin();
+    } catch(error) { alert(error.message); }
+}
+
+function accountBar(user) {
+    document.getElementById('account-switch')?.remove();
+    const info=user.impersonation;
+    if(!info && user.role!=='admin') return;
+    const bar=document.createElement(info?'aside':'button');
+    bar.id='account-switch';
+    if(!info) {
+        bar.className='btn btn-secondary btn-sm';
+        bar.textContent='Cambiar cuenta';
+        bar.dataset.impersonate='';
+        document.querySelector('.topbar-right').prepend(bar);
+        return;
+    }
+    bar.className='switch-banner';
+    const details=document.createElement('strong');
+    details.translate=false;
+    details.textContent=info.admin_username+' → '+info.target_username+' ('+info.target_role+')';
+    bar.append(details);
+    for(const label of [
+        info.bypass_guards?'Sin bloqueos':'Vista real',
+        info.log_mode==='silent'?'Silencioso':'Con nota',
+        info.bypass_guards && info.real_must_change_password && 'Cambio de contraseña omitido',
+        info.bypass_guards && info.real_work_phase && 'Control de turno omitido'
+    ].filter(Boolean)) {
+        const span=document.createElement('span');
+        span.textContent=label;
+        bar.append(span);
+    }
+    const button=document.createElement('button');
+    button.className='btn btn-secondary';
+    button.textContent='Volver a Admin';
+    button.onclick=exitImpersonation;
+    bar.append(button);
+    document.querySelector('.main-content').prepend(bar);
+}
+
+document.addEventListener('click',async event=>{
+    const trigger=event.target.closest('[data-impersonate]');
+    if(!trigger || state.user?.role!=='admin' || state.user.impersonation) return;
+    const uid=trigger.dataset.impersonate;
+    const dialog=document.createElement('dialog');
+    dialog.id='switch-dialog';
+    dialog.innerHTML=`<form>
+        <h2>Cambiar cuenta</h2>
+        <fieldset ${uid?'hidden':''}>
+            <input name="q" type="search" placeholder="Usuario, nombre o número de empleado">
+            <select name="role"><option value="">Todos los roles</option></select>
+            <select name="team_id"><option value="">Todos los equipos</option></select>
+        </fieldset>
+        <select name="target" required translate="no" size="${uid?1:6}"></select>
+        <label><input name="bypass" type="checkbox" checked> Sin bloqueos</label>
+        <small>Desmarca para ver los bloqueos reales de turno y contraseña.</small>
+        <select name="mode"><option value="silent">Silencioso</option><option value="note">Con nota</option></select>
+        <input hidden name="note" maxlength="200" placeholder="Nota de auditoría sin datos sensibles">
+        <output role="alert"></output>
+        <div><button type="button" class="btn btn-secondary">Cancelar</button>
+        <button type="submit" class="btn btn-primary" disabled>Cambiar cuenta</button></div>
+    </form>`;
+    document.body.append(dialog);
+    const form=dialog.querySelector('form'),fields=form.elements, submit=dialog.querySelector('[type=submit]');
+    const status=dialog.querySelector('output'), target=fields.namedItem('target');
+    let seq=0, busy=false;
+    dialog.onclose=()=>dialog.remove();
+    dialog.oncancel=e=>{if(busy)e.preventDefault();};
+    dialog.querySelector('button').onclick=()=>{if(!busy)dialog.close();};
+    fields.mode.onchange=()=>fields.note.hidden=fields.mode.value!=='note';
+    async function load(){
+        const id=++seq;
+        submit.disabled=true;
+        target.replaceChildren();
+        status.textContent='';
+        const params=new URLSearchParams({q:fields.q.value,role:fields.role.value,team_id:fields.team_id.value});
+        if(uid) params.set('target_user_id',uid);
+        try {
+            const data=await api('/api/auth/impersonate/targets?'+params);
+            if(id!==seq || !dialog.open)return;
+            if(fields.role.length===1)for(const r of data.roles)fields.role.add(new Option(r,r));
+            if(fields.team_id.length===1)for(const t of data.teams){
+                const opt=new Option(t.username,t.id);
+                opt.translate=false;
+                fields.team_id.add(opt);
+            }
+            for(const u of data.targets)target.add(new Option([u.username,u.full_name,u.number,u.role].filter(Boolean).join(' · '),u.id));
+            submit.disabled=!target.length;
+            if(!target.length)status.textContent='Sin resultados';
+        } catch(error){if(id===seq)status.textContent=error.message;}
+    }
+    dialog.querySelector('fieldset').oninput=load;
+    form.onsubmit=async e=>{
+        e.preventDefault();
+        if(busy || !target.value || submit.disabled)return;
+        busy=submit.disabled=true;
+        form.inert=true;
+        try {
+            sessionStorage.setItem('admin-return',location.hash);
+            const body={target_user_id:Number(target.value), bypass_guards:fields.bypass.checked,
+                log_mode:fields.mode.value,note:fields.note.hidden?'':fields.note.value};
+            const result=await api('/api/auth/impersonate',{method:'POST',body});
+            location.replace(result.redirect);
+        } catch(error){status.textContent=error.message;busy=submit.disabled=form.inert=false;}
+    };
+    dialog.showModal();
+    await load();
+});
+
 function showMainApp() {
     if(!employeePortal && state.user.role==='staff_member')return location.replace('/empleado#/my-profile');
     if(employeePortal && state.user.role!=='staff_member'){
@@ -480,6 +600,7 @@ function showMainApp() {
         document.getElementById('wrong-portal').hidden=false;
         return;
     }
+    accountBar(state.user);
     if (WorkWatch.required(state.user)) return;
     if (location.pathname === '/login') {
         history.replaceState(history.state, '', '/panel' + location.search + location.hash);
@@ -577,6 +698,7 @@ async function refreshManagerMenu() {
             (state.currentPage === 'agent-report' &&
              before.permissions.includes('agent-report') !== user.permissions.includes('agent-report')) ||
             user.blocked_pages?.includes(state.currentPage)) navigateTo(state.currentPage);
+        if(state.currentPage==='work-quality' && !user.permissions.includes('work-quality'))navigateTo('dashboard');
         if (state.currentPage === 'users') {
             const field = document.querySelector('#add-user-country, #bulk-country');
             if (field?.getClientRects().length && !field.disabled && await usersPage?.refreshAgentPools() && field.isConnected && !field.disabled)
@@ -743,7 +865,7 @@ function canImport(user) {
 function staffOnly(role){return role==='hr_recruiter'||role==='trainer';}
 function canReview(user){
     return user && (staffOnly(user.role)||user.role==='admin'||
-        (user.staff_onboarding && user.role==='team_admin' && user.permissions?.includes('users')));
+        (user.staff_onboarding && user.role==='team_admin'));
 }
 function trainerCanNavigate(user, page) {
     return user?.role === 'trainer' && user.group_lead &&
@@ -884,7 +1006,6 @@ function navigateTo(page) {
             if (!requireAdmin(content)) break;
             pageAction('records', 'renderActivityFeed', [content], content); break;
         case 'work-quality':
-            if (!requireAdmin(content)) break;
             renderWorkQuality(content); break;
         case 'voice-cdr':
             pageAction('voice', 'renderVoiceCdr', [content], content); break;
@@ -1571,6 +1692,7 @@ function menuRestriction(role, id) {
     if (role === 'admin') return '';
     if (id === 'agent-report') return role === 'data_agent' ? 'Según asignación' : role === 'team_admin' ? '' : 'Solo gestión';
     if (role === 'data_agent') return ['records','email-records','voice-cdr','voice-cdr-stats','extension-stats'].includes(id) ? 'Según asignación' : 'Solo informe';
+    if (role === 'team_admin' && id === 'work-quality') return '';
     if (role === 'team_admin' && id === 'settlement') return 'Requiere permiso';
     if (['settlement','work-quality','activity','role-permissions','api-config','extensions',
          'team-api-select','email-pricing','all-teams'].includes(id)) return 'Solo admin';
@@ -1597,7 +1719,8 @@ function applyRoleSidebar(role, menu, perms, teamSettlement=false, agentVoice=fa
         let visible = Array.isArray(menu) ? menu.includes(id) : role === 'admin' ||
             perms.includes(id) || ['voice-cdr','voice-cdr-stats','voice-monitor'].includes(id);
         if (role === 'team_admin' && id === 'settlement') visible = granted;
-        if (role === 'team_admin' && id === 'agent-report') visible = perms.includes(id);
+        if (role === 'team_admin' && id==='agent-report') visible = perms.includes(id);
+        if (role !== 'admin' && id==='work-quality') visible = role==='team_admin' && perms.includes(id);
         if (role !== 'admin' && (blocked.includes(id) ||
             (['groups','email-records-team'].includes(id) && !perms.includes(id)))) visible = false;
         el.style.display = visible ? 'flex' : 'none';

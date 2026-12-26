@@ -1,5 +1,6 @@
 """Team-scoped imports. All mutations serialize on the same team as policy edits."""
 
+from auth.session import actor_lock_ids, verify_actor
 from datetime import datetime, timezone
 from functools import wraps
 from hashlib import sha256
@@ -202,12 +203,8 @@ def install(app, get_db, login_required):
                             related = sorted(r['id'] for r in body['rows'])
                         if path == 'clients/import':
                             body = clients.parse(request.files.get('file'))
-                        lock_users(db, uid, team, *related)
-                        if not db.execute(
-                            """SELECT 1 FROM users WHERE id=? AND role=? AND is_active=1
-                                AND deleted_at IS NULL AND session_token=?""",
-                            (uid, role, g.user['session_token']),
-                        ).fetchone():
+                        lock_users(db, *actor_lock_ids(g.user), team, *related)
+                        if not verify_actor(db, g.user, role=role):
                             raise PermissionError
                     if write and role == 'team_admin' and not business_policy.case_access(db, team):
                         raise PermissionError

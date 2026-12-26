@@ -295,14 +295,14 @@ async function mount(host) {
             let previous=null,source=new Set();
             view.innerHTML=`<form><label>Cliente<select name="client_id"><option value="">Todo el equipo</option>${options(clients.filter(c=>c.is_active))}</select></label>
                 <label>Tipo<select name="kind">${Object.keys(templates).map(k=>`<option value="${k}">${kinds[k]}</option>`).join('')}</select></label>
-                <label>Nombre<input name="name" required maxlength="120"></label>
+                <label>Nombre de la regla<input name="name" required maxlength="120"></label>
                 <strong data-classic hidden>JSON clásico</strong>
                 <fieldset data-editor hidden></fieldset>
                 <fieldset data-map hidden></fieldset>
                 <textarea name="spec" translate="no" spellcheck="false" rows="12" required></textarea>
                 ${button('Formatear JSON','format')}<button class="selected">Guardar nueva versión</button>
                 <output aria-live="polite"></output></form>`+
-                table(['Cliente','Tipo','Nombre','Versión','Estado','Acciones'],rules.map(r=>[
+                table(['Cliente','Tipo','Nombre de la regla','Versión','Estado','Acciones'],rules.map(r=>[
                     r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),esc(r.name),
                     r.version,r.is_active?badge('Activo'):'—',button('Ver','view',r.id)+
                     (intervals.has(r.id)?button('Copiar','copy',r.id):'')+(r.is_active?'':button('Activar','activate',r.id))]));

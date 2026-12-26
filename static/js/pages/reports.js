@@ -856,7 +856,8 @@ export function createPage({
     }
 
     async function renderWorkQuality(container) {
-        if (state.user.role !== 'admin') {
+        const admin=state.user.role==='admin';
+        if (!admin && !(state.user.role==='team_admin' && state.user.permissions.includes('work-quality'))) {
             container.innerHTML = '<div class="empty-state"><h3>Acceso denegado</h3></div>';
             return;
         }
@@ -868,7 +869,7 @@ export function createPage({
             if (state.workQuality.dateFrom) params.set('date_from', state.workQuality.dateFrom);
             if (state.workQuality.dateTo) params.set('date_to', state.workQuality.dateTo);
             params.set('stale_days', state.workQuality.staleDays || 7);
-            if (state.workQuality.team) params.set('team', state.workQuality.team);
+            if (admin && state.workQuality.team) params.set('team', state.workQuality.team);
             var data = await api('/api/admin/work-quality?' + params.toString());
             if (!pendingView?.isConnected) return;
             var accounts = data.accounts || [];
@@ -886,7 +887,7 @@ export function createPage({
             var filterHtml =
                 '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">Control de Calidad del Trabajo</h1>' +
                 '<div class="filter-row filter-row-multi">' +
-                '<select onchange="state.workQuality.team=this.value;renderWorkQuality(document.getElementById(\'page-content\'))">' + teamOpts + '</select>' +
+                (admin ? '<select onchange="state.workQuality.team=this.value;renderWorkQuality(document.getElementById(\'page-content\'))">' + teamOpts + '</select>'  : '') +
                 '<input type="date" lang="es" class="form-control" value="' + (state.workQuality.dateFrom || '') + '" onchange="state.workQuality.dateFrom=this.value">' +
                 '<span class="text-secondary filter-sep">a</span>' +
                 '<input type="date" lang="es" class="form-control" value="' + (state.workQuality.dateTo || '') + '" onchange="state.workQuality.dateTo=this.value">' +

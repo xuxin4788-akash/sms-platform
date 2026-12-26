@@ -1,4 +1,5 @@
-from flask import g, request, jsonify, send_file, session
+from auth.session import verify_actor
+from flask import g, request, jsonify, send_file
 from core.http_utils import json_body
 import extension_keys
 import business_policy
@@ -306,6 +307,8 @@ def install(app, deps, infinity):
     def my_extension():
         db = get_db()
         user = g.user
+        if not verify_actor(db, user, role='team_member'):
+            return jsonify(error='Acceso denegado'),403
         cc = _phone_country(db,user)
         if not cc or not user['extnumber']:
             return jsonify(error='Sin extensión autorizada / 暂无可用分机'),403
@@ -313,8 +316,8 @@ def install(app, deps, infinity):
         JOIN users u ON u.id=e.assigned_to AND LOWER(TRIM(u.extnumber))=LOWER(TRIM(e.extnumber))
         LEFT JOIN extension_secrets s ON s.extension_id=e.id
         WHERE u.id=? AND e.country=? AND u.team_creator_id=? AND u.role='team_member'
-        AND u.is_active=1 AND u.deleted_at IS NULL AND u.session_token=?""",
-            (user['id'],cc,user['team_creator_id'],session['session_token'])).fetchall()
+        AND u.is_active=1 AND u.deleted_at IS NULL""",
+            (user['id'],cc,user['team_creator_id'])).fetchall()
         if len(rows)!=1 or business_policy.load(db,user['id']).get('extension',rows[0]['id'])!=rows[0]['id']:
             return jsonify(error='Sin extensión autorizada / 暂无可用分机'),403
         row = rows[0]

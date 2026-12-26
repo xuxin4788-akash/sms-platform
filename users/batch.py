@@ -1,4 +1,5 @@
 """Users batch registration and domain helpers."""
+from auth.session import actor_lock_ids, session_fingerprint, verify_actor
 from types import SimpleNamespace
 import json
 import hashlib
@@ -7,7 +8,7 @@ import business_policy
 import work_watch
 from .permissions import STAFF_ROLES
 import sms_numbers
-from flask import g, jsonify, request, session
+from flask import g, jsonify, request
 from database.locks import lock_users
 from staff.bindings import lock_lifecycle
 from . import stages as account_stages
@@ -36,10 +37,8 @@ def _password_file(rows):
 
 def _lock_batch(db, targets=()):
     # Policy writes also lock the manager. Recheck session and role after waiting.
-    lock_users(db, g.user['id'], *targets)
-    actor = db.execute('''SELECT * FROM users WHERE id=? AND is_active=1
-                          AND deleted_at IS NULL AND role=? AND session_token=?''',
-                       (g.user['id'], g.user['role'], session['session_token'])).fetchone()
+    lock_users(db, *actor_lock_ids(g.user), *targets)
+    actor = verify_actor(db, g.user)
     if not actor:
         db.rollback()
         return jsonify(error='Sesión caducada'), 401
@@ -507,7 +506,7 @@ def install(app, deps, accounts):
             return jsonify(error='Selección no autorizada'), 403
 
         signer = URLSafeTimedSerializer(app.secret_key, salt='account-batch-v1')
-        state = json.dumps([g.user['id'], session['session_token'], rows], sort_keys=True)
+        state = json.dumps([g.user['id'], session_fingerprint(g.user), rows], sort_keys=True)
         digest = hmac.new(signer.secret_key, state.encode(), hashlib.sha256).hexdigest()
         if preview:
             response = jsonify(confirmation=signer.dumps(digest), usernames=[r['username'] for r in rows])
@@ -788,7 +787,7 @@ def install(app, deps, accounts):
                 targets.append(int(value))
             except (TypeError, ValueError, OverflowError):
                 continue
-        lock_lifecycle(db, targets, current['id'])
+        lock_lifecycle(db, targets, *actor_lock_ids(current))
         if any(db.execute("SELECT 1 FROM users WHERE id=? AND role='staff_member'",(target,)).fetchone()
                for target in targets):
             return jsonify(error='Rol restringido'),403

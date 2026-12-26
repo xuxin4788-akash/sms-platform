@@ -43,3 +43,11 @@ def create_account(db,p,*,password_hash=None):
     if not row:
         raise StaffError(409)
     db.execute('UPDATE staff_profiles SET portal_user_id=? WHERE id=?',(row['id'],p['id']))
+
+
+def portal_summaries(db):
+    """Only active, eligible employee identities for the administrator picker."""
+    rows = db.execute("""SELECT portal_user_id,number,full_name,enabled,resigned_at,portal_access_until
+        FROM staff_profiles WHERE stage='confirmed' AND portal_user_id IS NOT NULL""").fetchall()
+    return {p['portal_user_id']: dict(number=p['number'], full_name=p['full_name'], resigned=bool(p['resigned_at']))
+            for p in rows if not expired(p) and (p['enabled'] or (p['resigned_at'] and p['portal_access_until']))}

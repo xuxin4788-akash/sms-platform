@@ -24,6 +24,7 @@ export async function openStaffDocuments(parent, profile, viewer) {
     const get = selector => panel.querySelector(selector);
     get('h3').textContent=profile.number+' · '+profile.full_name;
     get('p').textContent=t('Cuentas vinculadas','已绑定账户')+' · '+(profile.bindings.map(b=>b.username).join(', ')||'—');
+    if (viewer.role==='team_admin') get('p.text-secondary + p').remove();
     get('button').onclick=()=>panel.close();
     panel.showModal();
     const form=get('form'), status=get('[role=status]'), preview=get('[data-preview]');
@@ -54,6 +55,10 @@ export async function openStaffDocuments(parent, profile, viewer) {
             const saved=info.fields.includes(key);
             line.innerHTML=`<label style="display:block">${title} · <small></small>
                 <input class="form-control" name="${key}" ${key==='identity'?'type="text" maxlength="64" autocomplete="off" spellcheck="false"':'type="file" accept="image/jpeg,image/png,image/webp"'}></label>`;
+            if (viewer.role==='team_admin' && key!=='identity') {
+                if (!saved) continue;
+                line.querySelector('input').remove();
+            }
             if(key==='identity') line.insertAdjacentHTML('beforeend','<small>Use 4 a 48 letras o dígitos. Se eliminan espacios, puntos, comas y guiones.</small>');
             line.querySelector('small').textContent=saved?(key==='identity'?info.masked:t('Guardado','已保存')):t('Pendiente','待补充');
             if (saved) {
@@ -103,6 +108,7 @@ export async function openStaffDocuments(parent, profile, viewer) {
             }
             if (!Array.from(body.keys()).length) {status.textContent=t('Sin cambios','未填写新资料');return;}
             body.set('version',info.version);
+            body.set('revision',info.revision);
             run(async()=>{
                 await call('save',body);
                 if (valid()) await load(t('Guardado','已保存'));

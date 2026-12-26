@@ -3,6 +3,7 @@ import os
 import tempfile
 import time
 import logging
+from auth.session import actor_lock_ids, impersonating, verify_actor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -60,6 +61,10 @@ def session_user(db, uid):
 
 
 def guard():
+    if getattr(g,'impersonate_bypass',False):
+        if request.endpoint=='work_shift' and request.method=='POST':
+            return jsonify(error='Acceso denegado'),403
+        return
     if not g.watch_enabled:
         if request.endpoint in ('work_shift','work_pulse'):
             return jsonify(error='Control desactivado / 未开启班次监控',watch_disabled=True),403
@@ -71,6 +76,8 @@ def guard():
 
 def touch(db, kind):
     """Keep observation failures inside the caller's business transaction."""
+    if impersonating():
+        return
     saved = False
     try:
         user = getattr(g, 'user', None)
@@ -109,7 +116,9 @@ def touch(db, kind):
 
 def shift(db, user, target):
     uid, team = user['id'], user['team_creator_id']
-    lock_users(db, uid, team)
+    if impersonating() and g.impersonate_bypass:
+        return jsonify(error='Acceso denegado'),403
+    lock_users(db, *actor_lock_ids(user), team)
     if not current(db, user):
         return jsonify(error='Sesión expirada'),401
     if business_policy.load(db,team).get('work_watch') is not True:
@@ -132,10 +141,12 @@ def shift(db, user, target):
             AND anchor>=? AND kind IN ('lost','logout') AND recovered IS NULL""",(now,uid,team,day))
         db.execute("UPDATE work_watch SET phase='break',kind='lunch',since_ms=?,last_ms=? WHERE uid=? AND team=?",
                    (now,now,uid,team))
-        db.execute("UPDATE users SET session_token=NULL WHERE id=?",(uid,))
+        if not impersonating():
+            db.execute("UPDATE users SET session_token=NULL WHERE id=?",(uid,))
         emit(db,uid,team,'lunch',now,now)
         db.commit()
-        session.clear()
+        if not impersonating():
+            session.clear()
         return jsonify(phase='lunch',deadline=now+LUNCH_MS)
     if lunch:
         start = row['since_ms']
@@ -160,10 +171,7 @@ def epoch(dt):
 
 
 def current(db, user):
-    from flask import session
-    return db.execute("""SELECT id FROM users WHERE id=? AND team_creator_id=? AND role='team_member'
-        AND session_token=? AND is_active=1 AND deleted_at IS NULL""",
-        (user['id'],user['team_creator_id'],session.get('session_token'))).fetchone()
+    return verify_actor(db, user, role='team_member', team_id=user['team_creator_id'])
 
 
 # One local Compose volume shared by all Gunicorn workers and the scanner.
@@ -208,6 +216,8 @@ def remember(uid, team, beat, now):
 
 def pulse(db, user, now, reset=False, login=False, leaving=False, regular=False):
     """Caller serializes on the user. Never treat a heartbeat as work."""
+    if impersonating():
+        return
     uid, team = user['id'], user['team_creator_id']
     if user['role']!='team_member' or not team:
         return

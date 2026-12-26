@@ -85,3 +85,11 @@ test('switching from XLSX to CSV clears the saved sheet without changing the ori
     assert.equal(state.columns.paid_at,undefined);
     assert.equal(spec.sheet_name,'Pagos');
 });
+
+test('rule labels distinguish rule names from personal names',()=>{
+    const read=path=>require('node:fs').readFileSync(__dirname+'/../static/js/'+path,'utf8');
+    const page=read('pages/cases.js');
+    assert.match(page,/<label>Nombre de la regla<input name="name"/);
+    assert.match(page,/'Tipo','Nombre de la regla','Versión'/);
+    assert.match(read('labels.js'),/['"]Nombre de la regla['"]:\s*['"]规则名称['"]/);
+});

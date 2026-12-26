@@ -2,6 +2,7 @@
 const WorkWatch = (() => {
     let clear = () => {}, details = () => {};
     function notify(user) {
+        if (user.impersonation) return;
         try {
             localStorage.removeItem('watch-beat:'+user.id);
             localStorage.setItem('watch-change:'+user.id,String(Date.now()));
@@ -33,6 +34,7 @@ const WorkWatch = (() => {
             controls.append(b);
             return b;
         }
+        if(user.impersonation)button(smsText('Volver a Admin','切回总管理员'),exitImpersonation);
         button(smsText('Salir','退出登录'),logout);
         const change=async phase=>{
             await api('/api/work/shift',{method:'POST',headers:{'Content-Type':'application/json','X-Work-User':String(user.id)},body:{phase}});
@@ -160,6 +162,7 @@ const WorkWatch = (() => {
             return api(url, { ...options, signal: ctrl.signal }).finally(() => clearTimeout(abort));
         }
         async function pulse(regular, headers) {
+            if (user.impersonation) return {phase:user.work_phase,deadline:user.lunch_deadline};
             const key='watch-beat:'+user.id;
             const send=async()=>{
                 if (disposed) return null;
@@ -224,7 +227,7 @@ const WorkWatch = (() => {
                 if (worker) btn.textContent=t('Verificar turno','核对班次');
                 else { badge.hidden=false; badge.textContent='!'; }
             } finally {
-                if (!disposed && token===seq) timer=setTimeout(()=>refresh(undefined,true),worker?15000:10000);
+                if (!disposed && token===seq && !(worker && user.impersonation)) timer=setTimeout(()=>refresh(undefined,true),worker?15000:10000);
             }
         }
         function open(query='') {

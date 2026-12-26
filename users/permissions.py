@@ -14,6 +14,7 @@ STAFF_ROLES = ('hr_recruiter', 'trainer')
 
 # Available menu pages that can be assigned
 AVAILABLE_PAGES = [
+    {'id': 'work-quality', 'label': 'Calidad del Trabajo', 'icon': 'grid'},
     {'id': 'agent-report', 'label': 'Resumen de agentes', 'icon': 'grid'},
     {'id': 'dashboard', 'label': 'Panel Principal', 'icon': 'grid'},
     {'id': 'contacts', 'label': 'Contactos', 'icon': 'users'},
@@ -59,6 +60,7 @@ ADMIN_ONLY_PAGES = {'api-config', 'extensions',
 DEFAULT_ROLE_PERMISSIONS = {
     'admin': [p['id'] for p in AVAILABLE_PAGES] + ['role-permissions'],
     'team_admin': [
+        'work-quality',
         'dashboard', 'contacts', 'groups', 'templates', 'send', 'records',
         'email', 'email-records', 'email-records-team', 'email-replies', 'content-search', 'users',
         'my-account', 'my-team', 'all-teams', 'retention', 'email-senders',
@@ -81,7 +83,7 @@ RETIRED_PAGE_IDS = ('calls', 'webphone-stats', 'sip-trunks', 'client-trunks')
 # Sidebar preferences are never consulted by authorization decorators.
 ROLE_MENU_IDS = [p['id'] for p in AVAILABLE_PAGES] + [
     'voice-cdr', 'voice-cdr-stats', 'extension-stats', 'voice-monitor',
-    'settlement', 'work-quality', 'activity', 'role-permissions', 'team-api-select', 'ai-assist']
+    'settlement', 'activity', 'role-permissions', 'team-api-select', 'ai-assist']
 ROLE_MENU_KEY = 'sidebar.role.'
 
 

@@ -50,6 +50,20 @@ class WatchBrowser(unittest.TestCase):
                 page.fill('#login-password','sample123')
                 page.press('#login-password','Enter')
                 return page
+            manager=login('watchadmin')
+            for bypass in (True,False):
+                manager.click('#account-switch.btn')
+                manager.select_option('#switch-dialog [name=target]',str(ids['worker']))
+                manager.locator('#switch-dialog [name=bypass]').set_checked(bypass)
+                manager.click('#switch-dialog [type=submit]')
+                if bypass:
+                    manager.wait_for_selector('.switch-banner')
+                    self.assertFalse(manager.locator('#shift-required').count())
+                    manager.click('.switch-banner button')
+                else:
+                    manager.click('#shift-required button:has-text("Volver a Admin")')
+                manager.wait_for_selector('#account-switch.btn')
+            manager.close()
             worker = login('worker')
             worker.wait_for_selector('#shift-required')
             worker.keyboard.press('Escape')
@@ -139,6 +153,12 @@ class WatchBrowser(unittest.TestCase):
                 page.evaluate("WorkWatch.mount({role:'team_member',work_watch:false,id:8})")
                 self.assertEqual(page.evaluate('pulses'),0)
                 self.assertFalse(page.locator('#work-watch').count())
+                page.evaluate("""WorkWatch.mount({role:'team_member',work_watch:true,id:8,
+                    impersonation:{bypass_guards:false},work_phase:'working'})""")
+                page.click('#work-watch')
+                self.assertTrue(page.locator('[data-lunch]').is_visible())
+                self.assertEqual(page.evaluate('pulses'),0)
+                self.assertFalse(page.evaluate('!!window.tick'))
                 page.evaluate("WorkWatch.mount({role:'team_member',work_watch:true,id:8})")
                 page.wait_for_function('!!window.tick')
             pages[0].evaluate("localStorage.clear()")

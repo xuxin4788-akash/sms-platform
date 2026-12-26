@@ -1,4 +1,5 @@
 """Multipart intake and binary previews. Authenticate the whole object before streaming."""
+from auth.session import verify_actor
 from datetime import datetime
 from io import BytesIO
 import json
@@ -148,9 +149,10 @@ def allowed(db,user,p,permissions):
             'SELECT id FROM users WHERE id=? AND team_creator_id=?',
             (p['recruiter_id'],user['team_creator_id'])).fetchone():
         return basic | sensitive
-    if (role=='team_admin' and stage in ('lead_review','final_review')
-            and p['team_id'] in {t['id'] for t in teams(db,user,permissions)}):
-        return basic
+    if role=='team_admin' and stage in ('hr_review','training_review','in_training','lead_review','final_review','rejected'):
+        if p['team_id']==team or (p['team_id'] is None and db.execute(
+                'SELECT id FROM users WHERE id=? AND team_creator_id=?',(p['recruiter_id'],team)).fetchone()):
+            return basic | sensitive | {'back'}
     return set()
 
 
@@ -194,9 +196,8 @@ def install(app,get_db,login_required,permissions):
                 audit('unavailable')
                 raise
             # Access may have changed while fetching a private object.
-            fresh = db.execute("SELECT * FROM users WHERE id=? AND is_active=1 AND deleted_at IS NULL",
-                               (user['id'],)).fetchone()
-            if not fresh or fresh['session_token']!=user['session_token'] or fresh['role']!=user['role']:
+            fresh = verify_actor(db,user)
+            if not fresh:
                 audit('denied')
                 raise StaffError(403)
             user = dict(fresh)

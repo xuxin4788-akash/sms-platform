@@ -21,6 +21,12 @@ export async function api(url, options = {}) {
     const res = await fetch(url, config);
     let data = {};
     try { data = await res.json(); } catch (e) { data = {}; }
+    if (res.status===409 && data.impersonation_ended) {
+        const message='Cuenta no disponible';
+        window.alert(window.panelText?.(message) || message);
+        window.returnToAdmin();
+        throw new Error(message);
+    }
     if (res.status === 401) {
         session.expired(data.error);
         throw new Error(data.error || 'Sesion expirada');

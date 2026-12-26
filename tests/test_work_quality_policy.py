@@ -51,6 +51,20 @@ class WorkQuality(base.PolicyTest):
         path = '/api/admin/work-quality?date_from='+day+'&date_to='+day
         with client.session_transaction() as sess:
             sess.update(user_id=left,role='team_admin',session_token='ok')
+        own=client.get(path+'&team='+str(right))
+        self.assertEqual(own.status_code,200)
+        self.assertEqual({r['user_id'] for r in own.json['accounts']},set(callers+[sender]))
+        self.assertEqual([t['team_id'] for t in own.json['team_choices']],[left])
+        self.assertNotIn('peer',own.text)
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("UPDATE users SET permissions='[]' WHERE id=?",(left,))
+            db.execute('INSERT INTO explicit_menu(uid) VALUES (?)',(left,))
+            db.commit()
+        self.assertEqual(client.get(path).status_code,403)
+        self.assertNotIn('work-quality',client.get('/api/auth/me').json['user']['permissions'])
+        with client.session_transaction() as sess:
+            sess.update(user_id=peer,role='team_member',session_token='ok')
         self.assertEqual(client.get(path).status_code,403)
         with client.session_transaction() as sess:
             sess.update(user_id=root,role='admin',session_token='ok')

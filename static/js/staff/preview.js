@@ -14,7 +14,7 @@ export function preview(dialog,person){
     const fields=person.preview_fields;
     const keys=['resume','portrait','front','back'].filter(k=>fields.includes(k));
     if(fields.includes('identity')) keys.push('compare');
-    if(fields.includes('back'))keys.push('identity');
+    if(fields.includes('identity') && (fields.includes('back') || viewer.role==='team_admin'))keys.push('identity');
     panel.innerHTML='<div class="hire-actions">'+keys.map(k=>`<button data-preview="${k}">${titles[k]}</button>`).join('')+
         '</div><div data-media><p>Selecciona un documento para verlo.</p></div>';
     const target=panel.querySelector('[data-media]');

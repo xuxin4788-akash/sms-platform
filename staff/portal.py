@@ -1,4 +1,5 @@
 """Scoped read models and atomic changes for the employee portal and roster."""
+from auth.session import actor_lock_ids
 from datetime import datetime, timedelta
 from io import BytesIO
 import secrets
@@ -198,7 +199,7 @@ def install(app,get_db,login_required,permissions):
             return {r['account_id']:r['id'] for r in db.execute(
                 'SELECT account_id,id FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',(pid,)).fetchall()}
         bindings = live()
-        lock_users(db,g.user['id'],p['team_id'],p['portal_user_id'],lead,*bindings)
+        lock_users(db,*actor_lock_ids(g.user),p['team_id'],p['portal_user_id'],lead,*bindings)
         fresh = workflow.profile(db,pid,True)
         authorize(fresh,current_user(db))
         if live()!=bindings or fresh['portal_user_id']!=p['portal_user_id'] or fresh['team_id']!=p['team_id']:
@@ -399,7 +400,7 @@ def install(app,get_db,login_required,permissions):
                            portal_user_id=p['portal_user_id'],expired=accounts.expired(p),resign_reason=p['resign_reason'],
                            requests=requests_for(db,"c.profile_id=? AND c.status='pending'",(pid,)))
         data = payload()
-        dates = reviews.date_fields(g.user,data)
+        dates = reviews.date_fields(g.user,data,roster=True)
         lead = integer(data,'lead_id') if data.get('lead_id') is not None else None
         p,bindings = managed(db,pid,True,lead)
         if integer(data,'revision')!=p['revision']:

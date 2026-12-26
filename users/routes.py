@@ -1,4 +1,5 @@
 """Users routes registration and domain helpers."""
+from auth.session import actor_lock_ids
 from types import SimpleNamespace
 import business_policy
 from . import stages as account_stages
@@ -503,7 +504,7 @@ def install(app, deps):
         if category_id is None and not (data.get('category_id') is not None and str(data.get('category_id')).strip() != ''):
             category_id = get_default_category_id()
         if 'stage_id' in data:
-            lock_users(db,current['id'],team_creator_id)
+            lock_users(db,*actor_lock_ids(current),team_creator_id)
         if team_creator_id and not _team_available_for_assignment(db, team_creator_id):
             return jsonify({'error': 'El equipo seleccionado no existe'}), 400
         if role in STAFF_ROLES:
@@ -579,7 +580,7 @@ def install(app, deps):
         current = g.user
         db = get_db()
         if current['role'] == 'team_admin' and (data.get('assign_extension') or data.get('release_extension')):
-            lock_lifecycle(db, [user_id], current['id'])
+            lock_lifecycle(db, [user_id], *actor_lock_ids(current))
             denial = _lock_batch(db,[user_id])
             if denial:
                 return denial
@@ -590,7 +591,7 @@ def install(app, deps):
             if 'stage_id' in data and current['role']=='admin':
                 prior=db.execute('SELECT team_creator_id FROM users WHERE id=?',(user_id,)).fetchone()
                 previous_team=prior['team_creator_id'] if prior else None
-            lock_lifecycle(db, [user_id], current['id'], parent, previous_team)
+            lock_lifecycle(db, [user_id], *actor_lock_ids(current), parent, previous_team)
         user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not user:
             return jsonify({'error': 'Usuario no encontrado'}), 404
@@ -807,7 +808,7 @@ def install(app, deps):
         db = get_db()
         if user_id == current['id']:
             return jsonify({'error': 'No puede eliminar su propia cuenta'}), 400
-        lock_lifecycle(db, [user_id], current['id'])
+        lock_lifecycle(db, [user_id], *actor_lock_ids(current))
         user = db.execute("SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user_id,)).fetchone()
         if not user:
             return jsonify({'error': 'Usuario no encontrado'}), 404

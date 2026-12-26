@@ -115,6 +115,8 @@ class AttachmentPolicy(base.PolicyTest):
             team=ids['boss']
             db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
                        (team,team,'{"staff_onboarding":true}'))
+            db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
+                       (ids['cross'],ids['cross'],'{"staff_onboarding":true}'))
             db.execute("UPDATE users SET team_creator_id=? WHERE role IN ('hr_recruiter','trainer')",(team,))
             for name in ('lead','lead2'):
                 a.access_policy.replace(db,ids['boss'],ids[name],ids['boss'],[a.access_policy.LEAD])
@@ -190,6 +192,19 @@ class AttachmentPolicy(base.PolicyTest):
         def step(actor,revision,action,**kw):
             res=clients[actor].post(S+'candidates/'+pid+'/review',json=dict(action=action,revision=revision,**kw))
             self.assertEqual(res.status_code,200)
+        def own_team():
+            detail=clients['boss'].get(S+'candidates/'+pid)
+            self.assertEqual(detail.status_code,200)
+            if detail.json['stage'] in ('training_review','in_training','rejected'):
+                self.assertTrue(detail.json['preview_only'])
+                self.assertFalse(detail.json['can_review'])
+                self.assertNotIn('blacklist_alert',detail.json)
+                self.assertNotIn('events',detail.json)
+            self.assertEqual(set(detail.json['preview_fields']),{'portrait','front','back','identity','resume'})
+            for field in ('identity','front','portrait','resume'):
+                view('boss',field)
+                view('cross',field,403)
+        own_team()
         view('hr','identity')
         step('hr',1,'hr_approve')
         self.assertEqual(clients['hr'].post(S+'candidates/'+pid+'/review',
@@ -197,17 +212,15 @@ class AttachmentPolicy(base.PolicyTest):
         for field in ('identity','front'):
             view('hr',field,403)
             view('trainer',field)
+        own_team()
         step('trainer',2,'training_confirm')
         view('trainer','portrait')
         for field in ('identity','front'):
             view('trainer',field)
             view('hr',field,403)
+        own_team()
         step('trainer',3,'training_pass',team_id=ids['boss'],lead_id=ids['lead'])
-        for who in ('boss',):
-            for field in ('portrait','resume'):
-                view(who,field)
-            for field in ('front','identity'):
-                view(who,field,403)
+        own_team()
         for who in ('trainer','lead','lead2','cross','agent'):
             view(who,'resume',403)
         # Close onboarding during the object read without changing the reviewer's token.
@@ -227,6 +240,7 @@ class AttachmentPolicy(base.PolicyTest):
                 db.execute('UPDATE business_access SET settings=? WHERE uid=?',('{"staff_onboarding":true}',team))
                 db.commit()
         step('boss',4,'reject',reason='test')
+        own_team()
         view('lead','portrait',403)
         view('hr','resume')
         view('rootstaff','front')
@@ -246,7 +260,7 @@ class AttachmentPolicy(base.PolicyTest):
             self.assertEqual(snapshot(),before)
             for table,condition,n in [('staff_attachments','deleted_at IS NOT NULL',3),
                     ('staff_review_log',"action='attachment_cleanup'",3),('staff_review_log',"action='reject'",1),
-                    ('staff_blacklist','1=1',1),('staff_document_log',"operation='view' AND field='identity'",4)]:
+                    ('staff_blacklist','1=1',1),('staff_document_log',"operation='view' AND field='identity'",9)]:
                 self.assertEqual(db.execute(f'SELECT count(*) AS n FROM {table} WHERE {condition}').fetchone()['n'],n)
             self.assertTrue(db.execute("SELECT 1 FROM staff_document_log WHERE operation='denied'").fetchone())
 

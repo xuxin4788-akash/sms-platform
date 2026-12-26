@@ -1,4 +1,5 @@
 """Onboarding state transitions. Lock users first, profile second, counters last."""
+from auth.session import actor_lock_ids, verify_actor
 from datetime import datetime
 from uuid import uuid4
 
@@ -35,15 +36,13 @@ def integer(data, name, minimum=1, maximum=2147483647):
 
 def actor_lock(db, user, *ids):
     if user['role']=='admin':
-        lock_users(db,user['id'],*ids)
+        lock_users(db,*actor_lock_ids(user),*ids)
     else:
         team = user['id'] if user['role']=='team_admin' else user['team_creator_id']
-        lock_users(db,user['id'],team,*ids)
+        lock_users(db,*actor_lock_ids(user),team,*ids)
         if not business_policy.onboarding_enabled(db,team):
             raise StaffError(403)
-    if not db.execute("""SELECT id FROM users WHERE id=? AND role=? AND is_active=1
-                         AND deleted_at IS NULL AND session_token=?""",
-                      (user['id'],user['role'],user['session_token'])).fetchone():
+    if not verify_actor(db, user):
         raise StaffError(403)
 
 
@@ -76,8 +75,8 @@ def scope(db, user, permissions):
     if role=='team_admin' and teams(db,user,permissions):
         # A manual application needs a second reviewer, but never a global final review.
         return """(stage IN ('lead_review','final_review') AND team_id=?) OR
-            (stage='hr_review' AND invite_link_id IS NULL AND EXISTS (
-             SELECT 1 FROM users r WHERE r.id=staff_profiles.recruiter_id AND r.team_creator_id=?))""",(uid,uid)
+            (stage='hr_review' AND invite_link_id IS NULL AND (team_id IS NULL OR team_id=?) AND EXISTS (
+             SELECT 1 FROM users r WHERE r.id=staff_profiles.recruiter_id AND r.team_creator_id=?))""",(uid,uid,uid)
     raise StaffError(403)
 
 

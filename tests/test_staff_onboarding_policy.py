@@ -612,26 +612,20 @@ class LeadCodes(base.PolicyTest):
         toggle(True)
         for uid in blocked:
             forbidden(client(uid))
+        forbidden(boss)
         for row in (ve,dict(lead_id=lead,country='bo',code='b2')):
-            self.assertEqual(boss.post(K,json=row).status_code,200)
-        codes=boss.get(K+'?team_id='+str(other)).json['codes']
+            self.assertEqual(admin.post(K,json=row).status_code,200)
+        codes=[c for c in admin.get(K).json['codes'] if c['lead_id']==lead]
         self.assertEqual({(r['lead_id'],r['country'],r['code']) for r in codes},
                          {(lead,'ve','X'),(lead,'bo','B2')})
         self.assertEqual(len(admin.get(K).json['codes']),3)
         for uid in (outside,root,other):
             self.assertEqual(boss.post(K,json=dict(ve,lead_id=uid)).status_code,403)
         for code in ('Z','B2'):
-            conflict=boss.post(K,json=dict(ve,code=code))
+            conflict=admin.post(K,json=dict(ve,code=code))
             self.assertEqual(conflict.status_code,409)
             self.assertEqual(conflict.json,dict(error='Código no disponible / 代号已被占用'))
-        self.assertEqual(boss.post(K,json=dict(ve,next_seq=9)).status_code,409)
-        from staff import workflow
-        lock=workflow.actor_lock
-        def revoke(db,*args):
-            lock(db,*args)
-            db.execute("UPDATE users SET permissions='[]' WHERE id=?",(team,))
-        with patch.object(workflow,'actor_lock',revoke):
-            self.assertEqual(boss.post(K,json=dict(ve,next_seq=12)).status_code,403)
+        self.assertEqual(admin.post(K,json=dict(ve,next_seq=9)).status_code,409)
         toggle(False)
         forbidden(boss)
         self.assertEqual(admin.post(K,json=dict(ve,next_seq=11)).status_code,200)
@@ -1224,6 +1218,9 @@ class EmployeePortal(base.PolicyTest):
                     db=a.get_db()
                     db.execute("UPDATE staff_profiles SET stage='final_review',lead_id=? WHERE id=?",(ids['lead'],pid))
                     db.commit()
+                self.assertIn('identity',call('boss',C+'/'+pid)['preview_fields'])
+                call('boss',S+'/'+pid+'/attachments/identity')
+                call('other',S+'/'+pid+'/attachments/identity',status=403)
                 approval=dict(action='final_confirm',revision=4)
             if missing:
                 call('boss',path,approval,409)
@@ -1504,12 +1501,12 @@ class EmployeePortal(base.PolicyTest):
         self.assertEqual(call('boss',path)['notes'],'Memo')
         rev=call('boss',path)['revision']
         dates=dict(revision=rev,training_issued_at='2025-01-02T19:30',confirmed_at='2025-01-03 21:04:05')
-        for who in ('boss','hr','lead','coach','work'):
+        for who in ('hr','lead','coach','work'):
             call(who,path,dates,403,'PUT')
-        call('root',path,dict(dates,confirmed_at='2025-01-01'),400,'PUT')
+        call('boss',path,dict(dates,confirmed_at='2025-01-01'),400,'PUT')
         call('root',path,dict(dates,confirmed_at='2025-02-30'),400,'PUT')
-        call('root',path,dates,method='PUT')
-        call('root',path,dates,409,'PUT')
+        call('boss',path,dates,method='PUT')
+        call('boss',path,dates,409,'PUT')
         call('root',path,dict(revision=rev+1,training_issued_at='2025-01-04'),400,'PUT')
         for record in (call('boss',path),call('boss',R+'?q=001234')['profiles'][0]):
             self.assertEqual(record['training_issued_at'],'2025-01-02 19:30:00')
@@ -1521,7 +1518,7 @@ class EmployeePortal(base.PolicyTest):
             self.assertEqual(str(row['confirmed_at']),'2025-01-04 01:04:05')
             audits=db.execute("SELECT actor,note FROM staff_review_log WHERE action='edit_dates' AND profile_id=?",(pid,)).fetchall()
             self.assertEqual(len(audits),1)
-            self.assertEqual(audits[0]['actor'],ids['root'])
+            self.assertEqual(audits[0]['actor'],ids['boss'])
             self.assertIn('2025-01-03 21:04:05',audits[0]['note'])
         for who in ('boss','coach','root','hr','lead','work'):
             res=clients[who].get(C+'?history=1')
