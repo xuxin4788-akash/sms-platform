@@ -32,6 +32,7 @@
 | 面板基础层 | core/assets.py、templates/index.html、static/js/core/ | 资源版本、登录失效、签到、双语和委内瑞拉时间 |
 | 导航与首屏 | static/js/app.js | 登录、签到、导航、仪表盘、页面加载与统一弹窗。初始化不加载业务页 |
 | 报表页面 | static/js/pages/reports.js | 用量、账户、团队、结算、工作质量、图表、导出与个人浮窗设置 |
+| 报表文件下载 | static/js/core/download.js | 网页触发浏览器下载，安卓等待 MobileNative.saveFile 返回，由原生桥接层提示保存位置或分享方式。调用方保留截断提示并处理失败。 |
 | 配置页面 | static/js/pages/config.js | 团队 API、角色菜单、统一配置、留存、清理和 AI 助手 |
 | 用户管理页面 | static/js/pages/users.js | 按路由加载、角色搜索、批量建号、改密、导出、分机和 StaffUI |
 | 联系人和分组页面 | static/js/pages/contacts.js、groups.js | 首次加载、快速切换、联系人卡片、分组编辑和导入导出 |

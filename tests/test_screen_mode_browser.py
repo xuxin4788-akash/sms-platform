@@ -28,7 +28,12 @@ const shell = {
   fileAbort: async o => { __shell.files[o.id].aborted = true; },
 };
 window.Capacitor = {getPlatform: () => 'android', isNativePlatform: () => true,
-  isPluginAvailable: n => n === 'AppShell', Plugins: {AppShell: shell}};
+  isPluginAvailable: n => n === 'AppShell', Plugins: {AppShell: shell, App: {
+    addListener: async (name, handler) => {
+      __shell[name] = handler;
+      return {remove: () => delete __shell[name]};
+    }
+  }}};
 """
 
 
@@ -99,6 +104,12 @@ class ScreenModeBrowser(unittest.TestCase):
             boss.locator('.topbar').wait_for(state='visible')
             self.assertEqual(calls(boss)[-1], ['immersive', False])
 
+            boss.click('#fullscreen-btn')
+            boss.evaluate('__shell.backButton()')
+            boss.locator('.topbar').wait_for(state='visible')
+            boss.wait_for_function("!__shell.backButton")
+            self.assertEqual(calls(boss)[-1], ['immersive', False])
+
             # Blob downloads (revoked right after click) are streamed to the native plugin.
             boss.evaluate("""() => {
                 const a = document.createElement('a');
@@ -113,6 +124,50 @@ class ScreenModeBrowser(unittest.TestCase):
             self.assertEqual(saved['mime'], 'text/csv')
             self.assertEqual(b''.join(base64.b64decode(p) for p in saved['parts']), b'id,name\n1,Ana\n')
             boss.locator('.toast', has_text='Download/registros_sms.csv').wait_for()
+
+            # The record export must wait for native storage, including late failures.
+            path = '/api/sms/records/export?fixture=1'
+            payload = b'a' * (768 * 1024) + b'end'
+            def csv(route):
+                route.fulfill(body=payload, content_type='text/csv',
+                              headers={'X-Exported-Rows': '10', 'X-Total-Rows': '20',
+                                       'X-Export-Truncated': '1'})
+            boss.route(url + path, csv)
+            boss.evaluate("""path => {
+                window.exportBtn = document.createElement('button');
+                Capacitor.Plugins.AppShell.fileFinish = () => new Promise((resolve, reject) => {
+                    window.failSave = () => reject(new Error('storage full'));
+                });
+                window.pendingExport = downloadRecordsCsv(exportBtn, path);
+            }""", path)
+            boss.wait_for_function("typeof window.failSave === 'function'")
+            self.assertTrue(boss.evaluate('exportBtn.disabled'))
+            self.assertEqual(boss.locator('.toast', has_text='10 de 20').count(), 0)
+            boss.evaluate('() => { failSave(); return pendingExport; }')
+            boss.locator('.toast.error', has_text='storage full').wait_for()
+            self.assertFalse(boss.evaluate('exportBtn.disabled'))
+            failed = boss.evaluate('__shell.files.f1')
+            self.assertTrue(failed['aborted'])
+            self.assertEqual(len(failed['parts']), 2)
+            self.assertEqual(b''.join(map(base64.b64decode, failed['parts'])), payload)
+            boss.evaluate("""path => {
+                Capacitor.Plugins.AppShell.fileFinish = async () => ({saved: true, location: 'Download/test.csv'});
+                return downloadRecordsCsv(exportBtn, path);
+            }""", path)
+            boss.locator('.toast', has_text='Download/test.csv').wait_for()
+            boss.locator('.toast', has_text='10 de 20').wait_for()
+
+            # An older APK must show only the update instruction, never a success.
+            boss.route(url + '/api/admin/export-teams*', lambda route: route.fulfill(body=b'xlsx'))
+            boss.evaluate("""async () => {
+                await loadPage('reports');
+                Capacitor.isPluginAvailable = () => false;
+                await exportAllTeamsStats(exportBtn);
+            }""")
+            boss.locator('.toast.error', has_text='Actualiza la app Android').wait_for()
+            self.assertEqual(boss.locator('.toast', has_text='Exportacion completada').count(), 0)
+            self.assertFalse(boss.evaluate('exportBtn.disabled'))
+            boss.evaluate("Capacitor.isPluginAvailable = n => n === 'AppShell'")
 
             # Logging out releases the orientation lock.
             boss.evaluate('logout()')
@@ -131,6 +186,11 @@ class ScreenModeBrowser(unittest.TestCase):
             self.assertTrue(web.evaluate("document.body.classList.contains('report-fullscreen')"))
             web.keyboard.press('Escape')
             web.locator('.topbar').wait_for(state='visible')
+            web.route(url + path, csv)
+            with web.expect_download() as download:
+                web.evaluate('path => downloadRecordsCsv(null, path)', path)
+            self.assertTrue(download.value.suggested_filename.startswith('registros_sms_'))
+            self.assertEqual(download.value.path().read_bytes(), payload)
             browser.close()
         self.assertEqual(errors, [])
 

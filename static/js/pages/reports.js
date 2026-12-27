@@ -1,3 +1,4 @@
+import { downloadBlob } from '../core/download.js';
 import { api } from '../core/api.js';
 import { state } from '../core/state.js';
 import { smsText } from '../core/i18n.js';
@@ -7,7 +8,9 @@ export function createPage({
         ROLE_BADGE, ROLE_LABELS, currentSettlement, formatCost, formatDuration, formatPrice,
         hideModal, loadingHtml, nextSettlement, showModal, showOwnExtension, showToast, timeAgo
 }) {
-    async function exportAllTeamsStats() {
+    async function exportAllTeamsStats(button) {
+        if (button?.disabled) return;
+        if (button) button.disabled = true;
         try {
             var qs = state.allTeams.appliedQuery || '';
             var response = await fetch('/api/admin/export-teams' + (qs ? '?' + qs : ''), { credentials: 'include' });
@@ -16,17 +19,13 @@ export function createPage({
                 throw new Error(data.error || 'Error al exportar');
             }
             var blob = await response.blob();
-            var url = window.URL.createObjectURL(blob);
-            var a = document.createElement('a');
-            a.href = url;
-            a.download = 'equipos_' + new Date().toISOString().slice(0,10) + '.xlsx';
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            window.URL.revokeObjectURL(url);
-            showToast('Exportacion completada', 'success');
+            const name = 'equipos_' + new Date().toISOString().slice(0,10) + '.xlsx';
+            const { native } = await downloadBlob(blob, name);
+            if (!native) showToast('Exportacion completada', 'success');
         } catch (err) {
             showToast(err.message, 'error');
+        } finally {
+            if (button) button.disabled = false;
         }
     }
 
@@ -315,7 +314,7 @@ export function createPage({
                 return '<div class="stat-card"><div class="stat-value" style="' + (color ? 'color:' + color : '') + '">' + value + '</div><div class="stat-label">' + label + '</div></div>';
             }
 
-            var filterHtml = '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">Todos los Equipos</h1><div class="filter-row filter-row-multi"><input type="date" lang="es" id="stats-date-from" class="form-control" value="' + dateFrom + '" onchange="handleAllTeamsDateFrom(this.value)"><span class="text-secondary filter-sep">a</span><input type="date" lang="es" id="stats-date-to" class="form-control" value="' + dateTo + '" onchange="handleAllTeamsDateTo(this.value)"><button class="btn btn-primary btn-sm" onclick="applyAllTeamsFilter()">Filtrar</button><button class="btn btn-secondary btn-sm" onclick="setAllTeamsToday()">Hoy</button><button class="btn btn-ghost btn-sm" onclick="clearAllTeamsFilters()">Limpiar</button><button class="btn btn-secondary btn-sm" onclick="exportAllTeamsStats()">Exportar</button></div></div>';
+            var filterHtml = '<div class="page-header page-filter mb-4"><h1 style="font-size:22px;font-weight:700;">Todos los Equipos</h1><div class="filter-row filter-row-multi"><input type="date" lang="es" id="stats-date-from" class="form-control" value="' + dateFrom + '" onchange="handleAllTeamsDateFrom(this.value)"><span class="text-secondary filter-sep">a</span><input type="date" lang="es" id="stats-date-to" class="form-control" value="' + dateTo + '" onchange="handleAllTeamsDateTo(this.value)"><button class="btn btn-primary btn-sm" onclick="applyAllTeamsFilter()">Filtrar</button><button class="btn btn-secondary btn-sm" onclick="setAllTeamsToday()">Hoy</button><button class="btn btn-ghost btn-sm" onclick="clearAllTeamsFilters()">Limpiar</button><button class="btn btn-secondary btn-sm" onclick="exportAllTeamsStats(this)">Exportar</button></div></div>';
 
             var html = filterHtml;
             if (allTeamsList && allTeamsList.length > 0) {
@@ -653,28 +652,23 @@ export function createPage({
             if (!exportAllowed) return;
             download.disabled=!balanced || !body.length;
             download.onclick=async ()=>{
-                if (teamOnly) {
-                    const current = download.onclick;
-                    download.disabled = true;
-                    try {
+                const current = download.onclick;
+                download.disabled = true;
+                try {
+                    if (teamOnly) {
                         const check = await api('/api/team/settlement/export-check');
                         if (!download.isConnected || current !== download.onclick) return;
                         if (check.team_id !== data.teams[0].team_id) throw new Error('Acceso denegado');
-                    } catch (err) {
-                        showToast(err.message,'error');
-                        return;
-                    } finally {
-                        if (current === download.onclick) download.disabled = false;
                     }
+                    const matrix = [['Desde VE','Hasta VE','Simulación',...headers],
+                        ...[...body,total].map(r=>[data.date_from,data.date_to,coverage,...r])];
+                    const blob = new Blob([estimateCsv(matrix)], {type:'text/csv;charset=utf-8'});
+                    await downloadBlob(blob, 'simulacion-'+(data.date_from || 'inicio')+'-'+(data.date_to || 'fin')+'.csv');
+                } catch (err) {
+                    showToast(err.message,'error');
+                } finally {
+                    if (current === download.onclick) download.disabled = false;
                 }
-                const matrix = [['Desde VE','Hasta VE','Simulación',...headers],
-                    ...[...body,total].map(r=>[data.date_from,data.date_to,coverage,...r])];
-                const url=URL.createObjectURL(new Blob([estimateCsv(matrix)],{type:'text/csv;charset=utf-8'}));
-                const a=document.createElement('a');
-                a.href=url;
-                a.download='simulacion-'+(data.date_from || 'inicio')+'-'+(data.date_to || 'fin')+'.csv';
-                a.click();
-                setTimeout(()=>URL.revokeObjectURL(url),1000);
             };
         }
         country.onchange=()=>draw(true,true);

@@ -1,3 +1,4 @@
+import { downloadBlob } from '../core/download.js';
 import { api } from '../core/api.js';
 import { state } from '../core/state.js';
 import { escapeHtml, todayLocalStr, withToday, voiceCdrClock } from '../core/format.js';
@@ -108,19 +109,12 @@ export function createPage({ loadingHtml, showToast, panelConfirm, refreshConfig
         var m = /filename="?([^";]+)"?/.exec(cd);
         if (m && m[1]) fileName = m[1];
         var blob = await response.blob();
-        var url2 = window.URL.createObjectURL(blob);
-        var a = document.createElement('a');
-        a.href = url2;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url2);
+        const { native } = await downloadBlob(blob, fileName);
         if (truncated) {
             var total = response.headers.get('X-Provider-Total') || '-';
             var got = response.headers.get('X-Exported-Rows') || '-';
             showToast('Datos INCOMPLETOS (' + got + '/' + total + '). Reduzca el rango de fechas.', 'error');
-        } else {
+        } else if (!native) {
             showToast('Exportacion completada', 'success');
         }
     }

@@ -1626,19 +1626,14 @@ async function downloadRecordsCsv(btn, path) {
         const exported = parseInt(response.headers.get('X-Exported-Rows') || '0', 10);
         const truncated = response.headers.get('X-Export-Truncated') === '1';
         const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
         const prefix = path.startsWith('/api/activity') ? 'actividad' :
             (path.startsWith('/api/email/') ? 'registros_correo' : 'registros_sms');
-        a.download = prefix + '_' + todayLocalStr() + '.csv';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url);
-        showToast(truncated
-            ? 'Exportados ' + exported + ' de ' + total + ' registros (limite). Afina los filtros para el resto.'
-            : 'Exportacion completada (' + exported + ' registros)', 'success');
+        const { native } = await downloadBlob(blob, prefix + '_' + todayLocalStr() + '.csv');
+        if (truncated) {
+            showToast('Exportados ' + exported + ' de ' + total + ' registros (limite). Afina los filtros para el resto.', 'warning');
+        } else if (!native) {
+            showToast('Exportacion completada (' + exported + ' registros)', 'success');
+        }
     } catch (err) {
         showToast(err.message, 'error');
     } finally {
