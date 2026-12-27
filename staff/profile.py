@@ -155,3 +155,18 @@ def own(db, write=True):
             raise StaffError(403)
         person['read_only'] = True
     return person
+
+
+def open_order(db, p):
+    row = db.execute(
+        """SELECT id,fields_json,reason,created_at FROM staff_profile_corrections
+        WHERE profile_id=? AND team_id=? AND status='open'""",
+        (p['id'], p['team_id']),
+    ).fetchone()
+    if row:
+        return dict(
+            id=row['id'],
+            fields=json.loads(row['fields_json']),
+            reason=row['reason'],
+            created_at=row['created_at'],
+        )

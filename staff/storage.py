@@ -90,16 +90,48 @@ def seal(pid,field,mime,data):
     return (key,mime,len(data),hashlib.sha256(data).hexdigest(),version),payload
 
 
+def apply_object_key(cid, field, version):
+    if field not in ('portrait', 'front'):
+        raise ValueError
+    object_key(cid, field, version)  # Validate both identifiers.
+    return f'{PREFIX}apply_capture/{cid}/{field}/{version}'
+
+
+def checked_apply_key(row):
+    key = apply_object_key(row['id'], row['purpose'], row['version'])
+    if key != row['object_key']:
+        raise ValueError
+    return key
+
+
+def seal_apply_capture(cid, field, mime, data):
+    version = uuid4().hex
+    key = apply_object_key(cid, field, version)
+    nonce = os.urandom(12)
+    payload = nonce + crypto.cipher().encrypt(nonce, data, aad('apply_capture:'+cid, field, key))
+    return (key, mime, len(data), hashlib.sha256(data).hexdigest(), version), payload
+
+
+def read_apply_capture(row):
+    return _read(row, True)
+
+
 def read(row):
+    return _read(row, False)
+
+
+def _read(row, temporary):
     try:
-        key = checked_key(row)
+        key = checked_apply_key(row) if temporary else checked_key(row)
+        pid = 'apply_capture:'+row['id'] if temporary else row['profile_id']
+        field = row['purpose'] if temporary else row['field']
         payload = backend().get(key)
         if len(payload)!=row['size_bytes']+28 or len(payload)>LIMIT+28:
             raise ValueError
-        raw = crypto.cipher().decrypt(payload[:12],payload[12:],aad(row['profile_id'],row['field'],key))
+        raw = crypto.cipher().decrypt(payload[:12],payload[12:],aad(pid,field,key))
         if hashlib.sha256(raw).hexdigest()!=row['sha256']:
             raise ValueError
-        mime = 'application/pdf' if row['field']=='resume' and raw.startswith(b'%PDF-') else 'image/jpeg'
+        mime = 'application/pdf' if field=='resume' and raw.startswith(b'%PDF-') else 'image/jpeg'
         if row['mime']!=mime or (mime=='image/jpeg' and not raw.startswith(b'\xff\xd8\xff')):
             raise ValueError
         return raw,mime

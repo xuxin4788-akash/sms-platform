@@ -1,12 +1,12 @@
 import {schedule} from './schedule.js';
-import {mountCapture} from './capture.js';
+import {mountCapture,captureSlot} from './capture.js';
 import {canEditCodes,codeEditor,warning,warningBar} from './workbench.js';
 import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {api} from '../core/api.js';
 import {state,language} from '../core/state.js';
 import {escapeHtml,formatDate} from '../core/format.js';
 import {names,questions,regions,power,cleanIdentity} from './application.js';
-import {preview,showPdf} from './preview.js';
+import {preview,showPdf,zoomable} from './preview.js';
 import {activity} from './activity.js';
 
 const esc=v=>escapeHtml(String(v??''));
@@ -113,7 +113,6 @@ function onEdit(host,p,send){
 const fields={...names,full_name:'Nombre completo',front:'Frente de cédula',portrait:'Foto del empleado',resume:'CV',payout_account:'Binance ID'};
 const correctionKeys=['full_name','identity','front','portrait','resume','contact_phone','email','residence_state','power_backup','payout_account',...Object.keys(questions)];
 const kinds={first_complete:'Completar ficha',correction:'Corrección solicitada',self_change:'Solicitud del empleado'};
-const uploads=['portrait','front','resume'];
 const proposed=r=>[...Object.keys(r.changes),...r.attachment_fields,...r.has_identity_change?['identity']:[]];
 function changes(r){
     const show=(k,v)=>k in questions && (v===1||v===0)?esc(t(v?'Sí':'No')):plain(Array.isArray(v)?v.join(', '):String(v??''));
@@ -135,13 +134,12 @@ function employeeForm(p){
     const required=first||order?'required':'';
     const control=k=>{
         const label=esc(fields[k]);
-        if(uploads.includes(k))return `<label><span>${label}</span><input type="file" name="${k}" ${required} accept="image/jpeg,image/png,image/webp${k==='resume'?',application/pdf':''}"></label>`;
+        if(k==='front'||k==='portrait')return captureSlot(k,label);
+        if(k==='resume')return `<label><span>${label}</span><input type="file" name="resume" ${required} accept="image/jpeg,image/png,image/webp,application/pdf"></label>`;
         if(k in questions)return select(k,label,{'':'—',1:'Sí',0:'No'},values[k]??'');
         if(k==='residence_state')return select(k,label,{'':'—',...Object.fromEntries(regions(p.country).map(s=>[s,s]))},values[k]);
         if(k==='power_backup')return `<fieldset><legend>${label}</legend>${power.map(v=>`<label><input type="checkbox" name="power_backup" value="${esc(v)}" ${values.power_backup.includes(v)?'checked':''}>${esc(v)}</label>`).join('')}</fieldset>`;
-        if(k==='payout_account')return payField(p,true)+`<p class="flag">${verify}</p>`+(p.country==='ve'?`<p>${payoutInfo}</p><div data-capture>
-            <button type="button" data-direct>Usar cámara</button><button type="button" data-scan>Escanear con el móvil</button>
-            <div data-viewfinder aria-live="polite"></div></div>`:'');
+        if(k==='payout_account')return payField(p,true)+`<p class="flag">${verify}</p>`+(p.country==='ve'?`<p>${payoutInfo}</p>${captureSlot('payout_photo',fields.payout_account)}`:'');
         return `<label><span>${label}</span><input name="${k}" type="${k==='email'?'email':'text'}" maxlength="${({identity:64,full_name:100,power_backup_other:120,email:254})[k]||64}" value="${k==='identity'?'':esc(values[k])}" ${k==='power_backup_other'&&keys.includes('power_backup')?'':required}></label>`;
     };
     const heading=order?`<h2 class="flag">El administrador solicita corregir o completar estos datos.</h2>${plain(order.reason)}`:
@@ -165,10 +163,8 @@ function bindEmployee(root,p){
         const body=new FormData(),note=data.note,repeat=data.repeat_payout;
         delete data.note;
         delete data.repeat_payout;
-        for(const k of uploads){
-            if(data[k]?.name)body.set(k,data[k]);
-            delete data[k];
-        }
+        if(data.resume?.name)body.set('resume',data.resume);
+        delete data.resume;
         if('identity' in data){
             data.identity=cleanIdentity(data.identity);
             if(!data.identity)throw Error(t('Use 4 a 48 letras o dígitos. Se eliminan espacios, puntos, comas y guiones.'));
@@ -176,12 +172,18 @@ function bindEmployee(root,p){
         if(boxes.length)data.power_backup=new FormData(form).getAll('power_backup');
         for(const k of Object.keys(questions))if(k in data)data[k]=data[k]===''?null:Number(data[k]);
         if(self)for(const k of Object.keys(data))if(JSON.stringify(p[k]??'')===JSON.stringify(data[k]??''))delete data[k];
-        if(!Object.keys(data).length&&uploads.every(k=>!body.has(k)))throw Error(t('Sin cambios'));
         const payload={changes:data,note};
+        for(const field of ['front','portrait']){
+            const ticket=camera(field);
+            if(ticket)payload[field+'_capture_id']=ticket.capture_id;
+            else if(!self&&form.querySelector('[data-capture="'+field+'"]'))throw Error(t('Toma las fotos solicitadas.'));
+        }
+        if(!Object.keys(data).length&&!body.has('resume')&&!payload.portrait_capture_id&&!payload.front_capture_id)
+            throw Error(t('Sin cambios'));
         if('payout_account' in data){
             if(data.payout_account!==repeat)throw Error(t('Los ID de Binance no coinciden.'));
             if(p.country==='ve'){
-                payload.capture_id=camera();
+                payload.capture_id=camera('payout_photo')?.capture_id;
                 if(!data.payout_account||!payload.capture_id)throw Error(t('Verifica el ID y toma una foto.'));
             }else if(!data.payout_account)throw Error(t('Verifica el Binance ID.'));
             if(!confirm(t(verify)))return;
@@ -281,8 +283,11 @@ function verification(r){
     };
     return `<section class="staff-verification"><h3>Verificación de identidad</h3>
         <b>Cédula de Identidad</b> <output translate="no"></output> <button data-proposed-id>Reintentar</button>
-        ${media('front')}<div class="${r.has_photo?'payout-compare':''}">${media('portrait')}
-        ${r.has_photo?`<div><b>Foto de verificación (VE)</b> ${plain(r.photo_captured_at)}<div data-selfie></div></div>`:''}</div>
+        <div class="verification-grid" ${r.has_photo?'data-payout':''}>
+        ${media('front')}
+        ${r.has_photo?`<div class="payout-compare">${media('portrait')}
+        <div><b>Foto de verificación (VE)</b> ${plain(r.photo_captured_at)}<div data-selfie></div></div></div>`:media('portrait')}
+        </div>
         </section>${pending&&r.attachment_fields.includes('resume')?media('resume'):''}`;
 }
 
@@ -348,6 +353,9 @@ function reviews(host,records,done){
                 if(urls.delete(src))URL.revokeObjectURL(src);
                 if(valid()&&e.type==='error')slot.textContent=t('No disponible');
             };
+            const field=slot.closest('[data-file],[data-compare]')?.dataset;
+            const title=fields[field?.file||field?.compare]||'Foto de verificación (VE)';
+            zoomable(img,blob,title);
             img.src=src;
             slot.replaceChildren(img);
         }catch{if(valid())slot.textContent=t('No disponible');}

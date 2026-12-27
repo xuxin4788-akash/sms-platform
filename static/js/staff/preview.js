@@ -46,30 +46,7 @@ export function preview(dialog,person){
         if(signal.aborted||viewer!==state.user||!dialog.open||!['image/jpeg','application/pdf'].includes(blob.type)) throw new Error();
         const url=URL.createObjectURL(blob);
         urls.add(url);
-        return {url,pdf:blob.type==='application/pdf'};
-    }
-    function showImage(url){
-        target.innerHTML=`<div class="hire-actions"><button data-scale="100">Ajustar</button>
-            <button data-scale="150">150%</button><button data-scale="200">200%</button>
-            <button data-turn="-90">↶ 90°</button><button data-turn="90">↷ 90°</button></div>
-            <div class="viewer"><div><img alt=""></div></div>`;
-        const img=target.querySelector('img'), frame=img.parentElement;
-        let angle=0,scale=100;
-        function resize(){
-            if(!img.naturalWidth) return;
-            const side=angle%180!==0;
-            const w=frame.parentElement.clientWidth*scale/100;
-            const h=w*(side?img.naturalWidth/img.naturalHeight:img.naturalHeight/img.naturalWidth);
-            frame.style.cssText=`position:relative;width:${w}px;height:${h}px`;
-            img.style.cssText=`position:absolute;top:50%;left:50%;width:${side?h:w}px;transform:translate(-50%,-50%) rotate(${angle}deg)`;
-        }
-        img.onload=resize;
-        img.src=url;
-        target.querySelector('.hire-actions').onclick=e=>{
-            if(e.target.dataset.turn) angle+=Number(e.target.dataset.turn);
-            if(e.target.dataset.scale) scale=Number(e.target.dataset.scale);
-            resize();
-        };
+        return {blob,url,pdf:blob.type==='application/pdf'};
     }
     panel.querySelectorAll('[data-preview]').forEach(b=>b.onclick=async()=>{
         clear();
@@ -87,7 +64,10 @@ export function preview(dialog,person){
                 target.querySelector('strong').textContent=id.value||missing;
                 target.querySelectorAll('img').forEach((img,i)=>{
                     const file=[front,portrait][i].value;
-                    if(file)img.src=file.url;
+                    if(file){
+                        img.src=file.url;
+                        zoomable(img,file.blob,img.alt);
+                    }
                     else {
                         const slot=document.createElement('span');
                         slot.textContent=img.alt+' · '+missing;
@@ -103,7 +83,7 @@ export function preview(dialog,person){
             }
             const {url,pdf}=await load(key,signal);
             if(signal.aborted) return;
-            if(!pdf) return showImage(url);
+            if(!pdf) return showImage(target,url);
             showPdf(target,url);
         } catch {
             if(signal.aborted) return;
@@ -113,4 +93,76 @@ export function preview(dialog,person){
     });
     const initial=panel.querySelector('[data-preview=compare]')||panel.querySelector('[data-preview=portrait]');
     initial?.click();
+}
+
+function showImage(target,url){
+    target.innerHTML=`<div class="hire-actions"><button data-scale="100">Ajustar</button>
+        <button data-scale="150">150%</button><button data-scale="200">200%</button>
+        <button data-turn="-90">↶ 90°</button><button data-turn="90">↷ 90°</button></div>
+        <div class="viewer"><div><img alt=""></div></div>`;
+    const img=target.querySelector('img'), frame=img.parentElement;
+    let angle=0,scale=100;
+    function resize(){
+        if(!img.naturalWidth) return;
+        const side=angle%180!==0;
+        const w=frame.parentElement.clientWidth*scale/100;
+        const h=w*(side?img.naturalWidth/img.naturalHeight:img.naturalHeight/img.naturalWidth);
+        frame.style.cssText=`position:relative;width:${w}px;height:${h}px`;
+        img.style.cssText=`position:absolute;top:50%;left:50%;width:${side?h:w}px;transform:translate(-50%,-50%) rotate(${angle}deg)`;
+    }
+    img.onload=resize;
+    img.src=url;
+    target.querySelector('.hire-actions').onclick=e=>{
+        if(e.target.dataset.turn) angle+=Number(e.target.dataset.turn);
+        if(e.target.dataset.scale) scale=Number(e.target.dataset.scale);
+        resize();
+    };
+}
+
+export function zoomable(img,blob,title){
+    img.tabIndex=0;
+    img.setAttribute('role','button');
+    img.alt=window.panelText?.(title)||title;
+    img.title=window.panelText?.('Clic para ampliar')||'Clic para ampliar';
+    img.onclick=()=>openPhotoLightbox(img,blob,title,{isBlob:true});
+    img.onkeydown=e=>{
+        if(e.key==='Enter'||e.key===' '){
+            e.preventDefault();
+            img.click();
+        }
+    };
+}
+
+export function openPhotoLightbox(host,blobOrUrl,title,{isBlob=blobOrUrl instanceof Blob}={}){
+    const dialog=document.createElement('dialog');
+    dialog.className='hire photo-lightbox';
+    dialog.innerHTML='<header class="hire-row"><strong></strong><button type="button">Cerrar</button></header><section></section>';
+    dialog.querySelector('strong').textContent=window.panelText?.(title)||title;
+    const url=isBlob?URL.createObjectURL(blobOrUrl):blobOrUrl;
+    const owner=host.closest('dialog');
+    const observer=new MutationObserver(()=>{
+        if(!host.isConnected||!dialog.isConnected||!dialog.open)close();
+    });
+    function close(){
+        observer.disconnect();
+        window.removeEventListener('pagehide',close);
+        owner?.removeEventListener('close',close);
+        if(dialog.open)dialog.close();
+        dialog.remove();
+        if(isBlob)URL.revokeObjectURL(url);
+    }
+    dialog.querySelector('button').onclick=close;
+    dialog.oncancel=e=>{e.preventDefault();close();};
+    dialog.onclick=e=>{
+        if(e.target!==dialog)return;
+        const r=dialog.getBoundingClientRect();
+        if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)close();
+    };
+    window.addEventListener('pagehide',close);
+    owner?.addEventListener('close',close);
+    document.body.append(dialog);
+    dialog.showModal();
+    observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['open']});
+    showImage(dialog.querySelector('section'),url);
+    dialog.querySelector('img').alt=dialog.querySelector('strong').textContent;
 }

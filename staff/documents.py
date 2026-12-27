@@ -24,6 +24,8 @@ def install(app, get_db, login_required, permissions):
         if (request.headers.get('X-Work-User') != str(uid)
                 or request.headers.get('Sec-Fetch-Site','same-origin') != 'same-origin'):
             return jsonify(error='Acceso denegado / 无权操作'),403
+        if request.form.get('action')=='save' and request.files:
+            return jsonify(error='Solicite una corrección / 请要求员工本人实拍修正'),403
         try:
             cipher = crypto.cipher()
         except ValueError:
@@ -38,21 +40,12 @@ def install(app, get_db, login_required, permissions):
             return invalid
         changes = {}
         if action=='save':
-            if (set(request.form)-{'identity','version','revision','action'} or set(request.files)-PHOTOS
-                    or any(len(request.files.getlist(k))!=1 for k in request.files)):
+            if set(request.form)-{'identity','version','revision','action'}:
                 return invalid
             number = request.form.get('identity','')
             if number:
                 number = risk.normalize_identity(number)
                 changes['identity'] = number.encode()
-            try:
-                for key, upload in request.files.items():
-                    from .photos import normalize
-                    changes[key] = normalize(upload)
-            except ImportError:
-                return jsonify(error='Servicio de imágenes no disponible / 图片服务不可用'),503
-            except ValueError:
-                return jsonify(error='Imagen no válida (4 MB, 16 MP) / 图片无效或超过 4 MB、1600 万像素'),400
             if not changes:
                 return invalid
 
@@ -70,10 +63,6 @@ def install(app, get_db, login_required, permissions):
         # Never create a second copy outside OSS retention via legacy photo edits.
         managed = bool(db.execute('SELECT 1 FROM staff_attachments WHERE profile_id=? LIMIT 1',
                                   (profile,)).fetchone()) if action!='view' else False
-        if managed and PHOTOS.intersection(changes):
-            return jsonify(error='Adjuntos de postulación / 入职附件由招聘流程管理'),409
-        if actor['role']=='team_admin' and PHOTOS.intersection(changes):
-            return jsonify(error='Acceso denegado'),403
         # Read the selected ciphertext and version in one statement snapshot.
         selected = field if action == 'view' else 'identity'
         rows = db.execute('''SELECT field,version,CASE WHEN field=? THEN ciphertext END AS payload

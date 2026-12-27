@@ -8,7 +8,7 @@ from uuid import uuid4
 import business_policy
 from flask import current_app, g, jsonify, request, send_file
 
-from . import application, crypto, risk, storage, workflow
+from . import application, crypto, storage, workflow
 from .directory import teams
 from .risk import StaffError
 
@@ -28,13 +28,15 @@ def form_data(*,completion=False):
         if 'power_backup' in form:
             values['power_backup'] = form.getlist('power_backup')
         return values
-    if set(form)=={'application'}:
+    proof = {field+suffix for field in ('front','portrait') for suffix in ('_capture_id','_viewer_token')}
+    if 'application' in form and set(form)-proof == {'application'}:
         try:
             data = json.loads(form['application'])
         except (ValueError,RecursionError):
             raise StaffError() from None
-        if not isinstance(data,dict):
+        if not isinstance(data,dict) or data.keys() & proof & form.keys():
             raise StaffError()
+        data.update({k:form[k] for k in proof if k in form})
         return data
     data = form.to_dict()
     data['power_backup'] = form.getlist('power_backup')
@@ -65,35 +67,17 @@ def normalize(field,upload):
     return 'image/jpeg',data
 
 
-def submit(db,data,owner,actor,revalidate,link=None):
-    if link:
-        data = dict(data, country=link['country'])
-    parsed = application.validate(data)
-    if not link:
-        risk.check(db,parsed['phone_hash'],parsed['identity_hash'],parsed['country'],parsed['contact_phone'])
-    workflow.text(data,'notes')
-    workflow.text(data,'source',size=100)
-    db.rollback()  # No user, risk or invitation locks during image decoding or remote I/O.
-    if set(request.files)!=set(FIELDS) or any(len(request.files.getlist(k))!=1 for k in FIELDS):
-        raise StaffError()
-    pid = uuid4().hex
-
-    def create():
-        revalidate()
-        workflow.create(db,data,owner,actor,link,pid=pid)
-
-    return upload(db,pid,actor,create)
-
-
 def audit(db,pid,actor,field,operation='save'):
     db.execute("""INSERT INTO staff_document_log(profile_id,actor,operation,field,occurred_at)
                   VALUES (?,?,?,?,?)""",(pid,actor,operation,field,datetime.utcnow()))
 
 
-def upload(db,pid,actor,persist,*,request_id=None):
+def upload(db,pid,actor,persist,*,request_id=None,captured=None):
     """Caller checks the exact file set. Revalidate and commit only after private uploads."""
     store = storage.backend() if request.files else None
     files = {k:normalize(k,request.files[k]) for k in request.files}
+    if captured:
+        files.update(captured)
     uploaded = {}
     try:
         for field,(mime,raw) in files.items():
@@ -220,7 +204,7 @@ def install(app,get_db,login_required,permissions):
         return binary(field,raw,mime)
 
 
-def payout_photo():
+def capture_photo(purpose='payout_photo'):
     limit = 2 * 1024 * 1024
     if (request.mimetype!='multipart/form-data' or not request.content_length
             or request.content_length>limit+65536 or set(request.files)!={'photo'}
@@ -229,7 +213,13 @@ def payout_photo():
     raw = request.files['photo'].read(limit+1)
     if len(raw)>limit or not raw.startswith((b'\xff\xd8\xff',b'\x89PNG\r\n\x1a\n')):
         raise StaffError()
-    mime,clean = normalize('payout_photo',BytesIO(raw))
+    from .photos import normalize as image
+    try:
+        edge, quality = (1600, 88) if purpose == 'front' else (1280, 85)
+        clean = image(BytesIO(raw), edge=edge, quality=quality)
+        mime = 'image/jpeg'
+    except ValueError:
+        raise StaffError() from None
     if len(clean)>limit:
         raise StaffError()
     return mime,clean

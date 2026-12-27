@@ -1,4 +1,4 @@
-// Shared by anonymous applicants and authenticated recruiter entry.
+import {captureSlot,mountCapture} from './capture.js';
 export const questions = {
     avail_9_to_6:'¿Cuenta con disponibilidad horaria de 9:00am a 6:00pm?',
     has_stable_internet:'¿Posee conexión de Internet estable?',
@@ -14,7 +14,6 @@ const states = 'Amazonas|Anzoátegui|Apure|Aragua|Barinas|Bolívar|Carabobo|Coje
 export const regions=country=>country==='bo'?'Beni|Chuquisaca|Cochabamba|La Paz|Oruro|Pando|Potosí|Santa Cruz|Tarija'.split('|'):states;
 export const countryField='<label>País<select required name="country"><option value="ve">Venezuela</option><option value="bo">Bolivia</option></select></label>';
 export const power = ['Mini UPS','Powerbank','Estación de Energía','Planta Eléctrica','Ninguno'];
-const uploads = {front:'Foto de Cédula de Identidad',portrait:'Foto del empleado',resume:'CV / Hoja de Vida'};
 const images = 'image/jpeg,image/png,image/webp';
 
 export function cleanIdentity(value){
@@ -22,10 +21,9 @@ export function cleanIdentity(value){
     return [...value].length<=64 && /^[A-Za-z0-9]{4,48}$/.test(cleaned)?cleaned:null;
 }
 
-export function applicationForm(form,send,admin=false) {
+export function applicationForm(form,send) {
     const input = (name,attrs='')=>`<label><span>${names[name]}</span><input required name="${name}" ${attrs}></label>`;
     form.innerHTML = `<section><h2>01 · Datos personales</h2><div class="hire-grid">
-        ${admin?'<label><span>ID de reclutador</span><input required type="number" min="1" name="recruiter_id"></label>':''}
         ${form.dataset.country?`<p>${form.dataset.country==='bo'?'Bolivia':'Venezuela'}</p>`:countryField}
         ${input('email','type="email" maxlength="254" pattern=".+@.+[.].+"')}
         ${input('first_names','maxlength="100"')}${input('last_names','maxlength="100"')}
@@ -45,14 +43,17 @@ export function applicationForm(form,send,admin=false) {
         <label><input type="checkbox" data-other> Otro</label></div>
         <input name="power_backup_other" maxlength="120" placeholder="Especifica el respaldo" disabled hidden></fieldset></section>
         <section><h2>03 · Documentos</h2><p>Envía tus documentos solo por este formulario HTTPS. Se transmiten cifrados. No compartas el enlace.</p>
-        ${Object.entries(uploads).map(([key,title])=>`<label class="hire-file"><strong>${title}</strong>
-        <small>${key==='resume'?'PDF, JPG, PNG o WebP · 2 MB':'JPG, PNG o WebP · 4 MB · 16 MP'}</small>
-        <input type="file" required name="${key}" accept="${images}${key==='resume'?',application/pdf':''}"></label>`).join('')}
+        ${captureSlot('front','Foto de Cédula de Identidad')}
+        ${captureSlot('portrait','Foto del empleado')}
+        <label class="hire-file"><strong>CV / Hoja de Vida</strong>
+        <small>PDF, JPG, PNG o WebP · 2 MB</small>
+        <input type="file" required name="resume" accept="${images},application/pdf"></label>
         <p role="alert"></p><button type="submit" class="primary">Enviar postulación</button></section>`;
     if(form.elements.country) form.elements.country.onchange=e=>{
         form.elements.residence_state.length=1;
         for(const name of regions(e.target.value)) form.elements.residence_state.add(new Option(name,name));
     };
+    const photo=mountCapture(form);
     const error=form.querySelector('[role=alert]'), button=form.querySelector('[type=submit]');
     const other=form.querySelector('[data-other]'), text=form.elements.power_backup_other;
     const boxes=[...form.querySelectorAll('[type=checkbox]')];
@@ -83,17 +84,25 @@ export function applicationForm(form,send,admin=false) {
         if(!/^\+?[0-9]{7,15}$/.test(phone)||!identity){
             error.textContent='Revisa el teléfono y la cédula.'; return;
         }
-        for(const key of Object.keys(uploads)){
-            const file=form.elements[key].files[0];
-            if(!file?.size || file.size>(key==='resume'?2:4)*1024*1024 ||
-                !(images.split(',').includes(file.type)||(key==='resume'&&file.type==='application/pdf'))){
-                error.textContent='Revisa el formato y el tamaño de los archivos.'; return;
-            }
+        const file=form.elements.resume.files[0];
+        if(!file?.size || file.size>2*1024*1024 ||
+            !(images.split(',').includes(file.type)||file.type==='application/pdf')){
+            error.textContent='Revisa el formato y el tamaño de los archivos.'; return;
         }
         button.disabled=true;
         try {
             const body=new FormData(form);
             body.set('identity',identity);
+            for(const field of ['front','portrait']){
+                const ticket=photo(field);
+                if(!ticket){
+                    error.textContent=window.panelText?.('Toma ambas fotos antes de enviar.')||'Toma ambas fotos antes de enviar.';
+                    button.disabled=false;
+                    return;
+                }
+                body.set(field+'_capture_id',ticket.capture_id);
+                body.set(field+'_viewer_token',ticket.viewer_token);
+            }
             await send(body);
             form.reset();
             form.replaceChildren();

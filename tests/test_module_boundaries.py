@@ -429,7 +429,11 @@ with ExitStack() as stack:
         from staff import capture
         server=Flask(__name__,static_folder=None)
         capture.install(server,None,lambda f:f,None,None,None)
+        capture.install_apply(server,None,None)
         self.assertEqual({r.rule for r in server.url_map.iter_rules()}, {
+            '/api/staff/apply/<token>/capture-token','/api/staff/apply/<token>/capture/<cid>',
+            '/api/staff/apply/<token>/capture/<cid>/photo','/capture/apply/<token>',
+            '/api/staff/capture/apply/<token>',
             '/capture/<token>','/api/staff/capture/<token>','/api/staff/change-requests/<rid>/photo',
             '/api/staff-portal/payout-capture/token','/api/staff-portal/payout-capture/<cid>',
             '/api/staff-portal/payout-capture/<cid>/photo'})
@@ -449,7 +453,7 @@ with ExitStack() as stack:
                 for table in ('staff_capture_tokens', 'staff_profile_change_requests'):
                     text = text.replace('SELECT count(*) FROM ' + table, '', 1)
             self.assertNotRegex(text,
-                r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|documents|document_log|review_log|invite_links|lead_codes|sequences|blacklist|attachments|apply_rate|capture_tokens|profile_change_requests|profile_corrections|change_attachments|duty_schedules|duty_change_requests)\b',
+                r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|documents|document_log|review_log|invite_links|lead_codes|sequences|blacklist|attachments|apply_rate|capture_tokens|apply_capture_tokens|profile_change_requests|profile_corrections|change_attachments|duty_schedules|duty_change_requests)\b',
                 f'{source.name} must use staff interfaces')
 
 

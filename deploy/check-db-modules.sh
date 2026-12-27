@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 (
 set -euo pipefail
-cd /opt/sms-platform
+if [[ ${1:-} == --local-test ]]; then
+    cd "$(dirname "$0")/.."
+    export DATABASE_URL="${TEST_POSTGRES_URL:?Requires a disposable runtime database}"
+    runner=(python3)
+else
+    cd /opt/sms-platform
+    runner=(docker compose exec -T app python)
+fi
 git rev-parse --short HEAD
-docker compose exec -T app python -B - <<'PY'
+"${runner[@]}" -B - <<'PY'
 import os, re, psycopg2, sys
 try:
     db=psycopg2.connect(os.environ['DATABASE_URL'],connect_timeout=5)
@@ -29,7 +36,7 @@ try:
     c.execute(payroll_contract())
     print("工资逐日明细账 v3 字段、外键、索引与最小权限检查通过")
     print("分案与回款 v2 权限、规则冻结及去重索引检查通过")
-    print("档案 v7 全部字段、权限及索引契约通过")
+    print("档案 v8 全部字段、权限及索引契约通过")
     specs={
       'staff_duty_schedules':'team_id profile_id work_date_ve status updated_by updated_at',
       'staff_duty_change_requests':'id team_id profile_id lead_id work_date_ve previous_status requested_status reason status requested_by requested_at reviewed_by reviewed_at review_note',
@@ -38,6 +45,7 @@ try:
       'staff_profile_change_requests':'id profile_id team_id requested_by status changes_json previous_json note reviewed_by review_note created_at reviewed_at photo_object_key photo_mime photo_size_bytes photo_sha256 photo_captured_at request_kind correction_id identity_ciphertext identity_hash previous_meta_json',
       'staff_profile_corrections':'id profile_id team_id requested_by status fields_json reason created_at updated_at closed_at closed_by',
       'staff_change_attachments':'id request_id profile_id field storage object_key mime size_bytes sha256 version uploaded_by uploaded_at promoted_at deleted_at',
+      'staff_apply_capture_tokens':'id token_hash viewer_hash invite_link_id purpose expires_at used_at object_key mime size_bytes sha256 version captured_at created_at',
       'staff_capture_tokens':'id token_hash profile_id team_id created_by purpose expires_at used_at object_key mime size_bytes sha256 captured_at created_at',
       'staff_lead_codes':'lead_id country code next_seq updated_by updated_at',
       'staff_invite_links':'id country recruiter_id',
@@ -74,7 +82,7 @@ try:
     key=os.getenv('STAFF_DOCUMENT_KEY','')
     print('档案字段、表权限和五项索引检查',ok)
     if not ok:
-        raise RuntimeError('Invalid staff v7 schema')
+        raise RuntimeError('Invalid staff v8 schema')
     print('证件密钥格式及分机密钥区分检查',bool(re.fullmatch('[a-fA-F0-9]{64}',key)) and key.lower()!=os.getenv('EXTENSION_KEY','').lower())
     db.rollback()
     db.close()

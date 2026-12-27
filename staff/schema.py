@@ -1,4 +1,4 @@
-"""Install the same additive staff v7 schema in both test database engines."""
+"""Install the same additive staff v8 schema in both test database engines."""
 from pathlib import Path
 
 
@@ -7,8 +7,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy' / 'install-staff.sql'
 
 def contract():
     sql = SCRIPT.read_text().split('-- BEGIN STAFF CONTRACT')[1].split('-- END STAFF CONTRACT')[0]
-    if not all(name in sql for name in ('staff_duty_schedules','staff_duty_change_requests','staff_duty_one_pending','staff_handover_log','staff_handover_team_day','version=7','staff_change_attachments','staff_correction_one_active','staff_change_identity_pending','staff_capture_tokens','staff_capture_profile')):
-        raise RuntimeError('Incomplete staff v7 contract')
+    if not all(name in sql for name in ('staff_duty_schedules','staff_duty_change_requests','staff_duty_one_pending','staff_handover_log','staff_handover_team_day','version=8','staff_apply_capture_tokens','staff_apply_capture_link','staff_change_attachments','staff_correction_one_active','staff_change_identity_pending','staff_capture_tokens','staff_capture_profile')):
+        raise RuntimeError('Incomplete staff v8 contract')
     return sql
 
 
@@ -80,6 +80,23 @@ def _install(db):
             db.execute('DROP TABLE staff_profiles')
             db.execute('ALTER TABLE staff_profiles_v3 RENAME TO staff_profiles')
     if db.db_type == 'sqlite':
+        capture = db.conn.execute("SELECT sql FROM sqlite_master WHERE name='staff_capture_tokens'").fetchone()
+        if capture and "CHECK(purpose='payout_photo')" in capture[0]:
+            with_capture = next(q for q in after.split(';') if 'CREATE TABLE IF NOT EXISTS staff_capture_tokens' in q)
+            db.execute('SAVEPOINT upgrade_capture')
+            try:
+                db.execute('ALTER TABLE staff_capture_tokens RENAME TO staff_capture_v7')
+                db.execute(with_capture)
+                db.execute('INSERT INTO staff_capture_tokens SELECT * FROM staff_capture_v7')
+                db.execute('DROP TABLE staff_capture_v7')
+                db.execute(next(q for q in after.split(';') if 'CREATE INDEX IF NOT EXISTS staff_capture_profile' in q))
+                if db.conn.execute('PRAGMA foreign_key_check(staff_capture_tokens)').fetchone():
+                    raise RuntimeError('Invalid capture references')
+            except Exception:
+                db.execute('ROLLBACK TO upgrade_capture')
+                raise
+            finally:
+                db.execute('RELEASE upgrade_capture')
         old = db.conn.execute("SELECT sql FROM sqlite_master WHERE name='staff_handover_log'").fetchone()
         if old and 'schedule_unbind' not in old[0]:
             db.execute('ALTER TABLE staff_handover_log RENAME TO staff_handover_v6')
@@ -104,6 +121,8 @@ def _install(db):
                 db.execute(f'ALTER TABLE {table} ADD COLUMN {column}')
         db.execute(next(line for line in script.splitlines() if line.startswith('CREATE INDEX IF NOT EXISTS staff_change_identity_pending ')))
         _check_capture(db.conn, fields)
+        if db.conn.execute('PRAGMA foreign_key_check(staff_apply_capture_tokens)').fetchone():
+            raise RuntimeError('Invalid SQLite application capture references')
         _check_corrections(db.conn, script)
         db.execute('''CREATE TRIGGER IF NOT EXISTS staff_keep_owner BEFORE UPDATE ON staff_profiles
             WHEN OLD.recruiter_id IS NOT NEW.recruiter_id OR OLD.invite_link_id IS NOT NEW.invite_link_id
@@ -123,8 +142,8 @@ def _check_capture(conn, fields):
     keys = {(r[3],r[2],r[4]) for r in conn.execute('PRAGMA foreign_key_list(staff_capture_tokens)')}
     idx = [(r[2],r[3]) for r in conn.execute('PRAGMA index_xinfo(staff_capture_profile)') if r[5]]
     ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='staff_capture_tokens'").fetchone()[0]
-    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=7
-            or "CHECK(purpose='payout_photo')" not in ddl
+    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=8
+            or "CHECK(purpose IN ('payout_photo','portrait','front'))" not in ddl
             or columns('staff_capture_tokens')!=expected or any(requests[k]!=(kind,0) for k,kind in fields.items())
             or not {('id',),('token_hash',),('object_key',)} <= unique
             or keys!={('profile_id','staff_profiles','id'),('team_id','users','id'),('created_by','users','id')}
@@ -136,7 +155,7 @@ def _check_corrections(conn, script):
     def normalized(sql):
         return ''.join(sql.replace('IF NOT EXISTS', '').split()).lower()
 
-    for name in ('staff_duty_schedules','staff_duty_change_requests','staff_duty_team_day',
+    for name in ('staff_apply_capture_tokens','staff_apply_capture_link','staff_duty_schedules','staff_duty_change_requests','staff_duty_team_day',
                  'staff_duty_one_pending','staff_duty_req_team','staff_profile_corrections','staff_change_attachments','staff_correction_one_active',
                  'staff_correction_team','staff_change_identity_pending','staff_change_attachment_field',
                  'staff_change_attachment_profile'):

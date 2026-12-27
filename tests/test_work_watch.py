@@ -204,8 +204,8 @@ class MonitorLifecycle(base.PolicyTest):
             for key in ('warnings','idle_notices','idle_warnings','idle_intervals','idle_seconds'):
                 self.assertNotIn(key,limited)
             sheet=load_workbook(io.BytesIO(first.get(report+'&export=1').data)).active
-            self.assertEqual(sheet.max_column,33)
-            self.assertEqual([c.value for c in sheet[2][25:29]],[0,1,1,190])
+            self.assertEqual(sheet.max_column,34)
+            self.assertEqual([c.value for c in sheet[2][26:30]],[0,1,1,190])
             self.assertEqual(first.get(report.replace('01-15','01-16')).json['rows'][0]['offline'],0)
             with a.app.app_context():
                 db=a.get_db()
@@ -249,9 +249,9 @@ class TieredInactivity(base.PolicyTest):
             import io
             from openpyxl import load_workbook
             sheet=load_workbook(io.BytesIO(reader.get(report+'&export=1').data)).active
-            self.assertEqual(sheet['Z2'].value,count)
+            self.assertEqual(sheet['AA2'].value,count)
             row=reader.get(report).json['rows'][0]
-            for key,kind,col in [('idle_notices','idle_notice','AD2'),('idle_warnings','idle_warning','AE2')]:
+            for key,kind,col in [('idle_notices','idle_notice','AE2'),('idle_warnings','idle_warning','AF2')]:
                 self.assertEqual(row[key],types.count(kind))
                 self.assertEqual(sheet[col].value,row[key])
             self.assertEqual(supervisor.get(path).status_code,403)
@@ -328,8 +328,8 @@ class ThreeMinuteSource(base.PolicyTest):
                 row=boss.get(url).json['rows'][0]
                 self.assertEqual((row['idle_intervals'],row['idle_seconds']),(n,n*180))
                 sheet=load_workbook(io.BytesIO(boss.get(url+'&export=1').data)).active
-                self.assertEqual(sheet['AF2'].value,n)
-                self.assertEqual(sheet['AG2'].value.total_seconds(),n*180)
+                self.assertEqual(sheet['AG2'].value,n)
+                self.assertEqual(sheet['AH2'].value.total_seconds(),n*180)
             db.execute("INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)",
                        (team,team,'{"work_watch":true}'))
             db.commit()

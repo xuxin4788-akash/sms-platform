@@ -109,7 +109,7 @@ dialog.sheet-import [role=alert] {color:#b42318}
 .change-card:has(.payout-compare){border-left:4px solid #df8517;padding-left:.9rem}
 .roster-scroll tr.staff-pending-review td{background:#fff9db}
 .hire .staff-review,.hire [data-summary] button.staff-review{display:inline-block;color:#8a5300;background:#fff0b3;border:1px solid #f0c36d;border-radius:6px;padding:3px 7px;margin:3px;font-size:13px}
-.hire .change-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.hire .change-pair{display:grid;grid-template-columns:1fr;gap:10px}
 .hire .change-pair :is(img,iframe){width:100%;height:clamp(12rem,32vw,25rem);object-fit:contain;border:0;background:#edf2f7}
 .hire.roster summary{cursor:pointer;font-weight:600;padding:10px 0}
 .hire.roster output{display:block;font-weight:bold;overflow-wrap:anywhere}
@@ -136,3 +136,19 @@ dialog.sheet-import [role=alert] {color:#b42318}
 .hire .staff-verification :is(details,[data-file]){margin-top:.75rem}
 .hire [data-review-search]{flex-wrap:wrap;align-items:end}
 .hire [data-return]{background:#b91c1c;color:white;font-weight:700}
+
+.hire .verification-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65rem;margin-top:.75rem}
+.hire .verification-grid[data-payout]{grid-template-columns:minmax(0,1fr) minmax(0,2fr)}
+.hire .verification-grid .payout-compare{margin:0}
+.hire .verification-grid :is(details,[data-file]){margin:0;min-width:0}
+.hire .verification-grid :is([data-file]>b,.payout-compare>div>b){display:block;padding:10px 0}
+.hire img[role=button]{cursor:zoom-in}
+.hire img[role=button]:focus-visible{outline:3px solid #2869cb}
+dialog.hire.photo-lightbox{width:min(94vw,1080px);max-width:96vw;max-height:94dvh;padding:16px}
+dialog.hire.photo-lightbox::backdrop{background:rgba(11,22,40,.74)}
+.hire.photo-lightbox .viewer{height:68dvh}
+.hire.photo-lightbox .viewer img{max-height:none}
+.hire [data-capture]{min-width:0;width:100%;box-sizing:border-box}
+@media(max-width:760px){
+    .hire .verification-grid,.hire .verification-grid[data-payout],.hire .payout-compare{grid-template-columns:1fr}
+}

@@ -59,8 +59,7 @@ export async function openStaffDocuments(parent, profile, viewer) {
         const heading=document.createElement('summary');
         heading.textContent=t('Modificar / registrar documento ID','修改或补录身份证号');
         edit.append(heading);
-        if(!info.managed_photos&&viewer.role==='admin')edit.insertAdjacentHTML('beforeend',`<p>${t('JPG, PNG o WebP · 4 MB y 16 MP por foto. Los campos vacíos conservan los datos guardados.',
-        '支持 JPG、PNG、WebP，每张限 4 MB 和 1600 万像素。留空保留原资料。')}</p>`);
+        edit.insertAdjacentHTML('beforeend',`<p>${t('Solicita una corrección para que el empleado tome las fotos.','请通过「要求修正」让员工本人实拍补齐照片。')}</p>`);
         form.replaceChildren(edit);
         for (const [key,title] of Object.entries(labels)) {
             if(info.managed_photos&&key!=='identity')continue;
@@ -71,11 +70,7 @@ export async function openStaffDocuments(parent, profile, viewer) {
             const line=document.createElement('div');
             line.style.marginBottom='12px';
             line.innerHTML=`<label style="display:block">${title} · <small></small>
-                <input class="form-control" name="${key}" ${key==='identity'?'type="text" maxlength="64" autocomplete="off" spellcheck="false"':'type="file" accept="image/jpeg,image/png,image/webp"'}></label>`;
-            if (viewer.role==='team_admin' && key!=='identity') {
-                if (!saved) continue;
-                line.querySelector('input').remove();
-            }
+                ${key==='identity'?'<input class="form-control" name="identity" type="text" maxlength="64" autocomplete="off" spellcheck="false">':''}</label>`;
             if(key==='identity') line.insertAdjacentHTML('beforeend','<small>Use 4 a 48 letras o dígitos. Se eliminan espacios, puntos, comas y guiones.</small>');
             line.querySelector('small').textContent=saved?(key==='identity'?info.masked:t('Guardado','已保存')):t('Pendiente','待补充');
             if (saved) {
@@ -114,7 +109,6 @@ export async function openStaffDocuments(parent, profile, viewer) {
             e.preventDefault();
             const body=new FormData();
             for (const input of form.querySelectorAll('input')) {
-                if (input.type==='file' && input.files.length) body.set(input.name,input.files[0]);
                 if (input.name==='identity' && input.value) {
                     const identity=cleanIdentity(input.value);
                     if (!identity) {

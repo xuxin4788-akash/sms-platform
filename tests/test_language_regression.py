@@ -86,7 +86,7 @@ class LanguageRegression(unittest.TestCase):
                     row = report['rows'][0]
                     states = ('online', 'off', 'break', 'stale', 'lost', 'logout')
                     report['rows'] = [dict(row, id=100+i, name='worker' if not i else f'user{i}',
-                                           presence=status, warnings=1, idle_intervals=2, lead_name='En línea')
+                                           presence=status, warnings=1, idle_intervals=2, lead_name='En línea', staff_number='OFF-01')
                                       for i, status in enumerate(states)]
                     route.fulfill(response=response, json=report)
                 elif '/api/email/statistics' in route.request.url:
@@ -188,7 +188,12 @@ class LanguageRegression(unittest.TestCase):
                             expect(page.locator('.agent-grid td[data-ui]')).to_have_text(
                                 ['未上班','午休中','连接异常','掉线','已退出','在线'] if chinese else
                                 ['Fuera de turno','Almuerzo','Sin señal','Desconectado','Sesión cerrada','En línea'])
-                            expect(page.locator('.agent-grid td[translate=no]').first).to_have_text('En línea')
+                            expect(page.locator('[data-sort=staff_number] span')).to_have_text(
+                                '绑定员工' if chinese else 'Empleado vinculado')
+                            expect(page.locator('[data-sort=team]')).to_have_count(0)
+                            for key,value in [('staff_number','OFF-01'),('lead_name','En línea')]:
+                                n = page.locator(f'[data-sort={key}]').evaluate("el=>el.closest('th').cellIndex+1")
+                                expect(page.locator(f'.agent-grid td:nth-child({n})[translate=no]')).to_have_text([value]*6)
                             sizes = page.locator('th [data-sort] span').evaluate_all('''items => items.map(el => ({
                                 key: el.parentElement.dataset.sort,
                                 lines: Math.round(el.offsetHeight / parseFloat(getComputedStyle(el).lineHeight)),

@@ -120,6 +120,7 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, parse_time=None,
     else:
         scope, params = agent_scope(db,uid), (uid,)
     people = {}
+    team_ids = {}
     rights = defaultdict(set)
     grants_sql = "SELECT m.id,m.username,m.country,t.username AS team,t.id AS team_id,a.capability" + scope
     if not counts_only:
@@ -140,6 +141,7 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, parse_time=None,
           ON o.team_id=v.team_id AND o.resource=CAST(v.id AS TEXT)"""
     for grant in db.execute(grants_sql, params).fetchall():
         mid = grant['id']
+        team_ids[mid] = grant['team_id']
         cap = grant['capability']
         rights[mid].add(cap)
         if cap in REPORTS:
@@ -160,6 +162,11 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, parse_time=None,
         people = {k:v for k,v in people.items() if str(k) in selected}
     for mid,row in people.items():
         row['export'] = can_export and 'read_export' in rights[mid]
+    if not counts_only and people:
+        from staff.attribution import current_numbers
+        numbers = current_numbers(db, people.keys())
+        for mid, row in people.items():
+            row['staff_number'] = numbers.get((mid, team_ids[mid]), ('', False))[0]
     if export and (not people or not all(r['export'] for r in people.values())):
         raise PermissionError('Exportación no autorizada')
 
@@ -287,7 +294,7 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = 'Resumen'
-    columns = dict(name='Cuenta',team='Equipo',country='País de cuenta',extensions='Extensiones',
+    columns = dict(name='Cuenta',staff_number='Empleado vinculado',team='Equipo',country='País de cuenta',extensions='Extensiones',
                    calls='Llamadas',answered='Conectadas',missed='Sin conexión',rate='Conexión (%)',
                    seconds='Duración (s)',average='Promedio (s)',long_calls='Más de 30 s',
                    recordings='Grabaciones',unique_calls='Destinos únicos',first='Primera VE',last='Última VE',

@@ -9,15 +9,16 @@ from flask import current_app, g, jsonify, render_template, request
 from core.assets import panel_assets
 from auth.session import actor_lock_ids, impersonating
 from database.locks import lock_users
-from . import accounts, attachments, rate_limit, storage
+from . import accounts, attachments, profile, rate_limit, storage
+from .invitations import invitation, recruiter
 from .risk import StaffError
 
 FIELD = 'payout_photo'
 EXPIRED = 'Enlace vencido o utilizado / 链接已失效，请重新拍照'
 
 
-def require_active(p):
-    if p['country']!='ve' or not p['enabled'] or p['resigned_at'] or accounts.expired(p):
+def require_active(p, purpose=FIELD):
+    if p['country'] not in (('ve',) if purpose == FIELD else ('ve','bo')) or not p['enabled'] or p['resigned_at'] or accounts.expired(p):
         raise StaffError(403)
 
 
@@ -38,53 +39,82 @@ def lookup(db,*,token=None,cid=None):
         JOIN users u ON u.id=t.created_by AND u.id=p.portal_user_id
         WHERE {clause} AND t.team_id=p.team_id AND p.stage='confirmed'
         AND u.role='staff_member' AND u.is_active=1 AND u.deleted_at IS NULL
-        AND u.must_change_password=0 AND t.purpose='payout_photo'""",
+        AND u.must_change_password=0""",
         (digest(token) if public else cid,)).fetchone()
     if not public and row and row['created_by']!=g.user['id']:
         raise StaffError(403)
     if not row or row['used_at'] or datetime.fromisoformat(str(row['expires_at']))<=datetime.utcnow():
         raise StaffError(410,EXPIRED)
-    require_active(row)
+    require_active(row, row['purpose'])
+    if row['purpose'] == 'front':
+        person = db.execute('SELECT * FROM staff_profiles WHERE id=?', (row['profile_id'],)).fetchone()
+        allow_front(db, person)
     if public and row['object_key']:
         raise StaffError(409,EXPIRED)
     return row
 
 
-def consume(db,p,cid,rid):
+def allow_front(db, person):
+    order = profile.open_order(db, person)
+    if not (order and 'front' in order['fields']) and 'front' not in profile.missing_fields(db, person):
+        raise StaffError(403)
+
+
+def claim(db,p,cid,field):
     if not isinstance(cid,str) or not cid:
         raise StaffError(400,'Tome una foto / 请实时拍照')
     row = lookup(db,cid=cid)
+    if row['purpose'] != field or not row['object_key']:
+        raise StaffError(409, EXPIRED)
     now = datetime.utcnow()
     if not db.execute("""UPDATE staff_capture_tokens SET used_at=? WHERE id=? AND profile_id=?
             AND team_id=? AND created_by=? AND used_at IS NULL AND expires_at>?
             AND object_key IS NOT NULL AND captured_at IS NOT NULL""",
             (now,cid,p['id'],p['team_id'],g.user['id'],now)).rowcount:
         raise StaffError(409,EXPIRED)
+    return row
+
+
+def consume_attachment(db,p,cid,field,rid,actor):
+    row = claim(db,p,cid,field)
+    key = row['object_key']
+    version = key.rsplit('/',1)[-1]
+    storage.checked_key(dict(row,field=field,version=version))
+    db.execute("""INSERT INTO staff_change_attachments
+        (id,request_id,profile_id,field,storage,object_key,mime,size_bytes,sha256,version,uploaded_by,uploaded_at)
+        VALUES (?,?,?,?,'oss',?,?,?,?,?,?,?)""",
+        (uuid4().hex,rid,p['id'],field,key,row['mime'],row['size_bytes'],row['sha256'],version,actor,row['captured_at']))
+    attachments.audit(db,p['id'],actor,field)
+
+
+def consume(db,p,cid,rid):
+    row = claim(db,p,cid,FIELD)
     db.execute("""UPDATE staff_profile_change_requests SET photo_object_key=?,photo_mime=?,
         photo_size_bytes=?,photo_sha256=?,photo_captured_at=? WHERE id=?""",
         (row['object_key'],row['mime'],row['size_bytes'],row['sha256'],row['captured_at'],rid))
 
 
 def preview(db,row,recheck,prefix=''):
+    field = FIELD if prefix else row['purpose']
     key = row[prefix+'object_key']
     if not key:
         raise StaffError(404)
     pid = row['profile_id']
     meta = {name:row[prefix+name] for name in ('object_key','mime','size_bytes','sha256')}
     db.rollback()
-    raw,mime = storage.read(dict(meta,profile_id=pid,field=FIELD,version=key.rsplit('/',1)[-1]))
+    raw,mime = storage.read(dict(meta,profile_id=pid,field=field,version=key.rsplit('/',1)[-1]))
     recheck()
     db.execute("""INSERT INTO staff_document_log(profile_id,actor,operation,field,occurred_at)
-        VALUES (?,?,'view',?,?)""",(pid,g.user['id'],FIELD,datetime.utcnow()))
+        VALUES (?,?,'view',?,?)""",(pid,g.user['id'],field,datetime.utcnow()))
     db.commit()
-    return attachments.binary(FIELD,raw,mime)
+    return attachments.binary(field,raw,mime)
 
 
 def upload(db,row,check):
     if row['object_key']:
         raise StaffError(409,EXPIRED)
     db.rollback()
-    meta,body = storage.seal(row['profile_id'],FIELD,*attachments.payout_photo())
+    meta,body = storage.seal(row['profile_id'],row['purpose'],*attachments.capture_photo(row['purpose']))
     key,mime,size,sha,_ = meta
     store = storage.backend()
     try:
@@ -101,7 +131,7 @@ def upload(db,row,check):
             WHERE id=? AND used_at IS NULL AND object_key IS NULL AND expires_at>?""",
             (key,mime,size,sha,now,row['id'],now)).rowcount:
             raise StaffError(409,EXPIRED)
-        attachments.audit(db,row['profile_id'],row['created_by'],FIELD)
+        attachments.audit(db,row['profile_id'],row['created_by'],row['purpose'])
         db.commit()
     except Exception:
         db.rollback()
@@ -120,19 +150,29 @@ def install(app,get_db,login_required,own,managed,current_user):
         db = get_db()
         limit(db,str(g.user['id']))
         p = own(db)
-        require_active(p)
+        if request.content_length and request.content_length > 16384:
+            raise StaffError(413)
+        data = request.get_json(silent=True) if request.content_length else {}
+        if not isinstance(data,dict) or data.keys()-{'purpose'}:
+            raise StaffError()
+        purpose = data.get('purpose', FIELD)
+        if purpose not in (FIELD,'portrait','front'):
+            raise StaffError()
+        require_active(p,purpose)
+        if purpose=='front':
+            allow_front(db,p)
         if current_user(db)['must_change_password'] != 0:
             raise StaffError(403)
         now = datetime.utcnow()
         expires = now+timedelta(minutes=10)
         cid,token = uuid4().hex,secrets.token_urlsafe(32)
-        db.execute('UPDATE staff_capture_tokens SET used_at=? WHERE profile_id=? AND used_at IS NULL',(now,p['id']))
+        db.execute('UPDATE staff_capture_tokens SET used_at=? WHERE profile_id=? AND purpose=? AND used_at IS NULL',(now,p['id'],purpose))
         db.execute("""INSERT INTO staff_capture_tokens
             (id,token_hash,profile_id,team_id,created_by,purpose,expires_at,created_at)
-            VALUES (?,?,?,?,?,'payout_photo',?,?)""",
-            (cid,digest(token),p['id'],p['team_id'],g.user['id'],expires,now))
+            VALUES (?,?,?,?,?,?,?,?)""",
+            (cid,digest(token),p['id'],p['team_id'],g.user['id'],purpose,expires,now))
         db.commit()
-        return jsonify(capture_id=cid,token=token,url='/capture/'+token,expires_at=expires.isoformat()+'Z')
+        return jsonify(capture_id=cid,purpose=purpose,token=token,url='/capture/'+token,expires_at=expires.isoformat()+'Z')
 
     @app.get('/api/staff-portal/payout-capture/<cid>')
     @login_required
@@ -155,8 +195,8 @@ def install(app,get_db,login_required,own,managed,current_user):
     def capture_page(token):
         db = get_db()
         limit(db,token)
-        lookup(db,token=token)
-        return render_template('capture.html',**panel_assets(current_app.static_folder))
+        row = lookup(db,token=token)
+        return render_template('capture.html',capture_kind=row['purpose'],upload_url='/api/staff/capture/'+token,**panel_assets(current_app.static_folder))
 
     @app.post('/api/staff/capture/<token>')
     def capture_upload(token):
@@ -181,3 +221,112 @@ def install(app,get_db,login_required,own,managed,current_user):
         if managed(db,row['profile_id'])['team_id']!=row['team_id']:
             raise StaffError(403)
         return preview(db,row,check,'photo_')
+
+
+def apply_lookup(db, *, token=None, link=None, cid=None, viewer=None, purpose=None):
+    if token is not None:
+        clause, args = 't.token_hash=?', (digest(token),)
+    else:
+        if not all(isinstance(v,str) and v and v.isascii() and '\0' not in v for v in (cid,viewer)):
+            raise StaffError()
+        clause = 't.id=? AND t.viewer_hash=? AND t.invite_link_id=?'
+        args = (cid,digest(viewer),link['id'])
+    now = datetime.utcnow()
+    row = db.execute(f"""SELECT t.*,l.recruiter_id FROM staff_apply_capture_tokens t
+        JOIN staff_invite_links l ON t.invite_link_id=l.id WHERE {clause}
+        AND l.revoked_at IS NULL AND (l.expires_at IS NULL OR l.expires_at>?)
+        AND (l.max_uses=0 OR l.used_count<l.max_uses)""", (*args,now)).fetchone()
+    if not row or (purpose and row['purpose'] != purpose):
+        raise StaffError(403)
+    recruiter(db,row['recruiter_id'])
+    if row['used_at'] or datetime.fromisoformat(str(row['expires_at'])) <= now:
+        raise StaffError(410,EXPIRED)
+    return row
+
+
+def apply_upload(db,check):
+    row = check()
+    db.rollback()
+    if row['object_key']:
+        raise StaffError(409,EXPIRED)
+    field = row['purpose']
+    meta, payload = storage.seal_apply_capture(row['id'],field,*attachments.capture_photo(field))
+    store = storage.backend()
+    try:
+        try:
+            store.put(meta[0],payload)
+        except Exception:
+            raise StaffError(503,storage.UNAVAILABLE) from None
+        lock_users(db,row['recruiter_id'])
+        check()
+        now = datetime.utcnow()
+        if not db.execute("""UPDATE staff_apply_capture_tokens SET object_key=?,mime=?,size_bytes=?,
+                sha256=?,version=?,captured_at=? WHERE id=? AND used_at IS NULL AND object_key IS NULL
+                AND expires_at>?""",(*meta,now,row['id'],now)).rowcount:
+            raise StaffError(409,EXPIRED)
+        db.commit()
+    except Exception:
+        db.rollback()
+        try:
+            store.delete(meta[0])
+        except Exception:
+            current_app.logger.warning('Failed to clean up uncommitted application capture')
+        raise
+    return jsonify(ok=True)
+
+
+def install_apply(app,get_db,body):
+
+    @app.post('/api/staff/apply/<token>/capture-token')
+    def apply_ticket(token):
+        db = get_db()
+        limit(db,token)
+        link = invitation(db,token)
+        data = body()
+        if set(data) != {'purpose'} or data['purpose'] not in ('portrait','front'):
+            raise StaffError()
+        now = datetime.utcnow()
+        expires = now+timedelta(minutes=10)
+        cid, mobile, viewer = uuid4().hex, secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        db.execute("""INSERT INTO staff_apply_capture_tokens
+            (id,token_hash,viewer_hash,invite_link_id,purpose,expires_at,created_at)
+            VALUES (?,?,?,?,?,?,?)""",
+            (cid,digest(mobile),digest(viewer),link['id'],data['purpose'],expires,now))
+        db.commit()
+        return jsonify(capture_id=cid,viewer_token=viewer,purpose=data['purpose'],
+                       url='/capture/apply/'+mobile,expires_at=expires.isoformat()+'Z')
+
+    @app.get('/api/staff/apply/<token>/capture/<cid>')
+    @app.route('/api/staff/apply/<token>/capture/<cid>/photo',methods=['GET','POST'])
+    def apply_viewer(token,cid):
+        db = get_db()
+        def check():
+            return apply_lookup(db,link=invitation(db,token),cid=cid,viewer=request.headers.get('X-Capture-Token'))
+        if request.method == 'POST':
+            limit(db,cid)
+            return apply_upload(db,check)
+        row = check()
+        if not request.path.endswith('/photo'):
+            return jsonify(has_photo=bool(row['object_key']))
+        if not row['object_key']:
+            raise StaffError(404)
+        db.rollback()
+        raw,mime = storage.read_apply_capture(row)
+        check()
+        return attachments.binary(row['purpose'],raw,mime)
+
+    @app.get('/capture/apply/<token>')
+    def apply_mobile(token):
+        db = get_db()
+        limit(db,token)
+        row = apply_lookup(db,token=token)
+        if row['object_key']:
+            raise StaffError(409,EXPIRED)
+        return render_template('capture.html',capture_kind=row['purpose'],
+                               upload_url='/api/staff/capture/apply/'+token,**panel_assets(app.static_folder))
+
+    @app.post('/api/staff/capture/apply/<token>')
+    def apply_mobile_upload(token):
+        db = get_db()
+        limit(db,token)
+        return apply_upload(db,lambda:apply_lookup(db,token=token))

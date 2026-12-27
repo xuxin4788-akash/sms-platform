@@ -103,12 +103,12 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 1. 员工综合报表提取一套查询、排序和导出逻辑，核对相同范围的账号集合和金额。
 
-## 入职 staff v5 后端接口
+## 入职 staff v8 后端接口
 
 - staff/capture.py 管理 `/api/staff-portal/payout-capture/token`、本人状态及照片。`/capture/<token>` 是独立扫码页，`POST /api/staff/capture/<token>` 限流且只能上传一次。static/js/staff/capture.js 负责直拍、重拍与预览，本地 qrcode-generator 2.0.4（MIT）按需加载。Nginx 和 Gunicorn 访问日志排除拍照链接。
-- VE 收款变更经 staff/portal.py 进入修改队列。管理员使用 `GET /api/staff/change-requests/<rid>/photo` 与原 portrait 并排核对，批准时复查旧值与权限后才写入。BO 不要求拍照。
+- VE 收款变更经 staff/portal.py 进入修改队列。管理员使用 `GET /api/staff/change-requests/<rid>/photo` 与原 portrait 并排核对，批准时复查旧值与权限后才写入。BO 不要求收款核验照。
 
-- 上线前由所有者显式安装 staff v5，随后核验 cases v2、payroll v3。Web 不执行迁移。staff/handover.py 只读计算 09:30 缺卡提醒，worker.py 不执行解绑。watch/activity.py 提供共用的签到记录和停止工作逻辑。
+- 上线前由所有者显式安装 staff v8，随后核验 cases v2、payroll v3。Web 不执行迁移。staff/handover.py 只读计算 09:30 缺卡提醒，worker.py 不执行解绑。watch/activity.py 提供共用的签到记录和停止工作逻辑。
 - 工作账号绑定页沿用 GET /api/staff 返回的 VE 分界、打卡时间和权限。POST /api/staff/bindings/batch-unbind 接受 team、action（request、release、approve）和 1–200 个 items，每项含 profile、account、binding，批准需带 pending。staff/shift_api.py 按用户 ID 升序加锁并复核整批归属、绑定及申请，按服务端时间决定组长是否需要审批。生效时 rotated_passwords 仅随 private, no-store 响应交付，关闭回执清空。
 - GET /api/staff/bindings/no-checkin-alerts 只向具备花名册权限的管理员返回授权团队当日缺卡账号。GET /api/staff 返回当前团队 no_checkin_alerts。侧栏与数据面板共用提醒，绑定页复用批量接口（另支持 /api/staff/bindings/unbind），confirm_absence 逐项携带 late_checkin_ve，锁内复核后生效。
 - GET /api/staff/handover-log 及 /export 支持 team、date_from、date_to、lead_id、event_type、q，日期按 America/Caracas，默认当天。组长只见本组，纯文本 XLSX 导出需团队 export，组长另受账户 read_export 限制。
@@ -131,8 +131,8 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 | 路径 | 操作及边界 |
 |---|---|
 | `/links` | GET 查看归属链接。POST 创建时 source 必填。Computrabajo、Facebook 的 label 必须为空或省略，Recomendado 的 label 为组长名字（去首尾空白后 1–100 字符）。ttl_minutes 默认 1440，允许 1–2880，max_uses 默认 1。管理员代建时指定 recruiter_id。返回一次性可见的 token，作废时 POST 传 revoke 对应链接 ID。 |
-| `/apply/<token>` | GET 仅验证是否可用。POST 使用 multipart/form-data，留空 website。业务字段可平铺（power_backup 同名多值）或放在 application JSON 字符串中，另附三项文件。拒绝响应隐藏命中原因。 |
-| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。管理员、人事及培训员在各自可见的详情中可查看同手机号或证件指纹的其他申请摘要，包含在途申请和淘汰原因，不返回关联档案的个人资料。培训可用 history=1 查看本人操作。POST 列表路径由人事或管理员代建，使用同一表单，另可提供 source、notes。管理员须指定 recruiter_id。人事后台代录命中黑名单仍返回 400 通用拒绝。公开申请命中名单仍返回正常的 201。 |
+| `/apply/<token>` | GET 仅验证是否可用。POST 使用 multipart/form-data，留空 website。业务字段可平铺（power_backup 同名多值）或放在 application JSON 字符串中，另附 resume 和 front、portrait 各自的 capture_id 与 viewer_token。拒绝响应隐藏命中原因。 |
+| `/candidates`、`/candidates/<id>` | GET 限定列表和详情。管理员、人事及培训员在各自可见的详情中可查看同手机号或证件指纹的其他申请摘要，包含在途申请和淘汰原因，不返回关联档案的个人资料。培训可用 history=1 查看本人操作。POST 代录统一返回 403。公开申请命中名单仍返回正常的 201。 |
 | `/candidates/<id>/review` | POST 包含 action、revision。退回或淘汰填写 reason，培训达标自动交本队，团队管理员提交 lead_approve 与 lead_id 直接入职。冲突后重查待办，禁止自动重放。 |
 | `/targets` | GET 返回活跃团队，带 team_id 时返回该队活跃组长。 |
 | `/lead-codes` | 管理员 GET 查询，POST 提交 lead_id、country、code 和 next_seq。 |
@@ -141,7 +141,7 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 ### Postulación Gestión de Cobranza Remoto
 
-- 公开申请和人事代录均要求 `first_names`、`last_names`、`email`、`age`（整数 18–80）、`contact_phone`、`identity`、`residence_state`。手机号兼容旧键 `phone`，不得同时提交两种键名。按链接或手工录入的 country 选择 staff/application.py 的 STATES 或 PROVINCES。服务端生成 full_name 和 UTC created_at。
+- 公开申请要求 `first_names`、`last_names`、`email`、`age`（整数 18–80）、`contact_phone`、`identity`、`residence_state`。手机号兼容旧键 `phone`，不得同时提交两种键名。按链接的 country 选择 staff/application.py 的 STATES 或 PROVINCES。服务端生成 full_name 和 UTC created_at。
 - `avail_9_to_6`、`has_stable_internet`、`has_android`、`has_computer` 必须分别提交整数 0 或 1。审核列表和详情的 `qualification_flags` 返回回答 0 的键名。旧档案空值不触发告警。
 - `power_backup` 提交不重复的 JSON 数组，允许 Mini UPS、Powerbank、Estación de Energía、Planta Eléctrica、Ninguno。Otro 填入 `power_backup_other`，仅选 Otro 时数组传 []。Ninguno 必须单选且其他说明为空。
 - staff.risk 统一校验 VE 手机并存为 +58 加十位号码，查询同时兼容本地十位和前导 0 的指纹。BO 保持原规则。身份证号在申请、补齐、手工建档、证件维护和导入时统一清理空白、点号、逗号与连字符。老员工导入按组长名忽略大小写匹配，空代号按国家补齐，数字或省略横线的工号先规范为代号加横线和至少三位序号，再检查重复。Binance ID 去除空白并保留前导零。
@@ -153,7 +153,7 @@ GitHub 工作流 voice-tests.yml 检查依赖、业务策略、JavaScript 及话
 
 staff/attachments.py 负责提交补偿、授权与审计，staff/storage.py 负责 AES-GCM 与 OSS，staff/retention.py 仅由独立 worker 调度。GET /api/staff/<pid>/attachments/<field> 按需获取文件，identity 单独返回小型 JSON。原管理员 documents 的图片 view 同样返回二进制。static/js/staff/ 内 application、workbench、preview 分别管理表单、审批与临时 Blob URL。参见 [上线清单](deploy/STAFF-OSS.md)。
 
-公开西语页面展示完整岗位和设备须知，无需 Google 登录。申请与代录一次提交 front、portrait（各 ≤4 MB，最长边 1600px、JPEG q82、去 EXIF）和 resume（≤2 MB，PDF 或压缩图片）。back 仅兼容旧档案。使用证件密钥加密后存墨西哥 OSS 私有桶，淘汰满 60 天清理对象。
+公开西语页面展示完整岗位和设备须知，无需 Google 登录。报名页通过 /api/staff/apply/<token>/capture-token 分别取得 front 和 portrait 的实拍凭据。手机 /capture/apply/<token> 仅可单次上传。提交时只附简历文件和两组凭据。员工门户按用途取得本人凭据，实拍对象由待审申请直接引用。back 仅兼容旧档案。使用证件密钥加密后存墨西哥 OSS 私有桶，淘汰满 60 天清理对象。
 
 分栏预览须由后端鉴权、记入 staff_document_log 并以 no-store, private 流式返回。管理员可核验全部。本人名下人事、培训队列内培训员、相应团队管理员可看 portrait 和 resume。员工门户仅可查看本人 portrait，正式组长无附件权限。front 与 identity 除管理员外只对本人名下 hr_review 人事、training_review 培训员开放，其他请求返回 403。
 

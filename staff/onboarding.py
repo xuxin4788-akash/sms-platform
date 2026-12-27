@@ -9,9 +9,10 @@ from uuid import uuid4
 from flask import g, jsonify, request
 from core.time_utils import ve_day_utc_bounds
 from database.locks import lock_users
-from . import attachments, application, reviews, risk, workflow as flow
+from . import attachments, capture, storage, application, reviews, risk, workflow as flow
 from .directory import leaders
 from .risk import StaffError
+from .invitations import invitation, recruiter
 from .rate_limit import consume, minute
 from .workflow import integer, text
 
@@ -30,39 +31,61 @@ def rate(db,token):
         raise StaffError(429)
 
 
-def recruiter(db,uid):
-    row = db.execute("""SELECT team_creator_id FROM users WHERE role='hr_recruiter' AND id=?
-            AND deleted_at IS NULL AND is_active=1""",(uid,)).fetchone()
-    if not row or not business_policy.onboarding_enabled(db,row['team_creator_id']):
-        raise StaffError(403)
-
-
 def public(db,token):
     rate(db,token)
-    if not re.fullmatch('[A-Za-z0-9_-]{32}',token):
-        raise StaffError()
-    digest = hashlib.sha256(token.encode()).hexdigest()
-    valid = """token_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)
-               AND (max_uses=0 OR used_count<max_uses)"""
-    link = db.execute('SELECT id,recruiter_id,source,country FROM staff_invite_links WHERE '+valid,
-                      (digest,datetime.utcnow())).fetchone()
-    if not link:
-        raise StaffError()
+    link = invitation(db,token)
     uid = link['recruiter_id']
     if request.method!='POST':
-        recruiter(db,uid)
         return jsonify(ok=True,country=link['country'])
-    recruiter(db,uid)
     data = attachments.form_data()
+    if set(request.files) != {'resume'} or len(request.files.getlist('resume')) != 1:
+        raise StaffError()
+    tickets = {}
+    for field in ('front','portrait'):
+        row = capture.apply_lookup(db,link=link,cid=data.pop(field+'_capture_id',None),
+                                   viewer=data.pop(field+'_viewer_token',None),purpose=field)
+        if not row['object_key']:
+            raise StaffError()
+        tickets[field] = row
     if data.get('website') or data.keys()-(application.INPUTS | {'website'}):
         raise StaffError()
+    data['country'] = link['country']
+    application.validate(data)
+    db.rollback()
+    captured = {}
+    for field,row in tickets.items():
+        try:
+            raw,mime = storage.read_apply_capture(row)
+        except StaffError:
+            # A concurrent successful submission can already have removed the object.
+            state = db.execute('SELECT used_at FROM staff_apply_capture_tokens WHERE id=?',(row['id'],)).fetchone()
+            if not state or state['used_at']:
+                raise StaffError() from None
+            raise
+        captured[field] = (mime,raw)
+    pid = uuid4().hex
+
     def reserve():
         lock_users(db,uid)
         recruiter(db,uid)
-        if not db.execute('UPDATE staff_invite_links SET used_count=used_count+1 WHERE '+valid,
-                          (digest,datetime.utcnow())).rowcount:
+        now = datetime.utcnow()
+        if not db.execute("""UPDATE staff_invite_links SET used_count=used_count+1
+                WHERE id=? AND recruiter_id=? AND token_hash=? AND revoked_at IS NULL
+                AND (expires_at IS NULL OR expires_at>?) AND (max_uses=0 OR used_count<max_uses)""",
+                (link['id'],uid,capture.digest(token),now)).rowcount:
             raise StaffError()
-    attachments.submit(db,data,uid,None,reserve,link)
+        for field,row in tickets.items():
+            if not db.execute("""UPDATE staff_apply_capture_tokens SET used_at=? WHERE id=?
+                    AND viewer_hash=? AND invite_link_id=? AND purpose=? AND object_key=?
+                    AND used_at IS NULL AND expires_at>?""",
+                    (now,row['id'],row['viewer_hash'],link['id'],field,row['object_key'],now)).rowcount:
+                raise StaffError()
+        flow.create(db,data,uid,None,link,pid=pid)
+
+    attachments.upload(db,pid,None,reserve,captured=captured)
+    from .retention import cleanup_apply
+    for row in tickets.values():
+        cleanup_apply(db,row)
     return jsonify(ok=True),201
 
 
@@ -86,14 +109,8 @@ def scoped_owner(db,user,data,*,link=False):
 
 def install(app,get_db,login_required,admin_required,permissions):
     from . import portal, insights
+    capture.install_apply(app,get_db,body)
     portal.install(app,get_db,login_required,permissions)
-
-    @app.after_request
-    def protect_staff_link(response):
-        if request.endpoint in ('staff_apply','staff_form'):
-            response.headers['Cache-Control']='no-store, private'
-            response.headers['Referrer-Policy']='no-referrer'
-        return response
 
     @app.get('/apply/<token>')
     def staff_form(token):
@@ -192,18 +209,7 @@ def install(app,get_db,login_required,admin_required,permissions):
     def staff_candidates(pid=None):
         db,user = get_db(),g.user
         if request.method=='POST':
-            data = attachments.form_data()
-            reviews.date_fields(user,data)
-            owner = scoped_owner(db,user,data)
-            if data.keys()-(application.INPUTS | {'recruiter_id','source','notes','country'}):
-                raise StaffError()
-            try:
-                key = attachments.submit(db,data,owner,user['id'],lambda:scoped_owner(db,user,data))
-            except risk.BlockedApplicant as exc:
-                if user['role']=='hr_recruiter':
-                    raise StaffError(400,exc.message) from None
-                raise
-            return jsonify(id=key,revision=1),201
+            raise StaffError(403,'Use el enlace de postulación para tomar ambas fotos. / 已停用后台代录，请由候选人通过招聘链接实拍提交本人照片与身份证。')
         role = user['role']
         if pid and role=='team_admin':
             # Attachment access alone never grants review history or risk alerts.

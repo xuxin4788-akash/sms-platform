@@ -128,6 +128,8 @@ class Switch(base.PolicyTest):
         self.upload_locks(a, c, ids, captures+previous['capture_id']+'/photo')
         previous = c.post(captures+'token').json
         self.upload_locks(a, a.app.test_client(), ids, '/api/staff/capture/'+previous['token'], public=True)
+        portrait = c.post(captures+'token',json={'purpose':'portrait'}).json
+        self.assertIsNone(row('SELECT used_at FROM staff_capture_tokens WHERE id=?',previous['capture_id'])['used_at'])
         update("UPDATE users SET must_change_password=1 WHERE username='ve'")
         leave('ve')
         for bypass in (True,False):
@@ -138,6 +140,8 @@ class Switch(base.PolicyTest):
             self.assertEqual(c.post('/api/staff-portal/password',json={}).status_code,403)
             self.assertEqual(c.get('/api/staff-portal/me').status_code,200 if bypass else 403)
             self.assertEqual(c.post(captures+'token').status_code,403)
+            self.assertEqual(c.post(captures+'token',json={'purpose':'portrait'}).status_code,403)
+            self.assertIsNone(row('SELECT used_at FROM staff_capture_tokens WHERE id=?',portrait['capture_id'])['used_at'])
             self.assertIsNone(row('SELECT used_at FROM staff_capture_tokens WHERE id=?',previous['capture_id'])['used_at'])
             leave('ve')
 
@@ -253,7 +257,7 @@ class Switch(base.PolicyTest):
         from staff import capture
         expected = {ids['ve']} if public else {ids['ve'],ids['admin']}
         meta = ('test/'+url.split('/')[-2], 'image/jpeg', 3, 'a'*64, 'version')
-        with patch.object(capture.attachments,'payout_photo',return_value=()), \
+        with patch.object(capture.attachments,'capture_photo',return_value=()), \
              patch.object(capture.storage,'seal',return_value=(meta,b'jpg')), \
              patch.object(capture.storage,'backend'):
             self.locked(a,expected,lambda:c.post(url),200,upload=True)

@@ -28,8 +28,8 @@ class OverviewSort(unittest.TestCase):
                     modes.push(options.headers['X-Report-Refresh']);
                     return {start:todayLocalStr(),end:todayLocalStr(),coverage:[],
                             syncState:modes.length===2?'running':'complete',rows:[
-                    {id:1,name:'A10',lead_name:'Ana',calls:2,idle_notices:2,idle_warnings:2,idle_intervals:2,idle_seconds:360,team:'T',export:true},
-                    {id:2,name:'A2',lead_name:'Zed',calls:10,idle_notices:10,idle_warnings:10,idle_intervals:10,idle_seconds:1800,team:'T',export:true},
+                    {id:1,name:'A10',staff_number:'F12',lead_name:'Ana',calls:2,idle_notices:2,idle_warnings:2,idle_intervals:2,idle_seconds:360,team:'T',export:true},
+                    {id:2,name:'A2',staff_number:'F2',lead_name:'Zed',calls:10,idle_notices:10,idle_warnings:10,idle_intervals:10,idle_seconds:1800,team:'T',export:true},
                     {id:3,name:'B',lead_name:'Ana',team:'X',export:true},
                     {id:4,name:'A1',calls:0,idle_notices:0,idle_warnings:0,idle_intervals:0,idle_seconds:0,team:'T',export:true}
                 ]}};
@@ -38,6 +38,12 @@ class OverviewSort(unittest.TestCase):
             names = page.locator('tbody td:first-child')
             self.assertEqual(page.locator('th [data-sort]').count(), 33)
             self.assertEqual(names.all_text_contents(), ['A1','A2','A10','B'])
+            self.assertFalse(page.locator('[data-sort=team]').count())
+            page.click('[data-sort=staff_number]')
+            self.assertEqual(names.all_text_contents()[:2], ['A2','A10'])
+            page.fill('[name=query]', 'f12')
+            self.assertEqual(names.all_text_contents(), ['A10'])
+            page.fill('[name=query]', '')
             for key in ('idle_notices','idle_warnings','idle_intervals','idle_seconds'):
                 for order in (['2','1','4','3'],['4','1','2','3']):
                     page.click(f'[data-sort={key}]')
@@ -95,7 +101,7 @@ class OverviewSort(unittest.TestCase):
             page.route('https://example.test/**', lambda route: route.fulfill(
                 content_type='text/html', body='<main></main>'))
             page.goto('https://example.test/')
-            storage = 'agent-overview-hidden-cols:v1:7'
+            storage = 'agent-overview-hidden-cols:v2:7'
 
             def load():
                 page.add_script_tag(path=str(Path(__file__).resolve().parents[1]/'static/js/access.js'))
@@ -115,6 +121,7 @@ class OverviewSort(unittest.TestCase):
             load()
             headers = page.locator('th [data-sort]')
             columns = headers.evaluate_all('buttons => buttons.map(b=>b.dataset.sort)')
+            columns.insert(2, 'team')
             checks = page.locator('[data-columns] input')
 
             def verify(*hidden):
@@ -132,14 +139,14 @@ class OverviewSort(unittest.TestCase):
             hide('team')
             verify('calls', 'team')
             self.assertEqual(page.locator('th[aria-sort=ascending] button').get_attribute('data-sort'), 'name')
-            self.assertEqual(page.evaluate('k=>JSON.parse(localStorage.getItem(k))', storage), ['calls','team'])
+            self.assertEqual(page.evaluate('k=>JSON.parse(localStorage.getItem(k))', storage), ['team','calls'])
             page.reload()
             load()
             verify('calls', 'team')
             page.click('[data-reset]')
             verify('calls', 'team')
             page.evaluate('render(8)')
-            verify()
+            verify('team')
             page.click('[data-columns] summary')
             hide('sms')
             page.evaluate('render(7)')
@@ -147,10 +154,13 @@ class OverviewSort(unittest.TestCase):
             page.click('[data-columns] summary')
             page.click('[data-show-all]')
             verify()
-            self.assertIsNone(page.evaluate('k=>localStorage.getItem(k)', storage))
+            self.assertEqual(page.evaluate('k=>localStorage.getItem(k)', storage), '[]')
+            page.reload()
+            load()
+            verify()
             page.evaluate('render(8)')
-            verify('sms')
-            for value, expected in (('{', []), ('{"team":true}', []),
+            verify('team','sms')
+            for value, expected in (('{', ['team']), ('{"team":true}', ['team']),
                                     ('["name","obsolete",null,"sms"]', ['sms'])):
                 page.evaluate('([k,v])=>localStorage.setItem(k,v)', [storage,value])
                 page.evaluate('render(7)')
@@ -159,7 +169,7 @@ class OverviewSort(unittest.TestCase):
                 Object.defineProperty(window,'localStorage',{get(){throw new Error('blocked')}});
             }""")
             page.evaluate('render(7)')
-            verify()
+            verify('team')
             page.click('[data-columns] summary')
             hide('team')
             verify('team')

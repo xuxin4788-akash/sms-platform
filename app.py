@@ -240,8 +240,13 @@ def refresh_current_report(response):
 def add_cache_headers(response):
     """Add cache headers: HTML must not be cached (so asset version bumps take effect);
     static files under /static/ use 1 hour cache with ETag validation."""
+    if request.path.startswith(('/api/staff/apply/','/apply/','/api/staff-portal/payout-capture/')):
+        response.headers['Cache-Control'] = 'no-store, private'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        return response
     if request.path.startswith(('/capture/','/api/staff/capture/')):
-        response.headers['Cache-Control'] = 'private, no-store'
+        response.headers['Cache-Control'] = 'no-store, private'
         response.headers['Referrer-Policy'] = 'no-referrer'
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'"

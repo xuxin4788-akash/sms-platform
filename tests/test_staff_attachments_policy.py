@@ -9,7 +9,7 @@ from PIL import Image
 import test_access_policy as base
 from staff import attachments, retention, storage
 from staff.risk import StaffError
-from staff_test_storage import Memory, candidate, image, multipart
+from staff_test_storage import Memory, candidate, image, multipart, apply_photos, registration, snap
 
 S = '/api/staff/'
 
@@ -39,9 +39,9 @@ class Limits(unittest.TestCase):
             with server.test_request_context('/',method='POST',data={'photo':(raw,'file.jpg')}):
                 if fmt=='WEBP':
                     with self.assertRaises(StaffError):
-                        attachments.payout_photo()
+                        attachments.capture_photo()
                 else:
-                    mime,data=attachments.payout_photo()
+                    mime,data=attachments.capture_photo()
                     self.assertEqual(mime,'image/jpeg')
                     self.assertNotIn(b'Exif',data)
 
@@ -124,10 +124,42 @@ class AttachmentPolicy(base.PolicyTest):
         admin=clients['rootstaff']
         url=S+'apply/'+clients['hr'].post(S+'links',json={'source':'Facebook'}).json['token']
         def post(**overrides):
-            return admin.post(url,data={**multipart(candidate()),**overrides})
-        self.assertEqual(post().status_code,503)
+            return admin.post(url,data={**registration(admin,url,candidate(),proof),**overrides})
+        self.assertEqual(admin.post(url,data=multipart(candidate())).status_code,400)
         self.assertEqual(admin.post(url,json=candidate()).status_code,400)
         with patch('staff.storage.backend',return_value=store):
+            other=S+'apply/'+clients['hr'].post(S+'links',json={'source':'Facebook'}).json['token']
+            ticket=admin.post(other+'/capture-token',json={'purpose':'portrait'}).json
+            path=other+'/capture/'+ticket['capture_id']
+            headers={'X-Capture-Token':ticket['viewer_token']}
+            self.assertEqual(admin.get(path).status_code,400)
+            self.assertEqual(admin.get(path,headers={'X-Capture-Token':'wrong'}).status_code,403)
+            self.assertEqual(admin.get(path.replace(other,url),headers=headers).status_code,403)
+            for _ in range(25):
+                self.assertEqual(admin.get(path,headers=headers).json,{'has_photo':False})
+            mobile='/api/staff'+ticket['url']
+            with patch.object(store,'put',side_effect=TimeoutError):
+                self.assertEqual(admin.post(mobile,data=snap()).status_code,503)
+            self.assertEqual(admin.post(mobile,data=snap()).status_code,200)
+            self.assertEqual(admin.post(mobile,data=snap()).status_code,409)
+            self.assertEqual(admin.post(path+'/photo',headers=headers,data=snap()).status_code,409)
+            preview=admin.get(path+'/photo',headers=headers)
+            self.assertEqual(preview.mimetype,'image/jpeg')
+            self.assertEqual(preview.headers['Cache-Control'],'no-store, private')
+            self.assertEqual(preview.headers['Referrer-Policy'],'no-referrer')
+            self.assertEqual(admin.get(path+'/photo',headers={'X-Capture-Token':'wrong'}).status_code,403)
+            with a.app.app_context():
+                db=a.get_db()
+                db.execute("UPDATE staff_apply_capture_tokens SET expires_at=? WHERE id=?",(datetime(2000,1,1),ticket['capture_id']))
+                db.commit()
+                self.assertEqual(retention.sweep(db,store,datetime.utcnow()),1)
+            self.assertEqual(admin.get(path,headers=headers).status_code,410)
+            self.assertFalse(store.objects)
+            proof=apply_photos(admin,url)
+            switched={key.replace('front','swap').replace('portrait','front').replace('swap','portrait'):v for key,v in proof.items()}
+            self.assertEqual(admin.post(url,data=registration(admin,url,candidate(),switched)).status_code,400)
+            self.assertEqual(admin.post(other,data=registration(admin,other,candidate(),proof)).status_code,400)
+            self.assertEqual(admin.post(url,data=registration(admin,url,candidate(),{})).status_code,400)
             for field in attachments.FIELDS:
                 body=multipart(candidate())
                 del body[field]
@@ -136,17 +168,26 @@ class AttachmentPolicy(base.PolicyTest):
             self.assertEqual(post(resume=(io.BytesIO(b'MZ'),'cv.pdf')).status_code,400)
             with patch.object(store,'put',side_effect=TimeoutError):
                 self.assertEqual(post().status_code,503)
+            direct=registration(admin,url,candidate(),{})
+            direct.update(proof)
+            with patch('staff.application.save_identity',side_effect=StaffError(409)) as save:
+                self.assertEqual(admin.post(url,data=direct).status_code,400)
+                save.assert_called_once()
             with patch('staff.application.save_identity',side_effect=StaffError(409)):
                 self.assertEqual(post().status_code,400)
-            self.assertFalse(store.objects)
+            self.assertEqual(len(store.objects),2)
             self.assertEqual(clients['hr'].get(S+'links').json['links'][0]['used_count'],0)
             denied=admin.post(S+'blacklist',json={'reason':'stop','identity':candidate()['identity']}).json
             with patch('staff.attachments.normalize') as normalize:
                 manual=clients['hr'].post(S+'candidates',data=multipart(candidate()))
-                self.assertEqual(manual.status_code,400)
+                self.assertEqual(manual.status_code,403)
                 normalize.assert_not_called()
             public=post()
             self.assertEqual(public.status_code,201)
+            with a.app.app_context():
+                rows=a.get_db().execute('SELECT used_at,object_key FROM staff_apply_capture_tokens WHERE used_at IS NOT NULL').fetchall()
+                self.assertEqual(len(rows),2)
+                self.assertTrue(all(row['object_key'] is None for row in rows))
             self.assertNotIn(b'blacklist',public.data)
             self.assertEqual(admin.get(S+'candidates').json['candidates'][0]['blacklist_alert']['fields'],['identity'])
             admin.post(S+'blacklist',json=dict(lift=denied['id'],lift_reason='test'))
@@ -160,7 +201,7 @@ class AttachmentPolicy(base.PolicyTest):
         for k in ('back','front','portrait'):
             self.assertEqual(admin.post(legacy,headers=headers,data={
                 'action':'save','version':summary['version'],k:(io.BytesIO(image()),'photo.jpg')
-            }).status_code,409)
+            }).status_code,403)
         def view(who,field,expected=200):
             res=clients[who].get(S+pid+'/attachments/'+field)
             self.assertEqual(res.status_code,expected,(who,field,res.status_code))
@@ -281,8 +322,8 @@ class CaptureRetention(base.PolicyTest):
                 store.put(key,b'encrypted')
                 db.execute("""INSERT INTO staff_capture_tokens(id,token_hash,profile_id,team_id,created_by,
                     purpose,expires_at,used_at,object_key,mime,size_bytes,sha256,captured_at,created_at)
-                    VALUES (?,?,?,?,?,'payout_photo',?,?,?,'image/jpeg',9,'digest',?,?)""",
-                    (name,name,pid,uid,uid,expires,used,key,expires,expires))
+                    VALUES (?,?,?,?,?,?,?,?,?,'image/jpeg',9,'digest',?,?)""",
+                    (name,name,pid,uid,uid,'payout_photo' if name=='wrong-prefix' else field,expires,used,key,expires,expires))
                 return key
 
             expired = token('expired',cutoff)
@@ -294,16 +335,25 @@ class CaptureRetention(base.PolicyTest):
                 db.execute("""INSERT INTO staff_profile_change_requests
                     (id,profile_id,team_id,requested_by,status,changes_json,previous_json,created_at,photo_object_key)
                     VALUES (?,?,?,?,?,'{}','{}',?,?)""",(status,pid,uid,uid,status,cutoff,key))
+            orphan = {token(field,cutoff,field=field) for field in ('front','portrait')}
+            current = token('current',cutoff,cutoff,'front')
+            pending = token('staged',cutoff,cutoff,'portrait')
+            db.execute("""INSERT INTO staff_attachments
+                (id,profile_id,field,storage,object_key,mime,size_bytes,sha256,version,uploaded_at)
+                VALUES ('current',?,'front','oss',?,'image/jpeg',9,'digest','version',?)""",(pid,current,now))
+            db.execute("""INSERT INTO staff_change_attachments
+                (id,request_id,profile_id,field,storage,object_key,mime,size_bytes,sha256,version,uploaded_by,uploaded_at)
+                VALUES ('staged','pending',?,'portrait','oss',?,'image/jpeg',9,'digest','version',?,?)""",(pid,pending,uid,now))
             db.commit()
-            expected = set(store.objects)-{expired,older}
+            expected = set(store.objects)-{expired,older}-orphan
             with patch.object(store,'delete',side_effect=OSError),self.assertLogs(level='WARNING'):
                 self.assertEqual(retention.sweep(db,store,now),0)
             with self.assertLogs(level='WARNING'):
-                self.assertEqual(retention.sweep(db,store,now),2)
+                self.assertEqual(retention.sweep(db,store,now),4)
                 self.assertEqual(retention.sweep(db,store,now),0)
             self.assertEqual(set(store.objects),expected)
             rows = {r['id']:r for r in db.execute('SELECT * FROM staff_capture_tokens').fetchall()}
-            self.assertEqual(len(rows),8)
+            self.assertEqual(len(rows),12)
             for name,stamp in [('expired',now),('replaced',cutoff)]:
                 self.assertEqual(datetime.fromisoformat(str(rows[name]['used_at'])),stamp)
                 for field in ('object_key','mime','size_bytes','sha256'):

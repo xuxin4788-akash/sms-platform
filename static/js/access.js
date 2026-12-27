@@ -387,7 +387,7 @@ async function renderAgentReport(container) {
     const active = () => form.isConnected && state.user === viewer;
     const esc = v => escapeHtml(String(v ?? '—'));
     const cols = {
-        name:'Cuenta',team:'Equipo',presence:'Estado actual',
+        name:'Cuenta',staff_number:'Empleado vinculado',team:'Equipo',presence:'Estado actual',
         warnings:'Alertas de inactividad',
         idle_notices:'Avisos de 3 min',
         idle_warnings:'Alertas de 10 min',
@@ -420,7 +420,7 @@ async function renderAgentReport(container) {
         ${viewer.role === 'admin' ? '<label>Equipo<select name="team"><option value="">Todos</option></select></label>' : ''}
         <label>Líder asignado<select name="lead"><option value="">Todos</option><option value="-">Sin asignar</option></select></label>
         <label>País de cuenta<select name="country"><option value="">Todos</option></select></label>
-        <label>Buscar cuenta<input name="query" type="search" placeholder="Nombre de usuario"></label>
+        <label>Buscar cuenta<input name="query" type="search" placeholder="Cuenta o empleado"></label>
         <details class="agent-picker"><summary>Miembros</summary><div></div></details>
         <details class="agent-picker" data-columns><summary>Columnas</summary><div>
             <button type="button" data-show-all>Mostrar todas</button>
@@ -435,24 +435,26 @@ async function renderAgentReport(container) {
     let data, visible=[], sequence=0, sort='name', sign=1;
     const bulk = container.querySelector('[data-training-passwords]');
     if (bulk) bulk.onclick = () => trainingPasswords(container,data?.rows.filter(r=>r.can_reset) || []);
-    const hidden = new Set(), hiddenColumns = new Set();
+    const hidden = new Set();
+    const defaultHidden = new Set(['team']);
+    const hiddenColumns = new Set(defaultHidden);
     const columnPicker = form.querySelector('[data-columns] div');
-    const storageKey = viewer.id == null ? null : `agent-overview-hidden-cols:v1:${viewer.id}`;
+    const storageKey = viewer.id == null ? null : `agent-overview-hidden-cols:v2:${viewer.id}`;
     if (storageKey) {
         try {
             const saved = JSON.parse(localStorage.getItem(storageKey));
             if (Array.isArray(saved)) {
+                hiddenColumns.clear();
                 for (const key of Object.keys(cols)) {
                     if (key !== 'name' && saved.includes(key)) hiddenColumns.add(key);
                 }
             }
-        } catch { /* Unavailable storage or invalid JSON: show all columns. */ }
+        } catch { /* Unavailable storage or invalid JSON: retain defaults. */ }
     }
     function updateColumns() {
         if (storageKey) {
             try {
-                if (hiddenColumns.size) localStorage.setItem(storageKey, JSON.stringify([...hiddenColumns]));
-                else localStorage.removeItem(storageKey);
+                localStorage.setItem(storageKey, JSON.stringify([...hiddenColumns]));
             } catch { /* Keep the current selection in memory. */ }
         }
         draw();
@@ -462,7 +464,7 @@ async function renderAgentReport(container) {
         for (const check of columnPicker.querySelectorAll('input')) check.checked = true;
         updateColumns();
     };
-    const ascendingFirst = new Set(['name','team','lead_name','country','extensions','first','last']);
+    const ascendingFirst = new Set(['name','staff_number','team','lead_name','country','extensions','first','last']);
     const collator = new Intl.Collator('es',{numeric:true});
     function compareRows(a,b) {
         const x=a[sort], y=b[sort];
@@ -528,7 +530,7 @@ async function renderAgentReport(container) {
     function matches(r) {
         return (!team?.value || team.value===r.team) && (!country.value || country.value===r.country)
             && (!lead.value || lead.value===(r.lead_name ? '@'+r.lead_name : '-'))
-            && r.name.toLowerCase().includes(query.value.trim().toLowerCase());
+            && [r.name, r.staff_number || ''].some(v=>v.toLowerCase().includes(query.value.trim().toLowerCase()));
     }
     function rebuildPicker() {
         if (!data) return;
@@ -573,7 +575,7 @@ async function renderAgentReport(container) {
                 if (k==='warnings' && analyst && viewer.work_inbox===true && r.warnings>0)
                     return '<td><button type="button" data-warning="'+r.id+'">'+value+'</button></td>';
                 if (k==='presence') return '<td data-ui>'+value+'</td>';
-                if (k==='lead_name') return '<td translate="no">'+value+'</td>';
+                if (k==='lead_name' || k==='staff_number') return '<td translate="no">'+value+'</td>';
                 if (k==='name' && analyst && r.can_reset) return '<td>'+value+
                     ' <button type="button" data-lead-reset="'+i+'">Restablecer contraseña</button></td>';
                 const clickable = analyst && r[k]>0 && ['calls','answered','missed','sms','sms_ok','sms_failed','mail','mail_ok','mail_failed'].includes(k);

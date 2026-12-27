@@ -25,8 +25,8 @@ def init(db, *, runtime=False):
         db.executescript(script)
         db.commit()  # Sync driver transaction state after the installer's COMMIT.
         return
-    if db.execute("SELECT max(version) AS v FROM module_migrations WHERE module='staff'").fetchone()['v'] not in (5, 6, 7):
-        raise ValueError('Expected staff v5/v6/v7')
+    if db.execute("SELECT max(version) AS v FROM module_migrations WHERE module='staff'").fetchone()['v'] not in (5, 6, 7, 8):
+        raise ValueError('Expected staff v5/v6/v7/v8')
     shared, pg = script.split('-- END CASES')
     legacy = False
     if db.db_type == 'sqlite':

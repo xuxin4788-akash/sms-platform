@@ -253,7 +253,7 @@ INSERT INTO module_migrations(module,version) VALUES ('staff',4) ON CONFLICT(mod
 CREATE TABLE IF NOT EXISTS staff_capture_tokens (
     id TEXT PRIMARY KEY NOT NULL, token_hash TEXT NOT NULL UNIQUE,
     profile_id TEXT NOT NULL REFERENCES staff_profiles(id), team_id INTEGER NOT NULL REFERENCES users(id),
-    created_by INTEGER NOT NULL REFERENCES users(id), purpose TEXT NOT NULL CHECK(purpose='payout_photo'),
+    created_by INTEGER NOT NULL REFERENCES users(id), purpose TEXT NOT NULL CHECK(purpose IN ('payout_photo','portrait','front')),
     expires_at TIMESTAMP NOT NULL, used_at TIMESTAMP, object_key TEXT UNIQUE, mime TEXT,
     size_bytes BIGINT, sha256 TEXT, captured_at TIMESTAMP, created_at TIMESTAMP NOT NULL
 );
@@ -289,8 +289,19 @@ CREATE TABLE IF NOT EXISTS staff_duty_change_requests (
 CREATE UNIQUE INDEX IF NOT EXISTS staff_duty_one_pending ON staff_duty_change_requests(profile_id,work_date_ve) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS staff_duty_req_team ON staff_duty_change_requests(team_id,status,requested_at DESC);
 INSERT INTO module_migrations(module,version) VALUES ('staff',7) ON CONFLICT(module,version) DO NOTHING;
+CREATE TABLE IF NOT EXISTS staff_apply_capture_tokens (
+    id TEXT PRIMARY KEY NOT NULL, token_hash TEXT NOT NULL UNIQUE, viewer_hash TEXT NOT NULL UNIQUE,
+    invite_link_id TEXT NOT NULL REFERENCES staff_invite_links(id),
+    purpose TEXT NOT NULL CHECK(purpose IN ('portrait','front')),
+    expires_at TIMESTAMP NOT NULL, used_at TIMESTAMP, object_key TEXT UNIQUE, mime TEXT,
+    size_bytes BIGINT, sha256 TEXT, version TEXT, captured_at TIMESTAMP, created_at TIMESTAMP NOT NULL
+);
+CREATE INDEX IF NOT EXISTS staff_apply_capture_link ON staff_apply_capture_tokens(invite_link_id,created_at DESC);
+INSERT INTO module_migrations(module,version) VALUES ('staff',8) ON CONFLICT(module,version) DO NOTHING;
 -- END SHARED SCHEMA
 -- PG INVARIANTS
+ALTER TABLE staff_capture_tokens DROP CONSTRAINT IF EXISTS staff_capture_tokens_purpose_check,
+    ADD CONSTRAINT staff_capture_tokens_purpose_check CHECK(purpose IN ('payout_photo','portrait','front'));
 ALTER TABLE staff_profile_change_requests
     ADD COLUMN IF NOT EXISTS photo_object_key TEXT,
     ADD COLUMN IF NOT EXISTS photo_mime TEXT,
@@ -330,6 +341,8 @@ FOR EACH ROW EXECUTE FUNCTION staff_keep_owner();
 -- END PG INVARIANTS
 REVOKE ALL ON staff_profile_corrections, staff_change_attachments FROM PUBLIC,sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON staff_profile_corrections, staff_change_attachments TO sms_runtime;
+REVOKE ALL ON staff_apply_capture_tokens FROM PUBLIC,sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON staff_apply_capture_tokens TO sms_runtime;
 REVOKE ALL ON staff_capture_tokens FROM PUBLIC,sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON staff_capture_tokens TO sms_runtime;
 REVOKE ALL ON staff_profile_change_requests FROM PUBLIC,sms_runtime;
@@ -348,9 +361,28 @@ GRANT SELECT, INSERT, UPDATE ON staff_duty_schedules,staff_duty_change_requests 
 DO $contract$
 DECLARE problem text;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=7)
-       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>7) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=8)
+       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>8) THEN
         RAISE EXCEPTION 'Unexpected staff migration version';
+    END IF;
+    IF (SELECT array_agg(attname::text||':'||format_type(atttypid,atttypmod)||
+            CASE WHEN attnotnull THEN '!' ELSE '' END ORDER BY attnum)
+          FROM pg_attribute WHERE attrelid='public.staff_apply_capture_tokens'::regclass
+          AND attnum>0 AND NOT attisdropped) IS DISTINCT FROM ARRAY[
+          'id:text!','token_hash:text!','viewer_hash:text!','invite_link_id:text!','purpose:text!',
+          'expires_at:timestamp without time zone!','used_at:timestamp without time zone',
+          'object_key:text','mime:text','size_bytes:bigint','sha256:text','version:text',
+          'captured_at:timestamp without time zone','created_at:timestamp without time zone!']
+       OR EXISTS (SELECT FROM unnest(ARRAY['PRIMARY KEY (id)','UNIQUE (token_hash)','UNIQUE (viewer_hash)',
+           'UNIQUE (object_key)','FOREIGN KEY (invite_link_id) REFERENCES staff_invite_links(id)',
+           'CHECK ((purpose = ANY (ARRAY[''portrait''::text, ''front''::text])))']) def
+           WHERE NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_apply_capture_tokens'::regclass
+             AND convalidated AND pg_get_constraintdef(oid)=def))
+       OR NOT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('public.staff_apply_capture_link')
+           AND indrelid='public.staff_apply_capture_tokens'::regclass AND indisvalid AND indisready AND NOT indisunique
+           AND indpred IS NULL AND indnatts=2 AND pg_get_indexdef(indexrelid) LIKE '% (invite_link_id, created_at DESC)')
+       OR has_any_column_privilege('sms_runtime','public.staff_apply_capture_tokens','REFERENCES') THEN
+        RAISE EXCEPTION 'Invalid public capture contract';
     END IF;
     IF (SELECT array_agg(attname::text||':'||format_type(atttypid,atttypmod)||
             CASE WHEN attnotnull THEN '!' ELSE '' END ORDER BY attnum)
@@ -362,7 +394,7 @@ BEGIN
           'created_at:timestamp without time zone!']
        OR EXISTS (SELECT FROM unnest(ARRAY['PRIMARY KEY (id)','UNIQUE (token_hash)','UNIQUE (object_key)',
            'FOREIGN KEY (profile_id) REFERENCES staff_profiles(id)','FOREIGN KEY (team_id) REFERENCES users(id)',
-           'FOREIGN KEY (created_by) REFERENCES users(id)','CHECK ((purpose = ''payout_photo''::text))']) def
+           'FOREIGN KEY (created_by) REFERENCES users(id)','CHECK ((purpose = ANY (ARRAY[''payout_photo''::text, ''portrait''::text, ''front''::text])))']) def
            WHERE NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_capture_tokens'::regclass
              AND convalidated AND pg_get_constraintdef(oid)=def))
        OR NOT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('public.staff_capture_profile')
@@ -469,13 +501,14 @@ BEGIN
         WHERE adrelid='public.staff_profile_change_requests'::regclass AND
         ((attname='request_kind' AND pg_get_expr(adbin,adrelid)='''self_change''::text')
         OR (attname='previous_meta_json' AND pg_get_expr(adbin,adrelid)='''{}''::text')))<>2 THEN
-        RAISE EXCEPTION 'Invalid staff v7 duty or correction contract';
+        RAISE EXCEPTION 'Invalid staff v8 duty or correction contract';
     END IF;
     WITH expected(rel,cols,rights) AS (VALUES
         ('staff_profile_corrections','id profile_id team_id requested_by status fields_json reason created_at updated_at closed_at closed_by','SELECT INSERT UPDATE'),
         ('staff_duty_schedules','team_id profile_id work_date_ve status updated_by updated_at','SELECT INSERT UPDATE'),
         ('staff_duty_change_requests','id team_id profile_id lead_id work_date_ve previous_status requested_status reason status requested_by requested_at reviewed_by reviewed_at review_note','SELECT INSERT UPDATE'),
         ('staff_change_attachments','id request_id profile_id field storage object_key mime size_bytes sha256 version uploaded_by uploaded_at promoted_at deleted_at','SELECT INSERT UPDATE'),
+        ('staff_apply_capture_tokens','id token_hash viewer_hash invite_link_id purpose expires_at used_at object_key mime size_bytes sha256 version captured_at created_at','SELECT INSERT UPDATE'),
         ('staff_capture_tokens','id token_hash profile_id team_id created_by purpose expires_at used_at object_key mime size_bytes sha256 captured_at created_at','SELECT INSERT UPDATE'),
         ('staff_handover_log','id team_id lead_id work_date_ve event_type account_id from_profile_id to_profile_id actor_id checked_in password_rotated note occurred_at','SELECT INSERT'),
         ('staff_review_log','id profile_id from_stage to_stage action actor note target_team_id target_lead_id issued_number occurred_at','SELECT INSERT'),
@@ -511,7 +544,7 @@ BEGIN
         SELECT FROM pg_attribute WHERE attrelid='public.users'::regclass AND attname='must_change_password' AND attnotnull AND NOT attisdropped)
        OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_lead_codes'::regclass AND contype='p'
            AND pg_get_constraintdef(oid)='PRIMARY KEY (lead_id, country)') THEN
-        RAISE EXCEPTION 'Invalid staff v7 runtime or portal contract';
+        RAISE EXCEPTION 'Invalid staff v8 runtime or portal contract';
     END IF;
     IF (SELECT count(*) FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass
         AND convalidated AND contype='c' AND conname IN ('staff_stage','staff_confirmed','staff_disabled','staff_trained',

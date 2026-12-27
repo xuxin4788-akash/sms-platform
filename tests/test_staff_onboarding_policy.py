@@ -1,7 +1,7 @@
 """Real HTTP routes and transactions on disposable SQLite and PostgreSQL schemas."""
 from concurrent.futures import ThreadPoolExecutor
 import os
-from staff_test_storage import Memory, multipart
+from staff_test_storage import Memory, multipart, registration, employee_photos, apply_photos, snap
 import json
 from staff import application, crypto, risk
 from auth.passwords import verify_and_upgrade
@@ -44,13 +44,18 @@ class Onboarding(base.PolicyTest):
             db.execute("UPDATE users SET session_token='fixture'")
             db.commit()
 
+        prepared = {}
         def call(who,url,payload=None,status=200,method=None):
             client = a.app.test_client()
             if who:
                 with client.session_transaction() as sess:
                     sess.update(user_id=ids[who],session_token='fixture')
             if payload is not None and (url==C or '/apply/' in url):
-                res = client.post(url,data=multipart(payload))
+                if url==C:
+                    res = client.post(url,data=multipart(payload))
+                else:
+                    proof = prepared.get(url)
+                    res = client.post(url,data=registration(client,url,payload,proof))
             else:
                 res = client.open(url,method=method or ('POST' if payload is not None else 'GET'),json=payload)
             if status is None:
@@ -78,7 +83,9 @@ class Onboarding(base.PolicyTest):
             return {**example,**opts}
 
         def add(phone='+584241112222',**opts):
-            return call('root',C,applicant(phone,recruiter_id=ids['hr'],**opts),201)['id']
+            _, intake = link()
+            call(None,intake,applicant(phone,**opts),201)
+            return call('hr',C)['candidates'][0]['id']
 
         for who in ('hr','teach'):
             me = call(who,'/api/auth/me')['user']
@@ -126,7 +133,7 @@ class Onboarding(base.PolicyTest):
             db.execute('UPDATE staff_profiles SET identity_hash=NULL WHERE id=?',(legacy,))
             db.commit()
         call('root',B,dict(profile_id=legacy,reason='from archive'),201)
-        call('root',C,applicant(identity='TESTLEGACY',recruiter_id=ids['hr']),409)
+        call('root',C,applicant(identity='TESTLEGACY',recruiter_id=ids['hr']),403)
         for invalid in ({},dict(source='facebook'),dict(source='Facebook '),dict(source=['Facebook']),
                         dict(source='Recomendado'),dict(source='Recomendado',label='   '),
                         dict(source='Recomendado',label='x'*101),dict(source='Facebook',ttl_minutes=0),
@@ -173,12 +180,13 @@ class Onboarding(base.PolicyTest):
             ('full_name','spoof'),('phone','4142223333'),('identity_hash','injected'),
             *[(key,value) for key in application.QUESTIONS for value in (False,2,'0',None)]]]
         bad.append(('empty power',applicant(power_backup=[],power_backup_other='')))
+        prepared[url] = apply_photos(a.app.test_client(),url)
         for i,(field,data) in enumerate(bad):
             with self.subTest(field=field,i=i), patch('staff.onboarding.minute',return_value=500+i//10):
                 call(None,url,data,400)
         self.assertEqual(call('hr',L)['links'][0]['used_count'],0)
         self.assertEqual(call('hr',C)['candidates'],[])
-        call('hr',C,dict(full_name='Old',phone='+584241112222'),400)
+        call('hr',C,dict(full_name='Old',phone='+584241112222'),403)
         phone_id = call('root',B,dict(phone='4241112222',reason='phone check'),201)['id']
         self.assertCountEqual(race(lambda i:call(None,url,applicant(identity='V-12.345.678'),None)),[201,400])
         invalid = call(None,url,applicant(),400)
@@ -403,7 +411,7 @@ class Onboarding(base.PolicyTest):
             self.assertIsNone(row['session_token'])
         key,url = link()
         self.assertEqual(call(None,url,applicant(),201),dict(ok=True))
-        call('root',C,applicant(recruiter_id=ids['hr']),409)
+        call('root',C,applicant(recruiter_id=ids['hr']),403)
         call('root',B,dict(lift=block),400)
         call('root',B,dict(lift=block,lift_reason='cleared'))
         call('one',S,bind)
@@ -417,14 +425,22 @@ class Onboarding(base.PolicyTest):
         self.assertEqual(len(call('hr',C+'/'+third)['history']),2)
         block = call('root',B,dict(identity='TEST-001',reason='review'),201)['id']
         step('hr',third,1,'edit',409,phone='4142223333',identity='test001')
-        call('root',C,applicant('4142223333',identity='test001',recruiter_id=ids['hr']),409)
+        call('root',C,applicant('4142223333',identity='test001',recruiter_id=ids['hr']),403)
         call('root',B,dict(lift=block,lift_reason='clear'))
         step('hr',third,1,'edit',identity='test001')
         block = call('root',B,dict(identity='test001',reason='again'),201)['id']
         step('hr',third,2,'hr_approve',409)
         call('root',B,dict(lift=block,lift_reason='ok'))
         step('hr',third,2,'hr_approve')
-        self_created = call('hr',C,applicant(),201)['id']
+        call('hr',C,applicant(),403)
+        # Historical manually created applicant, still protected against self-approval.
+        from staff import workflow
+        from uuid import uuid4
+        self_created = uuid4().hex
+        with a.app.app_context():
+            db=a.get_db()
+            workflow.create(db,dict(applicant(),country='ve'),ids['hr'],ids['hr'],pid=self_created)
+            db.commit()
         step('hr',self_created,1,'hr_approve',403)
         call('other',C+'/'+self_created,status=403)
         step('boss',self_created,1,'edit',403,full_name='Not permitted')
@@ -712,7 +728,7 @@ class TenantIsolation(base.PolicyTest):
         def link(client):
             return S+'/apply/'+client.post(L,json=dict(source='Facebook',max_uses=0)).json['token']
         def apply(url,status=201):
-            response = public.post(url,data=multipart(candidate()))
+            response = public.post(url,data=registration(public,url,candidate()))
             self.assertEqual(response.status_code,status)
             return response.json
         def review(client,pid,rev,action,status=200,**kw):
@@ -768,8 +784,7 @@ class TenantIsolation(base.PolicyTest):
         for url,client in ((url1,hr),(url2,hb)):
             self.assertNotIn('private',str(apply(url)))
             manual = client.post(C,data=multipart(candidate()))
-            self.assertEqual(manual.status_code,400)
-            self.assertEqual(manual.json,{'error':'No es posible procesar esta solicitud / 当前无法受理此申请'})
+            self.assertEqual(manual.status_code,403)
             self.assertEqual(client.post(B,json={}).status_code,403)
             self.assertEqual(client.get(B).status_code,403)
         review(tb,second,2,'training_confirm',409)
@@ -1210,9 +1225,11 @@ class EmployeePortal(base.PolicyTest):
             data=dict(candidate(),identity='V900'+str(seq),contact_phone='422100000'+str(seq),
                       residence_state='La Paz' if cc=='bo' else 'Lara')
             client=a.app.test_client()
+            proof=apply_photos(client,url)
             for bad in ['V/1234','V-12','12345!']:
-                self.assertEqual(client.post(url,data=multipart(dict(data,identity=bad))).status_code,400)
-            self.assertEqual(client.post(url,data=multipart(data)).status_code,201)
+                invalid=registration(client,url,dict(data,identity=bad),proof)
+                self.assertEqual(client.post(url,data=invalid).status_code,400)
+            self.assertEqual(client.post(url,data=registration(client,url,data,proof)).status_code,201)
             pid=call('hr',C)['candidates'][0]['id']
             path=C+'/'+pid+'/review'
             for rev,(role,action) in enumerate([('hr','hr_approve'),('coach','training_confirm'),('coach','training_pass')],1):
@@ -1384,7 +1401,7 @@ class EmployeePortal(base.PolicyTest):
         def upload(client,url,status=200,raw=None):
             response=client.post(url,data={'photo':(BytesIO(image() if raw is None else raw),'selfie.jpg')})
             self.assertEqual(response.status_code,status,response.json)
-            self.assertEqual(response.headers['Cache-Control'],'private, no-store')
+            self.assertEqual(response.headers['Cache-Control'],'no-store, private')
         def direct():
             cid=issue()['capture_id']
             upload(worker,cap+cid+'/photo')
@@ -1947,22 +1964,29 @@ class LegacyRoster(base.PolicyTest):
         self.assertEqual(missing(bo_user),common|{'identity','email'})
         self.assertEqual(c.post(complete).status_code,403)
         form = dict(email='eva@example.org',residence_state='Beni',power_backup='Mini UPS',identity='BO－９，９９９')
-        self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),payout_account='001')).status_code,400)
+        self.assertEqual(bo_user.post(complete,content_type='multipart/form-data',data=dict(form,**photos(),payout_account='001')).status_code,400)
         self.assertEqual(bo_user.post(portal+'change-requests',data={'front':photos()['front']}).status_code,400)
         self.assertEqual(c.post(roster+'/'+result['items'][1]['id']+'/correction',json=dict(
             revision=c.get(roster+'/'+result['items'][1]['id']).json['revision'],fields=['payout_account'],reason='Pago')).status_code,400)
         with patch('staff.storage.backend',side_effect=risk.StaffError(503)):
-            self.assertEqual(bo_user.post(complete,data=dict(form,**photos())).status_code,503)
+            ticket=bo_user.post(portal+'payout-capture/token',json={'purpose':'front'}).json
+            self.assertEqual(bo_user.post(portal+'payout-capture/'+ticket['capture_id']+'/photo',data=snap()).status_code,503)
         self.enterContext(patch('staff.storage.backend',return_value=store))
         with a.app.app_context():
             db = a.get_db()
             db.execute("""INSERT INTO staff_blacklist(id,identity_hash,full_name,reason,created_by,created_at)
                 VALUES ('blocked',?,'Test','test',?,'2026-01-01')""",(risk.fingerprint('identity','BO9999'),team))
             db.commit()
+        self.assertEqual(bo_user.post(portal+'payout-capture/token').status_code,403)
+        proof=employee_photos(bo_user)
+        self.assertEqual(bo_user.post(portal+'change-requests',json=proof).status_code,400)
+        self.assertEqual(bo_user.post(complete,content_type='multipart/form-data',data=dict(form,**photos())).status_code,400)
         for identity,status in [('AB123',409),('A-B123',409),('A/B123',400)]:
-            self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),identity=identity)).status_code,status)
-        self.assertFalse(store.objects)
-        response = bo_user.post(complete,data=dict(form,**photos()))
+            self.assertEqual(bo_user.post(complete,content_type='multipart/form-data',data=dict(form,**proof,identity=identity)).status_code,status)
+        self.assertEqual(len(store.objects),2)
+        swapped=dict(front_capture_id=proof['portrait_capture_id'],portrait_capture_id=proof['front_capture_id'])
+        self.assertEqual(bo_user.post(complete,content_type='multipart/form-data',data=dict(form,**swapped)).status_code,409)
+        response = bo_user.post(complete,content_type='multipart/form-data',data=dict(form,**proof))
         self.assertEqual(response.status_code,201,response.json)
         self.assertEqual(response.headers['Cache-Control'],'private, no-store')
         pid_bo=result['items'][2]['id']
@@ -1997,7 +2021,7 @@ class LegacyRoster(base.PolicyTest):
         self.assertEqual(me.json['pending_request']['attachment_fields'],['front','portrait'])
         self.assertEqual(missing(bo_user),common|{'identity','email'})
         self.assertTrue(outstanding('pending=yes'))
-        self.assertEqual(bo_user.post(complete,data=dict(form,**photos())).status_code,409)
+        self.assertEqual(bo_user.post(complete,content_type='multipart/form-data',data=dict(form,**proof)).status_code,409)
         queue=c.get(detail)
         for secret in (b'BO9999',b'object_key',b'ciphertext',b'identity_hash',b'sha256'):
             self.assertNotIn(secret,queue.data)
@@ -2017,7 +2041,7 @@ class LegacyRoster(base.PolicyTest):
             db.execute("UPDATE staff_blacklist SET lifted_at=CURRENT_TIMESTAMP,lifted_by=?,lift_reason='QA' WHERE id='blocked'",(team,))
             db.commit()
         other=dict(form,residence_state='Lara')
-        self.assertEqual(ve.post(complete,data=dict(other,**photos())).status_code,409)
+        self.assertEqual(ve.post(complete,content_type='multipart/form-data',data=dict(other,**proof)).status_code,409)
         reject=dict(action='reject',request_correction=True,correction_fields=sorted(missing(bo_user)),note='Otra foto')
         self.assertEqual(c.post(change+rid+'/review',json=reject).status_code,200)
         self.assertTrue(outstanding('correction=open'))
@@ -2026,7 +2050,7 @@ class LegacyRoster(base.PolicyTest):
         self.assertEqual(bo_user.post(portal+'change-requests',json=dict(email='test@example.org')).status_code,409)
         self.assertEqual(bo_user.post(fix,json=dict(email='test@example.org')).status_code,400)
         def correct():
-            response=bo_user.post(fix,data=dict(form,**photos()))
+            response=bo_user.post(fix,content_type='multipart/form-data',data=dict(form,**employee_photos(bo_user)))
             self.assertEqual(response.status_code,201,response.json)
             return response.json['id']
         retry=correct()
@@ -2050,11 +2074,12 @@ class LegacyRoster(base.PolicyTest):
             self.assertEqual(sweep(db,store,datetime.utcnow()+timedelta(days=61)),6)
             self.assertEqual(sweep(db,store,datetime.utcnow()+timedelta(days=62)),0)
         self.assertEqual(missing(bo_user),set())
+        self.assertEqual(bo_user.post(portal+'payout-capture/token',json={'purpose':'front'}).status_code,403)
         self.assertFalse(outstanding('identity=missing'))
         self.assertFalse(outstanding('portal=must_change'))
         self.assertEqual(len(store.objects),2)
         self.assertTrue(all(not raw.startswith(b'\xff\xd8') for raw in store.objects.values()))
-        self.assertEqual(bo_user.post(complete,data=dict(form,**photos(),identity='OTHER')).status_code,409)
+        self.assertEqual(bo_user.post(complete,content_type='multipart/form-data',data=dict(form,**proof,identity='OTHER')).status_code,409)
         with a.app.app_context():
             db = a.get_db()
             row = db.execute("""SELECT p.id,p.identity_hash,d.ciphertext FROM staff_profiles p JOIN staff_documents d
@@ -2067,7 +2092,7 @@ class LegacyRoster(base.PolicyTest):
             db.commit()
         def update():
             response=bo_user.post(portal+'change-requests',data=dict(
-                payload=json.dumps(dict(full_name='Eva López')),portrait=photos()['portrait'],
+                payload=json.dumps(dict(full_name='Eva López',**employee_photos(bo_user,('portrait',)))),
                 resume=(BytesIO(b'%PDF-1.4\n%%EOF'),'resume.pdf')))
             self.assertEqual(response.status_code,201,response.json)
             return change+response.json['id']+'/review'
@@ -2112,7 +2137,7 @@ class LegacyRoster(base.PolicyTest):
                 return {r['field']:r['version'] for r in rows}
         before=photo_versions()
         old=c.get(detail).json['revision']
-        response=bo_user.post(portal+'corrections/'+active['id']+'/submit',data=dict(identity='BO7777',**photos()))
+        response=bo_user.post(portal+'corrections/'+active['id']+'/submit',content_type='multipart/form-data',data=dict(identity='BO7777',**employee_photos(bo_user)))
         self.assertEqual(response.status_code,201,response.json)
         self.assertTrue(requests(status='approved')['requests'][0]['profile_has_pending'])
         self.assertEqual(c.post(change+response.json['id']+'/review',json=dict(action='approve')).status_code,200)
@@ -2127,14 +2152,14 @@ class LegacyRoster(base.PolicyTest):
             self.assertEqual(saved.status_code,200)
             if field=='identity':
                 self.assertEqual(saved.json['value'],'BO7777')
-        fields = dict(form,residence_state='Lara')
-        self.assertEqual(ve.post(complete,data=dict(fields,**photos(),payout_account='00123')).status_code,400)
-        self.assertEqual(ve.post(complete,data=dict(fields,**photos())).status_code,409)
+        fields = dict(form,residence_state='Lara',**employee_photos(ve))
+        self.assertEqual(ve.post(complete,content_type='multipart/form-data',data=dict(fields,**photos(),payout_account='00123')).status_code,400)
+        self.assertEqual(ve.post(complete,content_type='multipart/form-data',data=dict(fields)).status_code,409)
         fields['identity']='VE4444'
         def approve_completion(member):
             request_id=member.get(portal+'me').json['pending_request']['id']
             self.assertEqual(c.post(change+request_id+'/review',json=dict(action='approve')).status_code,200)
-        self.assertEqual(ve.post(complete,data=dict(fields,**photos())).status_code,201)
+        self.assertEqual(ve.post(complete,content_type='multipart/form-data',data=dict(fields)).status_code,201)
         approve_completion(ve)
         self.assertFalse(missing(ve))
 
@@ -2168,6 +2193,36 @@ class LegacyRoster(base.PolicyTest):
             db = a.get_db()
             self.assertEqual(db.execute("""SELECT ciphertext FROM staff_documents WHERE profile_id=?
                 AND field='identity'""",(pid,)).fetchone()['ciphertext'],value)
+
+
+class StaffV8Upgrade(base.PolicyTest):
+    def check_policy(self,a):
+        from staff import schema
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("DELETE FROM module_migrations WHERE module='staff' AND version=8")
+            db.execute('DROP TABLE staff_apply_capture_tokens')
+            db.execute('DROP TABLE staff_capture_tokens')
+            ddl=next(q for q in schema.SCRIPT.read_text().split(';') if 'CREATE TABLE IF NOT EXISTS staff_capture_tokens' in q)
+            db.execute(ddl.replace("purpose IN ('payout_photo','portrait','front')","purpose='payout_photo'"))
+            db.execute("CREATE INDEX staff_capture_profile ON staff_capture_tokens(profile_id,created_at DESC)")
+            db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,enabled,created_by,created_at)
+                SELECT 'old','OLD','Ana',id,1,id,CURRENT_TIMESTAMP FROM users WHERE role='admin' LIMIT 1""")
+            db.execute("""INSERT INTO staff_capture_tokens(id,token_hash,profile_id,team_id,created_by,purpose,expires_at,created_at)
+                SELECT 'v7','old-hash',id,team_id,team_id,'payout_photo',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+                FROM staff_profiles WHERE id='old'""")
+            db.commit()
+            before=dict(db.execute('SELECT * FROM staff_capture_tokens').fetchone())
+            for _ in range(2):
+                schema.init(db)
+                db.commit()
+                self.assertEqual(dict(db.execute('SELECT * FROM staff_capture_tokens').fetchone()),before)
+            for field in ('portrait','front'):
+                db.execute("""INSERT INTO staff_capture_tokens(id,token_hash,profile_id,team_id,created_by,purpose,expires_at,created_at)
+                    SELECT ?,?,id,team_id,team_id,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+                    FROM staff_profiles WHERE id='old'""",(field,field,field))
+            db.commit()
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],8)
 
 
 class StaffV5Upgrade(base.PolicyTest):
@@ -2207,7 +2262,7 @@ class StaffV5Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db)
                 db.commit()
-            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],7)
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],8)
             self.assertEqual(db.execute("SELECT number FROM staff_profiles WHERE id='old'").fetchone()['number'],'OLD')
             self.assertFalse(db.execute("SELECT 1 FROM staff_handover_log").fetchone())
             install(db)
@@ -2228,6 +2283,9 @@ class StaffV5Upgrade(base.PolicyTest):
                                   'ALTER TABLE staff_duty_change_requests DROP CONSTRAINT staff_duty_change_requests_reason_check',
                                   'DROP INDEX staff_handover_team_day',
                                   'GRANT DELETE ON staff_capture_tokens TO sms_runtime',
+                                  'GRANT REFERENCES (id) ON staff_apply_capture_tokens TO sms_runtime',
+                                  'GRANT DELETE ON staff_apply_capture_tokens TO sms_runtime',
+                                  'DROP INDEX staff_apply_capture_link',
                                   'DROP INDEX staff_capture_profile',
                                   'DROP INDEX staff_correction_one_active',
                                   'GRANT DELETE ON staff_change_attachments TO sms_runtime',

@@ -36,12 +36,14 @@ def sweep(db,store,now,stop=None):
                 removed += 1
             else:
                 db.rollback()
-    return removed + _sweep_captures(db,store,now,stop) + _sweep_changes(db,store,now,stop)
+    return removed + _sweep_apply_captures(db,store,now,stop) + _sweep_captures(db,store,now,stop) + _sweep_changes(db,store,now,stop)
 
 
 # Any application, even a canceled one, permanently protects its verification photo.
 _ORPHAN = """object_key IS NOT NULL AND expires_at<=? AND NOT EXISTS (
-    SELECT 1 FROM staff_profile_change_requests r WHERE r.photo_object_key=staff_capture_tokens.object_key)"""
+    SELECT 1 FROM staff_profile_change_requests r WHERE r.photo_object_key=staff_capture_tokens.object_key)
+    AND NOT EXISTS (SELECT 1 FROM staff_change_attachments c WHERE c.object_key=staff_capture_tokens.object_key)
+    AND NOT EXISTS (SELECT 1 FROM staff_attachments a WHERE a.object_key=staff_capture_tokens.object_key)"""
 
 
 def _sweep_captures(db,store,now,stop):
@@ -63,7 +65,7 @@ def _sweep_captures(db,store,now,stop):
                 db.execute('SELECT id FROM staff_capture_tokens WHERE id=? FOR UPDATE',(cursor,)).fetchone()
             else:
                 db.execute('BEGIN IMMEDIATE')
-            token = db.execute(f"""SELECT profile_id,object_key FROM staff_capture_tokens
+            token = db.execute(f"""SELECT profile_id,object_key,purpose FROM staff_capture_tokens
                 WHERE id=? AND {_ORPHAN}""",(cursor,cutoff)).fetchone()
             if not token:
                 db.rollback()
@@ -71,7 +73,7 @@ def _sweep_captures(db,store,now,stop):
             key = token['object_key']
             db.rollback()  # Expired tokens cannot be consumed. Never hold locks across OSS calls.
             try:
-                store.delete(storage.checked_key(dict(token,field='payout_photo',version=key.rsplit('/',1)[-1])))
+                store.delete(storage.checked_key(dict(token,field=token['purpose'],version=key.rsplit('/',1)[-1])))
             except Exception:
                 db.rollback()
                 logging.warning('Staff verification photo cleanup failed for capture %s',cursor)
@@ -132,4 +134,36 @@ def _sweep_changes(db,store,now,stop):
             removed += db.execute(f"""UPDATE staff_change_attachments SET deleted_at=?
                 WHERE id=? AND object_key=? AND {_STALE}""",(now,cursor,row['object_key'],cutoff)).rowcount
             db.commit()
+    return removed
+
+
+def cleanup_apply(db,row,store=None):
+    try:
+        key = storage.checked_apply_key(row)
+        (store or storage.backend()).delete(key)
+        removed = db.execute("""UPDATE staff_apply_capture_tokens SET object_key=NULL
+            WHERE id=? AND object_key=?""",(row['id'],key)).rowcount
+        db.commit()
+        return removed
+    except Exception:
+        db.rollback()
+        logging.warning('Application photo cleanup deferred for %s',row['id'])
+        return 0
+
+
+def _sweep_apply_captures(db,store,now,stop):
+    cursor = ''
+    removed = 0
+    while not stop or not stop.is_set():
+        rows = db.execute("""SELECT * FROM staff_apply_capture_tokens
+            WHERE object_key IS NOT NULL AND (expires_at<=? OR used_at IS NOT NULL)
+            AND id>? ORDER BY id LIMIT 25""",(now,cursor)).fetchall()
+        db.rollback()
+        if not rows:
+            break
+        for row in rows:
+            if stop and stop.is_set():
+                return removed
+            cursor = row['id']
+            removed += cleanup_apply(db,row,store)
     return removed

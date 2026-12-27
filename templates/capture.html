@@ -11,8 +11,8 @@
 <body class="capture-page">
 <main>
 <h1>Verificación de identidad<br>身份核验</h1>
-<p>Centra el rostro con buena luz. No compartas este enlace.<br>请在光线充足处正对镜头。请勿转发此链接。</p>
-<div data-mobile-camera aria-live="polite"></div>
+{% if capture_kind == "front" %}<p>Muestra el frente de tu cédula. No compartas este enlace.<br>请拍摄身份证正面，切勿转发此链接。</p>{% else %}<p>Centra el rostro con buena luz. No compartas este enlace.<br>请在光线充足处正对镜头。请勿转发此链接。</p>{% endif %}
+<div data-mobile-camera data-kind="{{ capture_kind }}" data-upload-url="{{ upload_url }}" aria-live="polite"></div>
 </main>
 </body>
 </html>

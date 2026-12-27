@@ -8,6 +8,7 @@ from flask import g, jsonify, request
 
 from . import application, attachments, capture, crypto, profile, risk, storage, workflow
 from .risk import StaffError
+from .profile import open_order
 
 FILES = set(attachments.FIELDS)
 CORRECTION_FIELDS = (profile.EDITABLE - {'power_backup_other'}) | FILES | {'identity', 'full_name'}
@@ -17,21 +18,6 @@ SELF_FIELDS = (CORRECTION_FIELDS - {'front', 'identity'}) | {'power_backup_other
 def active(p):
     if p['stage'] != 'confirmed' or not p['enabled'] or p['resigned_at']:
         raise StaffError(403)
-
-
-def open_order(db, p):
-    row = db.execute(
-        """SELECT id,fields_json,reason,created_at FROM staff_profile_corrections
-        WHERE profile_id=? AND team_id=? AND status='open'""",
-        (p['id'], p['team_id']),
-    ).fetchone()
-    if row:
-        return dict(
-            id=row['id'],
-            fields=json.loads(row['fields_json']),
-            reason=row['reason'],
-            created_at=row['created_at'],
-        )
 
 
 def available(db, p):
@@ -231,9 +217,14 @@ def submit(db, kind, cid=None):
     data.pop('note', None)
     confirmed = data.pop('confirmed', None)
     camera = data.pop('capture_id', None)
+    photos = {k:data.pop(k+'_capture_id') for k in ('front','portrait') if k+'_capture_id' in data}
     values = data['changes'] if set(data) == {'changes'} else data
-    files = set(request.files)
-    if not isinstance(values, dict) or any(len(request.files.getlist(k)) != 1 for k in files):
+    if set(request.files) - {'resume'} or (kind == 'self_change' and 'front' in photos):
+        raise StaffError()
+    if any(not isinstance(v,str) or not v for v in photos.values()):
+        raise StaffError()
+    files = set(request.files) | photos.keys()
+    if not isinstance(values, dict) or any(len(request.files.getlist(k)) != 1 for k in request.files):
         raise StaffError()
     args = (kind, cid, values, files, confirmed, camera)
     validate_submission(db, p, *args)
@@ -279,6 +270,8 @@ def submit(db, kind, cid=None):
             attachments.audit(db, p['id'], actor, 'identity')
         if 'payout_account' in changes and p['country'] == 've':
             capture.consume(db, fresh, camera, rid)
+        for field, ticket in photos.items():
+            capture.consume_attachment(db, fresh, ticket, field, rid, actor)
         if cid:
             transition(db, fresh, cid, 'open', 'submitted')
         workflow.log_hits(db, fresh, actor, hits)

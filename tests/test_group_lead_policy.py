@@ -124,8 +124,38 @@ class GroupLeadTest(base.PolicyTest):
                     self.assertTrue(all(r[3]=='Líder de grupo' for r in records))
         self.assertEqual(login('other').get('/api/users?role=group-lead').json['users'],[])
         sheet = load_workbook(BytesIO(agent.get(report+'&export=1').data)).active
-        self.assertEqual(sheet['X1'].value,'Líder asignado')
-        self.assertEqual(sheet['X2'].value,'lead')
+        self.assertEqual(sheet['Y1'].value,'Líder asignado')
+        self.assertEqual(sheet['Y2'].value,'lead')
+        self.assertEqual(sheet.max_column,34)
+        self.assertEqual(sheet['B1'].value,'Empleado vinculado')
+        self.assertEqual(rows[0]['staff_number'],'')
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("""INSERT INTO staff_profiles
+                (id,number,training_number,full_name,team_id,enabled,created_by,created_at,recruiter_id)
+                VALUES ('binding','=QA','TR-0001','Sensitive Name',?,1,?,CURRENT_TIMESTAMP,?)""",(team,team,lead))
+            db.execute("""INSERT INTO staff_bindings(id,profile_id,account_id,slot,bound_by,started_at)
+                VALUES ('binding','binding',?,1,?,CURRENT_TIMESTAMP)""",(member,team))
+            db.commit()
+            from unittest.mock import patch
+            with patch('staff.attribution.current_numbers',side_effect=AssertionError):
+                counts,_,_=a.access_policy.overview_data(db,lead,team,'2026-12-14','2026-12-15',lambda:[],False,counts_only=True)
+                self.assertNotIn('staff_number',counts[member])
+        row=agent.get(report).json['rows'][0]
+        self.assertNotIn('Sensitive Name',str(row))
+        self.assertNotIn('team_id',row)
+        self.assertEqual(row['staff_number'],'=QA')
+        cell=load_workbook(BytesIO(agent.get(report+'&export=1').data)).active['B2']
+        self.assertEqual((cell.value,cell.data_type),('=QA','s'))
+        for sql,args,expected in [
+            ("UPDATE staff_profiles SET team_id=? WHERE id='binding'",(other,),''),
+            ("UPDATE staff_profiles SET stage='in_training',enabled=0,team_id=NULL WHERE id='binding'",(),'TR-0001'),
+            ("UPDATE staff_bindings SET ended_at=CURRENT_TIMESTAMP WHERE id='binding'",(),'')]:
+            with a.app.app_context():
+                db=a.get_db()
+                db.execute(sql,args)
+                db.commit()
+            self.assertEqual(agent.get(report).json['rows'][0]['staff_number'],expected)
         self.assertFalse({'price','cost','fees'} & rows[0].keys())
         self.assertEqual(agent.get(report+'&export=1&member='+str(peer)).status_code,403)
         self.assertEqual(agent.put(path,json={}).status_code,403)
