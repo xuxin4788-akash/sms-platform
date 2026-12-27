@@ -16,15 +16,22 @@ export async function openStaffDocuments(parent, profile, viewer) {
         blobURL = null;
         preview.replaceChildren();
     }
-    panel.onclose=()=>{clearImage();panel.remove();};
+    function dispose(){
+        clearImage();
+        observer.disconnect();
+        window.removeEventListener('pagehide',dispose);
+        panel.remove();
+    }
+    const observer=new MutationObserver(()=>{if(!panel.isConnected)dispose();});
+    observer.observe(document.body,{subtree:true,childList:true});
+    panel.onclose=dispose;
+    window.addEventListener('pagehide',dispose);
     panel.innerHTML=`<div class="flex-between"><h3></h3><button class="btn btn-secondary btn-sm">${t('Cerrar','关闭')}</button></div>
-        <p class="text-secondary"></p><p>${t('JPG, PNG o WebP · 4 MB y 16 MP por foto. Los campos vacíos conservan los datos guardados.',
-        '支持 JPG、PNG、WebP，每张限 4 MB 和 1600 万像素。留空保留原资料。')}</p>
+        <p class="text-secondary"></p>
         <p role="status"></p><form autocomplete="off"></form><div data-preview></div>`;
     const get = selector => panel.querySelector(selector);
     get('h3').textContent=profile.number+' · '+profile.full_name;
     get('p').textContent=t('Cuentas vinculadas','已绑定账户')+' · '+(profile.bindings.map(b=>b.username).join(', ')||'—');
-    if (viewer.role==='team_admin') get('p.text-secondary + p').remove();
     get('button').onclick=()=>panel.close();
     panel.showModal();
     const form=get('form'), status=get('[role=status]'), preview=get('[data-preview]');
@@ -47,12 +54,22 @@ export async function openStaffDocuments(parent, profile, viewer) {
         const info=await call('summary');
         if (!valid()) return;
         status.textContent=message;
-        form.replaceChildren();
+        const edit=document.createElement('details');
+        edit.open=!info.fields.includes('identity');
+        const heading=document.createElement('summary');
+        heading.textContent=t('Modificar / registrar documento ID','修改或补录身份证号');
+        edit.append(heading);
+        if(!info.managed_photos&&viewer.role==='admin')edit.insertAdjacentHTML('beforeend',`<p>${t('JPG, PNG o WebP · 4 MB y 16 MP por foto. Los campos vacíos conservan los datos guardados.',
+        '支持 JPG、PNG、WebP，每张限 4 MB 和 1600 万像素。留空保留原资料。')}</p>`);
+        form.replaceChildren(edit);
         for (const [key,title] of Object.entries(labels)) {
-            if (info.managed_photos && key!=='identity') continue;
+            if(info.managed_photos&&key!=='identity')continue;
+            const saved=info.fields.includes(key);
+            const summary=document.createElement('p');
+            summary.textContent=title+' · '+(saved?(key==='identity'?info.masked:t('Guardado','已保存')):t('Pendiente','待补充'));
+            form.insertBefore(summary,edit);
             const line=document.createElement('div');
             line.style.marginBottom='12px';
-            const saved=info.fields.includes(key);
             line.innerHTML=`<label style="display:block">${title} · <small></small>
                 <input class="form-control" name="${key}" ${key==='identity'?'type="text" maxlength="64" autocomplete="off" spellcheck="false"':'type="file" accept="image/jpeg,image/png,image/webp"'}></label>`;
             if (viewer.role==='team_admin' && key!=='identity') {
@@ -87,11 +104,12 @@ export async function openStaffDocuments(parent, profile, viewer) {
                     preview.append(item);
                     preview.scrollIntoView({block:'nearest'});
                 });
-                line.append(view);
+                if(key==='identity')view.textContent=t('Ver número','查看证件号');
+                summary.append(view);
             }
-            form.append(line);
+            if(line.querySelector('input'))edit.append(line);
         }
-        form.insertAdjacentHTML('beforeend',`<button type="submit" class="btn btn-primary btn-sm">${t('Guardar documentos','保存证件资料')}</button>`);
+        edit.insertAdjacentHTML('beforeend',`<button type="submit" class="btn btn-primary btn-sm">${t('Guardar documentos','保存证件资料')}</button>`);
         form.onsubmit=e=>{
             e.preventDefault();
             const body=new FormData();

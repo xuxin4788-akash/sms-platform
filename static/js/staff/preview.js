@@ -79,11 +79,21 @@ export function preview(dialog,person){
         target.textContent='Cargando documento…';
         try {
             if(key==='compare'){
-                const [front,portrait,id]=await Promise.all(['front','portrait','identity'].map(k=>load(k,signal)));
+                const [front,portrait,id]=await Promise.allSettled(['front','portrait','identity'].map(k=>
+                    fields.includes(k)?load(k,signal):null));
                 if(signal.aborted||!dialog.open||viewer!==state.user) return;
                 target.innerHTML='<p>Cedula de Identidad</p><strong translate="no"></strong><div class="compare"><img alt="Frente de cédula"><img alt="Foto del empleado"></div>';
-                target.querySelector('strong').textContent=id;
-                target.querySelectorAll('img').forEach((img,i)=>img.src=[front,portrait][i].url);
+                const missing=window.panelText?.('No disponible')||'No disponible';
+                target.querySelector('strong').textContent=id.value||missing;
+                target.querySelectorAll('img').forEach((img,i)=>{
+                    const file=[front,portrait][i].value;
+                    if(file)img.src=file.url;
+                    else {
+                        const slot=document.createElement('span');
+                        slot.textContent=img.alt+' · '+missing;
+                        img.replaceWith(slot);
+                    }
+                });
                 return;
             }
             if(key==='identity'){
@@ -101,4 +111,6 @@ export function preview(dialog,person){
             target.textContent='Documento no disponible.';
         }
     });
+    const initial=panel.querySelector('[data-preview=compare]')||panel.querySelector('[data-preview=portrait]');
+    initial?.click();
 }

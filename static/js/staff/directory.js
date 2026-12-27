@@ -270,7 +270,7 @@ export function openStaff(initialTeam) {
                 ${training||p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${lead ?
                 ((p.slot_count ?? p.bindings.length) >= 2?'2 / 2':choices?`<select class="form-control"><option value="">${t('Elegir cuenta','选择账户')}</option>${choices}</select>${btn('bind',t('Vincular','绑定'))}`:t('Sin cuentas libres','无空闲账户')) :
                 esc(owner?.username || '—')+' '+btn('edit',t('Editar','编辑'))}</td><td></td>`;
-            if(!lead||training) row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('files','Ver adjuntos'));
+            if(!lead||training) row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('files',t('Ver adjuntos','证件与照片')));
             if(!lead||training) row.querySelector('[data-action=files]').onclick=async()=>{
                 const {preview}=await import('./preview.js');
                 if(!valid()) return;
@@ -286,7 +286,7 @@ export function openStaff(initialTeam) {
                 preview(dialog,{id:p.id,preview_fields:fields});
             };
             if (viewer.role === 'admin') {
-                row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('docs',t('Documentos','证件资料')));
+                row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('docs',t('Editar documento ID','修改证件号')));
                 row.querySelector('[data-action=docs]').onclick = async () => {
                     try {
                         const docs = await import('./documents.js');

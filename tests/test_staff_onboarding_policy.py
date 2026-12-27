@@ -1972,6 +1972,24 @@ class LegacyRoster(base.PolicyTest):
         me=bo_user.get(portal+'me')
         self.assertNotIn(b'blacklist',me.data)
         self.assertNotIn(b'BO9999',me.data)
+        internal={'reviewed_by_name','profile_enabled','profile_revision','profile_has_pending','active_correction'}
+        self.assertFalse(internal.intersection(me.json['pending_request']))
+        endpoint=change.rstrip('/')
+        def requests(**params):
+            response=c.get(endpoint,query_string=params)
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.headers['Cache-Control'],'private, no-store')
+            return response.json
+        self.assertEqual(requests()['status'],'pending')
+        pending=requests(q='b-001',page_size=1)['requests'][0]
+        self.assertTrue(pending['profile_has_pending'])
+        self.assertEqual(pending['attachment_fields'],['front','portrait'])
+        for q in ('%','_','!'):
+            self.assertEqual(requests(q=q)['total'],0)
+        for arg in ('status=canceled','page=0','page=1000001','page_size=101','page_size=x'):
+            self.assertEqual(c.get(endpoint+'?'+arg).status_code,400)
+        self.assertEqual(c.get(endpoint+'?team_id='+str(other)).status_code,403)
+        self.assertEqual(bo_user.get(endpoint).status_code,403)
         self.assertTrue(me.json['pending_request']['has_identity_change'])
         self.assertEqual(me.json['pending_request']['attachment_fields'],['front','portrait'])
         self.assertEqual(missing(bo_user),common|{'identity','email'})
@@ -2066,6 +2084,46 @@ class LegacyRoster(base.PolicyTest):
             names=db.execute("SELECT p.full_name,u.full_name AS username FROM staff_profiles p JOIN users u ON u.id=p.portal_user_id WHERE p.id=?",(pid_bo,)).fetchone()
             self.assertEqual((names['full_name'],names['username']),('Eva López','Eva López'))
             self.assertEqual(db.execute("SELECT count(*) n FROM staff_attachments WHERE profile_id=? AND deleted_at IS NULL",(pid_bo,)).fetchone()['n'],3)
+        archive=requests(status='approved',q='eVA',page_size=1)
+        self.assertEqual((archive['total'],archive['page'],archive['page_size']),(2,1,1))
+        item=archive['requests'][0]
+        self.assertTrue(item['profile_enabled'])
+        self.assertFalse(item['profile_has_pending'])
+        self.assertTrue(item['reviewed_by_name'])
+        self.assertNotEqual(item['id'],requests(status='approved',page=2,page_size=1)['requests'][0]['id'])
+        rejected=requests(status='rejected',q='B-001')
+        self.assertEqual(rejected['total'],3)
+        for record in (item,rejected['requests'][0]):
+            for suffix in ('/identity','/attachments/front'):
+                self.assertEqual(c.get(change+record['id']+suffix).status_code,409)
+        keys=['identity','front','portrait']
+        order=c.post(detail+'/correction',json=dict(revision=item['profile_revision'],fields=keys,reason='Revisar'))
+        self.assertEqual(order.status_code,201)
+        active=requests(status='approved')['requests'][0]['active_correction']
+        self.assertEqual(active['id'],order.json['id'])
+        self.assertEqual(active['fields'],keys)
+        def photo_versions():
+            with a.app.app_context():
+                rows=a.get_db().execute("""SELECT field,version FROM staff_attachments
+                    WHERE profile_id=? AND field IN ('front','portrait') AND deleted_at IS NULL""",(pid_bo,)).fetchall()
+                return {r['field']:r['version'] for r in rows}
+        before=photo_versions()
+        old=c.get(detail).json['revision']
+        response=bo_user.post(portal+'corrections/'+active['id']+'/submit',data=dict(identity='BO7777',**photos()))
+        self.assertEqual(response.status_code,201,response.json)
+        self.assertTrue(requests(status='approved')['requests'][0]['profile_has_pending'])
+        self.assertEqual(c.post(change+response.json['id']+'/review',json=dict(action='approve')).status_code,200)
+        self.assertGreater(c.get(detail).json['revision'],old)
+        after=photo_versions()
+        for field in ('front','portrait'):
+            self.assertNotEqual(before[field],after[field])
+        for record in bo_user.get(portal+'me').json['requests']:
+            self.assertFalse(internal.intersection(record))
+        for field in keys:
+            saved=c.get('/api/staff/'+pid_bo+'/attachments/'+field)
+            self.assertEqual(saved.status_code,200)
+            if field=='identity':
+                self.assertEqual(saved.json['value'],'BO7777')
         fields = dict(form,residence_state='Lara')
         self.assertEqual(ve.post(complete,data=dict(fields,**photos(),payout_account='00123')).status_code,400)
         self.assertEqual(ve.post(complete,data=dict(fields,**photos())).status_code,409)

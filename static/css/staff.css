@@ -73,10 +73,7 @@ dialog.sheet-import [role=alert] {color:#b42318}
 
 .hire .review-return {
     display: block;
-    background: #fff1e8;
-    color: #9a3412;
     padding: .35rem .6rem;
-    border-left: 3px solid #ea580c;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -126,3 +123,16 @@ dialog.sheet-import [role=alert] {color:#b42318}
 .hire.roster .weekly td button{width:100%;background:transparent;color:inherit;border-color:transparent}
 .hire.roster .weekly td button:hover{border-color:#316aba}
 .hire.roster [data-duty-count]:not(:empty){padding:2px 6px;border-radius:12px;background:#dbeafe;color:#164988}
+
+.hire .staff-returned,.hire .change-card.staff-returned,.hire button.person:has(.review-return),
+.hire .staff-todo,.hire [data-summary] button.staff-todo{
+    color:#a01427;background:#fff2f2;border:1px solid #dc2626;border-left-width:4px
+}
+.hire article.staff-returned,.hire section.staff-returned{padding:1rem;border-radius:10px;margin-block:.75rem}
+.roster-scroll tr.staff-incomplete td:first-child{border-left:4px solid #dc2626}
+.hire .staff-verification{margin-block:1rem;padding:1rem;background:white;color:#233047;border:1px solid #dae1eb;border-radius:10px}
+.hire .staff-verification img{display:block;width:100%;height:clamp(10rem,22vw,18rem);object-fit:contain;background:#edf2f7}
+.hire .staff-verification output{font-weight:700;overflow-wrap:anywhere}
+.hire .staff-verification :is(details,[data-file]){margin-top:.75rem}
+.hire [data-review-search]{flex-wrap:wrap;align-items:end}
+.hire [data-return]{background:#b91c1c;color:white;font-weight:700}

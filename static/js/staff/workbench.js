@@ -69,7 +69,7 @@ function historyTable(rows){
 }
 
 function feedback(hit){
-    return hit?`<strong class="review-return"><span>Devuelto</span> · ${plain(hit.note)}</strong>`:'';
+    return hit?`<strong class="review-return staff-returned"><span>Devuelto</span> · ${plain(hit.note)}</strong>`:'';
 }
 
 const failure='No se pudo completar la operación. Actualiza y revisa los datos.';

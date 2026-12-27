@@ -2,6 +2,7 @@
 from auth.session import actor_lock_ids
 from datetime import datetime, timedelta
 from io import BytesIO
+import json
 import secrets
 
 from flask import g, jsonify, request, session
@@ -58,16 +59,36 @@ def view(p):
     return result
 
 
-def requests_for(db,where,args):
+QUEUE_FROM = """FROM staff_profile_change_requests c JOIN staff_profiles p
+    ON p.id=c.profile_id AND c.team_id=p.team_id WHERE p.stage='confirmed'"""
+
+
+def requests_for(db,where,args,limit=None,offset=0):
+    manager = g.user['role'] in ('admin','team_admin')
+    extra = joins = ''
+    if manager:
+        extra = """,COALESCE(NULLIF(TRIM(u.full_name),''),u.username) AS reviewed_by_name,
+            p.revision,p.enabled,p.resigned_at,active.id AS order_id,active.reason,active.fields_json,
+            active.created_at AS ordered_at,EXISTS(SELECT 1 FROM staff_profile_change_requests q
+              WHERE q.team_id=p.team_id AND q.profile_id=p.id AND q.status='pending') AS has_pending"""
+        joins = """LEFT JOIN users u ON u.id=c.reviewed_by
+            LEFT JOIN staff_profile_corrections active ON active.profile_id=p.id
+                AND active.team_id=p.team_id AND active.status='open'"""
+    # Page request IDs before joining the one-to-many attachment rows.
+    if limit is not None:
+        where = f"""c.id IN (SELECT c.id {QUEUE_FROM} AND {where}
+            ORDER BY c.created_at DESC,c.id LIMIT ? OFFSET ?)"""
+        args = (*args,limit,offset)
     rows = db.execute(f"""SELECT c.request_kind,c.correction_id,o.reason AS correction_reason,
         c.identity_hash IS NOT NULL AS has_identity_change,c.id,c.profile_id,c.previous_json,c.changes_json,
         c.status,c.note,c.review_note,c.created_at,c.reviewed_at,c.photo_object_key IS NOT NULL AS has_photo,
         c.photo_captured_at,p.number,p.full_name,p.country,p.contact_phone,p.phone_hash,
-        COALESCE(c.identity_hash,p.identity_hash) AS identity_hash,a.field
+        COALESCE(c.identity_hash,p.identity_hash) AS identity_hash,a.field{extra}
         FROM staff_profile_change_requests c
         LEFT JOIN staff_profile_corrections o ON o.id=c.correction_id AND o.profile_id=c.profile_id
         LEFT JOIN staff_change_attachments a ON a.request_id=c.id AND a.profile_id=c.profile_id
         JOIN staff_profiles p ON p.id=c.profile_id AND c.team_id=p.team_id
+        {joins}
         WHERE p.stage='confirmed' AND {where} ORDER BY c.created_at DESC,c.id,a.field""",args).fetchall()
     public = ('id','profile_id','number','full_name','request_kind','correction_id','correction_reason',
               'status','note','review_note','created_at','reviewed_at')
@@ -79,7 +100,12 @@ def requests_for(db,where,args):
                               has_identity_change=bool(r['has_identity_change']),has_photo=bool(r['has_photo']),
                               photo_captured_at=reviews.local(r['photo_captured_at']),
                               changes=values,previous=request_values(r['previous_json'])))
-            if g.user['role'] in ('admin','team_admin'):
+            if manager:
+                order = dict(id=r['order_id'],reason=r['reason'],fields=json.loads(r['fields_json']),
+                             created_at=r['ordered_at']) if r['order_id'] else None
+                items[-1].update(reviewed_by_name=r['reviewed_by_name'],profile_revision=r['revision'],
+                                 profile_enabled=bool(r['enabled'] and not r['resigned_at']),
+                                 profile_has_pending=bool(r['has_pending']),active_correction=order)
                 phone = values.get('contact_phone')
                 checks.append(dict(id=r['id'],country=r['country'],identity_hash=r['identity_hash'],
                                    contact_phone=phone or r['contact_phone'],
@@ -508,4 +534,22 @@ def install(app,get_db,login_required,permissions):
     def change_queue():
         db = get_db()
         team,_ = options(db,g.user)
-        return jsonify(requests=requests_for(db,"c.team_id=? AND c.status='pending'",(team,)))
+        args = request.args
+        status = args.get('status','pending')
+        if status not in ('pending','approved','rejected'):
+            raise StaffError()
+        page = integer({'page':args.get('page',type=int) if 'page' in args else 1},'page',1,1000000)
+        legacy = status=='pending' and 'page' not in args and 'page_size' not in args
+        size = integer({'size':args.get('page_size',type=int) if 'page_size' in args else 30},'size',1,100)
+        where = 'c.team_id=? AND c.status=?'
+        params = [team,status]
+        q = args.get('q','').strip()
+        if q:
+            pattern = '%'+q.replace('!','!!').replace('%','!%').replace('_','!_')+'%'
+            where += " AND (lower(p.number) LIKE lower(?) ESCAPE '!' OR lower(p.full_name) LIKE lower(?) ESCAPE '!')"
+            params.extend((pattern,pattern))
+        total = db.execute(f"SELECT count(*) AS n {QUEUE_FROM} AND {where}",params).fetchone()['n']
+        rows = requests_for(db,where,params,None if legacy else size,(page-1)*size)
+        response = jsonify(requests=rows,total=total,page=page,page_size=max(size,total) if legacy else size,status=status)
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response

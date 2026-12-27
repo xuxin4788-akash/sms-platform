@@ -147,7 +147,7 @@ function employeeForm(p){
     const heading=order?`<h2 class="flag">El administrador solicita corregir o completar estos datos.</h2>${plain(order.reason)}`:
         first?`<h2 class="flag">Completa tu ficha personal al iniciar sesión por primera vez</h2>${rejected?plain(rejected.review_note):''}`:
         '<h2>Solicitar cambios</h2><p>Solo puedes cambiar el documento y su foto por solicitud del administrador.</p>';
-    return `<section class="${order?'staff-todo':''}">${heading}<p>Los cambios se aplicarán tras la aprobación del administrador.</p>
+    return `<section class="${order?'staff-returned':''}">${heading}<p>Los cambios se aplicarán tras la aprobación del administrador.</p>
         <form ${first?'data-complete':order?'data-correction':'data-edit'} autocomplete="off"><div class="hire-grid">
         ${keys.map(control).join('')}${keys.includes('power_backup')?control('power_backup_other'):''}
         ${!order&&!first?'<label>Comentario<textarea name="note" maxlength="500"></textarea></label>':''}</div>${save}</form></section>`;
@@ -197,7 +197,6 @@ function bindEmployee(root,p){
 async function personal(root){
     if(state.user.must_change_password)return password(root,true);
     const p=await api(portal+'me');
-    const statuses={pending:'En revisión',approved:'Aprobada',rejected:'Rechazada',canceled:'Cancelada'};
     root.innerHTML=`<div class="hire-row"><h1>Mi ficha personal</h1><button data-password>Cambiar contraseña</button></div>
         ${employeeForm(p)}
         ${p.read_only?`<strong class="flag"><span>Consulta de nómina hasta (VE)</span> · ${plain(formatDate(p.portal_access_until))}</strong>`:p.last_day?`<strong class="flag"><span>Baja registrada. Último día de acceso en Venezuela</span> · ${esc(p.last_day)} · <span>El acceso termina al día siguiente.</span></strong>`:''}
@@ -206,7 +205,7 @@ async function personal(root){
         </div><p><span>Equipo</span> · ${plain(p.team_name)} · <span>Líder</span> · ${plain(p.lead_name)}
         · <span>Fecha de contratación</span> · ${plain(p.confirmed_at?formatDate(p.confirmed_at):'—')}</p><p>${plain(p.contact_phone)} · ${plain(p.email)} · ${plain(p.residence_state)}</p>
         ${p.country==='ve'||p.payout_account?`<p>Binance ID · ${plain(p.payout_account)}</p>`:''}</section>
-        <section><h2>Mis solicitudes</h2>${p.requests.map(r=>`<article><strong>${esc(kinds[r.request_kind])}</strong> · <b>${esc(statuses[r.status])}</b> · ${plain(formatDate(r.created_at))}
+        <section><h2>Mis solicitudes</h2>${p.requests.map(r=>`<article class="${r.status==='rejected'?'staff-returned':''}"><strong>${esc(kinds[r.request_kind])}</strong> · <b>${esc(statuses[r.status])}</b> · ${plain(formatDate(r.created_at))}
         ${changes(r)}${plain(r.note)} ${plain(r.review_note)}</article>`).join('')}</section><p role="alert"></p>`;
     const receipts=document.createElement('section');
     root.lastElementChild.before(receipts);
@@ -230,118 +229,175 @@ function attachments(root,p,self=false){
     const fields=self?['portrait']:['portrait','resume'];
     if(!self)fields.push('front','identity','back');
     preview(d,{id:p.id,preview_fields:fields});
-    if(self)d.querySelector('[data-preview=portrait]').click();
 }
 
 function checkboxes(selected=[]){
     return `<div class="hire-grid">${correctionKeys.map(k=>`<label><input type="checkbox" name="fields" value="${k}" ${selected.includes(k)||k==='power_backup'&&selected.includes('power_backup_other')?'checked':''}><span>${esc(fields[k])}</span></label>`).join('')}</div>`;
 }
 const checked=host=>Array.from(host.querySelectorAll('[name=fields]:checked'),input=>input.value);
+const statuses={pending:'En revisión',approved:'Aprobada',rejected:'Rechazada',canceled:'Cancelada'};
+const returnButton='<button type="button" class="danger" data-return>Devolver datos</button>';
+
 function correction(p){
-    if(p.active_correction){
-        const order=p.active_correction;
-        return `<section><strong class="staff-todo">Corrección pendiente</strong> ${plain(formatDate(order.created_at))}<p>${plain(order.reason)}</p>
-            ${order.fields.map(k=>`<span>${esc(fields[k])}</span>`).join(' · ')}
-            <button data-cancel-order>Cancelar solicitud de corrección</button></section>`;
-    }
-    if(!p.enabled||p.resigned_at||p.requests.length)return '';
-    return `<details><summary>Solicitar corrección</summary><form data-order>${checkboxes()}
-        <label>Motivo<input name="order_reason" required maxlength="500"></label>${save}</form></details>`;
+    const order=p.active_correction;
+    if(!order)return p.enabled&&!p.resigned_at&&!p.requests.length?returnButton:'';
+    return `<section class="staff-returned"><strong class="staff-todo">Corrección pendiente</strong>
+        ${plain(formatDate(order.created_at))}<p>${plain(order.reason)}</p>
+        ${order.fields.map(k=>`<span>${esc(fields[k])}</span>`).join(' · ')}
+        <button data-cancel-order>Cancelar solicitud de corrección</button><p role="alert"></p></section>`;
+}
+
+function bindCorrection(host,p,done,selected=[]){
+    const path=staff+'roster/'+encodeURIComponent(p.id)+'/correction';
+    const button=host.querySelector('[data-return]'),cancel=host.querySelector('[data-cancel-order]');
+    if(button)button.onclick=()=>{
+        const d=popup(host.closest('dialog,.roster')||host,`<h2>Devolver datos</h2><p>${plain(p.number)} · ${plain(p.full_name)}</p>
+            <form data-order>${checkboxes(selected)}
+            <label>Motivo<input name="order_reason" required maxlength="500"></label>${save}</form>`);
+        const order=d.querySelector('[data-order]');
+        bind(order,async data=>{
+            const keys=checked(order),reason=data.order_reason.trim();
+            if(!keys.length)throw Error(t('Selecciona al menos un campo.'));
+            if(!reason)throw Error(t('Escribe el motivo.'));
+            await post(path,{fields:keys,revision:p.revision,reason});
+            d.close();
+            done();
+        });
+    };
+    if(cancel)cancel.onclick=async()=>{
+        cancel.disabled=true;
+        try{await post(path+'/cancel',{id:p.active_correction.id,revision:p.revision});done();}
+        catch(err){cancel.disabled=false;cancel.parentElement.querySelector('[role=alert]').textContent=err.message;}
+    };
+}
+
+function verification(r){
+    const pending=r.status==='pending';
+    const media=k=>{
+        if(pending&&r.attachment_fields.includes(k))return `<details data-compare="${k}" ${k==='resume'?'':'open'}>
+            <summary>${esc(fields[k])}</summary><div class="change-pair">
+            <div><b>Actual</b><div data-current></div></div><div><b>Propuesto</b><div data-new></div></div></div></details>`;
+        return `<div data-file="${k}"><b>${esc(fields[k])}</b><div data-current></div></div>`;
+    };
+    return `<section class="staff-verification"><h3>Verificación de identidad</h3>
+        <b>Cédula de Identidad</b> <output translate="no"></output> <button data-proposed-id>Reintentar</button>
+        ${media('front')}<div class="${r.has_photo?'payout-compare':''}">${media('portrait')}
+        ${r.has_photo?`<div><b>Foto de verificación (VE)</b> ${plain(r.photo_captured_at)}<div data-selfie></div></div>`:''}</div>
+        </section>${pending&&r.attachment_fields.includes('resume')?media('resume'):''}`;
 }
 
 function reviewCard(r){
-    const id=esc(encodeURIComponent(r.id)),pid=esc(encodeURIComponent(r.profile_id));
-    const portrait=r.attachment_fields.includes('portrait')?'change-requests/'+id:pid;
-    return `<article class="change-card" data-request="${id}" data-profile="${pid}"><h2>${plain(r.number)} · ${plain(r.full_name)}</h2>
+    const pending=r.status==='pending',returned=r.status==='rejected'||r.active_correction;
+    return `<article class="change-card ${returned?'staff-returned':''}" data-request="${esc(r.id)}" data-profile="${esc(r.profile_id)}">
+        <h2>${plain(r.number)} · ${plain(r.full_name)}</h2>
+        <strong class="${returned?'staff-todo':pending?'staff-review':''}">${esc(statuses[r.status])}</strong>
         <strong>${esc(kinds[r.request_kind])}</strong> ${r.correction_reason?plain(r.correction_reason):''}
         ${warning(r.blacklist_alert)}
-        ${'payout_account' in r.changes?'<strong class="flag">Verifica el Binance ID con el titular antes de aprobar.</strong>':''}
+        ${pending&&'payout_account' in r.changes?'<strong class="flag">Verifica el Binance ID con el titular antes de aprobar.</strong>':''}
         ${changes(r)}${plain(r.note)}
-        ${r.has_identity_change?'<button data-proposed-id>Ver documento propuesto</button><output translate="no"></output>':''}
-        ${r.attachment_fields.map(k=>`<details data-compare="${esc(k)}"><summary>${esc(fields[k])}</summary>
-            <div class="change-pair"><div><b>Actual</b><div data-current></div></div><div><b>Propuesto</b><div data-new></div></div></div></details>`).join('')}
-        ${r.has_photo?`<strong>Foto de verificación (VE)</strong> · ${plain(r.photo_captured_at)}
-        <div class="payout-compare">
-            <div><span>${r.attachment_fields.includes('portrait')?'Propuesto':'Foto de ficha'}</span><img alt="Foto de ficha" src="/api/staff/${portrait}/attachments/portrait"></div>
-            <div><span>Foto de verificación</span><img alt="Foto de verificación" src="/api/staff/change-requests/${id}/photo"></div>
-        </div>`:''}
-        <label>Motivo<input name="note" maxlength="500"></label><button data-op="approve">Aprobar</button><button data-op="reject">Rechazar</button>
+        ${pending?'':`<p><span>Revisado por</span> ${plain(r.reviewed_by_name)} · ${plain(formatDate(r.reviewed_at))} (VE)</p>
+            ${plain(r.review_note)}${correction({active_correction:r.active_correction,enabled:r.profile_enabled&&!r.profile_has_pending,requests:[]})}`}
+        ${verification(r)}
+        ${pending?`<label>Motivo<input name="note" maxlength="500"></label><button data-op="approve">Aprobar</button><button data-op="reject">Rechazar</button>
         <details ${r.request_kind==='self_change'?'':'open'}><summary>Solicitar corrección</summary>${checkboxes(proposed(r))}
-        <button data-op="return">Rechazar y solicitar corrección</button></details>
+        <button data-op="return">Rechazar y solicitar corrección</button></details>`:''}
         <p role="alert"></p></article>`;
 }
 
-async function showFile(host,url){
+function reviews(host,records,done){
     const viewer=state.user,dialog=host.closest('dialog'),controller=new AbortController();
-    let src;
-    const observer=new MutationObserver(()=>{
-        if(!host.isConnected)dispose();
-    });
-    function dispose(){
-        observer.disconnect();
-        dialog?.removeEventListener('close',dispose);
-        window.removeEventListener('pagehide',dispose);
-        controller.abort();
-        if(src)URL.revokeObjectURL(src);
-        src=null;
-    }
-    function fail(){
-        if(controller.signal.aborted)return;
-        dispose();
-        host.textContent=t('Documento no disponible.');
-    }
-    observer.observe(document.body,{subtree:true,childList:true});
-    dialog?.addEventListener('close',dispose);
-    window.addEventListener('pagehide',dispose);
-    host.textContent=t('Cargando documento…');
-    try{
-        const response=await fetch(url,{signal:controller.signal,cache:'no-store',headers:{'X-Work-User':String(viewer.id)}});
-        if(!response.ok)throw Error();
-        const blob=await response.blob();
-        if(controller.signal.aborted||!host.isConnected||viewer!==state.user||(dialog&&!dialog.open))return dispose();
-        if(!['application/pdf','image/jpeg'].includes(blob.type))throw Error();
-        src=URL.createObjectURL(blob);
-        if(blob.type==='application/pdf'){
-            showPdf(host,src);
-            host.querySelector('iframe').onerror=fail;
-            return;
+    const {signal}=controller,urls=new Set(),loaders=new Map();
+    const valid=()=>!signal.aborted&&host.isConnected&&viewer===state.user&&(!dialog||dialog.open);
+    const visible=new IntersectionObserver(entries=>{
+        for(const {target,isIntersecting} of entries)if(isIntersecting&&valid()){
+            visible.unobserve(target);
+            loaders.get(target)?.();
+            loaders.delete(target);
         }
-        const img=new Image();
-        img.onload=dispose;
-        img.onerror=fail;
-        img.src=src;
-        host.replaceChildren(img);
-    }catch{fail();}
-}
-function reviews(host,done){
-    host.querySelectorAll('[data-request]').forEach(card=>{
-        const path=staff+'change-requests/'+card.dataset.request,current=staff+card.dataset.profile+'/attachments/';
-        const error=card.querySelector('[role=alert]');
-        card.querySelectorAll('.payout-compare img').forEach(img=>{
-            img.onerror=()=>error.textContent=t('Documento no disponible.');
-            if(img.complete&&!img.naturalWidth)img.onerror();
-        });
-        const identity=card.querySelector('[data-proposed-id]');
-        if(identity)identity.onclick=async()=>{
-            try{
-                const viewer=state.user;
-                const before=await api(current+'identity').catch(()=>null);
-                const after=await api(path+'/identity');
-                if(viewer===state.user)card.querySelector('output').textContent=(before?.value||'—')+' → '+after.value;
-            }catch(err){error.textContent=err.message;}
+    });
+    const detached=new MutationObserver(()=>{if(!valid()||!host.contains(first))dispose();});
+    function dispose(){
+        controller.abort();
+        visible.disconnect();
+        detached.disconnect();
+        for(const url of urls)URL.revokeObjectURL(url);
+        urls.clear();
+    }
+    const first=host.querySelector('[data-request]');
+    if(!first)return;
+    detached.observe(document.body,{subtree:true,childList:true});
+    dialog?.addEventListener('close',dispose,{signal});
+    window.addEventListener('pagehide',dispose,{signal});
+    const options={signal,cache:'no-store',headers:{'X-Work-User':String(viewer.id)}};
+    async function showFile(slot,url,prior=false){
+        if(!valid())return;
+        slot.textContent=t('Cargando documento…');
+        try{
+            const response=await fetch(url,options);
+            if(!valid())return;
+            if(prior&&response.status===404){slot.textContent=t('Sin archivo previo');return;}
+            if(!response.ok)throw Error();
+            const blob=await response.blob();
+            if(!valid())return;
+            if(!['application/pdf','image/jpeg'].includes(blob.type))throw Error();
+            const src=URL.createObjectURL(blob);
+            urls.add(src);
+            if(blob.type==='application/pdf')return showPdf(slot,src);
+            const img=new Image();
+            img.onload=img.onerror=e=>{
+                if(urls.delete(src))URL.revokeObjectURL(src);
+                if(valid()&&e.type==='error')slot.textContent=t('No disponible');
+            };
+            img.src=src;
+            slot.replaceChildren(img);
+        }catch{if(valid())slot.textContent=t('No disponible');}
+    }
+    host.querySelectorAll('[data-request]').forEach((card,i)=>{
+        const r=records[i],pending=r.status==='pending';
+        const path=staff+'change-requests/'+encodeURIComponent(r.id),current=staff+encodeURIComponent(r.profile_id)+'/attachments/';
+        const error=card.querySelector('[role=alert]'),retry=card.querySelector('[data-proposed-id]');
+        if(!pending)bindCorrection(card,{...r,id:r.profile_id,revision:r.profile_revision},done,proposed(r));
+        async function identity(){
+            if(!valid()||retry.disabled)return;
+            retry.disabled=true;
+            const read=async url=>{
+                const res=await fetch(url,options);
+                if(res.status===404&&url===current+'identity')return t('Sin registrar');
+                if(!res.ok)throw Error();
+                return (await res.json()).value;
+            };
+            const paths=[current+'identity'];
+            if(pending&&r.has_identity_change)paths.push(path+'/identity');
+            const values=await Promise.allSettled(paths.map(read));
+            if(valid())card.querySelector('output').textContent=values.map(v=>v.value||t('No disponible')).join(' → ');
+            retry.disabled=false;
+        }
+        retry.onclick=identity;
+        function compare(pair){
+            const key=pair.dataset.compare;
+            showFile(pair.querySelector('[data-current]'),current+key,true);
+            showFile(pair.querySelector('[data-new]'),path+'/attachments/'+key);
+        }
+        const resume=card.querySelector('[data-compare=resume]');
+        if(resume)resume.ontoggle=()=>{
+            if(!resume.open)return;
+            resume.ontoggle=null;
+            compare(resume);
         };
-        card.querySelectorAll('[data-compare]').forEach(pair=>pair.ontoggle=()=>{
-            if(!pair.open)return;
-            pair.ontoggle=null;
-            showFile(pair.querySelector('[data-current]'),current+pair.dataset.compare);
-            showFile(pair.querySelector('[data-new]'),path+'/attachments/'+pair.dataset.compare);
+        loaders.set(card,()=>{
+            identity();
+            card.querySelectorAll('[data-compare]:not([data-compare=resume])').forEach(compare);
+            card.querySelectorAll('[data-file]').forEach(el=>showFile(el.querySelector('[data-current]'),current+el.dataset.file));
+            if(r.has_photo)showFile(card.querySelector('[data-selfie]'),path+'/photo');
         });
+        visible.observe(card);
         card.querySelectorAll('[data-op]').forEach(b=>b.onclick=async()=>{
             const again=b.dataset.op==='return',action=again?'reject':b.dataset.op,note=card.querySelector('[name=note]').value.trim();
             try{
                 if(action==='reject'&&!note)throw Error(t('Escribe el motivo.'));
                 if(again&&!checked(card).length)throw Error(t('Selecciona al menos un campo.'));
-                if(action==='approve'&&Array.from(card.querySelectorAll('.payout-compare img')).some(img=>!img.naturalWidth))
+                if(action==='approve'&&r.has_photo&&(!card.querySelector('[data-selfie] img')?.naturalWidth||
+                    !card.querySelector('.payout-compare [data-new] img,.payout-compare [data-file] img')?.naturalWidth))
                     throw Error(t('Espere a que se carguen ambas fotos.'));
                 card.inert=true;
                 await post(path+'/review',{action,note,request_correction:again,correction_fields:checked(card)});
@@ -360,7 +416,7 @@ async function detail(root,id,leads,refresh){
     const d=popup(root,`<section><h2>${plain(p.number)} · ${plain(p.full_name)} · ${countries[p.country]}</h2>
         <p data-recruiter-name><span>Reclutador</span> · ${plain(p.recruiter_name)}</p>
         ${warning(p.blacklist_alert)}${activity(p)}
-        <button data-files>Ver adjuntos</button> ${state.user.staff_roster?'<button data-documents>Documentos</button>':''}
+        <button data-files>Ver adjuntos</button> ${state.user.staff_roster?'<button data-documents>Editar documento ID</button>':''}
         ${correction(p)}${p.requests.map(reviewCard).join('')}
         ${editor(p,leads)}</section><section><h2>Acceso personal</h2>
         ${p.expired?'Acceso vencido':p.portal_user_id?'<button data-op="reset-password">Restablecer contraseña</button>':p.enabled?'<button data-op="portal">Crear cuenta personal</button>':''}
@@ -378,18 +434,8 @@ async function detail(root,id,leads,refresh){
             if(d.open&&state.user===viewer)await openStaffDocuments(d,{...p,bindings:active},viewer);
         }catch(err){d.lastElementChild.textContent=err.message;}
     };
-    const order=d.querySelector('[data-order]'),cancel=d.querySelector('[data-cancel-order]');
-    if(order)bind(order,async data=>{
-        if(!checked(order).length)throw Error(t('Selecciona al menos un campo.'));
-        await post(path+'/correction',{fields:checked(order),revision:p.revision,reason:data.order_reason});
-        done();
-    });
-    if(cancel)cancel.onclick=async()=>{
-        cancel.disabled=true;
-        try{await post(path+'/correction/cancel',{id:p.active_correction.id,revision:p.revision});done();}
-        catch(err){cancel.disabled=false;d.lastElementChild.textContent=err.message;}
-    };
-    reviews(d,done);
+    bindCorrection(d,p,done);
+    reviews(d,p.requests,done);
     d.querySelectorAll('section > [data-op]').forEach(b=>b.onclick=async()=>{
         const op=b.dataset.op;
         let data={},url=path+'/'+op;
@@ -447,7 +493,7 @@ function table(profiles,lead){
             <td>${p.expired?'Acceso vencido':!p.portal_user_id?'Sin crear':p.last_day?`<span>Acceso hasta</span> ${p.last_day}`:p.must_change_password?'Cambio obligatorio':'Creado'}</td>
             <td>${p.pending?'<strong class="staff-review">En revisión</strong>':'—'}</td>
             <td>${state.user.role==='admin'&&!state.user.impersonation&&p.portal_user_id&&!p.expired?
-                `<button data-impersonate="${Number(p.portal_user_id)}">Cambiar cuenta</button>`:''}<button data-manage>Gestionar</button> <button data-files>Ver adjuntos</button></td>`}</tr>`).join('')}
+                `<button data-impersonate="${Number(p.portal_user_id)}">Cambiar cuenta</button>`:''}${p.enabled&&!p.pending&&!p.correction_open?returnButton:''}<button data-manage>Gestionar</button> <button data-files>Ver adjuntos</button></td>`}</tr>`).join('')}
         </tbody></table></div>`;
 }
 
@@ -486,6 +532,7 @@ export async function mount(container,page){
     const form=root.querySelector('form'),area=root.querySelector('[data-results]'),error=root.querySelector('[role=alert]');
     const fields=form.elements,download=form.querySelector('[data-export]');
     if(shortcut&&fields.team_id)fields.team_id.add(new Option(requestedTeam,requestedTeam));
+    let reviewStatus='pending',query='',reviewPage=1;
     let generation=0,queue=false,weekly=false;
     function reset(status='active'){
         for(const k of ['country','lead_id','recruiter_id','payout','portal','identity','pending','correction'])if(fields[k])fields[k].value='all';
@@ -502,6 +549,7 @@ export async function mount(container,page){
             const key=b.dataset.count;
             reset('all');
             queue=key==='pending';
+            reviewStatus='pending';query='';reviewPage=1;
             if(key==='active'||key==='resigned')fields.status.value=key;
             if(key==='payout_empty')fields.payout.value='empty';
             if(key==='password_pending')fields.portal.value='must_change';
@@ -554,10 +602,34 @@ export async function mount(container,page){
                 summary(data);
                 if(weekly)return schedule(area,data.team_id,lead,badge);
                 if(queue){
-                    const {requests}=await api(staff+'change-requests?team_id='+data.team_id);
+                    const filters=new URLSearchParams({team_id:data.team_id,status:reviewStatus,q:query,page:reviewPage,page_size:30});
+                    const {requests,total,page_size}=await api(staff+'change-requests?'+filters);
                     if(!valid())return;
-                    area.innerHTML=requests.map(reviewCard).join('')||'<p>Sin resultados</p>';
-                    reviews(area,()=>load());
+                    if(total<=(reviewPage-1)*page_size&&reviewPage>1){
+                        reviewPage=Math.max(1,Math.ceil(total/page_size));
+                        return load();
+                    }
+                    area.innerHTML=`<form data-review-search class="hire-actions">
+                        ${select('status','Estado',{pending:t('En revisión')+' ('+data.team_summary.pending+')',
+                            approved:t('Aprobada'),rejected:t('Rechazada')},reviewStatus)}
+                        <label><span>Buscar por código o nombre</span><input type="search" name="q" value="${esc(query)}"></label>
+                        <button class="primary">Consultar</button>
+                        <button type="button" data-prev ${reviewPage===1?'disabled':''}>Anterior</button>
+                        ${reviewPage} / ${Math.max(1,Math.ceil(total/page_size))}
+                        <button type="button" data-next ${reviewPage*page_size>=total?'disabled':''}>Siguiente</button>
+                        </form>${requests.map(reviewCard).join('')||'<p>Sin resultados</p>'}`;
+                    const search=area.querySelector('[data-review-search]');
+                    search.onsubmit=e=>{
+                        e.preventDefault();
+                        query=search.elements.q.value.trim();
+                        reviewStatus=search.elements.status.value;
+                        reviewPage=1;
+                        load();
+                    };
+                    search.elements.status.onchange=()=>search.requestSubmit();
+                    search.querySelector('[data-prev]').onclick=()=>{reviewPage--;load();};
+                    search.querySelector('[data-next]').onclick=()=>{reviewPage++;load();};
+                    reviews(area,requests,()=>load());
                     return;
                 }
                 params.set('team_id',data.team_id);
@@ -611,6 +683,7 @@ export async function mount(container,page){
                     });
                     return;
                 }
+                bindCorrection(row,p,()=>load(n));
                 row.querySelector('[data-files]').onclick=()=>attachments(root,p);
                 row.querySelector('[data-manage]').onclick=async()=>{
                     try{await detail(root,p.id,leads,()=>load(n));}
@@ -635,13 +708,14 @@ export async function mount(container,page){
     };
     form.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
         queue=b.dataset.tab==='queue';
+        reviewStatus='pending';query='';reviewPage=1;
         weekly=b.dataset.tab==='schedule';
         load();
     });
     form.querySelector('[data-reset]').onclick=()=>{reset();load();};
     form.onsubmit=e=>{e.preventDefault();load();};
     form.onchange=e=>{
-        if(e.target.name==='team_id')reset();
+        if(e.target.name==='team_id'){reset();query='';reviewPage=1;}
         if(e.target.tagName==='SELECT')load();
     };
     await load();
