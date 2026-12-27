@@ -1225,6 +1225,11 @@ class EmployeePortal(base.PolicyTest):
             data=dict(candidate(),identity='V900'+str(seq),contact_phone='422100000'+str(seq),
                       residence_state='La Paz' if cc=='bo' else 'Lara')
             client=a.app.test_client()
+            if seq==1:
+                ticket=client.post(url+'/capture-token',json={'purpose':'portrait'})
+                self.assertEqual(ticket.status_code,200)
+                self.assertEqual(ticket.json['ttl_seconds'],600)
+                self.assertTrue(ticket.json['expires_at'])
             proof=apply_photos(client,url)
             for bad in ['V/1234','V-12','12345!']:
                 invalid=registration(client,url,dict(data,identity=bad),proof)
@@ -1397,7 +1402,10 @@ class EmployeePortal(base.PolicyTest):
         cap=P+'/payout-capture/'
         changes=P+'/change-requests'
         def issue():
-            return call('staff',cap+'token',{})
+            ticket=call('staff',cap+'token',{})
+            self.assertEqual(ticket['ttl_seconds'],600)
+            self.assertTrue(ticket['expires_at'])
+            return ticket
         def upload(client,url,status=200,raw=None):
             response=client.post(url,data={'photo':(BytesIO(image() if raw is None else raw),'selfie.jpg')})
             self.assertEqual(response.status_code,status,response.json)
@@ -1407,6 +1415,12 @@ class EmployeePortal(base.PolicyTest):
             upload(worker,cap+cid+'/photo')
             return cid
         mobile=a.app.test_client()
+        bad=cap+'abc%00def'
+        self.assertEqual(worker.get(bad).status_code,410)
+        self.assertEqual(worker.post(bad+'/photo',data=snap()).status_code,410)
+        for invalid in ('abc\x00def','非ASCII'):
+            call('staff',changes,dict(portrait_capture_id=invalid),400)
+            call('staff',changes,dict(confirmed=True,changes=dict(payout_account='0123'),capture_id=invalid),400)
         old=issue()
         ticket=issue()
         self.assertEqual(mobile.get(old['url']).status_code,410)

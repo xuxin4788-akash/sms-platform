@@ -1,6 +1,7 @@
 import io
 import os
 from unittest.mock import patch
+from uuid import uuid4
 
 from PIL import Image
 import test_access_policy as base
@@ -55,15 +56,24 @@ class StaffDocuments(base.PolicyTest):
             self.assertEqual(root.post(url,data={'action':'summary'}).status_code,403)
             number='000TEST123456'
             self.assertEqual(send('save',identity='V-1/23',version='').status_code,400)
-            self.assertEqual(send('save',identity=number,version='',front=(io.BytesIO(b'bad'),'x.png')).status_code,400)
             self.assertEqual(send('summary').json['fields'],[])
             out=io.BytesIO()
             Image.new('RGB',(32,32),'blue').save(out,format='JPEG',comment=b'example-metadata')
             version=send('summary','boss').json
-            self.assertEqual(send('save','boss',version=version['version'],revision=version['revision'],
-                                  front=(io.BytesIO(out.getvalue()),'front.jpg')).status_code,403)
-            photos={k:(io.BytesIO(out.getvalue()),'private.jpg') for k in ['portrait','front','back']}
-            self.assertEqual(send('save',identity=number,version='',**photos).status_code,200)
+            photos=('portrait','front','back')
+            for who in ('rootstaff','boss'):
+                for key in photos:
+                    for raw in (b'bad',out.getvalue()):
+                        response=send('save',who,identity=number,version=version['version'],
+                                      revision=version['revision'],**{key:(io.BytesIO(raw),'private.jpg')})
+                        self.assertEqual(response.status_code,403,(who,key,len(raw)))
+            self.assertEqual(send('summary','boss').json,version)
+            with a.app.app_context():
+                db=a.get_db()
+                for table in ('staff_documents','staff_document_log'):
+                    self.assertIsNone(db.execute('SELECT 1 FROM '+table+' WHERE profile_id=?',(pid,)).fetchone())
+                self.assertIsNone(db.execute('SELECT identity_hash FROM staff_profiles WHERE id=?',(pid,)).fetchone()['identity_hash'])
+            self.assertEqual(send('save',identity=number,version='').status_code,200)
             summary=send('summary')
             self.assertEqual(summary.json['masked'],'••••56')
             self.assertNotIn(number,summary.get_data(as_text=True))
@@ -72,15 +82,29 @@ class StaffDocuments(base.PolicyTest):
             view=send('view',field='identity')
             self.assertEqual(view.json['value'],'XYZ123')
             self.assertIn('no-store',view.headers['Cache-Control'])
+            # Historical encrypted photos remain readable after admin uploads were retired.
+            from staff import crypto
+            from staff.photos import normalize
+            jpeg=normalize(io.BytesIO(out.getvalue()))
+            with a.app.app_context():
+                db=a.get_db()
+                cipher=crypto.cipher()
+                for key in photos:
+                    db.execute('INSERT INTO staff_documents(profile_id,field,ciphertext,version) VALUES (?,?,?,?)',
+                               (pid,key,crypto.encrypt(cipher,pid,key,jpeg),uuid4().hex))
+                db.commit()
             for key in photos:
                 image=send('view',field=key)
                 self.assertEqual(image.mimetype,'image/jpeg')
                 self.assertEqual(image.headers['Cache-Control'],'no-store, private')
                 raw=image.data
+                self.assertEqual(raw,jpeg)
                 self.assertNotIn(b'example-metadata',raw)
                 self.assertEqual(Image.open(io.BytesIO(raw)).format,'JPEG')
             with patch.dict(os.environ,STAFF_DOCUMENT_KEY='34'*32):
                 self.assertEqual(send('view',field='identity').status_code,503)
+                for key in photos:
+                    self.assertEqual(send('view',field=key).status_code,503)
             for who in ('boss','lead','rootstaff'):
                 self.assertNotIn('XYZ123',clients[who].get('/api/staff').get_data(as_text=True))
             with a.app.app_context():
@@ -91,4 +115,4 @@ class StaffDocuments(base.PolicyTest):
                 rows=db.execute('SELECT ciphertext FROM staff_documents').fetchall()
                 self.assertEqual(len(rows),4)
                 self.assertTrue(all('XYZ123' not in r['ciphertext'] for r in rows))
-                self.assertEqual(db.execute('SELECT COUNT(*) AS n FROM staff_document_log').fetchone()['n'],9)
+                self.assertEqual(db.execute('SELECT COUNT(*) AS n FROM staff_document_log').fetchone()['n'],6)

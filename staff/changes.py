@@ -221,7 +221,8 @@ def submit(db, kind, cid=None):
     values = data['changes'] if set(data) == {'changes'} else data
     if set(request.files) - {'resume'} or (kind == 'self_change' and 'front' in photos):
         raise StaffError()
-    if any(not isinstance(v,str) or not v for v in photos.values()):
+    if (any(not capture.valid_capture_id(v) for v in photos.values()) or
+            isinstance(camera, str) and not capture.valid_capture_id(camera)):
         raise StaffError()
     files = set(request.files) | photos.keys()
     if not isinstance(values, dict) or any(len(request.files.getlist(k)) != 1 for k in request.files):

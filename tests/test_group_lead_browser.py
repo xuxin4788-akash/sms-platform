@@ -148,26 +148,20 @@ class GroupLeadBrowser(unittest.TestCase):
             manager.locator('dialog tbody',has_text='0007').wait_for()
             self.assertEqual(manager.locator('[data-action=docs]').count(),0)
             self.assertFalse(manager.evaluate("performance.getEntriesByType('resource').some(r=>r.name.includes('/staff/documents.js'))"))
-            import io
             import os
             from unittest.mock import patch
-            from PIL import Image
             with patch.dict(os.environ,STAFF_DOCUMENT_KEY='ab'*32):
                 editor.click('[data-page="users"]')
                 editor.click('[data-staff]')
                 editor.click('[data-action=docs]')
                 docs=editor.locator('dialog dialog')
+                self.assertEqual(docs.locator('input[type=file]').count(),0)
                 docs.locator('[name=identity]').fill('TEST0009')
-                photo=io.BytesIO()
-                Image.new('RGB',(64,64),'green').save(photo,format='PNG')
-                docs.locator('[name=front]').set_input_files(dict(name='demo.png',mimeType='image/png',buffer=photo.getvalue()))
                 docs.locator('button[type=submit]').click()
                 docs.locator('form > p').filter(has_text='••••09 Ver número').wait_for()
                 docs.locator('[name=identity]').wait_for(state='hidden')
                 docs.get_by_role('button',name='Ver número',exact=True).click()
                 docs.get_by_text('TEST0009').wait_for()
-                docs.get_by_role('button',name='Ver',exact=True).click()
-                docs.locator('img').wait_for()
                 docs.get_by_role('button',name='Cerrar').click()
                 editor.click('dialog [data-close]')
             page.on('dialog',lambda d:d.accept())

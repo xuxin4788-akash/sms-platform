@@ -14,6 +14,7 @@ from .invitations import invitation, recruiter
 from .risk import StaffError
 
 FIELD = 'payout_photo'
+TTL_SECONDS = 600
 EXPIRED = 'Enlace vencido o utilizado / 链接已失效，请重新拍照'
 
 
@@ -31,8 +32,14 @@ def limit(db,key):
         raise StaffError(429)
 
 
+def valid_capture_id(value):
+    return isinstance(value, str) and bool(value) and value.isascii() and '\0' not in value
+
+
 def lookup(db,*,token=None,cid=None):
     public = token is not None
+    if not public and not valid_capture_id(cid):
+        raise StaffError(410, EXPIRED)
     clause = 't.token_hash=?' if public else 't.id=?'
     row = db.execute(f"""SELECT t.*,p.country,p.enabled,p.resigned_at,p.portal_access_until
         FROM staff_capture_tokens t JOIN staff_profiles p ON p.id=t.profile_id
@@ -164,7 +171,7 @@ def install(app,get_db,login_required,own,managed,current_user):
         if current_user(db)['must_change_password'] != 0:
             raise StaffError(403)
         now = datetime.utcnow()
-        expires = now+timedelta(minutes=10)
+        expires = now+timedelta(seconds=TTL_SECONDS)
         cid,token = uuid4().hex,secrets.token_urlsafe(32)
         db.execute('UPDATE staff_capture_tokens SET used_at=? WHERE profile_id=? AND purpose=? AND used_at IS NULL',(now,p['id'],purpose))
         db.execute("""INSERT INTO staff_capture_tokens
@@ -172,7 +179,7 @@ def install(app,get_db,login_required,own,managed,current_user):
             VALUES (?,?,?,?,?,?,?,?)""",
             (cid,digest(token),p['id'],p['team_id'],g.user['id'],purpose,expires,now))
         db.commit()
-        return jsonify(capture_id=cid,purpose=purpose,token=token,url='/capture/'+token,expires_at=expires.isoformat()+'Z')
+        return jsonify(capture_id=cid,purpose=purpose,token=token,url='/capture/'+token,ttl_seconds=TTL_SECONDS,expires_at=expires.isoformat()+'Z')
 
     @app.get('/api/staff-portal/payout-capture/<cid>')
     @login_required
@@ -286,7 +293,7 @@ def install_apply(app,get_db,body):
         if set(data) != {'purpose'} or data['purpose'] not in ('portrait','front'):
             raise StaffError()
         now = datetime.utcnow()
-        expires = now+timedelta(minutes=10)
+        expires = now+timedelta(seconds=TTL_SECONDS)
         cid, mobile, viewer = uuid4().hex, secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         db.execute("""INSERT INTO staff_apply_capture_tokens
             (id,token_hash,viewer_hash,invite_link_id,purpose,expires_at,created_at)
@@ -294,7 +301,7 @@ def install_apply(app,get_db,body):
             (cid,digest(mobile),digest(viewer),link['id'],data['purpose'],expires,now))
         db.commit()
         return jsonify(capture_id=cid,viewer_token=viewer,purpose=data['purpose'],
-                       url='/capture/apply/'+mobile,expires_at=expires.isoformat()+'Z')
+                       url='/capture/apply/'+mobile,ttl_seconds=TTL_SECONDS,expires_at=expires.isoformat()+'Z')
 
     @app.get('/api/staff/apply/<token>/capture/<cid>')
     @app.route('/api/staff/apply/<token>/capture/<cid>/photo',methods=['GET','POST'])

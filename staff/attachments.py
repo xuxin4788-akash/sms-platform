@@ -74,7 +74,7 @@ def audit(db,pid,actor,field,operation='save'):
 
 def upload(db,pid,actor,persist,*,request_id=None,captured=None):
     """Caller checks the exact file set. Revalidate and commit only after private uploads."""
-    store = storage.backend() if request.files else None
+    store = storage.backend() if (request.files or captured) else None
     files = {k:normalize(k,request.files[k]) for k in request.files}
     if captured:
         files.update(captured)

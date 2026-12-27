@@ -115,8 +115,9 @@ if(mobile)camera(mobile,mobile.dataset.uploadUrl,()=>{
     mobile.textContent=label('Foto enviada. Vuelve al equipo para enviar la solicitud.','照片已上传，请返回电脑提交申请。');
 },mobile.dataset.kind,{credentials:'omit'});
 
-async function drawCode(host,path){
+async function drawCode(host,path,isClosed){
     const {qrcode}=await import('./qrcode.js');
+    if(isClosed()||!host.isConnected)return;
     const code=qrcode(0,'M');
     code.addData(new URL(path,location.origin).href);
     code.make();
@@ -127,6 +128,7 @@ async function drawCode(host,path){
     ctx.fillRect(0,0,canvas.width,canvas.height);
     ctx.fillStyle='black';
     for(let y=0;y<n;y++)for(let x=0;x<n;x++)if(code.isDark(y,x))ctx.fillRect(32+x*8,32+y*8,8,8);
+    if(isClosed()||!host.isConnected)return;
     host.append(canvas,label('Escanea en 10 minutos. No compartas el código.','请在 10 分钟内扫码，切勿分享二维码。'));
 }
 
@@ -178,7 +180,8 @@ export function mountCapture(root,api){
                 const path=api?base+ticket.capture_id:apply+'/capture/'+ticket.capture_id;
                 const options=api?{credentials:'same-origin'}:
                     {credentials:'omit',headers:{'X-Capture-Token':ticket.viewer_token}};
-                expiry=setTimeout(()=>{dispose();host.textContent=expired;},Math.max(0,Date.parse(ticket.expires_at)-Date.now()));
+                const ttl=Number(ticket.ttl_seconds)>0?Number(ticket.ttl_seconds)*1000:10*60*1000;
+                expiry=setTimeout(()=>{dispose();host.textContent=expired;},ttl);
                 async function done(){
                     if(closed)return;
                     try {
@@ -198,7 +201,9 @@ export function mountCapture(root,api){
                     stopCamera=camera(host,path+'/photo',done,purpose,options);
                     return;
                 }
-                await drawCode(host,ticket.url);
+                await drawCode(host,ticket.url,()=>closed);
+                if(closed)return;
+                if(!host.isConnected)return;
                 async function poll(){
                     if(closed)return;
                     try{
@@ -211,7 +216,7 @@ export function mountCapture(root,api){
                     }catch{if(!closed)host.textContent=expired;}
                 }
                 poll();
-            }catch(e){host.textContent=e.message;}
+            }catch(e){if(!closed&&host.isConnected)host.textContent=e.message;}
             finally{area.inert=false;}
         });
     }
