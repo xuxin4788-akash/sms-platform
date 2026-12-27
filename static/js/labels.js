@@ -390,6 +390,8 @@ window.panelLabels = {
   "Editar documento ID": "修改证件号",
   "Modificar / registrar documento ID": "修改或补录身份证号",
   "Ver número": "查看证件号",
+  "Foto de verificación (VE)": "实拍核验照（VE）",
+  "Devuelto": "已退回",
   "Verificación de identidad": "身份与照片核验",
   "Cédula de Identidad": "身份证号",
   "Devolver datos": "退回资料",

@@ -1981,6 +1981,9 @@ class LegacyRoster(base.PolicyTest):
             self.assertEqual(response.headers['Cache-Control'],'private, no-store')
             return response.json
         self.assertEqual(requests()['status'],'pending')
+        for path in (endpoint,roster):
+            for q in ('a\x00b','a\nb','x'*501):
+                self.assertEqual(c.get(path,query_string={'q':q}).status_code,400)
         pending=requests(q='b-001',page_size=1)['requests'][0]
         self.assertTrue(pending['profile_has_pending'])
         self.assertEqual(pending['attachment_fields'],['front','portrait'])

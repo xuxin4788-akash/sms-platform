@@ -179,7 +179,7 @@ def filters(team,lead=False):
         elif owner!='all':
             where.append('p.lead_id=?')
             params.append(integer({'id':args.get('lead_id',type=int)},'id'))
-    q = args.get('q','').strip()
+    q = text(args, 'q')
     if q:
         fields = ['p.number','p.full_name','p.contact_phone']
         if not lead:
@@ -543,7 +543,7 @@ def install(app,get_db,login_required,permissions):
         size = integer({'size':args.get('page_size',type=int) if 'page_size' in args else 30},'size',1,100)
         where = 'c.team_id=? AND c.status=?'
         params = [team,status]
-        q = args.get('q','').strip()
+        q = text(args, 'q')
         if q:
             pattern = '%'+q.replace('!','!!').replace('%','!%').replace('_','!_')+'%'
             where += " AND (lower(p.number) LIKE lower(?) ESCAPE '!' OR lower(p.full_name) LIKE lower(?) ESCAPE '!')"

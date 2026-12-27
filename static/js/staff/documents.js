@@ -105,7 +105,7 @@ export async function openStaffDocuments(parent, profile, viewer) {
                     preview.scrollIntoView({block:'nearest'});
                 });
                 if(key==='identity')view.textContent=t('Ver número','查看证件号');
-                summary.append(view);
+                summary.append(' ', view);
             }
             if(line.querySelector('input'))edit.append(line);
         }
