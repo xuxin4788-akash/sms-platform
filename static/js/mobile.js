@@ -240,6 +240,205 @@
         }
     };
 
+    // ---- Screen mode: orientation preference, report fullscreen, exports ----
+    // Orientation and immersive mode need the native AppShell plugin (APK
+    // builds after it was added); fullscreen also works in plain browsers.
+    var ORIENT_KEY = 'sms_screen_orientation';
+    var ORIENT_MODES = ['landscape', 'portrait', 'auto'];
+    var EXPORT_CHUNK = 768 * 1024;
+    var screenUser = null;
+    var backListener = null;
+
+    function tr(es, zh) {
+        return typeof window.smsText === 'function' ? window.smsText(es, zh) : es;
+    }
+    function toast(message, type) {
+        if (typeof window.showToast === 'function') window.showToast(message, type);
+    }
+    function shellPlugin() {
+        var cap = window.Capacitor;
+        if (cap && typeof cap.isPluginAvailable === 'function' && !cap.isPluginAvailable('AppShell')) return null;
+        var plugins = getPlugins();
+        return plugins && plugins.AppShell ? plugins.AppShell : null;
+    }
+    function landscapeRole(user) {
+        return !!user && (user.role === 'team_admin' || user.role === 'data_agent' || !!user.group_lead);
+    }
+    function orientationPref() {
+        var value = null;
+        try { value = localStorage.getItem(ORIENT_KEY); } catch (e) {}
+        return ORIENT_MODES.indexOf(value) >= 0 ? value : 'landscape';
+    }
+    function orientationLabel(mode) {
+        if (mode === 'portrait') return tr('Vertical', '竖屏');
+        if (mode === 'auto') return tr('Automático', '自动');
+        return tr('Horizontal', '横屏');
+    }
+    function renderScreenButtons() {
+        var orient = document.getElementById('orientation-btn');
+        if (orient) {
+            var show = nativeBridge.isApp() && !!shellPlugin() && landscapeRole(screenUser);
+            orient.hidden = !show;
+            if (show) {
+                var mode = orientationPref();
+                orient.dataset.mode = mode;
+                orient.querySelector('span').textContent = orientationLabel(mode);
+                orient.title = tr('Orientación de pantalla', '屏幕方向') + ': ' + orientationLabel(mode);
+            }
+        }
+        var full = document.getElementById('fullscreen-btn');
+        if (full) {
+            full.hidden = !screenUser;
+            var label = tr('Pantalla completa', '全屏');
+            full.querySelector('span').textContent = label;
+            full.title = label;
+        }
+        var exit = document.getElementById('fullscreen-exit');
+        if (exit) exit.querySelector('span').textContent = tr('Salir de pantalla completa', '退出全屏');
+    }
+    function applyOrientation() {
+        var plugin = shellPlugin();
+        var mode = landscapeRole(screenUser) ? orientationPref() : 'auto';
+        if (plugin) plugin.setOrientation({ mode: mode }).catch(function () {});
+        renderScreenButtons();
+    }
+    function isFullscreen() {
+        return document.body.classList.contains('report-fullscreen');
+    }
+    function setFullscreen(on) {
+        on = !!on;
+        if (isFullscreen() === on) return;
+        document.body.classList.toggle('report-fullscreen', on);
+        if (on && typeof window.closeSidebar === 'function') window.closeSidebar();
+        var exit = document.getElementById('fullscreen-exit');
+        if (exit) exit.hidden = !on;
+        var plugin = shellPlugin();
+        if (nativeBridge.isApp()) {
+            if (plugin) plugin.setImmersive({ enabled: on }).catch(function () {});
+            // Hardware back leaves fullscreen first; the listener only exists
+            // while fullscreen so Capacitor's default back handling is untouched.
+            var plugins = getPlugins();
+            var app = plugins && plugins.App;
+            if (on && app && app.addListener && !backListener) {
+                backListener = app.addListener('backButton', function () { setFullscreen(false); });
+            } else if (!on && backListener) {
+                Promise.resolve(backListener).then(function (h) { if (h && h.remove) h.remove(); });
+                backListener = null;
+            }
+        } else if (on && document.documentElement.requestFullscreen && !document.fullscreenElement) {
+            document.documentElement.requestFullscreen().catch(function () {});
+        } else if (!on && document.fullscreenElement && document.exitFullscreen) {
+            document.exitFullscreen().catch(function () {});
+        }
+    }
+
+    function readBase64(blob) {
+        return new Promise(function (resolve, reject) {
+            var reader = new FileReader();
+            reader.onload = function () {
+                var text = String(reader.result || '');
+                resolve(text.slice(text.indexOf(',') + 1));
+            };
+            reader.onerror = function () { reject(reader.error || new Error('read failed')); };
+            reader.readAsDataURL(blob);
+        });
+    }
+
+    nativeBridge.applyScreen = function (user) {
+        screenUser = user || null;
+        if (!screenUser) setFullscreen(false);
+        applyOrientation();
+    };
+    nativeBridge.cycleOrientation = function () {
+        var next = ORIENT_MODES[(ORIENT_MODES.indexOf(orientationPref()) + 1) % ORIENT_MODES.length];
+        try { localStorage.setItem(ORIENT_KEY, next); } catch (e) {}
+        applyOrientation();
+        toast(tr('Orientación de pantalla', '屏幕方向') + ': ' + orientationLabel(next), 'info');
+    };
+    nativeBridge.toggleFullscreen = function (force) {
+        setFullscreen(typeof force === 'boolean' ? force : !isFullscreen());
+    };
+    nativeBridge.saveFile = async function (blob, name) {
+        var plugin = shellPlugin();
+        if (!plugin) {
+            throw new Error(tr('Actualiza la app Android para descargar archivos.', '请先更新安卓 App 再导出文件。'));
+        }
+        var begun = await plugin.fileBegin({ name: name || 'export', mime: blob.type || '' });
+        var result;
+        try {
+            for (var offset = 0; offset < blob.size; offset += EXPORT_CHUNK) {
+                var data = await readBase64(blob.slice(offset, offset + EXPORT_CHUNK));
+                await plugin.fileAppend({ id: begun.id, data: data });
+            }
+            result = await plugin.fileFinish({ id: begun.id });
+        } catch (err) {
+            plugin.fileAbort({ id: begun.id }).catch(function () {});
+            throw err;
+        }
+        toast(result && result.saved
+            ? tr('Archivo guardado en ', '文件已保存到 ') + result.location
+            : tr('Elige dónde guardar o compartir el archivo.', '请选择保存或分享文件的位置。'), 'success');
+        return result;
+    };
+
+    // Android WebView silently drops <a download href="blob:..."> clicks, so
+    // exports looked successful but saved nothing. Keep a reference to each
+    // object URL's Blob (revoke may run synchronously right after click()) and
+    // hand download clicks to the native plugin inside the app.
+    var blobUrls = new Map();
+    if (window.URL && typeof URL.createObjectURL === 'function') {
+        var nativeCreate = URL.createObjectURL;
+        var nativeRevoke = URL.revokeObjectURL;
+        URL.createObjectURL = function (obj) {
+            var url = nativeCreate.call(URL, obj);
+            if (typeof Blob !== 'undefined' && obj instanceof Blob) blobUrls.set(url, obj);
+            return url;
+        };
+        URL.revokeObjectURL = function (url) {
+            blobUrls.delete(url);
+            return nativeRevoke.call(URL, url);
+        };
+    }
+    function interceptDownload(anchor) {
+        if (!anchor || !anchor.hasAttribute || !anchor.hasAttribute('download') || !nativeBridge.isApp()) return false;
+        var href = anchor.href || '';
+        var local = /^(blob:|data:)/.test(href);
+        if (!local) {
+            try { if (new URL(href, location.href).origin !== location.origin) return false; }
+            catch (e) { return false; }
+        }
+        var name = anchor.getAttribute('download') || href.split('?')[0].split('/').pop() || 'export';
+        var blob = blobUrls.get(href);
+        var source = blob ? Promise.resolve(blob) : fetch(href, { credentials: 'include' }).then(function (res) {
+            if (!res.ok) throw new Error(tr('No se pudo descargar el archivo.', '文件下载失败。'));
+            return res.blob();
+        });
+        source.then(function (b) { return nativeBridge.saveFile(b, name); })
+            .catch(function (err) { toast((err && err.message) || String(err), 'error'); });
+        return true;
+    }
+    if (typeof HTMLAnchorElement !== 'undefined') {
+        var nativeClick = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function () {
+            if (interceptDownload(this)) return;
+            return nativeClick.apply(this, arguments);
+        };
+    }
+    document.addEventListener('click', function (event) {
+        var anchor = event.target && event.target.closest ? event.target.closest('a[download]') : null;
+        if (anchor && interceptDownload(anchor)) event.preventDefault();
+    }, true);
+
+    document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape' && isFullscreen()) setFullscreen(false);
+    });
+    document.addEventListener('fullscreenchange', function () {
+        if (!document.fullscreenElement && isFullscreen() && !nativeBridge.isApp()) setFullscreen(false);
+    });
+    document.addEventListener('change', function (event) {
+        if (event.target && event.target.matches && event.target.matches('.language-picker')) setTimeout(renderScreenButtons, 0);
+    });
+
     window.MobileNative = nativeBridge;
 
     document.addEventListener('DOMContentLoaded', function () {

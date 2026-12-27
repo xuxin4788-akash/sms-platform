@@ -9,6 +9,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(FloatingBubblePlugin.class);
+        registerPlugin(AppShellPlugin.class);
         super.onCreate(savedInstanceState);
         FloatingBubbleService.startIfEnabled(getApplicationContext());
     }

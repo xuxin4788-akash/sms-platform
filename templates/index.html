@@ -238,6 +238,14 @@
                         <span>Vista publica · solo lectura · <a href="javascript:void(0)" onclick="goLogin()" style="color:var(--primary);font-weight:600;">Iniciar Sesion</a></span>
                     </div>
                     <div class="topbar-right">
+                        <button id="orientation-btn" type="button" class="btn btn-ghost btn-sm screen-btn" hidden onclick="MobileNative.cycleOrientation()">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"></rect><path d="M17 3l2 2-2 2"></path></svg>
+                            <span></span>
+                        </button>
+                        <button id="fullscreen-btn" type="button" class="btn btn-ghost btn-sm screen-btn" hidden onclick="MobileNative.toggleFullscreen(true)">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"></path><path d="M16 3h3a2 2 0 0 1 2 2v3"></path><path d="M8 21H5a2 2 0 0 1-2-2v-3"></path><path d="M16 21h3a2 2 0 0 0 2-2v-3"></path></svg>
+                            <span></span>
+                        </button>
                         <div class="user-info">
                             <span id="user-name" class="user-name"></span>
                             <span id="user-role" class="badge badge-blue"></span>
@@ -263,6 +271,12 @@
 
     <!-- Toast Container -->
     <div id="toast-container" class="toast-container"></div>
+
+    <!-- Exit button for report fullscreen (MobileNative.toggleFullscreen) -->
+    <button id="fullscreen-exit" type="button" class="fullscreen-exit" hidden onclick="MobileNative.toggleFullscreen(false)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3"></path><path d="M21 8h-3a2 2 0 0 1-2-2V3"></path><path d="M3 16h3a2 2 0 0 1 2 2v3"></path><path d="M16 21v-3a2 2 0 0 1 2-2h3"></path></svg>
+        <span></span>
+    </button>
 
     <!-- Floating quick action button (SMS) -->
     <button id="quick-sms-fab" class="fab fab-primary" type="button" onclick="openQuickSms()" aria-label="Enviar SMS rápido" title="Enviar SMS">

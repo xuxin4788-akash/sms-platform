@@ -454,6 +454,7 @@ function goLogin() {
 
 function showLogin() {
     document.getElementById('account-switch')?.remove();
+    window.MobileNative?.applyScreen?.(null);
     document.getElementById('login-form').hidden=false;
     document.getElementById('wrong-portal').hidden=true;
     clearAttendance();
@@ -610,6 +611,7 @@ function showMainApp() {
     clearExtensionPanel();
     document.getElementById('login-screen').style.display = 'none';
     document.getElementById('main-layout').style.display = 'flex';
+    window.MobileNative?.applyScreen?.(state.user);
     document.getElementById('user-name').textContent = state.user.full_name || state.user.username;
     const identity = document.getElementById('user-name');
     const showPhone = state.user.role === 'team_member' && !window.Capacitor?.isNativePlatform?.();

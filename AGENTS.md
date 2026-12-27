@@ -326,6 +326,7 @@ docker-compose up -d
 - Responsive design (mobile + desktop)
 - Mobile CSS: drawer sidebar, card-style tables under 640px, bottom-sheet modals under 480px
 - Android packaging: Capacitor 6 loads the production site through `server.url`; `static/js/mobile.js` exposes `window.MobileNative.getContacts()` backed by `@capacitor-community/contacts`, with Web Contact Picker API fallback
+- **APK 横屏 / 全屏 / 导出**（原生插件 `AppShellPlugin`，名称 `AppShell`）：组长（`group_lead`）、`team_admin`、`data_agent` 登录 APK 后默认锁横屏，顶栏「横屏/竖屏/自动」按钮循环切换并按设备记忆（localStorage `sms_screen_orientation`）；其他角色及登录页不锁方向。顶栏「全屏」按钮对所有已登录用户生效（隐藏侧栏/顶栏，APK 内同时隐藏系统栏，返回键或右下角按钮退出；网页端走 Fullscreen API，Esc 退出）。矮横屏（landscape 且高 ≤540px）使用抽屉侧栏 + 紧凑顶栏，宽屏表格固定首列。Android WebView 不处理 `<a download href="blob:">`，`mobile.js` 在 APK 内拦截下载并分块交给 `AppShell.fileBegin/fileAppend/fileFinish`：Android 10+ 存入「下载」目录，Android 9 及以下弹系统分享；旧版 APK 无插件时提示更新而不是静默丢失。回归测试 `tests/test_screen_mode_browser.py`
 
 ## 员工独立入口
 个人工号仅从 /empleado 登录，管理和工作账号使用 /panel。共用 POST /api/auth/login 限流，密码正确后才判定入口，拒绝时不轮换会话。员工本人首次改密前禁止访问个人资料。花名册和我的员工仅对在职者提示未建个人账号或待改密、缺证件指纹或密文或正面照。组长只接收待办布尔值，不得下发证件资料。
