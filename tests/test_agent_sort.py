@@ -15,7 +15,8 @@ class OverviewSort(unittest.TestCase):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
             page = browser.new_page()
-            page.clock.install()
+            page.clock.install(time='2026-12-15T12:00:00Z')
+            page.clock.pause_at('2026-12-15T12:01:00Z')
             page.set_content('<main></main>')
             page.add_script_tag(path=str(Path(__file__).resolve().parents[1]/'static/js/access.js'))
             page.evaluate("""async () => {
