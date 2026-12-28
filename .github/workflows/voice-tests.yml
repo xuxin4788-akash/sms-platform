@@ -2,9 +2,19 @@ name: Platform module and integration tests
 on:
   push:
     branches: [main]
-    paths: ['*.py', 'staff/**', 'database/**', 'static/js/**', 'templates/**', 'deploy/**', 'scripts/**', 'tests/**', 'requirements.txt', 'docker-compose*.yml', 'Dockerfile', '.github/workflows/voice-tests.yml']
+    paths: [
+      '*.py', 'auth/**', 'cases/**', 'contacts/**', 'core/**', 'database/**', 'mailer/**',
+      'nginx/**', 'payroll/**', 'reports/**', 'settings/**', 'sms/**', 'staff/**', 'users/**',
+      'voice/**', 'watch/**', 'static/js/**', 'templates/**', 'deploy/**', 'scripts/**', 'tests/**',
+      'requirements.txt', 'docker-compose*.yml', 'Dockerfile', '.github/workflows/voice-tests.yml'
+    ]
   pull_request:
-    paths: ['*.py', 'staff/**', 'database/**', 'static/js/**', 'templates/**', 'deploy/**', 'scripts/**', 'tests/**', 'requirements.txt', 'docker-compose*.yml', 'Dockerfile', '.github/workflows/voice-tests.yml']
+    paths: [
+      '*.py', 'auth/**', 'cases/**', 'contacts/**', 'core/**', 'database/**', 'mailer/**',
+      'nginx/**', 'payroll/**', 'reports/**', 'settings/**', 'sms/**', 'staff/**', 'users/**',
+      'voice/**', 'watch/**', 'static/js/**', 'templates/**', 'deploy/**', 'scripts/**', 'tests/**',
+      'requirements.txt', 'docker-compose*.yml', 'Dockerfile', '.github/workflows/voice-tests.yml'
+    ]
 
 permissions:
   contents: read
@@ -12,7 +22,7 @@ permissions:
 jobs:
   voice:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16
@@ -27,6 +37,7 @@ jobs:
     env:
       TEST_POSTGRES_URL: postgresql://postgres:test@localhost:5432/voice_test
       APP_ENVIRONMENT: test
+      PYTHONPATH: .:tests
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,12 +50,13 @@ jobs:
           node --check static/js/app.js
           node --check static/js/access.js
           node --check static/js/staff.js
-          for file in static/js/staff/*.js; do node --input-type=module --check < "$file"; done
-          node --test tests/test_*.js
+          for file in static/js/staff/*.js static/js/core/*.js static/js/pages/*.js; do node --input-type=module --check < "$file"; done
+          node --test tests/*.js
       - name: Check module dependencies and SQLite/PostgreSQL policies
         run: |
           python tests/test_module_boundaries.py
-          PYTHONPATH=.:tests python -m unittest discover -s tests -p 'test_*policy.py'
+          python tests/test_release_engine.py
+          python -m unittest discover -s tests -p 'test_*policy.py'
       - name: Exercise isolated staff migration and recovery
         run: PATH="$(pg_config --bindir):$PATH" bash tests/test_staff_storage.sh
       - name: Run timezone audits (source-level guards)
@@ -55,9 +67,20 @@ jobs:
           python tests/test_business_quota.py
           python tests/test_round6_fix.py
           python tests/test_user_archive.py
-          PYTHONPATH=.:tests python -m unittest test_work_watch test_watch_performance
+          python -m unittest test_work_watch test_watch_performance
       - name: Run voice regressions on SQLite and PostgreSQL
         run: |
-          for suite in call_matching callback_db duplicate_callback postgresql regression timezone cache export retirement methods; do
-            python "tests/test_voice_${suite}.py"
+          python -m pip install playwright==1.55.0
+          chrome=$(command -v google-chrome)
+          ln -s "$chrome" "$RUNNER_TEMP/chromium"
+          export PATH="$RUNNER_TEMP:$PATH"
+          for suite in tests/test_voice_*.py; do
+            case "$suite" in
+              tests/test_voice_browser.py)
+                smoke=$(python -c 'from deploy.release import VOICE_SMOKE; print(VOICE_SMOKE)')
+                python -c "$smoke" ;;
+              tests/test_voice_pages_browser.py|tests/test_voice_reports_audit.py|tests/test_voice_rates_policy.py)
+                python -m unittest "$suite" ;;
+              *) python "$suite" ;;
+            esac
           done

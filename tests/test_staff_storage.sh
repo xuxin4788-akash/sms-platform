@@ -2,6 +2,7 @@
 # Run with PostgreSQL 16 tools on PATH. Only the disposable local socket is used.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export PYTHONPATH="${PWD}${PYTHONPATH:+:$PYTHONPATH}"
 umask 077
 tmp=$(mktemp -d)
 unset PGSERVICE PGHOSTADDR PGOPTIONS PGSERVICEFILE
@@ -17,7 +18,16 @@ CREATE TABLE users (id INTEGER PRIMARY KEY);
 INSERT INTO users VALUES (1);
 SQL
 for pass in 1 2; do query <deploy/install-staff.sql; done
-[[ $(query -c "SELECT count(*) FROM module_migrations WHERE module='staff'") == 2 ]]
+expected_ver=$(python - <<'END'
+import re
+from pathlib import Path
+
+sql = Path('deploy/install-staff.sql').read_text()
+versions = re.findall(r"INSERT\s+INTO\s+module_migrations\s*\(module,\s*version[^)]*\)\s*VALUES\s*\('staff',\s*(\d+)", sql, re.I)
+print(max(map(int, versions)))
+END
+)
+[[ $(query -c "SELECT count(*), max(version) FROM module_migrations WHERE module='staff'") == "${expected_ver}|${expected_ver}" ]]
 contract() {
     python -c 'from staff.schema import contract; print(contract())' |
         PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
