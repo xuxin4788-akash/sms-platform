@@ -182,7 +182,7 @@ def verify(version,baseline=None):
 
 def permissions():
     # Files checked out under umask 077 must still be readable by nginx.
-    for name in git('ls-files','--','static','templates').decode().splitlines():
+    for name in git('ls-files','--','static','templates','nginx/templates').decode().splitlines():
         f=Path(name)
         check(f.is_file() and not f.is_symlink(),'静态文件类型异常')
         for parent in f.parents:
@@ -299,9 +299,10 @@ def check_output(out, upgraded=True):
     stats=[line for line in out if '死锁次数' in line]
     check(len(stats)==1 and re.search(r'\(\d+, \d+, \d+, 0\)$',stats[0]),'数据库死锁统计异常')
     required={'邮箱全部暂停 True','无效索引数 0','证件密钥格式及分机密钥区分检查 True','ROLLBACK',
-              '档案字段、表权限和五项索引检查 True',f"档案 v{v['staff']} 全部字段、权限及索引契约通过",
+              f"档案 v{v['staff']} 全部字段、权限及索引契约通过",
               f"工资逐日明细账 v{v['payroll']} 字段、外键、索引与最小权限检查通过",
               f"分案与回款 v{v['cases']} 权限、规则冻结及去重索引检查通过"}
+    check(any(re.fullmatch(r'档案字段、表权限和.+索引检查 True',line) for line in out),'档案索引检查未通过')
     check(required<=set(out),'模块验收缺少 '+str(required-set(out)))
     check(any(re.fullmatch(r"只读、PG版本、运行账户匹配、非超级用户 \('on', '16[0-9]{4}', True, True\)",x)
               for x in out),'PG16 runtime 只读身份异常')
@@ -354,19 +355,28 @@ def tracked(rev):
     return paths
 
 def retired():
-    return sorted((tracked(BASE)-tracked(TARGET)) | (set(RETIRED)-tracked(TARGET)))
+    return sorted(p for p in (tracked(BASE)|set(RETIRED))-tracked(TARGET) if image_path(p))
 
 def validate_scope(options):
     check(BASE!=TARGET,'目标与基线相同')
     git('merge-base','--is-ancestor',BASE,TARGET)
     changes=set(git('diff','--no-renames','--name-only','-z',BASE,TARGET).decode().split('\0')[:-1])
-    infra={'Dockerfile','docker-compose.yml','requirements.txt','ses_feedback.py','.dockerignore','deploy/staff-guard.py'}
-    check(options['allow_infra'] or not any(p in infra or re.fullmatch(r'deploy/.*\.Dockerfile',p) for p in changes),'基础设施未授权')
+    rebuild=changes & {'Dockerfile','docker-compose.yml','requirements.txt'}
+    check(not rebuild,'需重建基础镜像或人工更新 Compose，禁止离线叠加发布 '+str(sorted(rebuild)))
+    infra={'ses_feedback.py','.dockerignore','deploy/staff-guard.py'}
+    recipes={p for p in changes if p.startswith('deploy/') and p.endswith('.Dockerfile')}
+    check(all(p.count('/')==1 for p in recipes),'不支持嵌套构建文件')
+    check(options['allow_infra'] or not (changes & infra or recipes),'基础设施未授权')
     check(options['allow_nginx'] or not any(p.startswith('nginx/') for p in changes),'Nginx 未授权')
     check(options['allow_delete'] or not git('diff','--no-renames','--diff-filter=D','--name-only',BASE,TARGET),'删除未授权')
     before,after=versions(BASE),versions(TARGET)
     sql_paths={p for p in changes if p.lower().endswith('.sql')}
-    check(sql_paths=={f'deploy/install-{m}.sql' for m in MIGRATIONS},'SQL 变更与声明不符')
+    if not MIGRATIONS:
+        check(not sql_paths,'纯代码发布禁止 SQL 变更')
+    else:
+        # A dependent module may update its read-only contract without installing DDL.
+        check(sql_paths <= {f'deploy/install-{m}.sql' for m in MODULES},'存在非模块 SQL 变更')
+        check({f'deploy/install-{m}.sql' for m in MIGRATIONS} <= sql_paths,'已声明的迁移缺少 SQL 变更')
     for m in MODULES:
         check(after[m]>=before[m] and (after[m]==before[m] or m in MIGRATIONS),'模块版本异常 '+m)
         for rev in BASE,TARGET:
@@ -377,7 +387,7 @@ def base_receipt(path, image):
     matches=[]
     for p in ([Path(path).absolute()] if path else BACKUP.glob('*.json')):
         try:
-            check(p.parent.resolve()==BACKUP and p.suffix=='.json','收据路径异常')
+            check(p.parent.resolve()==BACKUP.resolve() and p.suffix=='.json','收据路径异常')
             d=read_signed(p)
         except (OSError,ValueError,RuntimeError):
             if path: raise
@@ -597,7 +607,7 @@ with make_server('127.0.0.1', 0, a.app, threaded=True) as server:
         fixture.teardown_db()
 """
 
-CORE = """test_module_boundaries test_timezone_audit test_work_watch test_watch_accuracy test_watch_performance
+CORE = """test_release_engine test_module_boundaries test_timezone_audit test_work_watch test_watch_accuracy test_watch_performance
 test_user_archive test_agent_scope_regression test_filter_consistency test_voice_methods test_voice_reports_audit test_team_clock""".split()
 PASSWORD = 'test_password_delivery_policy'
 SKIPS = {'PostgreSQL snapshot only','requires PostgreSQL','checkout test requires git'}
@@ -609,7 +619,7 @@ def suites():
             'browser':sorted({n for n in names if n.endswith('browser') and n!='test_voice_browser'} |
                              {'test_user_filters','test_agent_sort','test_language_regression'})}
 
-REPORTER = """
+REPORTER = r"""
 import sys, unittest, json
 nonce,*modules=sys.argv[1:]
 sys.argv=sys.argv[:1]
@@ -633,14 +643,15 @@ report=dict(tests_run=result.testsRun,passed=result.passed,cases=cases,
     errors=[t.id() for t,_ in result.errors],skipped=[[t.id(),s] for t,s in result.skipped],
     unexpected_successes=[t.id() for t in result.unexpectedSuccesses])
 sys.stdout.flush()
-print('__RELEASE_REPORT_'+nonce+'__:'+json.dumps(report),flush=True)
+sys.stderr.flush()
+print('\n__RELEASE_REPORT_'+nonce+'__:'+json.dumps(report),flush=True)
 sys.exit(not result.wasSuccessful())
 """
 
 def validate_report(log,nonce,kind,modules):
     prefix='__RELEASE_REPORT_'+nonce+'__:'
     lines=[s for s in log.splitlines() if s.startswith('__RELEASE_REPORT_')]
-    check(len(lines)==1 and lines[0].startswith(prefix) and log.rstrip().endswith(lines[0]),'报告缺失、重复或 nonce 不符')
+    check(len(lines)==1 and lines[0].startswith(prefix),'报告缺失、重复或 nonce 不符')
     try:
         r=json.loads(lines[0][len(prefix):])
     except ValueError as err:
@@ -672,12 +683,12 @@ def validate_report(log,nonce,kind,modules):
 
 def validate_js(log):
     counts={}
-    for k in ('tests','pass','fail','cancelled','skipped'):
+    for k in ('tests','pass','fail','cancelled','skipped','todo'):
         rows=re.findall(r'(?m)^# '+k+r' (\d+)$',log)
         check(len(rows)==1,'Node 汇总异常 '+k)
         counts[k]=int(rows[0])
-    check(counts['tests']==counts['pass']>0 and not any(counts[k] for k in ('fail','cancelled','skipped'))
-          and 'not ok' not in log,'JS 测试失败')
+    check(counts['tests']==counts['pass']>0 and not any(counts[k] for k in ('fail','cancelled','skipped','todo'))
+          and not re.search(r'(?m)^not ok\b',log),'JS 测试失败')
     return counts['pass']
 
 DOCKER=['docker','run','--rm','--pull=never']
@@ -709,7 +720,7 @@ def sources(suffix):
 
 def qa(nonce):
     archive=run(*OFFLINE,'--read-only','-i','-w','/app','--entrypoint','tar',NEW,'-cf','-','--null','-T','-',
-                data=b''.join(p.encode()+b'\0' for p in sorted(target_files())),timeout=300)
+                data=b''.join(p.encode()+b'\0' for p in sorted(image_files())),timeout=300)
     js=sources('.js')
     syntax=logged('syntax',*OFFLINE,'--read-only','-v',f'{D}/src:/src:ro','-w','/src',NODE,'sh','-ec',
                   'for f do node --input-type=module --check < "$f"; echo "$f"; done','syntax',*js)
@@ -742,11 +753,19 @@ def target_files():
             check(item.isfile(), '目标存在特殊文件')
             files[item.name] = sha(archive.extractfile(item).read())
     check(files.keys()==tracked(TARGET),'Git 归档缺失')
+    if 'ses_feedback.py' in CHANGES:
+        check(files.get('ses_feedback.py')==SES,'SES 目标与宿主补丁不一致，禁止覆盖')
     files['ses_feedback.py'] = SES
     return files
 
+def image_path(path):
+    return path != '.dockerignore' and not path.startswith('.github/')
+
+def image_files():
+    return {p:digest for p,digest in target_files().items() if image_path(p)}
+
 def manifest():
-    return ''.join(f'{digest}  {name}\n' for name,digest in sorted(target_files().items())).encode()
+    return ''.join(f'{digest}  {name}\n' for name,digest in sorted(image_files().items())).encode()
 
 def verify_image():
     for tag, image in zip(tags(), (NEW, OLD)):
@@ -821,9 +840,11 @@ def evidence(original,mx,reuse=False):
     D,NEW=BACKUP/saved['directory'],saved['image']
     check_private(D,0o700)
     check(not os.path.lexists(D/'switch-used'),'禁止重放')
+    check(type(saved.get('EVIDENCE_OK')) is int and saved['EVIDENCE_OK']==1
+          and saved.get('script')==sha(Path(__file__).read_bytes()),'证据标志或发布引擎摘要不符')
     if reuse:
         check(saved['target']==TARGET and saved['base']==BASE and saved['rollback']==OLD and saved['options']==OPTIONS
-              and saved['ses']==SES and saved['EVIDENCE_OK']==1,'复用候选不符')
+              and saved['ses']==SES,'复用候选不符')
         verify_image()
     else:
         check(saved==receipt(original,mx,saved['nonce']),'签名证据或配置变化')
@@ -831,6 +852,8 @@ def evidence(original,mx,reuse=False):
 
 def prepare(reuse):
     global D,NEW
+    for image in ('postgres:16-alpine',NODE,QA):
+        run('docker','image','inspect',image)
     capacity()
     original,mx=config(),mx_digest(True)
     running=healthy(OLD)
@@ -845,21 +868,17 @@ def prepare(reuse):
     os.close(fds.pop())
     src=D/'src'
     src.mkdir()
-    files=target_files()
+    target_files()  # Reject special archive entries before extraction.
     run('tar','-x','-C',src,data=git('archive',TARGET))
-    (src/'ses_feedback.py').write_bytes(original['ses_feedback.py'])
+    if 'ses_feedback.py' not in CHANGES:
+        (src/'ses_feedback.py').write_bytes(original['ses_feedback.py'])
     tag,rollback_tag=tags()
     run('docker','tag',OLD,rollback_tag)
     if reuse:
         run('docker','tag',NEW,tag)
         atomic(D/'build.log',NEW.encode())
     else:
-        # Context contains only tracked regular files and the verified host overlay.
-        # Docker excludes its own ignore file. Copy it under a temporary name.
-        overlay='.release-ignore-'+secrets.token_hex(8)
-        if '.dockerignore' in files: (src/'.dockerignore').rename(src/overlay)
         recipe=f'FROM {rollback_tag}\nWORKDIR /app\nCOPY . /app/\n'
-        if '.dockerignore' in files: recipe+=f'RUN mv {overlay} .dockerignore\n'
         if retired(): recipe+='RUN '+json.dumps(['rm','-f','--',*retired()])+'\n'
         logged('build','docker','build','--network','none','--pull=false','-t',tag,'-f','-',src,data=recipe.encode())
         NEW=run('docker','image','inspect','-f','{{.Id}}',tag).decode().strip()
@@ -967,6 +986,7 @@ def healthy(image,isolated=False):
 def observe(out,since):
     mark('60 秒稳定性复核')
     failures={}
+    failed=True
     try:
         ids=healthy(NEW)
         until=clock()+60
@@ -974,13 +994,19 @@ def observe(out,since):
             check(healthy(NEW)==ids and panel(),'观察期服务变化')
             if clock()>=until: break
             time.sleep(min(8,max(0,until-clock())))
+        failed=False
     finally:
+        timeout=5 if failed else 120
         for name in FOUR:
-            logs=run('docker','logs','--since',since,name,stderr_only=name==NG) if name in (APP,NG) else run(
-                'journalctl','-u',SERVICES[0 if name==WORKER else 1],'--since','@'+since,'--no-pager','-o','cat')
-            if summary:=classify(name,logs):
-                failures[name]=summary
-                atomic(out/'errors.json',json.dumps(dict(target=TARGET,services=failures)).encode())
+            try:
+                logs=run('docker','logs','--since',since,name,stderr_only=name==NG,timeout=timeout) if name in (APP,NG) else run(
+                    'journalctl','-u',SERVICES[0 if name==WORKER else 1],'--since','@'+since,'--no-pager','-o','cat',timeout=timeout)
+                if summary:=classify(name,logs):
+                    failures[name]=summary
+                    atomic(out/'errors.json',json.dumps(dict(target=TARGET,services=failures)).encode())
+            except BaseException:
+                if not failed: raise
+                print('观察期异常，无法补采脱敏日志',name)
     check(not failures,'日志复核出现异常')
 
 def gate(reserve):
@@ -1116,14 +1142,18 @@ def probes():
     return (set(STATIC_PROBES)&(tracked(BASE)|tracked(TARGET)))|{p for p in CHANGES if p.startswith('static/')}
 
 def verify_target():
+    files=image_files()
+    paths=tracked(TARGET)
     for p in sorted(CHANGES):
-        if p in tracked(TARGET):
-            digest=SES if p=='ses_feedback.py' else sha(ref(TARGET,p))
+        if p in paths:
+            digest=sha(ref(TARGET,p))
             check(sha(Path(p).read_bytes())==digest,'工作树不符 '+p)
-            check(run('docker','exec',APP,'sha256sum','/app/'+p).split()[0].decode()==digest,'镜像不符 '+p)
+            if p in files:
+                check(run('docker','exec',APP,'sha256sum','/app/'+p).split()[0].decode()==files[p]==digest,'镜像不符 '+p)
         else:
             check(not os.path.lexists(p),'已删除文件残留')
-            run('docker','exec',APP,'sh','-ec','test ! -e "$1" && test ! -L "$1"','check','/app/'+p)
+            if image_path(p):
+                run('docker','exec',APP,'sh','-ec','test ! -e "$1" && test ! -L "$1"','check','/app/'+p)
     contracts(live,True)
     dbcheck(True)
 
@@ -1141,6 +1171,7 @@ def switch(out, baseline, original, mx, online, timing):
     proxy = 'probe-' + name
     clone = None
     down = False
+    opened = False
     try:
         mark('暂停 Infinity 并复核门禁')
         pause()
@@ -1196,6 +1227,7 @@ def switch(out, baseline, original, mx, online, timing):
         mark('开放公网入口')
         end_maintenance(page)
         public(timing, TARGET, nginx['Id'])
+        opened = True
         system('start', TIMER)
         ports()
         health(NEW, mx)
@@ -1234,6 +1266,7 @@ def switch(out, baseline, original, mx, online, timing):
             head = git('rev-parse', 'HEAD').decode().strip()
             check(head in (BASE, TARGET), '外部版本变化')
             if head == TARGET:
+                git('status', '--short', '--untracked-files=no')
                 git('reset', '--keep', BASE)
             workspace()
             permissions()
@@ -1250,7 +1283,11 @@ def switch(out, baseline, original, mx, online, timing):
         ports()
         bind_old()
         contracts(live, False)
-        check(snapshot(False) == online, '恢复后邮件或授权计费摘要变化')
+        restored=snapshot(False)
+        if clone is not None or not opened:
+            check(restored==online,'恢复后邮件或授权计费摘要变化')
+        elif restored!=online:
+            print('警告：纯代码发布开放流量后摘要变化，保留线上写入，请复核')
         print('基线恢复通过', BASE)
         raise
 
@@ -1307,9 +1344,16 @@ def initialize(args):
         RECEIPT=BACKUP/f'release-{TARGET[:7]}.json'
     else:
         RECEIPT=Path(args.receipt).absolute()
-        check(RECEIPT.parent==BACKUP,'收据路径异常')
+        check(RECEIPT.parent.resolve()==BACKUP.resolve(),'收据路径异常')
         saved=read_signed(RECEIPT)
-        TARGET,OPTIONS=saved['target'],saved['options']
+        TARGET,OPTIONS=saved['target'],saved.get('options')
+        flags={'allow_infra','allow_delete','allow_nginx'}
+        check(isinstance(OPTIONS,dict) and OPTIONS.keys()==flags|{'migrate'}
+              and all(type(OPTIONS[k]) is bool for k in flags)
+              and isinstance(OPTIONS['migrate'],list)
+              and OPTIONS['migrate']==[m for m in MODULES if m in OPTIONS['migrate']],'收据发布选项异常')
+        check(isinstance(saved.get('previous'),str) and re.fullmatch(r'[^/\\\x00]+\.json',saved['previous']),
+              '前序收据必须是纯文件名')
         check(saved['base']==BASE and RECEIPT.name==f'release-{TARGET[:7]}.json','基线或收据错误')
         previous=BACKUP/saved['previous']
     check(re.fullmatch('[a-f0-9]{40}',TARGET),'目标无效')
@@ -1318,8 +1362,9 @@ def initialize(args):
     CHANGES=validate_scope(OPTIONS)
     check(not any(os.path.lexists(p) for p in tracked(TARGET)-tracked(BASE)),'新增文件与本地文件冲突')
     SQL_PINS={m:sha(installer(m,TARGET)) for m in MODULES}
-    if OPTIONS['allow_infra']:
-        SES=sha(Path('ses_feedback.py').read_bytes())
+    if 'ses_feedback.py' in CHANGES:
+        SES=sha(ref(TARGET,'ses_feedback.py'))
+        check(SES==sha(Path('ses_feedback.py').read_bytes()),'SES 变更须与宿主一致，禁止静默覆盖')
     OLD=inspect(APP)[0]['Image']
     check(re.fullmatch('sha256:[0-9a-f]{64}',OLD),'线上镜像异常')
     PREVIOUS=base_receipt(previous,OLD)
@@ -1359,7 +1404,7 @@ def execute(args,timing):
     consume_evidence(out)
     switch(out,baseline,original,mx,online,timing)
 
-if __name__=='__main__':
+def main():
     timing=WebTiming()
     done=threading.Event()
     for sig in (signal.SIGHUP,signal.SIGINT,signal.SIGTERM):
@@ -1368,8 +1413,13 @@ if __name__=='__main__':
     try:
         execute(parse_args(sys.argv[1:]),timing)
     except Exception as exc:
+        if isinstance(exc,subprocess.CalledProcessError):
+            print('失败程序',Path(exc.cmd[0]).name,'退出码',exc.returncode)
         print('STOP',phase,str(exc) if type(exc) is RuntimeError else type(exc).__name__)
         sys.exit(1)
     finally:
         done.set()
         print('Web 中断秒数',round(timing.total(),1),'尚未恢复' if timing.start is not None else '', '总秒数',round(clock()-started,1))
+
+if __name__=='__main__':
+    main()

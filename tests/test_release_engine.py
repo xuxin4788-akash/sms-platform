@@ -1,4 +1,4 @@
-"""The engine tests use synthetic commits, local files and mock services only."""
+"""The engine tests use local Git history or synthetic commits, local files and mock services only."""
 
 import contextlib
 import hmac
@@ -6,11 +6,12 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy/release.py"
 
@@ -104,7 +105,9 @@ class Engine(unittest.TestCase):
         e.contract = Mock()
         opts = dict(allow_infra=False, allow_nginx=False, allow_delete=False)
         for path, flag in [
-            ("Dockerfile", "allow_infra"),
+            (".dockerignore", "allow_infra"),
+            ("deploy/staff-guard.py", "allow_infra"),
+            ("ses_feedback.py", "allow_infra"),
             ("deploy/a.Dockerfile", "allow_infra"),
             ("nginx/config", "allow_nginx"),
             ("old", "allow_delete"),
@@ -113,16 +116,216 @@ class Engine(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 e.validate_scope(opts)
             self.assertEqual(e.validate_scope({**opts, flag: True}), {path})
+        for path in ("Dockerfile", "requirements.txt", "docker-compose.yml"):
+            files[:] = [path]
+            with self.assertRaisesRegex(RuntimeError, "禁止离线叠加"):
+                e.validate_scope({**opts, "allow_infra": True})
         for path in ("outside.SQL", "deploy/install-staff.sql"):
             files[:] = [path]
             with self.assertRaises(RuntimeError):
                 e.validate_scope(opts)
         e.MIGRATIONS = ("staff",)
         e.validate_scope(opts)
+        for paths in (["deploy/install-cases.sql"], ["deploy/install-staff.sql", "outside.SQL"]):
+            files[:] = paths
+            with self.assertRaises(RuntimeError):
+                e.validate_scope(opts)
+        files[:] = ["deploy/install-staff.sql", "deploy/install-cases.sql"]
         for n in (0, 2):
             e.versions = lambda rev: dict(staff=1, cases=1 if rev == e.BASE else n, payroll=3)
             with self.assertRaises(RuntimeError):
                 e.validate_scope(opts)
+
+    def test_staff_contract_history(self):
+        e = self.e
+        e.MIGRATIONS = ("staff",)
+        opts = dict(allow_infra=False, allow_nginx=False, allow_delete=False)
+        paths = {f"deploy/install-{m}.sql" for m in e.MODULES}
+        self.enterContext(contextlib.chdir(SCRIPT.parents[1]))
+        for base, target, v in (("0de0f13", "315009f", 6), ("c83fba9", "ff27684", 7)):
+            with self.subTest(base=base, target=target):
+                e.BASE, e.TARGET = base, target
+                if (
+                    shutil.which("git")
+                    and Path(".git").exists()
+                    and all(
+                        subprocess.run(
+                            ["git", "cat-file", "-e", rev + "^{commit}"], stderr=subprocess.DEVNULL
+                        ).returncode
+                        == 0
+                        for rev in (base, target)
+                    )
+                ):
+                    self.assertEqual(e.versions(base), dict(staff=v, cases=2, payroll=3))
+                    self.assertEqual(e.versions(target), dict(staff=v + 1, cases=2, payroll=3))
+                    changes = e.validate_scope(opts)
+                else:
+                    # Shallow CI and offline archives replay the same SQL delta.
+                    delta = b"".join(p.encode() + b"\0" for p in paths)
+                    with patch.multiple(
+                        e,
+                        git=lambda *a: b"" if "--diff-filter=D" in a else delta,
+                        versions=lambda rev: dict(staff=v + (rev == target), cases=2, payroll=3),
+                        contract=Mock(),
+                    ):
+                        changes = e.validate_scope(opts)
+                self.assertEqual({p for p in changes if p.endswith(".sql")}, paths)
+
+    def test_image_scope_and_host_checks(self):
+        e = self.e
+        self.enterContext(contextlib.chdir(e.D))
+        e.CHANGES = {".github/workflows/check.yml", ".dockerignore", "app.py"}
+        for name in e.CHANGES:
+            Path(name).parent.mkdir(exist_ok=True, parents=True)
+            Path(name).write_text(name)
+        e.tracked = lambda rev: e.CHANGES
+        e.ref = lambda rev, name: name.encode()
+        e.target_files = lambda: {p: e.sha(p.encode()) for p in e.CHANGES}
+        digest = e.sha(b"app.py")
+        self.assertEqual(e.image_files(), {"app.py": digest})
+        self.assertEqual(e.manifest(), f"{digest}  app.py\n".encode())
+        e.run = Mock(return_value=digest.encode())
+        e.contracts = e.dbcheck = Mock()
+        e.verify_target()
+        e.run.assert_called_once_with("docker", "exec", e.APP, "sha256sum", "/app/app.py")
+        Path(".dockerignore").write_text("drift")
+        with self.assertRaisesRegex(RuntimeError, "工作树"):
+            e.verify_target()
+        e.sources = Mock(side_effect=RuntimeError("after archive"))
+        with self.assertRaisesRegex(RuntimeError, "after archive"):
+            e.qa("nonce")
+        self.assertEqual(e.run.call_args.kwargs["data"], b"app.py\0")
+
+    def test_prepare_prerequisites(self):
+        e = self.e
+        self.assertIn("test_release_engine", e.CORE)
+        e.run = Mock(side_effect=[b"", b"", RuntimeError("missing QA")])
+        e.capacity = Mock()
+        with self.assertRaisesRegex(RuntimeError, "missing QA"):
+            e.prepare(False)
+        e.capacity.assert_not_called()
+        self.assertEqual(
+            e.run.call_args_list,
+            [
+                call("docker", "image", "inspect", image)
+                for image in ("postgres:16-alpine", "node:22-alpine", e.QA)
+            ],
+        )
+
+    def test_build_keeps_ignore_and_target_ses(self):
+        e = self.e
+        e.PREFIX = "release-test-"
+        e.CHANGES = {"ses_feedback.py"}
+        e.capacity = e.ports = e.healthy = e.mx_digest = e.git = Mock()
+        e.config = Mock(return_value={"ses_feedback.py": b"host"})
+        e.target_files = Mock(return_value={".dockerignore": "digest"})
+        e.tags = Mock(return_value=("new", "old"))
+        e.retired = Mock(return_value=[])
+        e.keep_backup = Mock()
+        e.os = Mock()
+        e.fds.append(1)
+
+        def run(*cmd, **kwargs):
+            if cmd[0] == "tar":
+                (e.D / "src/.dockerignore").write_text(".github/")
+                (e.D / "src/ses_feedback.py").write_bytes(b"target")
+            return e.SES.encode()
+
+        e.run = run
+        e.logged = Mock(side_effect=RuntimeError("build intercepted"))
+        with self.assertRaisesRegex(RuntimeError, "build intercepted"):
+            e.prepare(False)
+        src = e.logged.call_args.args[-1]
+        self.assertEqual((src / ".dockerignore").read_text(), ".github/")
+        self.assertEqual((src / "ses_feedback.py").read_bytes(), b"target")
+        self.assertNotIn(b"RUN mv", e.logged.call_args.kwargs["data"])
+
+    def test_observation_preserves_primary_error(self):
+        e = self.e
+        e.mark = Mock()
+        e.healthy = Mock(side_effect=RuntimeError("primary"))
+        e.run = Mock(side_effect=OSError("secondary"))
+        with self.assertRaisesRegex(RuntimeError, "primary"):
+            e.observe(e.D, "0")
+        self.assertEqual([c.kwargs["timeout"] for c in e.run.call_args_list], [5] * len(e.FOUR))
+        e.healthy = e.panel = Mock(return_value=True)
+        e.clock = Mock(side_effect=[0, 61])
+        with self.assertRaisesRegex(OSError, "secondary"):
+            e.observe(e.D, "0")
+
+    def test_nginx_permissions(self):
+        e = self.e
+        self.enterContext(contextlib.chdir(e.D))
+        f = Path("nginx/templates/default.conf")
+        f.parent.mkdir(mode=0o700, parents=True)
+        f.touch(mode=0o600)
+        e.git = Mock(return_value=str(f).encode())
+        e.permissions()
+        self.assertIn("nginx/templates", e.git.call_args.args)
+        self.assertEqual(f.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(f.parent.stat().st_mode & 0o777, 0o755)
+
+    def test_receipt_paths_options_and_ses(self):
+        e = self.e
+        alias = e.D / "alias"
+        alias.symlink_to(e.D)
+        e.BACKUP = alias
+        e.git = Mock(return_value=e.BASE.encode())
+        e.workspace = e.runpy = Mock()
+        opts = dict(allow_infra=True, allow_delete=False, allow_nginx=False, migrate=["staff"])
+        saved = dict(base=e.BASE, target=e.TARGET, previous="base.json", options=opts)
+        args = e.parse_args(["--check-only", "--receipt", str(e.D / "release-bbbbbbb.json")])
+        e.validate_scope = Mock(return_value={"ses_feedback.py"})
+        for previous in ("../x.json", "a\\b.json", "/x.json", None):
+            e.read_signed = Mock(return_value={**saved, "previous": previous})
+            with self.assertRaisesRegex(RuntimeError, "纯文件名"):
+                e.initialize(args)
+        for bad in (
+            {},
+            None,
+            {**opts, "extra": True},
+            {**opts, "allow_delete": 1},
+            {**opts, "migrate": "staff"},
+            {**opts, "migrate": ["staff", "staff"]},
+        ):
+            e.read_signed = Mock(return_value={**saved, "options": bad})
+            with self.assertRaisesRegex(RuntimeError, "发布选项"):
+                e.initialize(args)
+        e.validate_scope.assert_not_called()
+        self.enterContext(contextlib.chdir(e.D))
+        Path("ses_feedback.py").write_bytes(b"local")
+        e.read_signed = Mock(return_value=saved)
+        e.tracked = Mock(return_value=set())
+        e.ref = Mock(return_value=b"target")
+        with self.assertRaisesRegex(RuntimeError, "禁止静默覆盖"):
+            e.initialize(args)
+
+    def test_db_output_future_indexes(self):
+        e = self.e
+        e.versions = Mock(return_value=dict(staff=8, payroll=3, cases=2))
+        lines = [
+            "死锁次数 (1, 2, 3, 0)",
+            "邮箱全部暂停 True",
+            "无效索引数 0",
+            "ROLLBACK",
+            "证件密钥格式及分机密钥区分检查 True",
+            "档案 v8 全部字段、权限及索引契约通过",
+            "工资逐日明细账 v3 字段、外键、索引与最小权限检查通过",
+            "分案与回款 v2 权限、规则冻结及去重索引检查通过",
+            "只读、PG版本、运行账户匹配、非超级用户 ('on', '160015', True, True)",
+        ]
+        e.check_output(lines + ["档案字段、表权限和六项索引检查 True"])
+        with self.assertRaises(RuntimeError):
+            e.check_output(lines + ["档案字段、表权限和六项索引检查 False"])
+
+    def test_main_reports_only_program_and_exit_code(self):
+        e = self.e
+        e.threading = e.signal = e.parse_args = Mock()
+        e.execute = Mock(side_effect=subprocess.CalledProcessError(42, ["/usr/bin/docker", "secret"]))
+        with self.assertRaises(SystemExit):
+            e.main()
+        e.print.assert_any_call("失败程序", "docker", "退出码", 42)
+        self.assertNotIn("secret", str(e.print.call_args_list))
 
     def test_versions_and_contracts(self):
         e = self.e
@@ -148,6 +351,10 @@ class Engine(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             e.base_receipt(None, e.OLD)
         self.assertEqual(e.base_receipt(p, e.OLD), p)
+        alias = e.D / "alias"
+        alias.symlink_to(e.D)
+        with patch.object(e, "BACKUP", alias):
+            self.assertEqual(e.base_receipt(p, e.OLD), p)
         for edit in (dict(target=e.TARGET), dict(signature="0" * 64)):
             p.write_text(json.dumps({**e.sign(data, p), **edit}))
             with self.assertRaises(RuntimeError):
@@ -177,21 +384,24 @@ class Test(unittest.TestCase):
         print('ValueError')
     test_postgres = test_sqlite
 """)
+        nonce = e.secrets.token_hex(24)
+        reporter = e.REPORTER.replace("sys.stderr.flush()", "sys.stderr.write('tail'); sys.stderr.flush()")
         log = subprocess.check_output(
-            [sys.executable, "-Bu", "-c", e.REPORTER, "nonce", "fixture"],
+            [sys.executable, "-Bu", "-c", reporter, nonce, "fixture"],
             cwd=e.D,
             stderr=subprocess.STDOUT,
             text=True,
         )
 
         def validate(text):
-            return e.validate_report(text, "nonce", "tests", ["fixture"])
+            return e.validate_report(text, nonce, "tests", ["fixture"])
 
-        self.assertEqual(validate(log)["passed"], 2)
+        self.assertEqual(validate(log + "thread exited\n")["passed"], 2)
+        self.assertIn("tail\n__RELEASE_REPORT_", log)
         line = next(x for x in log.splitlines() if x.startswith("__RELEASE_REPORT_"))
         prefix, raw = line.split(":", 1)
         data = json.loads(raw)
-        for bad in (log + log, log.replace("nonce", "fake"), raw, log.replace("test_sqlite", "test_other")):
+        for bad in (log + log, log.replace(nonce, "fake"), raw, log.replace("test_sqlite", "test_other")):
             with self.assertRaises(RuntimeError):
                 validate(bad)
         for edit in (
@@ -342,10 +552,12 @@ class Test(unittest.TestCase):
             verify()
 
     def test_js_report(self):
-        log = "# tests 48\n# pass 48\n# skipped 0\n# cancelled 0\n# fail 0\n"
-        self.assertEqual(self.e.validate_js(log), 48)
+        log = "# tests 48\n# pass 48\n# skipped 0\n# cancelled 0\n# fail 0\n# todo 0\n"
+        self.assertEqual(self.e.validate_js('ok 1 - "not ok" in name\n' + log), 48)
         for bad in (
             log + log,
+            log.replace("# todo 0", ""),
+            log.replace("todo 0", "todo 1"),
             "not ok 1\n" + log,
             log.replace("pass 48", "pass 47"),
             log.replace("skipped 0", "skipped 1"),
@@ -405,10 +617,16 @@ class Test(unittest.TestCase):
             options={},
             directory=directory,
             ses=e.SES,
+            script=e.sha(SCRIPT.read_bytes()),
             EVIDENCE_OK=1,
         )
-        e.atomic(e.RECEIPT, json.dumps(e.sign(data, e.RECEIPT)).encode())
         e.verify_image = Mock()
+        for edit in (dict(EVIDENCE_OK=True), dict(EVIDENCE_OK=1.0), dict(script="0" * 64)):
+            e.atomic(e.RECEIPT, json.dumps(e.sign({**data, **edit}, e.RECEIPT)).encode())
+            with self.assertRaisesRegex(RuntimeError, "证据标志"):
+                e.evidence({}, b"mx", True)
+        e.verify_image.assert_not_called()
+        e.atomic(e.RECEIPT, json.dumps(e.sign(data, e.RECEIPT)).encode())
         e.evidence({}, b"mx", True)
         e.verify_image.assert_called_once()
         e.consume_evidence(e.D / "run")
@@ -448,7 +666,7 @@ class Test(unittest.TestCase):
             side_effect=[
                 "f\n",
                 "f\n",
-                "# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0",
+                "# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0",
                 "unexpected",
             ]
         )
@@ -475,7 +693,13 @@ class Test(unittest.TestCase):
                 with self.subTest(migration=migrate, failure=failure):
                     self.exercise_switch(migrate, failure)
 
-    def exercise_switch(self, migration, failure):
+    def test_snapshot_drift_during_rollback(self):
+        self.exercise_switch(False, "observe", changed=True)
+        self.assertTrue(any("保留线上写入" in str(c) for c in self.e.print.call_args_list))
+        self.exercise_switch(False, "verify_target", changed=True)
+        self.exercise_switch(True, "observe", changed=True)
+
+    def exercise_switch(self, migration, failure, changed=False):
         e = self.e
         e.rollback = False
         e.MIGRATIONS = ("staff",) if migration else ()
@@ -497,8 +721,20 @@ class Test(unittest.TestCase):
             setattr(e, name, Mock(return_value=b"fixed"))
         if failure:
             getattr(e, failure).side_effect = RuntimeError("injected")
-        with self.assertRaisesRegex(RuntimeError, "injected") if failure else contextlib.nullcontext():
+        expected = "injected"
+        if changed:
+            e.snapshot.side_effect = [b"fixed", b"changed"] if migration else [b"changed"]
+            if migration or failure == "verify_target":
+                expected = "恢复后邮件或授权计费摘要变化"
+        with self.assertRaisesRegex(RuntimeError, expected) if failure else contextlib.nullcontext():
             e.switch(e.D, (), b"fixed", b"mx", b"fixed", e.WebTiming())
+        if changed:
+            e.snapshot.assert_called_with(False)
+        if failure in ("verify_target", "observe"):
+            index = e.git.call_args_list.index(call("reset", "--keep", e.BASE))
+            self.assertEqual(
+                e.git.call_args_list[index - 1], call("status", "--short", "--untracked-files=no")
+            )
         self.assertEqual(e.freeze.called, migration)
         self.assertEqual(e.restore.called, bool(migration and failure))
         self.assertEqual(e.start_web.call_args.args[0], e.OLD if failure else e.NEW)
