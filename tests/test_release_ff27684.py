@@ -285,6 +285,24 @@ class StaffRelease(unittest.TestCase):
         self.assertEqual((m.h.START,m.h.END),(100,2000))
         m.h.window.assert_called_once_with(1500)
 
+    def test_password_delivery_expected_errors(self):
+        error = ('[2026-12-28 00:06:37,123] ERROR in errors: Internal error id=0123456789abcdef\n'
+                 'Traceback (most recent call last):\n'
+                 '  File "/qa/app.py", line 1, in _password_file\n'
+                 'ValueError\n')
+        cases = ''.join(f'test_{engine} (test_password_delivery_policy.{cls}.test_{engine}) ... '
+                        + (error * 3 if cls == 'Delivery' else '') + 'ok\n'
+                        for cls in ('Delivery', 'StaffPasswords') for engine in ('postgres', 'sqlite'))
+        log = cases + 'Ran 4 tests in 285.407s\n\nOK\n'
+        self.m.validate_passwords(log)
+        for bad in (log.replace('ValueError', 'RuntimeError', 1),
+                    log.replace('ValueError\n', '', 1),
+                    log.replace('ValueError\nok', 'ok', 1),
+                    log.replace('0123456789abcdef', 'invalid', 1),
+                    log.replace(' ... ok', ' ... ' + error + 'ok', 1)):
+            with self.assertRaises(RuntimeError):
+                self.m.validate_passwords(bad)
+
     def test_password_summary_with_buffered_benchmark(self):
         cases = ''.join(f'test_{engine} (test_password_delivery_policy.{cls}.test_{engine}) ... ok\n'
                         for cls in ('Delivery', 'StaffPasswords') for engine in ('postgres', 'sqlite'))

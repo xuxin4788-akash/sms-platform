@@ -398,14 +398,18 @@ def verify_image():
 
 
 def require_engine_case(lines, mod, engine):
-    if mod in ('test_contact_page_policy.ContactPage', 'test_report_speed_policy.ReportSpeed'):
-        # These tests deliberately cancel SQL. Only tolerate the Flask error
+    delivery = mod == 'test_password_delivery_policy.Delivery'
+    if delivery or mod in ('test_contact_page_policy.ContactPage', 'test_report_speed_policy.ReportSpeed'):
+        # These tests cancel SQL or mock _password_file. Only tolerate the Flask error
         # logger for expected exceptions, never unittest errors or skips.
         prefix = f'test_{engine} ({mod}.test_{engine}) ...'
         start = next((i for i, line in enumerate(lines) if line.startswith(prefix)), None)
         h.check(start is not None, '缺少 ' + prefix)
         lines = lines.copy()
-        expected = 'psycopg2.errors.QueryCanceled: cancel' if engine == 'postgres' else 'TimeoutError'
+        if delivery:
+            expected = 'ValueError'
+        else:
+            expected = 'psycopg2.errors.QueryCanceled: cancel' if engine == 'postgres' else 'TimeoutError'
         pending = False
         for i in range(start, len(lines)):
             line = lines[i]
@@ -432,7 +436,7 @@ def validate_passwords(passwords):
             '改密回归失败')
     for cls in ('Delivery', 'StaffPasswords'):
         for engine in ('postgres', 'sqlite'):
-            t.require_case(passwords.splitlines(), 'test_password_delivery_policy.' + cls, engine)
+            require_engine_case(passwords.splitlines(), 'test_password_delivery_policy.' + cls, engine)
 
 
 def validate_python(logs):
