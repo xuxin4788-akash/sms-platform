@@ -298,19 +298,20 @@ function verification(r){
         </section>${pending&&r.attachment_fields.includes('resume')?media('resume'):''}`;
 }
 
-function recheck(p){
-    const date=p.provisional_until_ve||p.id_recheck_due_ve;
+function recheck(p,date=p.id_recheck_due_ve){
     if(!date)return '';
     return `<strong class="${p.id_recheck_overdue?'staff-todo':'staff-review'}" data-recheck>${p.id_recheck_overdue?'<span>Revisión de cédula vencida</span> · ':''}<span>Aprobación temporal · Revisar antes de</span> ${esc(date)}</strong>`;
 }
 
 function reviewCard(r){
-    const pending=r.status==='pending',returned=r.status==='rejected'||r.active_correction||r.id_recheck_overdue;
+    const pending=r.status==='pending';
+    const due=pending?r.id_recheck_due_ve:(r.provisional_until_ve||null);
+    const returned=r.status==='rejected'||r.active_correction||Boolean(due&&r.id_recheck_overdue);
     return `<article class="change-card ${returned?'staff-returned':''}" data-request="${esc(r.id)}" data-profile="${esc(r.profile_id)}">
         <h2>${plain(r.number)} · ${plain(r.full_name)}</h2>
         <strong class="${returned?'staff-todo':pending?'staff-review':''}">${esc(statuses[r.status])}</strong>
         <strong>${esc(kinds[r.request_kind])}</strong> ${r.correction_reason?plain(r.correction_reason):''}
-        ${recheck(r)}${warning(r.blacklist_alert)}
+        ${recheck(r,due)}${warning(r.blacklist_alert)}
         ${pending&&'payout_account' in r.changes?'<strong class="flag">Verifica el Binance ID con el titular antes de aprobar.</strong>':''}
         ${changes(r)}${plain(r.note)}
         ${pending?'':`<p><span>Revisado por</span> ${plain(r.reviewed_by_name)} · ${plain(formatDate(r.reviewed_at))} (VE)</p>

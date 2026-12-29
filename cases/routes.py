@@ -49,8 +49,6 @@ def check_interval_version(db, team, client, spec, previous, replacing=None):
         (team, client or ''),
     ).fetchall()
     for row in rows:
-        if row['id'] == replacing:
-            continue
         saved = json.loads(row['spec_json'])
         if saved.get('mode') != 'interval':
             continue
@@ -58,7 +56,8 @@ def check_interval_version(db, team, client, spec, previous, replacing=None):
             found = True
         overlap = pending.intersection((e['bucket'], e['country']) for e in saved['entries'])
         if overlap:
-            if row['id'] != previous or saved == spec:
+            # Replacing the newest owner consumes its keys before older versions.
+            if row['id'] != replacing and (row['id'] != previous or saved == spec):
                 raise rules.DuplicateInterval
             pending -= overlap
             if not pending:

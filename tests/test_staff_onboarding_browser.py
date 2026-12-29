@@ -1130,6 +1130,24 @@ class ReviewBrowser(unittest.TestCase):
             manager.select_option('[name=recheck]','due')
             due=manager.locator('tr.staff-returned').filter(has_text='001234')
             expect(due.locator('[data-recheck]')).to_contain_text('2025-01-01')
+            pid=due.get_attribute('data-person')
+            manager.click('[data-tab=queue]')
+            pending=manager.locator(f'[data-request][data-profile="{pid}"].staff-returned')
+            expect(pending.locator('[data-recheck]')).to_contain_text('2025-01-01')
+            with manager.expect_response(lambda r: '/change-requests?' in r.url and 'status=approved' in r.url) as history:
+                search.locator('select').select_option('approved')
+            approved=[r for r in history.value.json()['requests'] if r['profile_id']==pid]
+            self.assertEqual(len(approved),2)
+            self.assertEqual(sum(bool(r['provisional_until_ve']) for r in approved),1)
+            for r in approved:
+                self.assertTrue(r['id_recheck_overdue'])
+                item=manager.locator(f'[data-request="{r["id"]}"]')
+                expect(item).to_be_visible()
+                if r['provisional_until_ve']:
+                    expect(item.locator('[data-recheck]')).to_contain_text(r['provisional_until_ve'])
+                else:
+                    expect(item.locator('[data-recheck]')).to_have_count(0)
+                    expect(item).not_to_have_class(re.compile('.*staff-returned.*'))
             lead.reload()
             lead.click('[data-work]')
             assignment=lead.locator('dialog tbody tr').filter(has_text='BB-002')

@@ -2,6 +2,7 @@
 
 from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from unittest.mock import patch
 
@@ -881,6 +882,36 @@ class Analytics(base.PolicyTest):
         fresh=req('rules',dict(target,activate_new=True),status=201)
         req('rules/'+fresh['id']+'/archive',dict(deactivate=True))
         req('rules/'+fresh['id']+'/activate',{},status=409)
+
+        def interval(bonus):
+            tier = dict(entries[0]['tiers'][0], bonus_micros=bonus)
+            return dict(mode='interval', entries=[dict(entries[0], tiers=[tier])])
+
+        # Legacy version creation left both predecessors unarchived.
+        for edit, amount in [('rename', 5), ('amount', 6)]:
+            with self.subTest(edit=edit):
+                client = req('clients', dict(code=edit, name=edit, country='mx', currency='MXN'), status=201)
+                rule = dict(draft, client_id=client['id'])
+
+                v1 = req('rules', dict(rule, spec=interval(4)), status=201)
+                v2 = req('rules', dict(rule, spec=interval(5), previous_version_id=v1['id']), status=201)
+                unarchived_ids = {r['id'] for r in req('rules')['rules'] if not r['archived_at']}
+                self.assertTrue({v1['id'], v2['id']} <= unarchived_ids)
+                name = 'Renamed' if edit == 'rename' else rule['name']
+                change = dict(rule, name=name, spec=interval(amount), replace_version_id=v2['id'])
+                v3 = req('rules', change, status=201)
+                self.assertEqual((v1['version'], v2['version'], v3['version']), (1, 2, 3))
+                versions = {r['id']: r for r in req('rules?include_archived=1')['rules']}
+                self.assertTrue(versions[v2['id']]['archived_at'])
+                self.assertFalse(versions[v1['id']]['archived_at'])
+                self.assertFalse(versions[v3['id']]['archived_at'])
+                self.assertEqual(v3['name'], name)
+                self.assertEqual(json.loads(v3['spec_json'])['entries'][0]['tiers'][0]['bonus_micros'], amount)
+                req('rules', dict(change, replace_version_id=v1['id']), status=409)
+                req('rules', dict(rule, spec=dict(mode='interval', entries=[new_key])), status=201)
+                expanded = interval(amount)
+                expanded['entries'].append(new_key)
+                req('rules', dict(change, replace_version_id=v3['id'], spec=expanded), status=409)
 
 
 class Cleaning(unittest.TestCase):
