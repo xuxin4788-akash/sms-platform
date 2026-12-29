@@ -7,7 +7,7 @@ import re
 
 from flask import g, jsonify, request
 
-from database.locks import lock_users
+from database.locks import lock_users, share_users
 from . import accounts, application, risk, workflow
 from .risk import StaffError
 
@@ -135,14 +135,31 @@ def own(db, write=True):
     uid = g.user['id']
     if g.user['role'] != 'staff_member':
         raise StaffError(403)
+    pg_write = write and db.db_type == 'postgres'
     if write:
-        lock_users(db, *actor_lock_ids(g.user))
+        # Match managed()'s user order before locking the profile and inserting child rows.
+        team = None
+        if pg_write:
+            candidate = db.execute(
+                'SELECT team_id,id FROM staff_profiles WHERE portal_user_id=?', (uid,)
+            ).fetchone()
+            if candidate:
+                team = candidate['team_id']
+        actors = actor_lock_ids(g.user)
+        if team is not None:
+            lock_users(db, *(i for i in actors if i < team))
+            share_users(db, team)
+            lock_users(db, *(i for i in actors if i >= team))
+        else:
+            lock_users(db, *actors)
         if current_user(db)['must_change_password'] and not g.impersonate_bypass and request.endpoint != 'portal_password':
             raise StaffError(403)
     row = db.execute('SELECT id FROM staff_profiles WHERE portal_user_id=?', (uid,)).fetchone()
     if not row or not accounts.eligible(db, uid):
         raise StaffError(403)
     person = workflow.profile(db, row['id'], write)
+    if pg_write and (not candidate or person['id'] != candidate['id'] or person['team_id'] != team):
+        raise StaffError(409)
     if (
         person['resigned_at']
         and db.execute(

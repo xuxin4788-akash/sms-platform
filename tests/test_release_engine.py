@@ -851,7 +851,40 @@ class Test(unittest.TestCase):
         self.exercise_switch(False, "verify_target", changed=True)
         self.exercise_switch(True, "observe", changed=True)
 
-    def exercise_switch(self, migration, failure, changed=False):
+    def test_code_rollback_after_new_deadlock(self):
+        e = self.e
+        for phase in ("verify_target", "isolate", "observe"):
+            with self.subTest(phase=phase):
+                e.print.reset_mock()
+                self.exercise_switch(False, phase, deadlock=True)
+                e.wait_for.assert_any_call(e.sessions, 40)
+                e.print.assert_any_call("警告：NEW 期间新增死锁次数", 1, "OLD 回滚基线", 4)
+                e.end_maintenance.assert_called_with(e.maintenance.call_args.args[-1])
+                self.assertEqual(e.public.call_args.args[1], e.BASE)
+                e.print.assert_any_call("基线恢复通过", e.BASE)
+
+    def test_rollback_stats_reject_drift(self):
+        e = self.e
+        stats = ("2", 4, "", "start")
+        e.read_live_stats = Mock(return_value=stats)
+        e.LIVE_DB_STATS = None
+        with self.assertRaises(RuntimeError):
+            e.anchor_rollback_stats()
+        e.LIVE_DB_STATS = ("2", 3, "", "start")
+        e.anchor_rollback_stats()
+        # A second increase after OLD starts must fail normal checks.
+        e.read_live_stats.return_value = ("2", 5, "", "start")
+        with self.assertRaises(RuntimeError):
+            e.verify_live_stats()
+        for i, value in [(0, "1"), (1, 3), (2, "reset"), (3, "restart")]:
+            e.read_live_stats.return_value = (*stats[:i], value, *stats[i + 1 :])
+            with self.assertRaises(RuntimeError):
+                e.anchor_rollback_stats()
+            with self.assertRaises(RuntimeError):
+                e.verify_live_stats()
+            self.assertEqual(e.LIVE_DB_STATS, stats)
+
+    def exercise_switch(self, migration, failure, changed=False, deadlock=False):
         e = self.e
         e.rollback = False
         e.MIGRATIONS = ("staff",) if migration else ()
@@ -875,9 +908,23 @@ class Test(unittest.TestCase):
             "verify_https excluded"
         ).split():
             setattr(e, name, Mock(return_value=b"fixed"))
-        if failure:
-            getattr(e, failure).side_effect = RuntimeError("injected")
         expected = "injected"
+        if deadlock:
+            increased = ("2", 4, "", "start")
+
+            def check_phase(*args):
+                if not e.rollback:
+                    e.read_live_stats = Mock(return_value=increased)
+                e.verify_live_stats()
+
+            getattr(e, failure).side_effect = check_phase
+            if failure != "isolate":
+                e.isolate.side_effect = lambda *args: e.verify_live_stats()
+            e.dbcheck.side_effect = e.verify_live_stats
+            e.contracts.side_effect = lambda *args: e.verify_live_stats()
+            expected = "数据库身份、死锁、统计重置或启动时间变化"
+        elif failure:
+            getattr(e, failure).side_effect = RuntimeError("injected")
         if changed:
             e.snapshot.side_effect = [b"fixed", b"changed"] if migration else [b"changed"]
             if migration or failure == "verify_target":
@@ -886,22 +933,22 @@ class Test(unittest.TestCase):
             e.switch(e.D, (), b"fixed", b"mx", b"fixed", e.WebTiming())
         if changed:
             e.snapshot.assert_called_with(False)
-        if failure in ("verify_target", "observe"):
+        reset = failure in ("verify_target", "isolate", "observe")
+        if reset:
             index = e.git.call_args_list.index(call("reset", "--keep", e.BASE))
             self.assertEqual(
                 e.git.call_args_list[index - 1], call("status", "--short", "--untracked-files=no")
             )
         cloned = migration and failure != "capture_schema"
-        self.assertEqual(e.LIVE_DB_STATS, restored if cloned and failure else original)
+        baseline = restored if cloned and failure else original
+        self.assertEqual(e.LIVE_DB_STATS, increased if deadlock else baseline)
         self.assertEqual(e.freeze.called, cloned)
         self.assertEqual(e.restore.called, bool(cloned and failure))
         self.assertEqual(e.start_web.call_args.args[0], e.OLD if failure else e.NEW)
         self.assertEqual(e.isolate.call_args.args[2], e.BASE if failure else e.TARGET)
         self.assertEqual(e.public.call_args.args[2], "original")
         self.assertIn(call("start", e.TIMER), e.system.call_args_list)
-        self.assertEqual(
-            call("reset", "--keep", e.BASE) in e.git.call_args_list, failure in ("verify_target", "observe")
-        )
+        self.assertEqual(call("reset", "--keep", e.BASE) in e.git.call_args_list, reset)
         if failure:
             self.assertEqual(e.signal.signal.call_count, 3)
 

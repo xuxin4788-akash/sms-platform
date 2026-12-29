@@ -8,7 +8,7 @@ from flask import current_app, g, jsonify, render_template, request
 
 from core.assets import panel_assets
 from auth.session import actor_lock_ids, impersonating
-from database.locks import lock_users, share_users
+from database.locks import lock_users
 from . import accounts, attachments, profile, rate_limit, storage
 from .invitations import invitation, recruiter
 from .risk import StaffError
@@ -155,16 +155,7 @@ def install(app,get_db,login_required,own,managed,current_user):
     def capture_token():
         db = get_db()
         limit(db,str(g.user['id']))
-        # own(write=True) locks the profile. Match managed()'s ascending user
-        # order first, without serializing all captures on the team row.
-        candidate = own(db, write=False)
-        team = candidate['team_id']
-        if db.db_type == 'postgres':
-            lock_users(db, *(uid for uid in actor_lock_ids(g.user) if uid < team))
-            share_users(db, team)
         p = own(db)
-        if p['id'] != candidate['id'] or p['team_id'] != team:
-            raise StaffError(409)
         if request.content_length and request.content_length > 16384:
             raise StaffError(413)
         data = request.get_json(silent=True) if request.content_length else {}
@@ -180,7 +171,6 @@ def install(app,get_db,login_required,own,managed,current_user):
             raise StaffError(403)
         now = datetime.utcnow()
         expires = now+timedelta(seconds=TTL_SECONDS)
-        share_users(db, p['team_id'], g.user['id'])
         cid,token = uuid4().hex,secrets.token_urlsafe(32)
         db.execute('UPDATE staff_capture_tokens SET used_at=? WHERE profile_id=? AND purpose=? AND used_at IS NULL',(now,p['id'],purpose))
         db.execute("""INSERT INTO staff_capture_tokens

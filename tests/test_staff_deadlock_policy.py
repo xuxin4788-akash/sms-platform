@@ -227,6 +227,40 @@ class Deadlock(base.PolicyTest):
                 rounds,
             )
 
+        self.assertGreater(self.employee, self.team)
+        correction = "/api/staff/roster/" + self.pid + "/correction"
+        requests = "/api/staff-portal/change-requests"
+
+        def submit():
+            return self.client(True).post(requests, json={"email": "fixture@example.com"}).status_code
+
+        def cancel():
+            return self.client().post(correction + "/cancel").status_code
+
+        for _ in range(rounds):
+            with a.app.app_context():
+                revision = a.get_db().execute(
+                    "SELECT revision FROM staff_profiles WHERE id=?", (self.pid,)
+                ).fetchone()["revision"]
+            order = dict(revision=revision, fields=["email"], reason="fixture")
+            # The manager wins the user locks and invalidates the employee's initial read.
+            self.concurrent(
+                [submit, lambda: self.client().post(correction, json=order).status_code], [409, 201]
+            )
+            self.assertEqual(cancel(), 200)
+            # With no open order, managed() still locks the profile but the employee can insert.
+            self.concurrent([submit, cancel], [201, 409])
+            with a.app.app_context():
+                pending = a.get_db().execute(
+                    """SELECT id FROM staff_profile_change_requests
+                       WHERE profile_id=? AND requested_by=? AND team_id=? AND status='pending'""",
+                    (self.pid, self.employee, self.team),
+                ).fetchall()
+            self.assertEqual(len(pending), 1)
+            url = requests + "/" + pending[0]["id"] + "/cancel"
+            self.assertEqual(self.client(True).post(url).status_code, 200)
+            self.assertEqual(deadlocks(), before)
+
     def concurrent(self, operations, expected):
         # Rendezvous with managed() after its users FOR UPDATE, just before
         # it takes the profile lock. Each reader must still be before its FK.

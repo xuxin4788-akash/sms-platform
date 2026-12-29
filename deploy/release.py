@@ -426,6 +426,17 @@ def anchor_live_stats():
 def verify_live_stats():
     check(LIVE_DB_STATS is not None and read_live_stats()==LIVE_DB_STATS,'数据库身份、死锁、统计重置或启动时间变化')
 
+def anchor_rollback_stats():
+    global LIVE_DB_STATS
+    oid, count, reset, started = read_live_stats()
+    previous = LIVE_DB_STATS
+    check(previous is not None and oid == previous[0] and count >= previous[1]
+          and reset == previous[2] and started == previous[3],
+          '回滚时数据库身份、死锁计数、统计重置或启动时间异常，保持停服')
+    if count > previous[1]:
+        print('警告：NEW 期间新增死锁次数', count - previous[1], 'OLD 回滚基线', count)
+        LIVE_DB_STATS = (oid, count, reset, started)
+
 def anchor_restored_stats(clone):
     global LIVE_DB_STATS
     # Only the verified frozen clone can replace the original database identity.
@@ -1319,6 +1330,9 @@ def switch(out, baseline, original, mx, online, timing):
                 contracts(live, False)
                 check(sha(history(live, schema, {})) == frozen_history, '恢复库历史摘要不符，保持停服')
                 check(snapshot(False) == frozen, '恢复库摘要不一致，保持停服')
+            else:
+                wait_for(sessions, 40)
+                anchor_rollback_stats()
             check(config() == original, '配置已被外部修改')
             head = git('rev-parse', 'HEAD').decode().strip()
             check(head in (BASE, TARGET), '外部版本变化')
