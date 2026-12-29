@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from cryptography.exceptions import InvalidTag
 
+from database.locks import share_users
 from . import crypto, risk
 from .risk import StaffError
 
@@ -109,6 +110,12 @@ def validate(data, current=None):
     return fields
 
 
+def document_audit(db, pid, actor, field, operation='save'):
+    share_users(db, actor)
+    db.execute("""INSERT INTO staff_document_log(profile_id,actor,operation,field,occurred_at)
+                  VALUES (?,?,?,?,?)""", (pid, actor, operation, field, datetime.utcnow()))
+
+
 def save_identity(db,pid,value,actor):
     key = crypto.cipher()
     if actor is not None:
@@ -123,8 +130,7 @@ def save_identity(db,pid,value,actor):
         VALUES (?,'identity',?,?) ON CONFLICT(profile_id,field) DO UPDATE
         SET ciphertext=excluded.ciphertext,version=excluded.version""",(pid,encrypted,uuid4().hex))
     if actor is not None:
-        db.execute("""INSERT INTO staff_document_log(profile_id,actor,operation,field,occurred_at)
-            VALUES (?,?,'save','identity',?)""",(pid,actor,datetime.utcnow()))
+        document_audit(db, pid, actor, 'identity', 'save')
 
 
 def present(row):

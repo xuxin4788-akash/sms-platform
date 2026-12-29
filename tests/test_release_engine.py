@@ -27,6 +27,135 @@ class Engine(unittest.TestCase):
         e.MIGRATIONS = ()
         e.print = Mock()
 
+    def test_baseline_deadlocks_cli_and_signature(self):
+        e = self.e
+        prepare = ["--prepare", "--target", "main"]
+        self.assertEqual(e.parse_args(prepare).baseline_deadlocks, 0)
+        args = e.parse_args(prepare + ["--baseline-deadlocks", "3"])
+        self.assertEqual(args.baseline_deadlocks, 3)
+        for cmd in [prepare + ["--baseline-deadlocks", bad] for bad in ("-1", "1.1", "true", "1_0", "")] + [
+            [mode, "--receipt", "x", "--baseline-deadlocks", "0"]
+            for mode in ("--switch", "--check-only", "--check-evidence")
+        ]:
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                e.parse_args(cmd)
+        e.workspace = e.runpy = Mock()
+        e.git = Mock(side_effect=[e.BASE.encode(), e.TARGET.encode()])
+        e.validate_scope = Mock(side_effect=RuntimeError("scope reached"))
+        with self.assertRaisesRegex(RuntimeError, "scope reached"):
+            e.initialize(args)
+        self.assertEqual(e.OPTIONS["baseline_deadlocks"], 3)
+        signed = e.sign(dict(options=e.OPTIONS), e.RECEIPT)
+        e.atomic(e.RECEIPT, json.dumps(signed).encode())
+        self.assertEqual(e.read_signed(e.RECEIPT)["options"]["baseline_deadlocks"], 3)
+        signed["options"]["baseline_deadlocks"] = 0
+        e.atomic(e.RECEIPT, json.dumps(signed).encode())
+        with self.assertRaises(RuntimeError):
+            e.read_signed(e.RECEIPT)
+
+    def test_live_stats(self):
+        e = self.e
+        e.OPTIONS = dict(baseline_deadlocks=3)
+        e.sql = Mock(return_value=b"12|3||2026-12-01T00:00:00.000000Z\n")
+        e.anchor_live_stats()
+        self.assertEqual(e.sql.call_args.kwargs, dict(role="sms_runtime"))
+        self.assertIn(b"AT TIME ZONE 'UTC'", e.sql.call_args.args[0])
+        stats = e.LIVE_DB_STATS
+        self.assertEqual(stats, ("12", 3, "", "2026-12-01T00:00:00.000000Z"))
+        e.verify_live_stats()
+        for i, value in [(0, "13"), (1, 4), (1, 2), (2, "reset"), (3, "restart")]:
+            e.read_live_stats = Mock(return_value=(*stats[:i], value, *stats[i + 1 :]))
+            with self.assertRaises(RuntimeError):
+                e.verify_live_stats()
+            if i == 1:
+                with self.assertRaises(RuntimeError):
+                    e.anchor_live_stats()
+            self.assertEqual(e.LIVE_DB_STATS, stats)
+
+    def test_restore_stats_rejects_drift(self):
+        e = self.e
+        e.LIVE_DB_STATS = ("2", 3, "", "start")
+        for stats in [
+            ("2", 0, "", "start"),
+            ("1", 1, "", "start"),
+            ("1", 0, "reset", "start"),
+            ("1", 0, "", "restart"),
+        ]:
+            e.read_live_stats = Mock(return_value=stats)
+            with self.assertRaises(RuntimeError):
+                e.anchor_restored_stats({"oid": "1"})
+            self.assertEqual(e.LIVE_DB_STATS, ("2", 3, "", "start"))
+
+    def test_contracts_distinguish_live_and_replica(self):
+        e = self.e
+        e.OPTIONS = dict(baseline_deadlocks=3)
+        e.LIVE_DB_STATS = ("2", 3, "", "start")
+        e.read_live_stats = Mock(return_value=e.LIVE_DB_STATS)
+        e.contract = Mock(return_value=b"contract")
+        e.versions = Mock(return_value={"staff": 1})
+        query = Mock(return_value=b"t")
+
+        def result(stmt, role):
+            self.assertEqual(role, "sms_runtime")
+            return b"staff|1" if b"module_migrations" in stmt else b"t"
+
+        query.side_effect = result
+        e.contracts(query, True, rehearsal=True)
+        self.assertIn(call(e.runtime_sql(0), "sms_runtime"), query.call_args_list)
+        self.assertIn(call(e.NO_WAITERS, "sms_runtime"), query.call_args_list)
+        e.read_live_stats.assert_not_called()
+        query.reset_mock()
+        e.contracts(query, False)
+        self.assertIn(call(e.runtime_sql(3), "sms_runtime"), query.call_args_list)
+        self.assertNotIn(call(e.NO_WAITERS, "sms_runtime"), query.call_args_list)
+        e.read_live_stats.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "未授予锁"):
+            e.contracts(Mock(return_value=b"f"), True, rehearsal=True)
+        for invalid in (True, -1, "3"):
+            with self.assertRaises(RuntimeError):
+                e.runtime_sql(invalid)
+
+    def test_live_verification_boundaries(self):
+        e = self.e
+        e.LIVE_DB_STATS = ("2", 3, "", "start")
+        e.read_live_stats = Mock(return_value=("2", 4, "", "start"))
+        e.sql = e.run = Mock(return_value=b"t\n")
+        e.check_output = Mock()
+        with self.assertRaisesRegex(RuntimeError, "死锁"):
+            e.dbcheck(True)
+        e.check_output.assert_called_once_with(["t"], True, 3)
+        e.CHANGES = set()
+        e.image_files = e.tracked = e.contracts = e.dbcheck = Mock()
+        with self.assertRaisesRegex(RuntimeError, "死锁"):
+            e.verify_target()
+        e.inspect = Mock(return_value=[{"NetworkSettings": {"Networks": {"private": {}}}}])
+        e.isolated = e.wait_for = e.end_maintenance = Mock()
+        with self.assertRaisesRegex(RuntimeError, "死锁"):
+            e.isolate(e.NEW, b"mx", e.TARGET, "probe", dict(image="nginx", environment=dict(DOMAIN="test")))
+        self.assertEqual(e.read_live_stats.call_count, 3)
+
+    def test_gate_blocks_long_waits(self):
+        e = self.e
+        e.workspace = e.idle = e.guarded_snapshot = e.verify_live_stats = Mock()
+        e.sql = Mock(side_effect=[b"t\n", b"f\n"])
+        with self.assertRaisesRegex(RuntimeError, "5 秒"):
+            e.gate(0)
+        self.assertIn("NOT granted", e.sql.call_args.args[0])
+        self.assertIn("waitstart < clock_timestamp() - interval '5 seconds'", e.sql.call_args.args[0])
+        e.sql.side_effect = [b"t\n", b"t\n"]
+        e.gate(0)
+
+    def test_observation_detects_new_deadlock(self):
+        e = self.e
+        e.mark = Mock()
+        e.healthy = e.panel = Mock(return_value=True)
+        e.run = Mock(return_value=b"")
+        e.clock = Mock(side_effect=[0, 61])
+        e.LIVE_DB_STATS = ("2", 3, "", "start")
+        e.read_live_stats = Mock(return_value=("2", 4, "", "start"))
+        with self.assertRaisesRegex(RuntimeError, "死锁"):
+            e.observe(e.D, "0")
+
     def test_cli(self):
         parse = self.e.parse_args
         args = parse(["--prepare", "--target", "main", "--migrate", "payroll,staff", "--reuse-candidate"])
@@ -186,6 +315,7 @@ class Engine(unittest.TestCase):
         self.assertEqual(e.manifest(), f"{digest}  app.py\n".encode())
         e.run = Mock(return_value=digest.encode())
         e.contracts = e.dbcheck = Mock()
+        e.verify_live_stats = Mock()
         e.verify_target()
         e.run.assert_called_once_with("docker", "exec", e.APP, "sha256sum", "/app/app.py")
         Path(".dockerignore").write_text("drift")
@@ -272,7 +402,9 @@ class Engine(unittest.TestCase):
         e.BACKUP = alias
         e.git = Mock(return_value=e.BASE.encode())
         e.workspace = e.runpy = Mock()
-        opts = dict(allow_infra=True, allow_delete=False, allow_nginx=False, migrate=["staff"])
+        opts = dict(
+            allow_infra=True, allow_delete=False, allow_nginx=False, migrate=["staff"], baseline_deadlocks=3
+        )
         saved = dict(base=e.BASE, target=e.TARGET, previous="base.json", options=opts)
         args = e.parse_args(["--check-only", "--receipt", str(e.D / "release-bbbbbbb.json")])
         e.validate_scope = Mock(return_value={"ses_feedback.py"})
@@ -284,6 +416,8 @@ class Engine(unittest.TestCase):
             {},
             None,
             {**opts, "extra": True},
+            {k: v for k, v in opts.items() if k != "baseline_deadlocks"},
+            *({**opts, "baseline_deadlocks": v} for v in (True, -1, 1.0, "3", None)),
             {**opts, "allow_delete": 1},
             {**opts, "migrate": "staff"},
             {**opts, "migrate": ["staff", "staff"]},
@@ -314,7 +448,14 @@ class Engine(unittest.TestCase):
             "分案与回款 v2 权限、规则冻结及去重索引检查通过",
             "只读、PG版本、运行账户匹配、非超级用户 ('on', '160015', True, True)",
         ]
-        e.check_output(lines + ["档案字段、表权限和六项索引检查 True"])
+        ok = lines + ["档案字段、表权限和六项索引检查 True"]
+        e.check_output(ok)
+        changed = ["死锁次数 (1, 2, 3, 3)", *ok[1:]]
+        e.check_output(changed, expected_deadlocks=3)
+        e.check_offline_output(ok + [e.OFFLINE_LOCKS])
+        for bad in (ok, changed + [e.OFFLINE_LOCKS], ok + [e.OFFLINE_LOCKS] * 2):
+            with self.assertRaises(RuntimeError):
+                e.check_offline_output(bad)
         with self.assertRaises(RuntimeError):
             e.check_output(lines + ["档案字段、表权限和六项索引检查 False"])
 
@@ -499,7 +640,7 @@ class Test(unittest.TestCase):
     def test_check_only_never_enters_switch_or_backup(self):
         e = self.e
         for name in (
-            "runtime initialize health snapshot ports verify_https evidence contracts dbcheck"
+            "runtime initialize anchor_live_stats health snapshot ports verify_https evidence contracts dbcheck"
         ).split():
             setattr(e, name, Mock())
         e.config, e.mx_digest = Mock(return_value={}), Mock(return_value=b"mx")
@@ -509,6 +650,7 @@ class Test(unittest.TestCase):
             side_effect=AssertionError("unexpected mutation")
         )
         e.execute(e.parse_args(["--check-only", "--receipt", str(e.RECEIPT)]), None)
+        e.anchor_live_stats.assert_called_once_with()
         e.evidence.assert_called_once_with({}, b"mx")
         e.contracts.assert_called_once_with(e.live, False)
         e.snapshot.assert_called_once_with(False)
@@ -586,14 +728,18 @@ class Test(unittest.TestCase):
     def test_offline_module_entry_and_nginx(self):
         e = self.e
         e.ref = lambda rev, p: (SCRIPT.parents[1] / p).read_bytes()
-        e.replica_command = Mock(return_value=b"log")
+        e.replica_command = Mock(side_effect=[b"log", b"t\n"])
         e.check_output = Mock()
         e.offline_modules("a" * 64, e.D)
-        cmd = e.replica_command.call_args.args[0]
+        cmd = e.replica_command.call_args_list[0].args[0]
         self.assertIn("--read-only", cmd)
         self.assertIn("container:" + "a" * 64, cmd)
         self.assertNotIn("sms-platform-db", str(cmd))
-        compile(e.replica_command.call_args.kwargs["data"], "checker", "exec")
+        compile(e.replica_command.call_args_list[0].kwargs["data"], "checker", "exec")
+        self.assertIn(e.runtime_sql(0), e.replica_command.call_args.kwargs["data"])
+        e.replica_command.side_effect = [b"log", b"f\n"]
+        with self.assertRaisesRegex(RuntimeError, "未授予锁"):
+            e.offline_modules("a" * 64, e.D)
         conf = (
             "# configuration file /etc/nginx/conf.d/default.conf:\n" + e.ref(e.TARGET, e.NG_TEMPLATE).decode()
         )
@@ -606,7 +752,9 @@ class Test(unittest.TestCase):
         e = self.e
         e.PREFIX = "release-bbbbbbb-"
         e.RECEIPT = e.BACKUP / "release-bbbbbbb.json"
-        e.OPTIONS = {}
+        e.OPTIONS = dict(
+            allow_infra=False, allow_delete=False, allow_nginx=False, migrate=[], baseline_deadlocks=1
+        )
         directory = e.PREFIX + "abcdefgh"
         (e.BACKUP / directory).mkdir(mode=0o700)
         data = dict(
@@ -614,7 +762,7 @@ class Test(unittest.TestCase):
             target=e.TARGET,
             image=e.NEW,
             rollback=e.OLD,
-            options={},
+            options=e.OPTIONS,
             directory=directory,
             ses=e.SES,
             script=e.sha(SCRIPT.read_bytes()),
@@ -626,6 +774,10 @@ class Test(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "证据标志"):
                 e.evidence({}, b"mx", True)
         e.verify_image.assert_not_called()
+        invalid = {**data, "options": {**e.OPTIONS, "baseline_deadlocks": True}}
+        e.atomic(e.RECEIPT, json.dumps(e.sign(invalid, e.RECEIPT)).encode())
+        with self.assertRaisesRegex(RuntimeError, "发布选项"):
+            e.evidence({}, b"mx", True)
         e.atomic(e.RECEIPT, json.dumps(e.sign(data, e.RECEIPT)).encode())
         e.evidence({}, b"mx", True)
         e.verify_image.assert_called_once()
@@ -689,7 +841,7 @@ class Test(unittest.TestCase):
 
     def test_switch_matrix(self):
         for migrate in (False, True):
-            for failure in ("migrate", "verify_target", "observe", None):
+            for failure in ("capture_schema", "migrate", "verify_target", "observe", None):
                 with self.subTest(migration=migrate, failure=failure):
                     self.exercise_switch(migrate, failure)
 
@@ -708,7 +860,11 @@ class Test(unittest.TestCase):
         e.run = Mock(
             side_effect=lambda *a: b'{"services":{"nginx":{"image":"ng"}}}' if "config" in a else b"ng"
         )
-        e.git = Mock(return_value=(e.BASE if failure == "migrate" else e.TARGET).encode())
+        e.git = Mock(return_value=(e.BASE if failure in ("capture_schema", "migrate") else e.TARGET).encode())
+        original = ("2", 3, "", "start")
+        restored = ("1", 0, "", "start")
+        e.LIVE_DB_STATS = original
+        e.read_live_stats = Mock(side_effect=lambda: restored if e.restore.called else original)
         e.freeze = Mock(return_value=dict(oid="1", source="2"))
         e.history = Mock(return_value=b"data")
         e.migrate = Mock(return_value=e.sha(b"data"))
@@ -735,8 +891,10 @@ class Test(unittest.TestCase):
             self.assertEqual(
                 e.git.call_args_list[index - 1], call("status", "--short", "--untracked-files=no")
             )
-        self.assertEqual(e.freeze.called, migration)
-        self.assertEqual(e.restore.called, bool(migration and failure))
+        cloned = migration and failure != "capture_schema"
+        self.assertEqual(e.LIVE_DB_STATS, restored if cloned and failure else original)
+        self.assertEqual(e.freeze.called, cloned)
+        self.assertEqual(e.restore.called, bool(cloned and failure))
         self.assertEqual(e.start_web.call_args.args[0], e.OLD if failure else e.NEW)
         self.assertEqual(e.isolate.call_args.args[2], e.BASE if failure else e.TARGET)
         self.assertEqual(e.public.call_args.args[2], "original")

@@ -4,6 +4,13 @@ from contextlib import contextmanager
 from . import connections
 
 
+def share_users(db, *user_ids):
+    # Take the user FK locks before a child insert can lock staff_profiles.
+    ids = sorted({uid for uid in user_ids if type(uid) is int and uid > 0})
+    if ids and db.db_type == 'postgres':
+        db.execute('SELECT id FROM users WHERE id = ANY(?) ORDER BY id FOR KEY SHARE', (ids,)).fetchall()
+
+
 def lock_users(db, *user_ids):
     ids = sorted({uid for uid in user_ids if type(uid) is int and uid > 0})
     if not ids:

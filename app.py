@@ -104,13 +104,24 @@ def _log_error(cause):
     return errors.log_error(cause, logger=app.logger)
 
 
+def _rollback_open_db():
+    db = g.get('db')
+    if db is not None and not db.discarded:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
 @app.errorhandler(500)
 def internal_error(exc):
+    _rollback_open_db()
     return errors.internal_error(exc, logger=app.logger)
 
 
 @app.errorhandler(provider_secrets.SecretError)
 def provider_key_error(exc):
+    _rollback_open_db()
     return jsonify(error='Revise la clave de proveedores', error_id=_log_error(exc)), 503
 
 

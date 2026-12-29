@@ -13,6 +13,7 @@ TIMER = 'sms-infinity.timer'
 DC = ['docker','compose','-f','docker-compose.yml','-f','docker-compose.override.yml']
 UP = ['up','-d','--no-deps','--no-build','--pull','never','--force-recreate']
 LIVE = 'sms_platform'
+LIVE_DB_STATS = None
 clock = time.monotonic
 started = phase_start = clock()
 phase = '初始化'
@@ -287,17 +288,19 @@ def mx_digest(offline=False):
 
 def dbcheck(upgraded=False):
     out = run('bash', 'deploy/check-db-modules.sh').decode().splitlines()
-    check_output(out, upgraded)
+    check_output(out, upgraded, LIVE_DB_STATS[1])
     check(
         sql("SELECT count(*)<current_setting('max_connections')::int*0.8 FROM pg_stat_activity;") == b't\n',
         '数据库连接余量不足',
     )
+    verify_live_stats()
     print('check-db-modules.sh 通过')
 
-def check_output(out, upgraded=True):
+def check_output(out, upgraded=True, expected_deadlocks=0):
     v=versions(TARGET if upgraded else BASE)
     stats=[line for line in out if '死锁次数' in line]
-    check(len(stats)==1 and re.search(r'\(\d+, \d+, \d+, 0\)$',stats[0]),'数据库死锁统计异常')
+    counts=re.search(r'\(\d+, \d+, \d+, (\d+)\)$',stats[0]) if len(stats)==1 else None
+    check(type(expected_deadlocks) is int and counts and int(counts[1])==expected_deadlocks,'数据库死锁统计异常')
     required={'邮箱全部暂停 True','无效索引数 0','证件密钥格式及分机密钥区分检查 True','ROLLBACK',
               f"档案 v{v['staff']} 全部字段、权限及索引契约通过",
               f"工资逐日明细账 v{v['payroll']} 字段、外键、索引与最小权限检查通过",
@@ -404,7 +407,35 @@ def bind_old():
     base_receipt(PREVIOUS, OLD)
     check(sha(PREVIOUS.read_bytes())==PREVIOUS_HASH,'基线收据变化')
 
-RUNTIME = b"""
+def read_live_stats():
+    raw=live(b"""SELECT datid,deadlocks,
+        coalesce(to_char(stats_reset AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),''),
+        to_char(pg_postmaster_start_time() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        FROM pg_stat_database WHERE datname=current_database() AND current_database()='sms_platform'
+        AND current_user='sms_runtime' AND current_setting('transaction_read_only')='on';""",'sms_runtime')
+    oid,count,reset,started=raw.decode().strip().split('|')
+    check(oid.isdigit() and count.isdigit() and started,'数据库统计缺失')
+    return oid,int(count),reset,started
+
+def anchor_live_stats():
+    global LIVE_DB_STATS
+    stats=read_live_stats()
+    check(stats[1]==OPTIONS['baseline_deadlocks'],'线上死锁次数与签名基线不符')
+    LIVE_DB_STATS=stats
+
+def verify_live_stats():
+    check(LIVE_DB_STATS is not None and read_live_stats()==LIVE_DB_STATS,'数据库身份、死锁、统计重置或启动时间变化')
+
+def anchor_restored_stats(clone):
+    global LIVE_DB_STATS
+    # Only the verified frozen clone can replace the original database identity.
+    stats=read_live_stats()
+    check(stats==(clone['oid'],0,'',LIVE_DB_STATS[3]),'恢复库身份、死锁或统计异常，保持停服')
+    LIVE_DB_STATS=stats
+
+def runtime_sql(expected_deadlocks):
+    check(type(expected_deadlocks) is int and expected_deadlocks>=0,'死锁基线无效')
+    return f"""
 DO $runtime$
 BEGIN
  IF current_user <> 'sms_runtime' OR current_setting('transaction_read_only') <> 'on'
@@ -412,12 +443,19 @@ BEGIN
        AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls))
     OR has_database_privilege('sms_runtime',current_database(),'CREATE')
     OR has_schema_privilege('sms_runtime','public','CREATE')
-    OR NOT EXISTS (SELECT FROM pg_stat_database WHERE datname=current_database() AND deadlocks=0)
+    OR NOT EXISTS (SELECT FROM pg_stat_database WHERE datname=current_database() AND deadlocks={expected_deadlocks})
     OR EXISTS (SELECT FROM pg_index WHERE NOT indisvalid OR NOT indisready)
     OR has_table_privilege('sms_runtime','users','DELETE,TRUNCATE')
  THEN RAISE EXCEPTION 'Invalid runtime or indexes'; END IF;
 END $runtime$;
-"""
+""".encode()
+
+NO_WAITERS = b"SELECT NOT EXISTS (SELECT FROM pg_locks WHERE NOT granted);"
+OFFLINE_LOCKS = "offline_ungranted_locks=0"
+
+def check_offline_output(lines):
+    check_output(lines, True, expected_deadlocks=0)
+    check(lines.count(OFFLINE_LOCKS)==1,'隔离副本锁等待检查缺失')
 
 def offline_modules(cid, out):
     script=ref(TARGET,'deploy/check-db-modules.sh')
@@ -433,7 +471,12 @@ def offline_modules(cid, out):
         '-e', 'STAFF_DOCUMENT_KEY=' + secrets.token_hex(32), '-e', 'EXTENSION_KEY=' + secrets.token_hex(32),
         '--entrypoint', 'sh', NEW, '-ec', 'export DATABASE_URL="$TEST_POSTGRES_URL"; exec python3 -B -',
     ], data=body)
-    check_output(data.decode().splitlines(), True)
+    result=replica_command(['docker','exec','-i',cid,'psql','-XqAt','-v','ON_ERROR_STOP=1',
+                            '-U','sms_runtime','-d',LIVE],
+                           data=b'SET default_transaction_read_only=on;\n'+runtime_sql(0)+NO_WAITERS)
+    check(result.strip()==b't','隔离副本存在未授予锁')
+    data+=b'\n'+OFFLINE_LOCKS.encode()+b'\n'
+    check_offline_output(data.decode().splitlines())
     atomic(out / 'modules.log', data)
 
 def mail_snapshot(query):
@@ -453,16 +496,21 @@ def owner(data, role='sms_user'):
         return sql(data, write=True)
     return live(data, role)
 
-def contracts(query, upgraded):
+def contracts(query, upgraded, *, rehearsal=False):
     rev=TARGET if upgraded else BASE
     for m in MODULES:
         query(contract(m,rev),'sms_runtime')
-    query(RUNTIME,'sms_runtime')
+    query(runtime_sql(0 if rehearsal else LIVE_DB_STATS[1]),'sms_runtime')
+    if rehearsal:
+        check(query(NO_WAITERS,'sms_runtime').strip()==b't','演练库存在未授予锁')
     v=versions(rev)
     rows=query(b"SELECT module,version FROM module_migrations ORDER BY module,version;",'sms_runtime').decode().splitlines()
     check(rows==[f'{m}|{i}' for m in sorted(v) for i in range(1,v[m]+1)],'模块版本异常')
     check(query(b"""SELECT to_regclass('payroll_periods') IS NULL AND to_regclass('payroll_entries') IS NULL
         AND to_regclass('payroll_daily_items') IS NULL;""",'sms_runtime').strip()==b't','旧工资表残留')
+
+    if not rehearsal:
+        verify_live_stats()
 
 # Pin names, order and the least-privileged reader before any DDL.
 def capture_schema(query):
@@ -502,7 +550,7 @@ def history(query, pre_schema, excluded_migrations):
     return b'\n'.join(result)+b'\n'+mail_snapshot(query)
 
 def migrate(query, *, rehearsal, baseline=None):
-    contracts(query,False)
+    contracts(query,False,rehearsal=rehearsal)
     if baseline is None:
         schema=capture_schema(query)
         before=history(query,schema,{})
@@ -514,7 +562,7 @@ def migrate(query, *, rehearsal, baseline=None):
             data=installer(m,TARGET)
             check(sha(data)==SQL_PINS[m],'迁移摘要异常')
             query(data)
-        contracts(query,True)
+        contracts(query,True,rehearsal=rehearsal)
         post=capture_schema(query)
         check(schema.keys()<=post.keys() and (MIGRATIONS or schema.keys()==post.keys()),'表集合异常')
         for n in post.keys()-schema.keys():
@@ -821,7 +869,7 @@ def receipt(original,mx,nonce):
     tests={'js':validate_js((D/'js-tests.log').read_text())}
     for kind,modules in suites().items():
         tests[kind]=validate_report((D/(kind+'.log')).read_text(),nonce,kind,modules)
-    check_output((D/'modules.log').read_text().splitlines())
+    check_offline_output((D/'modules.log').read_text().splitlines())
     r=json.loads((D/'rehearsal.json').read_bytes())
     check(r['image']==NEW and r['versions']==versions(TARGET) and r['baseline']==versions(BASE)
           and r['dump']==files['before.dump'] and r['migration']==[SQL_PINS[m] for m in MIGRATIONS]*2
@@ -842,6 +890,7 @@ def evidence(original,mx,reuse=False):
     check(not os.path.lexists(D/'switch-used'),'禁止重放')
     check(type(saved.get('EVIDENCE_OK')) is int and saved['EVIDENCE_OK']==1
           and saved.get('script')==sha(Path(__file__).read_bytes()),'证据标志或发布引擎摘要不符')
+    validate_options(saved.get('options'))
     if reuse:
         check(saved['target']==TARGET and saved['base']==BASE and saved['rollback']==OLD and saved['options']==OPTIONS
               and saved['ses']==SES,'复用候选不符')
@@ -1008,6 +1057,7 @@ def observe(out,since):
                 if not failed: raise
                 print('观察期异常，无法补采脱敏日志',name)
     check(not failures,'日志复核出现异常')
+    verify_live_stats()
 
 def gate(reserve):
     window(reserve)
@@ -1018,6 +1068,9 @@ def gate(reserve):
       AND pg_get_userbyid(datdba)=current_user AND NOT EXISTS(SELECT FROM pg_index WHERE NOT indisvalid)
       FROM pg_database WHERE datname=current_database();""")
     check(ok==b't\n','数据库版本、属主或索引异常')
+    check(sql("""SELECT NOT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+              AND waitstart < clock_timestamp() - interval '5 seconds');""").strip()==b't','存在超过 5 秒的锁等待')
+    verify_live_stats()
     return guarded_snapshot()
 
 def panel():
@@ -1084,6 +1137,7 @@ def isolate(image, mx, revision, proxy, nginx):
         NG = proxy
         wait_for(panel)
         isolated(image, mx, revision)
+        verify_live_stats()
     finally:
         NG = original
         end_maintenance(proxy)
@@ -1156,6 +1210,7 @@ def verify_target():
                 run('docker','exec',APP,'sh','-ec','test ! -e "$1" && test ! -L "$1"','check','/app/'+p)
     contracts(live,True)
     dbcheck(True)
+    verify_live_stats()
 
 # The optional clone is the rollback boundary. No clone means no database rename.
 def switch(out, baseline, original, mx, online, timing):
@@ -1240,6 +1295,7 @@ def switch(out, baseline, original, mx, online, timing):
         ports()
         check(git('rev-parse', 'HEAD').strip() == TARGET.encode()
                 and snapshot(False) == frozen and config() == original, '开放后版本或摘要变化')
+        verify_live_stats()
         print('发布通过', TARGET, '保留禁连副本', name if clone else '无迁移')
     except BaseException:
         global rollback
@@ -1259,6 +1315,7 @@ def switch(out, baseline, original, mx, online, timing):
                 # Restore the pre-DDL clone even if the installer response was lost.
                 wait_for(sessions, 40)
                 restore(name, clone)
+                anchor_restored_stats(clone)
                 contracts(live, False)
                 check(sha(history(live, schema, {})) == frozen_history, '恢复库历史摘要不符，保持停服')
                 check(snapshot(False) == frozen, '恢复库摘要不一致，保持停服')
@@ -1302,13 +1359,17 @@ def parse_args(argv):
         p.add_argument('--'+name)
     for name in ('reuse-candidate','allow-infra','allow-nginx','allow-delete'):
         p.add_argument('--'+name,action='store_true')
+    p.add_argument('--baseline-deadlocks')
     a=p.parse_args(argv)
     if a.prepare:
         if not a.target or a.receipt is not None: p.error('--prepare requires --target and no --receipt')
+        if a.baseline_deadlocks is not None and not re.fullmatch('[0-9]+',a.baseline_deadlocks):
+            p.error('--baseline-deadlocks requires a non-negative integer')
+        a.baseline_deadlocks=int(a.baseline_deadlocks or 0)
         mods=[] if a.migrate is None else a.migrate.split(',')
         if not set(mods)<=set(MODULES) or len(set(mods))!=len(mods): p.error('invalid --migrate')
         a.migrate=[m for m in MODULES if m in mods]
-    elif not a.receipt or any([a.target is not None,a.base_receipt is not None,a.migrate is not None,
+    elif not a.receipt or a.baseline_deadlocks is not None or any([a.target is not None,a.base_receipt is not None,a.migrate is not None,
                               a.reuse_candidate,a.allow_infra,a.allow_nginx,a.allow_delete]):
         p.error('only --receipt is accepted and required')
     return a
@@ -1328,6 +1389,14 @@ def runtime(args):
         for name in ('sms-route-deploy','sms-main-4h'):
             lock('/run/'+name+'.lock')
 
+def validate_options(options):
+    flags={'allow_infra','allow_delete','allow_nginx'}
+    check(isinstance(options,dict) and options.keys()==flags|{'migrate','baseline_deadlocks'}
+          and type(options['baseline_deadlocks']) is int and options['baseline_deadlocks']>=0
+          and all(type(options[k]) is bool for k in flags)
+          and isinstance(options['migrate'],list)
+          and options['migrate']==[m for m in MODULES if m in options['migrate']],'收据发布选项异常')
+
 def initialize(args):
     global BASE, TARGET, MIGRATIONS, PREFIX, RECEIPT, PREVIOUS, PREVIOUS_HASH
     global OPTIONS, SQL_PINS, CHANGES, SES, OLD, guard, START, END
@@ -1339,7 +1408,7 @@ def initialize(args):
         window(1500)
     if args.prepare:
         TARGET=git('rev-parse','--verify','--end-of-options',args.target+'^{commit}').decode().strip()
-        OPTIONS={k:getattr(args,k) for k in ('allow_infra','allow_delete','allow_nginx','migrate')}
+        OPTIONS={k:getattr(args,k) for k in ('allow_infra','allow_delete','allow_nginx','migrate','baseline_deadlocks')}
         previous=args.base_receipt
         RECEIPT=BACKUP/f'release-{TARGET[:7]}.json'
     else:
@@ -1347,11 +1416,7 @@ def initialize(args):
         check(RECEIPT.parent.resolve()==BACKUP.resolve(),'收据路径异常')
         saved=read_signed(RECEIPT)
         TARGET,OPTIONS=saved['target'],saved.get('options')
-        flags={'allow_infra','allow_delete','allow_nginx'}
-        check(isinstance(OPTIONS,dict) and OPTIONS.keys()==flags|{'migrate'}
-              and all(type(OPTIONS[k]) is bool for k in flags)
-              and isinstance(OPTIONS['migrate'],list)
-              and OPTIONS['migrate']==[m for m in MODULES if m in OPTIONS['migrate']],'收据发布选项异常')
+        validate_options(OPTIONS)
         check(isinstance(saved.get('previous'),str) and re.fullmatch(r'[^/\\\x00]+\.json',saved['previous']),
               '前序收据必须是纯文件名')
         check(saved['base']==BASE and RECEIPT.name==f'release-{TARGET[:7]}.json','基线或收据错误')
@@ -1376,6 +1441,7 @@ def execute(args,timing):
     runtime(args)
     initialize(args)
     if args.prepare: return prepare(args.reuse_candidate)
+    anchor_live_stats()
     original,mx=config(),mx_digest()
     health(OLD,mx)
     snapshot(False)

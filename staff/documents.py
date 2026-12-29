@@ -8,7 +8,7 @@ from auth.session import actor_lock_ids, verify_actor
 from database.locks import lock_users
 from .directory import teams
 from .profile import identity_taken
-from . import crypto, risk
+from . import application, crypto, risk
 from flask import g, jsonify, request
 
 PHOTOS = {'portrait', 'front', 'back'}
@@ -83,8 +83,7 @@ def install(app, get_db, login_required, permissions):
             return crypto.decrypt(cipher,profile,key,row['ciphertext'])
 
         def log(key):
-            db.execute("""INSERT INTO staff_document_log(profile_id,actor,operation,field,occurred_at)
-                          VALUES (?,?,?,?,?)""",(profile,uid,action,key,datetime.utcnow()))
+            application.document_audit(db, profile, uid, key, action)
 
         fields = [r['field'] for r in rows]
         try:

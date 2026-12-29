@@ -67,9 +67,7 @@ def normalize(field,upload):
     return 'image/jpeg',data
 
 
-def audit(db,pid,actor,field,operation='save'):
-    db.execute("""INSERT INTO staff_document_log(profile_id,actor,operation,field,occurred_at)
-                  VALUES (?,?,?,?,?)""",(pid,actor,operation,field,datetime.utcnow()))
+audit = application.document_audit
 
 
 def upload(db,pid,actor,persist,*,request_id=None,captured=None):
@@ -159,14 +157,13 @@ def install(app,get_db,login_required,permissions):
         db,user = get_db(),g.user
         p = workflow.profile(db,pid)
 
-        def audit(operation):
-            db.execute("""INSERT INTO staff_document_log(profile_id,actor,operation,field,occurred_at)
-                VALUES (?,?,?,?,?)""",(pid,user['id'],operation,field,datetime.utcnow()))
+        def record_audit(operation):
+            audit(db, pid, user['id'], field, operation)
             db.commit()
 
         def authorize(person):
             if field not in allowed(db,user,person,permissions):
-                audit('denied')
+                record_audit('denied')
                 raise StaffError(403)
 
         authorize(p)
@@ -177,12 +174,12 @@ def install(app,get_db,login_required,permissions):
             try:
                 raw,mime = storage.read(row)
             except StaffError:
-                audit('unavailable')
+                record_audit('unavailable')
                 raise
             # Access may have changed while fetching a private object.
             fresh = verify_actor(db,user)
             if not fresh:
-                audit('denied')
+                record_audit('denied')
                 raise StaffError(403)
             user = dict(fresh)
             authorize(workflow.profile(db,pid))
@@ -190,15 +187,15 @@ def install(app,get_db,login_required,permissions):
             legacy = db.execute('SELECT ciphertext FROM staff_documents WHERE profile_id=? AND field=?',
                                 (pid,field)).fetchone()
             if not legacy:
-                audit('missing')
+                record_audit('missing')
                 raise StaffError(404)
             try:
                 raw = crypto.decrypt(crypto.cipher(),pid,field,legacy['ciphertext'])
                 mime = 'image/jpeg'
             except Exception:
-                audit('unavailable')
+                record_audit('unavailable')
                 raise StaffError(503,storage.UNAVAILABLE) from None
-        audit('view')
+        record_audit('view')
         if field=='identity':
             return jsonify(value=raw.decode())
         return binary(field,raw,mime)

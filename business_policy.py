@@ -603,7 +603,7 @@ def install(api, archive_report):
     @api.app.after_request
     def hide_team_costs(response):
         user = getattr(g,'user',None)
-        if user and user['role']=='team_admin' and request.endpoint != 'account_policy' and response.is_json and not allowed(load(api.get_db(),user['id']),'cost'):
+        if response.status_code < 500 and user and user['role']=='team_admin' and request.endpoint != 'account_policy' and response.is_json and not allowed(load(api.get_db(),user['id']),'cost'):
             def hide(obj):
                 if isinstance(obj,list):
                     return [hide(x) for x in obj]
