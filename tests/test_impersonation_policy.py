@@ -281,5 +281,5 @@ class Switch(base.PolicyTest):
             (id,profile_id,team_id,requested_by,status,changes_json,previous_json,created_at,photo_object_key)
             VALUES ('photo','ve',?,?,'approved','{}','{}',CURRENT_TIMESTAMP,'test/photo')''',ids['boss'],ids['ve'])
         with patch.object(storage,'read',return_value=(b'jpg','image/jpeg')):
-            self.locked(a,actors|{ids['ve'],ids['one']},
-                        lambda:c.get('/api/staff/change-requests/photo/photo'),200)
+            # Preview only revalidates the impersonation actors, with no profile writer locks.
+            self.locked(a,actors,lambda:c.get('/api/staff/change-requests/photo/photo'),200)

@@ -41,4 +41,10 @@ def busy(db):
 
 def serve(app, get_db, routes, parse_time, *, enforce=None):
     from watch import scanner
-    return scanner.serve(app, get_db, routes, parse_time, is_busy=busy, tick=scan, enforce=enforce)
+    def periodic(db):
+        from staff import rechecks
+        rechecks.scan(db)
+        if enforce:
+            enforce(db)
+    return scanner.serve(app, get_db, routes, parse_time, is_busy=busy, tick=scan,
+                         enforce=periodic)

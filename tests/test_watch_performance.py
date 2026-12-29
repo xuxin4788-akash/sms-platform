@@ -110,6 +110,7 @@ class ScannerAndLogs(unittest.TestCase):
         from unittest.mock import Mock
         app = SimpleNamespace(app_context=nullcontext)
         db = Mock()
+        db.execute.return_value.fetchone.side_effect=[RuntimeError('defer')]+[{'due':False}]*5
         ticks = []
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ,WATCH_STATE_DIR=root), \
                 patch.object(work_watch, 'busy', side_effect=[True,True,True,False]), \
@@ -121,5 +122,7 @@ class ScannerAndLogs(unittest.TestCase):
                 work_watch.serve(app,lambda:db,None,None,
                                  enforce=lambda connection: checks.append((connection,sleep.call_count)))
             self.assertEqual(checks,[(db,i) for i in range(6)])
+            self.assertEqual(db.rollback.call_count,6)
+            self.assertEqual(db.execute.return_value.fetchone.call_count,6)
             self.assertEqual(ticks,[0,3,5])
             self.assertEqual(touch.call_count,3)

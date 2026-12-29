@@ -200,7 +200,7 @@ CREATE TABLE IF NOT EXISTS staff_profile_corrections (
     status TEXT NOT NULL CHECK(status IN ('open','submitted','resolved','canceled','superseded')),
     fields_json TEXT NOT NULL, reason TEXT NOT NULL CHECK(length(trim(reason))>0),
     created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL,
-    closed_at TIMESTAMP, closed_by INTEGER REFERENCES users(id)
+    closed_at TIMESTAMP, closed_by INTEGER REFERENCES users(id), due_date_ve TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS staff_correction_one_active ON staff_profile_corrections(profile_id) WHERE status IN ('open','submitted');
 CREATE INDEX IF NOT EXISTS staff_correction_team ON staff_profile_corrections(team_id,status,created_at DESC);
@@ -216,7 +216,8 @@ CREATE TABLE IF NOT EXISTS staff_profile_change_requests (
     correction_id TEXT REFERENCES staff_profile_corrections(id),
     identity_ciphertext TEXT,
     identity_hash TEXT,
-    previous_meta_json TEXT NOT NULL DEFAULT '{}'
+    previous_meta_json TEXT NOT NULL DEFAULT '{}',
+    provisional_until_ve TEXT
 );
 CREATE TABLE IF NOT EXISTS staff_change_attachments (
     id TEXT PRIMARY KEY NOT NULL, request_id TEXT NOT NULL REFERENCES staff_profile_change_requests(id),
@@ -298,8 +299,17 @@ CREATE TABLE IF NOT EXISTS staff_apply_capture_tokens (
 );
 CREATE INDEX IF NOT EXISTS staff_apply_capture_link ON staff_apply_capture_tokens(invite_link_id,created_at DESC);
 INSERT INTO module_migrations(module,version) VALUES ('staff',8) ON CONFLICT(module,version) DO NOTHING;
+INSERT INTO module_migrations(module,version) VALUES ('staff',9) ON CONFLICT(module,version) DO NOTHING;
 -- END SHARED SCHEMA
 -- PG INVARIANTS
+ALTER TABLE staff_profiles
+    ADD COLUMN IF NOT EXISTS id_recheck_due_ve TEXT CONSTRAINT staff_recheck_date CHECK(id_recheck_due_ve IS NULL OR id_recheck_due_ve ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
+    ADD COLUMN IF NOT EXISTS id_recheck_note TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS id_recheck_by INTEGER REFERENCES users(id),
+    ADD COLUMN IF NOT EXISTS id_recheck_set_at TIMESTAMP;
+CREATE INDEX IF NOT EXISTS staff_recheck_due ON staff_profiles(id_recheck_due_ve,team_id) WHERE id_recheck_due_ve IS NOT NULL;
+ALTER TABLE staff_profile_corrections ADD COLUMN IF NOT EXISTS due_date_ve TEXT;
+ALTER TABLE staff_profile_change_requests ADD COLUMN IF NOT EXISTS provisional_until_ve TEXT;
 ALTER TABLE staff_capture_tokens DROP CONSTRAINT IF EXISTS staff_capture_tokens_purpose_check,
     ADD CONSTRAINT staff_capture_tokens_purpose_check CHECK(purpose IN ('payout_photo','portrait','front'));
 ALTER TABLE staff_profile_change_requests
@@ -361,8 +371,8 @@ GRANT SELECT, INSERT, UPDATE ON staff_duty_schedules,staff_duty_change_requests 
 DO $contract$
 DECLARE problem text;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=8)
-       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>8) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=9)
+       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>9) THEN
         RAISE EXCEPTION 'Unexpected staff migration version';
     END IF;
     IF (SELECT array_agg(attname::text||':'||format_type(atttypid,atttypmod)||
@@ -489,8 +499,8 @@ BEGIN
         attrelid IN ('public.staff_duty_schedules'::regclass,'public.staff_duty_change_requests'::regclass,
                      'public.staff_profile_corrections'::regclass,'public.staff_change_attachments'::regclass)
         OR (attrelid='public.staff_profile_change_requests'::regclass AND attname IN
-        ('request_kind','correction_id','identity_ciphertext','identity_hash','previous_meta_json')))
-        AND (attnotnull<>(attname NOT IN ('previous_status','reviewed_by','reviewed_at','closed_at','closed_by','deleted_at','promoted_at','correction_id','identity_ciphertext','identity_hash'))
+        ('request_kind','correction_id','identity_ciphertext','identity_hash','previous_meta_json','provisional_until_ve')))
+        AND (attnotnull<>(attname NOT IN ('previous_status','reviewed_by','reviewed_at','closed_at','closed_by','due_date_ve','provisional_until_ve','deleted_at','promoted_at','correction_id','identity_ciphertext','identity_hash'))
         OR format_type(atttypid,atttypmod)<>CASE WHEN attname IN ('team_id','lead_id','updated_by','reviewed_by','requested_by','closed_by','uploaded_by') THEN 'integer'
         WHEN right(attname,3)='_at' THEN 'timestamp without time zone' WHEN attname='size_bytes' THEN 'bigint' ELSE 'text' END))
     OR (SELECT count(*) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum
@@ -501,10 +511,27 @@ BEGIN
         WHERE adrelid='public.staff_profile_change_requests'::regclass AND
         ((attname='request_kind' AND pg_get_expr(adbin,adrelid)='''self_change''::text')
         OR (attname='previous_meta_json' AND pg_get_expr(adbin,adrelid)='''{}''::text')))<>2 THEN
-        RAISE EXCEPTION 'Invalid staff v8 duty or correction contract';
+        RAISE EXCEPTION 'Invalid staff v9 duty or correction contract';
+    END IF;
+    IF (SELECT count(*) FROM pg_attribute WHERE attrelid='public.staff_profiles'::regclass AND NOT attisdropped
+        AND attnotnull=(attname='id_recheck_note') AND
+        ((attname IN ('id_recheck_due_ve','id_recheck_note') AND atttypid='text'::regtype)
+        OR (attname='id_recheck_by' AND atttypid='integer'::regtype)
+        OR (attname='id_recheck_set_at' AND atttypid='timestamp'::regtype)))<>4
+       OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass AND convalidated
+        AND pg_get_constraintdef(oid)='FOREIGN KEY (id_recheck_by) REFERENCES users(id)')
+       OR NOT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('public.staff_recheck_due')
+        AND indrelid='public.staff_profiles'::regclass AND indisvalid AND indisready AND indnkeyatts=2
+        AND pg_get_indexdef(indexrelid,1,true)='id_recheck_due_ve' AND pg_get_indexdef(indexrelid,2,true)='team_id'
+        AND pg_get_expr(indpred,indrelid)='(id_recheck_due_ve IS NOT NULL)')
+       OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass AND convalidated
+        AND conname='staff_recheck_date' AND pg_get_expr(conbin,conrelid)=$date$((id_recheck_due_ve IS NULL) OR (id_recheck_due_ve ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'::text))$date$)
+       OR NOT EXISTS (SELECT FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum
+        WHERE adrelid='public.staff_profiles'::regclass AND attname='id_recheck_note' AND pg_get_expr(adbin,adrelid)='''''::text') THEN
+        RAISE EXCEPTION 'Invalid staff recheck contract';
     END IF;
     WITH expected(rel,cols,rights) AS (VALUES
-        ('staff_profile_corrections','id profile_id team_id requested_by status fields_json reason created_at updated_at closed_at closed_by','SELECT INSERT UPDATE'),
+        ('staff_profile_corrections','id profile_id team_id requested_by status fields_json reason created_at updated_at closed_at closed_by due_date_ve','SELECT INSERT UPDATE'),
         ('staff_duty_schedules','team_id profile_id work_date_ve status updated_by updated_at','SELECT INSERT UPDATE'),
         ('staff_duty_change_requests','id team_id profile_id lead_id work_date_ve previous_status requested_status reason status requested_by requested_at reviewed_by reviewed_at review_note','SELECT INSERT UPDATE'),
         ('staff_change_attachments','id request_id profile_id field storage object_key mime size_bytes sha256 version uploaded_by uploaded_at promoted_at deleted_at','SELECT INSERT UPDATE'),
@@ -514,12 +541,12 @@ BEGIN
         ('staff_review_log','id profile_id from_stage to_stage action actor note target_team_id target_lead_id issued_number occurred_at','SELECT INSERT'),
         ('staff_apply_rate','bucket window_id hits','SELECT INSERT UPDATE'),
         ('staff_invite_links','id country token_hash recruiter_id label source max_uses used_count expires_at revoked_at created_at','SELECT INSERT UPDATE'),
-        ('staff_profile_change_requests','id profile_id team_id requested_by status changes_json previous_json note reviewed_by review_note created_at reviewed_at photo_object_key photo_mime photo_size_bytes photo_sha256 photo_captured_at request_kind correction_id identity_ciphertext identity_hash previous_meta_json','SELECT INSERT UPDATE'),
+        ('staff_profile_change_requests','id profile_id team_id requested_by status changes_json previous_json note reviewed_by review_note created_at reviewed_at photo_object_key photo_mime photo_size_bytes photo_sha256 photo_captured_at request_kind correction_id identity_ciphertext identity_hash previous_meta_json provisional_until_ve','SELECT INSERT UPDATE'),
         ('staff_lead_codes','lead_id country code next_seq updated_by updated_at','SELECT INSERT UPDATE'),
         ('staff_sequences','seq_key next_val','SELECT INSERT UPDATE'),
         ('staff_blacklist','id phone_hash identity_hash full_name source_profile_id reason created_by created_at lifted_at lifted_by lift_reason','SELECT INSERT UPDATE'),
         ('staff_attachments','id profile_id field storage object_key mime size_bytes sha256 version uploaded_by uploaded_at deleted_at deleted_by','SELECT INSERT UPDATE'),
-        ('staff_profiles','id country portal_user_id payout_method payout_account payout_confirmed_at resigned_at resign_reason resigned_by portal_access_until number full_name team_id lead_id enabled revision created_by created_at stage recruiter_id invite_link_id training_number phone_hash identity_hash contact_phone source notes updated_at training_issued_at confirmed_at rejected_at reject_reason email first_names last_names residence_state power_backup power_backup_other age avail_9_to_6 has_stable_internet has_android has_computer','SELECT INSERT UPDATE'),
+        ('staff_profiles','id country portal_user_id payout_method payout_account payout_confirmed_at resigned_at resign_reason resigned_by portal_access_until number full_name team_id lead_id enabled revision created_by created_at stage recruiter_id invite_link_id training_number phone_hash identity_hash contact_phone source notes updated_at training_issued_at confirmed_at rejected_at reject_reason email first_names last_names residence_state power_backup power_backup_other age avail_9_to_6 has_stable_internet has_android has_computer id_recheck_due_ve id_recheck_note id_recheck_by id_recheck_set_at','SELECT INSERT UPDATE'),
         ('staff_bindings','id profile_id account_id slot bound_by started_at ended_at ended_by end_reason','SELECT INSERT UPDATE'),
         ('staff_requests','id binding_id requested_by requested_at decision decided_by decided_at','SELECT INSERT UPDATE'),
         ('staff_documents','profile_id field ciphertext version','SELECT INSERT UPDATE'),
@@ -544,7 +571,7 @@ BEGIN
         SELECT FROM pg_attribute WHERE attrelid='public.users'::regclass AND attname='must_change_password' AND attnotnull AND NOT attisdropped)
        OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_lead_codes'::regclass AND contype='p'
            AND pg_get_constraintdef(oid)='PRIMARY KEY (lead_id, country)') THEN
-        RAISE EXCEPTION 'Invalid staff v8 runtime or portal contract';
+        RAISE EXCEPTION 'Invalid staff v9 runtime or portal contract';
     END IF;
     IF (SELECT count(*) FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass
         AND convalidated AND contype='c' AND conname IN ('staff_stage','staff_confirmed','staff_disabled','staff_trained',

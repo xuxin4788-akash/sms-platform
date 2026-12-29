@@ -23,6 +23,19 @@ def photo(upload, edge=2000, quality=90):
         return out.getvalue()
 
 
+def thumbnail(raw, edge=640, quality=72):
+    if len(raw) <= 80 * 1024:
+        return raw
+    with Image.open(io.BytesIO(raw), formats=['JPEG']) as image:
+        image.draft('RGB', (edge, edge))
+        image.thumbnail((edge, edge))
+        clean = ImageOps.exif_transpose(image).convert('RGB')
+        clean.info.clear()
+        out = io.BytesIO()
+        clean.save(out, format='JPEG', quality=quality, progressive=True)
+        return out.getvalue()
+
+
 def normalize(upload, **options):
     try:
         return photo(upload, **options)

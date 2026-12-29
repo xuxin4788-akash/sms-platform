@@ -1,4 +1,4 @@
-"""Install the same additive staff v8 schema in both test database engines."""
+"""Install the same additive staff v9 schema in both test database engines."""
 from pathlib import Path
 
 
@@ -7,8 +7,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy' / 'install-staff.sql'
 
 def contract():
     sql = SCRIPT.read_text().split('-- BEGIN STAFF CONTRACT')[1].split('-- END STAFF CONTRACT')[0]
-    if not all(name in sql for name in ('staff_duty_schedules','staff_duty_change_requests','staff_duty_one_pending','staff_handover_log','staff_handover_team_day','version=8','staff_apply_capture_tokens','staff_apply_capture_link','staff_change_attachments','staff_correction_one_active','staff_change_identity_pending','staff_capture_tokens','staff_capture_profile')):
-        raise RuntimeError('Incomplete staff v8 contract')
+    if not all(name in sql for name in ('staff_duty_schedules','staff_duty_change_requests','staff_duty_one_pending','staff_handover_log','staff_handover_team_day','version=9','staff_recheck_date','due_date_ve','provisional_until_ve','staff_apply_capture_tokens','staff_apply_capture_link','staff_change_attachments','staff_correction_one_active','staff_change_identity_pending','staff_capture_tokens','staff_capture_profile')):
+        raise RuntimeError('Incomplete staff v9 contract')
     return sql
 
 
@@ -48,6 +48,8 @@ def _install(db):
                 db.execute(sql)
 
     if db.db_type == 'sqlite':
+        recheck = script.split('ALTER TABLE staff_profiles\n    ADD COLUMN IF NOT EXISTS id_recheck_due_ve',1)[1].split(';',1)[0]
+        additions_v9 = ('id_recheck_due_ve'+recheck).split(',\n    ADD COLUMN IF NOT EXISTS ')
         def existing(table):
             return {r[1] for r in db.conn.execute(f'PRAGMA table_info({table})')}
         if 'must_change_password' not in existing('users'):
@@ -72,6 +74,8 @@ def _install(db):
         if columns and not {'country','email'} <= set(columns):
             ddl = after.split(';',1)[0].replace('staff_profiles ', 'staff_profiles_v3 ')
             db.execute(ddl)
+            for column in additions_v9:
+                db.execute('ALTER TABLE staff_profiles_v3 ADD COLUMN '+column)
             target = {row[1] for row in db.conn.execute('PRAGMA table_info(staff_profiles_v3)')}
             if set(columns) - target:
                 raise RuntimeError('Unexpected profile columns, refusing lossy migration')
@@ -108,6 +112,12 @@ def _install(db):
     if db.db_type == 'postgres':
         db.execute(script.split('-- PG INVARIANTS')[1].split('-- END PG INVARIANTS')[0])
     else:
+        for column in additions_v9:
+            if column.split()[0] not in existing('staff_profiles'):
+                db.execute('ALTER TABLE staff_profiles ADD COLUMN '+column)
+        db.execute(next(line for line in script.splitlines() if line.startswith('CREATE INDEX IF NOT EXISTS staff_recheck_due ')))
+        if 'due_date_ve' not in existing('staff_profile_corrections'):
+            db.execute('ALTER TABLE staff_profile_corrections ADD COLUMN due_date_ve TEXT')
         fields = {'photo_object_key':'TEXT','photo_mime':'TEXT','photo_size_bytes':'BIGINT',
                   'photo_sha256':'TEXT','photo_captured_at':'TIMESTAMP'}
         table = 'staff_profile_change_requests'
@@ -142,7 +152,7 @@ def _check_capture(conn, fields):
     keys = {(r[3],r[2],r[4]) for r in conn.execute('PRAGMA foreign_key_list(staff_capture_tokens)')}
     idx = [(r[2],r[3]) for r in conn.execute('PRAGMA index_xinfo(staff_capture_profile)') if r[5]]
     ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='staff_capture_tokens'").fetchone()[0]
-    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=8
+    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=9
             or "CHECK(purpose IN ('payout_photo','portrait','front'))" not in ddl
             or columns('staff_capture_tokens')!=expected or any(requests[k]!=(kind,0) for k,kind in fields.items())
             or not {('id',),('token_hash',),('object_key',)} <= unique

@@ -9,6 +9,7 @@ def contract():
     sql = SCRIPT.read_text().split('-- BEGIN CONTRACT')[1].split('-- END CONTRACT')[0]
     for name in (
         'case_stage_client_code_ci',
+        'case_rule_active_unarchived',
         'case_stages',
         'case_account_stages',
         'case_live_account_stage',
@@ -25,8 +26,8 @@ def init(db, *, runtime=False):
         db.executescript(script)
         db.commit()  # Sync driver transaction state after the installer's COMMIT.
         return
-    if db.execute("SELECT max(version) AS v FROM module_migrations WHERE module='staff'").fetchone()['v'] not in (5, 6, 7, 8):
-        raise ValueError('Expected staff v5/v6/v7/v8')
+    if db.execute("SELECT max(version) AS v FROM module_migrations WHERE module='staff'").fetchone()['v'] not in (5, 6, 7, 8, 9):
+        raise ValueError('Expected staff v5/v6/v7/v8/v9')
     shared, pg = script.split('-- END CASES')
     legacy = False
     if db.db_type == 'sqlite':
@@ -45,6 +46,12 @@ def init(db, *, runtime=False):
     if db.db_type == 'postgres':
         db.execute(pg.split('REVOKE ALL')[0])
     else:
+        fields = {r['name'] for r in db.execute('PRAGMA table_info(case_rule_versions)').fetchall()}
+        if 'archived_at' not in fields:
+            db.execute('''ALTER TABLE case_rule_versions ADD COLUMN archived_at TIMESTAMP
+                        CONSTRAINT case_rule_active_unarchived CHECK(NOT (is_active AND archived_at IS NOT NULL))''')
+        if 'archived_by' not in fields:
+            db.execute('ALTER TABLE case_rule_versions ADD COLUMN archived_by INTEGER REFERENCES users(id)')
         if legacy:
             db.execute("INSERT INTO case_stages SELECT *,NULL FROM v1_stages")
             db.execute("INSERT INTO case_account_stages SELECT * FROM v1_assignments")

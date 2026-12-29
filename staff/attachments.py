@@ -139,6 +139,9 @@ def allowed(db,user,p,permissions):
 
 
 def binary(field,data,mime):
+    if mime == 'image/jpeg' and field != 'identity' and request.args.getlist('variant') == ['thumb']:
+        from .photos import thumbnail
+        data = thumbnail(data)
     suffix = 'pdf' if mime=='application/pdf' else 'jpg'
     response = send_file(BytesIO(data),mimetype=mime,download_name=f'{field}.{suffix}',
                          conditional=False,etag=False)

@@ -35,15 +35,15 @@ try:
     from payroll.schema import contract as payroll_contract
     c.execute(payroll_contract())
     print("工资逐日明细账 v3 字段、外键、索引与最小权限检查通过")
-    print("分案与回款 v2 权限、规则冻结及去重索引检查通过")
-    print("档案 v8 全部字段、权限及索引契约通过")
+    print("分案与回款 v3 权限、规则冻结及去重索引检查通过")
+    print("档案 v9 全部字段、权限及索引契约通过")
     specs={
       'staff_duty_schedules':'team_id profile_id work_date_ve status updated_by updated_at',
       'staff_duty_change_requests':'id team_id profile_id lead_id work_date_ve previous_status requested_status reason status requested_by requested_at reviewed_by reviewed_at review_note',
       'staff_handover_log':'id team_id lead_id work_date_ve event_type account_id from_profile_id to_profile_id actor_id checked_in password_rotated note occurred_at',
-      'staff_profiles':'id number full_name team_id lead_id enabled revision created_by created_at country portal_user_id payout_method payout_account payout_confirmed_at resigned_at resign_reason resigned_by portal_access_until',
-      'staff_profile_change_requests':'id profile_id team_id requested_by status changes_json previous_json note reviewed_by review_note created_at reviewed_at photo_object_key photo_mime photo_size_bytes photo_sha256 photo_captured_at request_kind correction_id identity_ciphertext identity_hash previous_meta_json',
-      'staff_profile_corrections':'id profile_id team_id requested_by status fields_json reason created_at updated_at closed_at closed_by',
+      'staff_profiles':'id number full_name team_id lead_id enabled revision created_by created_at country portal_user_id payout_method payout_account payout_confirmed_at resigned_at resign_reason resigned_by portal_access_until id_recheck_due_ve id_recheck_note id_recheck_by id_recheck_set_at',
+      'staff_profile_change_requests':'id profile_id team_id requested_by status changes_json previous_json note reviewed_by review_note created_at reviewed_at photo_object_key photo_mime photo_size_bytes photo_sha256 photo_captured_at request_kind correction_id identity_ciphertext identity_hash previous_meta_json provisional_until_ve',
+      'staff_profile_corrections':'id profile_id team_id requested_by status fields_json reason created_at updated_at closed_at closed_by due_date_ve',
       'staff_change_attachments':'id request_id profile_id field storage object_key mime size_bytes sha256 version uploaded_by uploaded_at promoted_at deleted_at',
       'staff_apply_capture_tokens':'id token_hash viewer_hash invite_link_id purpose expires_at used_at object_key mime size_bytes sha256 version captured_at created_at',
       'staff_capture_tokens':'id token_hash profile_id team_id created_by purpose expires_at used_at object_key mime size_bytes sha256 captured_at created_at',
@@ -82,7 +82,7 @@ try:
     key=os.getenv('STAFF_DOCUMENT_KEY','')
     print('档案字段、表权限和五项索引检查',ok)
     if not ok:
-        raise RuntimeError('Invalid staff v8 schema')
+        raise RuntimeError('Invalid staff v9 schema')
     print('证件密钥格式及分机密钥区分检查',bool(re.fullmatch('[a-fA-F0-9]{64}',key)) and key.lower()!=os.getenv('EXTENSION_KEY','').lower())
     db.rollback()
     db.close()

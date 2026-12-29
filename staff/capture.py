@@ -63,6 +63,11 @@ def lookup(db,*,token=None,cid=None):
 
 def allow_front(db, person):
     order = profile.open_order(db, person)
+    if person['id_recheck_due_ve'] and not order and not db.execute(
+            """SELECT 1 FROM staff_profile_change_requests WHERE profile_id=? AND status='pending'
+               UNION ALL SELECT 1 FROM staff_profile_corrections WHERE profile_id=? AND status='submitted'""",
+            (person['id'],person['id'])).fetchone():
+        return
     if not (order and 'front' in order['fields']) and 'front' not in profile.missing_fields(db, person):
         raise StaffError(403)
 
@@ -82,8 +87,7 @@ def claim(db,p,cid,field):
     return row
 
 
-def consume_attachment(db,p,cid,field,rid,actor):
-    row = claim(db,p,cid,field)
+def consume_attachment(db,p,row,field,rid,actor):
     key = row['object_key']
     version = key.rsplit('/',1)[-1]
     storage.checked_key(dict(row,field=field,version=version))
@@ -222,8 +226,13 @@ def install(app,get_db,login_required,own,managed,current_user):
         if not row:
             raise StaffError(404)
         def check():
-            if managed(db,row['profile_id'],True)[0]['team_id']!=row['team_id']:
+            profile.preview_actor(db,row['team_id'])
+            if managed(db,row['profile_id'])['team_id']!=row['team_id']:
                 raise StaffError(403)
+            if not db.execute('''SELECT 1 FROM staff_profile_change_requests
+                    WHERE id=? AND profile_id=? AND team_id=? AND status=? AND photo_object_key=?''',
+                    (rid,row['profile_id'],row['team_id'],row['status'],row['photo_object_key'])).fetchone():
+                raise StaffError(409)
         if managed(db,row['profile_id'])['team_id']!=row['team_id']:
             raise StaffError(403)
         return preview(db,row,check,'photo_')

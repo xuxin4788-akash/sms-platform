@@ -1,4 +1,4 @@
--- Run with psql -X -v ON_ERROR_STOP=1 as owner, after staff v5/v6/v7/v8.
+-- Run with psql -X -v ON_ERROR_STOP=1 as owner, after staff v5/v6/v7/v8/v9.
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL lock_timeout='5s';
@@ -99,7 +99,14 @@ INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',1,CURRE
  ON CONFLICT(module,version) DO NOTHING;
 INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',2,CURRENT_TIMESTAMP)
  ON CONFLICT(module,version) DO NOTHING;
+INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',3,CURRENT_TIMESTAMP)
+ ON CONFLICT(module,version) DO NOTHING;
 -- END CASES
+ALTER TABLE case_rule_versions
+ ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP,
+ ADD COLUMN IF NOT EXISTS archived_by INTEGER REFERENCES users(id);
+ALTER TABLE case_rule_versions DROP CONSTRAINT IF EXISTS case_rule_active_unarchived,
+ ADD CONSTRAINT case_rule_active_unarchived CHECK(NOT (is_active AND archived_at IS NOT NULL));
 ALTER TABLE case_stages ADD COLUMN IF NOT EXISTS client_id TEXT;
 ALTER TABLE case_stages DROP CONSTRAINT IF EXISTS case_stages_team_id_code_key;
 DROP INDEX IF EXISTS case_stage_code_ci;
@@ -130,6 +137,15 @@ BEGIN
       AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (team_id, client_id) REFERENCES %case_clients(team_id, id)')
     OR to_regclass('case_stage_code_ci') IS NOT NULL OR to_regclass('case_stages_team_id_code_key') IS NOT NULL
  THEN RAISE EXCEPTION 'Invalid cases stage ownership'; END IF;
+ IF (SELECT count(*) FROM pg_attribute WHERE attrelid='case_rule_versions'::regclass
+     AND NOT attisdropped AND NOT attnotnull AND ((attname='archived_at' AND atttypid='timestamp'::regtype)
+     OR (attname='archived_by' AND atttypid='integer'::regtype)))<>2
+    OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_rule_versions'::regclass
+     AND convalidated AND pg_get_constraintdef(oid)='FOREIGN KEY (archived_by) REFERENCES users(id)')
+    OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_rule_versions'::regclass AND convalidated
+     AND conname='case_rule_active_unarchived' AND pg_get_expr(conbin,conrelid)='(NOT (is_active AND (archived_at IS NOT NULL)))') THEN
+   RAISE EXCEPTION 'Invalid rule archive contract';
+ END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='case_rule_versions'::regclass
      AND tgname='case_rule_frozen' AND tgenabled IN ('O','A')) THEN
    RAISE EXCEPTION 'Missing immutable rule trigger';
@@ -153,10 +169,10 @@ BEGIN
      AND indnkeyatts=2) THEN
     RAISE EXCEPTION 'Invalid account stage indexes';
  END IF;
- IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8) THEN
-   RAISE EXCEPTION 'Expected staff v5/v6/v7/v8';
+ IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8,9) THEN
+   RAISE EXCEPTION 'Expected staff v5/v6/v7/v8/v9';
  END IF;
- IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 2 THEN
+ IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 3 THEN
    RAISE EXCEPTION 'Invalid cases version';
  END IF;
  IF has_schema_privilege('sms_runtime',current_schema(),'CREATE') OR has_database_privilege('sms_runtime',current_database(),'CREATE') THEN

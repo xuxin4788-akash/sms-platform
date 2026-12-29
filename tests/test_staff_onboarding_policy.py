@@ -263,13 +263,20 @@ class Onboarding(base.PolicyTest):
         step('teach',pid,3,'return_to_hr',400)
         step('teach',pid,3,'return_to_hr',reason='missing')
         trainer_documents(403)
-        step('hr',pid,4,'hr_approve')
-        self.assertEqual(step('teach',pid,5,'training_confirm')['issued_number'],'TR-0001')
+        step('hr',pid,4,'hr_approve',400,provisional_id=True,clear_provisional_id=True)
+        step('hr',pid,4,'hr_approve',provisional_id=True)
+        self.assertTrue(call('teach',C+'/'+pid)['provisional_id'])
+        self.assertEqual(step('teach',pid,5,'training_confirm',clear_provisional_id=True)['issued_number'],'TR-0001')
         trainer_documents(200)
+        self.assertFalse(call('teach',C+'/'+pid)['provisional_id'])
         step('teach',pid,6,'retrain')
         assign = dict(team_id=team,lead_id=ids['one'])
         step('teach',pid,7,'training_pass',403,team_id=ids['other'],lead_id=ids['one'])
-        step('teach',pid,7,'training_pass',**assign)
+        step('teach',pid,7,'training_pass',provisional_id=True,**assign)
+        with a.app.app_context():
+            row=a.get_db().execute('SELECT id_recheck_set_at,id_recheck_due_ve FROM staff_profiles WHERE id=?',(pid,)).fetchone()
+            self.assertTrue(row['id_recheck_set_at'])
+            self.assertIsNone(row['id_recheck_due_ve'])
         trainer_documents(403)
         call('one',C,status=403)
         check_channel('boss')
@@ -297,6 +304,11 @@ class Onboarding(base.PolicyTest):
         call('root',K,dict(lead_id=ids['one'],code='a'))
         step('boss',pid,10,'lead_approve',400,lead_id=ids['one'],reason='x'*501)
         self.assertEqual(step('boss',pid,10,'lead_approve',lead_id=ids['one'],reason='Bien')['issued_number'],'A-001')
+        with a.app.app_context():
+            import datetime as dt
+            row=a.get_db().execute('SELECT confirmed_at,id_recheck_due_ve FROM staff_profiles WHERE id=?',(pid,)).fetchone()
+            now=dt.datetime.fromisoformat(str(row['confirmed_at']))
+            self.assertEqual(row['id_recheck_due_ve'],(now+dt.timedelta(days=30,hours=-4)).date().isoformat())
         trainer_documents(403)
         archive,flow = C+'/archive',S+'/retention-summary'
         for who in ('teach','one','member'):
@@ -394,7 +406,7 @@ class Onboarding(base.PolicyTest):
         self.assertFalse(call('teach',hist+'&q=example.org')['history'])
         self.assertNotIn('test@example.org',str(call('teach',hist)))
         from datetime import datetime
-        with a.app.app_context(), patch('staff.workflow.datetime') as clock:
+        with a.app.app_context(), patch('staff.records.datetime') as clock:
             db=a.get_db()
             for hour in (3,4):
                 clock.utcnow.return_value=datetime(2025,2,2,hour)
@@ -448,13 +460,16 @@ class Onboarding(base.PolicyTest):
         other = add()
         step('hr',other,1,'hr_approve')
         pair = [third,other]
-        results = race(lambda i:step(('teach','coach')[i],pair[i],3-i,'training_confirm'))
+        results = race(lambda i:step(('teach','coach')[i],pair[i],3-i,'training_confirm',provisional_id=True))
         self.assertCountEqual([r['issued_number'] for r in results],['TR-0002','TR-0003'])
         for i,item in enumerate(pair):
-            step('teach',item,4-i,'training_pass',**assign)
+            self.assertTrue(call('teach',C+'/'+item)['provisional_id'])
+            step('teach',item,4-i,'training_pass',clear_provisional_id=True,**assign)
         call('root',K,dict(lead_id=ids['one'],code='BB'))
         call('boss',S,dict(action='create',team=team,number='BB-002',full_name='Manual',lead_id=None))
-        results = race(lambda i:step('boss',pair[i],5-i,'lead_approve',lead_id=ids['one']))
+        results = race(lambda i:step('boss',pair[i],5-i,'lead_approve',lead_id=ids['one'],provisional_id=True))
+        for item in pair:
+            self.assertTrue(call('boss',S+'/roster/'+item)['id_recheck_due_ve'])
         self.assertCountEqual([r['issued_number'] for r in results],['BB-003','BB-004'])
         past = call('root',C+'/'+pid)
         self.assertEqual((past['number'],past['training_number']),('A-001','TR-0001'))
@@ -1249,7 +1264,7 @@ class EmployeePortal(base.PolicyTest):
                 self.assertIn('identity',call('boss',C+'/'+pid)['preview_fields'])
                 call('boss',S+'/'+pid+'/attachments/identity')
                 call('other',S+'/'+pid+'/attachments/identity',status=403)
-                approval=dict(action='final_confirm',revision=4)
+                approval=dict(action='final_confirm',revision=4,provisional_id=True,note='test@example.org')
             if missing:
                 call('boss',path,approval,409)
                 call('root',K,dict(country=cc,lead_id=ids['lead'],code='BB'))
@@ -1267,7 +1282,12 @@ class EmployeePortal(base.PolicyTest):
         self.assertEqual(second,'BB-001')
         call('root',K,dict(lead_id=ids['lead'],code='A',next_seq=25))
         call('root',K,dict(lead_id=ids['lead'],code='A',next_seq=2),409)
-        self.assertEqual(hire('ve',3)[1],'A-025')
+        last,number3=hire('ve',3)
+        self.assertEqual(number3,'A-025')
+        with a.app.app_context():
+            row=a.get_db().execute('SELECT id_recheck_due_ve,id_recheck_note FROM staff_profiles WHERE id=?',(last,)).fetchone()
+            self.assertTrue(row['id_recheck_due_ve'])
+            self.assertEqual(row['id_recheck_note'],'***')
         R=S+'/roster'
         P='/api/staff-portal'
         path=R+'/'+pid
@@ -1475,7 +1495,7 @@ class EmployeePortal(base.PolicyTest):
         for name in ('other','staff','coach','lead'):
             self.assertEqual(clients[name].get(photo).status_code,403)
         for name in ('boss','root'):
-            view=clients[name].get(photo)
+            view=clients[name].get(photo+'?variant=thumb')
             self.assertEqual(view.data,preview.data)
             self.assertEqual(view.headers['X-Content-Type-Options'],'nosniff')
             self.assertIn('no-store',view.headers['Cache-Control'])
@@ -2024,6 +2044,7 @@ class LegacyRoster(base.PolicyTest):
                 self.assertEqual(c.get(path,query_string={'q':q}).status_code,400)
         pending=requests(q='b-001',page_size=1)['requests'][0]
         self.assertTrue(pending['profile_has_pending'])
+        self.assertEqual(pending['existing_fields'],[])
         self.assertEqual(pending['attachment_fields'],['front','portrait'])
         for q in ('%','_','!'):
             self.assertEqual(requests(q=q)['total'],0)
@@ -2174,8 +2195,22 @@ class LegacyRoster(base.PolicyTest):
             request_id=member.get(portal+'me').json['pending_request']['id']
             self.assertEqual(c.post(change+request_id+'/review',json=dict(action='approve')).status_code,200)
         self.assertEqual(ve.post(complete,content_type='multipart/form-data',data=dict(fields)).status_code,201)
-        approve_completion(ve)
+        review=change+ve.get(portal+'me').json['pending_request']['id']+'/review'
+        self.assertEqual(c.post(review,json=dict(action='approve',provisional_id=1)).status_code,400)
+        self.assertEqual(c.post(review,json=dict(action='approve',provisional_id=True)).status_code,200)
         self.assertFalse(missing(ve))
+        deadline=ve.get(portal+'me').json['id_recheck_due_ve']
+        self.assertTrue(deadline)
+        old=requests(status='approved')['requests'][0]
+        self.assertEqual(old['provisional_until_ve'],deadline)
+        self.assertTrue({'identity','front','portrait'}<=set(old['existing_fields']))
+        proof=employee_photos(ve,['front'])
+        early=ve.post(portal+'change-requests',json=proof)
+        self.assertEqual(early.status_code,201,early.json)
+        self.assertEqual(c.get(change+early.json['id']+'/attachments/front?variant=thumb').status_code,200)
+        approve_completion(ve)
+        self.assertIsNone(ve.get(portal+'me').json['id_recheck_due_ve'])
+        self.assertEqual(ve.post(portal+'payout-capture/token',json={'purpose':'front'}).status_code,403)
 
         # Existing ciphertext must not be replaced, even when the fingerprint is missing.
         manual_user = employee('A-010')
@@ -2209,12 +2244,30 @@ class LegacyRoster(base.PolicyTest):
                 AND field='identity'""",(pid,)).fetchone()['ciphertext'],value)
 
 
+class StaffV9Upgrade(base.PolicyTest):
+    def check_policy(self,a):
+        from staff import schema
+        with a.app.app_context():
+            db=a.get_db()
+            db.execute("DELETE FROM module_migrations WHERE module='staff' AND version=9")
+            db.execute("DROP INDEX staff_recheck_due")
+            for table,cols in [('staff_profiles','id_recheck_due_ve id_recheck_note id_recheck_by id_recheck_set_at'),
+                               ('staff_profile_corrections','due_date_ve'),
+                               ('staff_profile_change_requests','provisional_until_ve')]:
+                for col in cols.split():
+                    db.execute(f'ALTER TABLE {table} DROP COLUMN {col}')
+            for _ in range(2):
+                schema.init(db)
+                db.commit()
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],9)
+
+
 class StaffV8Upgrade(base.PolicyTest):
     def check_policy(self,a):
         from staff import schema
         with a.app.app_context():
             db=a.get_db()
-            db.execute("DELETE FROM module_migrations WHERE module='staff' AND version=8")
+            db.execute("DELETE FROM module_migrations WHERE module='staff' AND version>=8")
             db.execute('DROP TABLE staff_apply_capture_tokens')
             db.execute('DROP TABLE staff_capture_tokens')
             ddl=next(q for q in schema.SCRIPT.read_text().split(';') if 'CREATE TABLE IF NOT EXISTS staff_capture_tokens' in q)
@@ -2236,7 +2289,7 @@ class StaffV8Upgrade(base.PolicyTest):
                     SELECT ?,?,id,team_id,team_id,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
                     FROM staff_profiles WHERE id='old'""",(field,field,field))
             db.commit()
-            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],8)
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],9)
 
 
 class StaffV5Upgrade(base.PolicyTest):
@@ -2276,7 +2329,7 @@ class StaffV5Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db)
                 db.commit()
-            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],8)
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],9)
             self.assertEqual(db.execute("SELECT number FROM staff_profiles WHERE id='old'").fetchone()['number'],'OLD')
             self.assertFalse(db.execute("SELECT 1 FROM staff_handover_log").fetchone())
             install(db)

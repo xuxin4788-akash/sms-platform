@@ -5,9 +5,9 @@ SET LOCAL lock_timeout='5s';
 SELECT pg_advisory_xact_lock(hashtext('sms_platform_init_db'));
 DO $requirements$
 BEGIN
- IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8)
- OR (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 2
- THEN RAISE EXCEPTION 'Expected staff v5/v6/v7/v8 and cases v2'; END IF;
+ IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8,9)
+ OR COALESCE((SELECT max(version) FROM module_migrations WHERE module='cases'),0) NOT IN (2,3)
+ THEN RAISE EXCEPTION 'Expected staff v5/v6/v7/v8/v9 and cases v2/v3'; END IF;
 END $requirements$;
 -- BEGIN PAYROLL
 CREATE TABLE IF NOT EXISTS payroll_daily_rates (
@@ -133,8 +133,8 @@ END $legacy$;
 DO $contract$
 DECLARE r record; obj regclass; priv text;
 BEGIN
- IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8)
- OR (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 2
+ IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8,9)
+ OR COALESCE((SELECT max(version) FROM module_migrations WHERE module='cases'),0) NOT IN (2,3)
  OR (SELECT max(version) FROM module_migrations WHERE module='payroll') IS DISTINCT FROM 3
  THEN RAISE EXCEPTION 'Invalid payroll dependencies or version'; END IF;
  IF has_schema_privilege('sms_runtime',current_schema(),'CREATE') OR has_database_privilege('sms_runtime',current_database(),'CREATE')

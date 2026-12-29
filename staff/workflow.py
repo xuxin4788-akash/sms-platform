@@ -1,7 +1,6 @@
 """Onboarding state transitions. Lock users first, profile second, counters last."""
 from auth.session import actor_lock_ids, verify_actor
-from datetime import datetime
-from uuid import uuid4
+from datetime import datetime, timedelta
 
 import business_policy
 from database.locks import lock_users
@@ -9,6 +8,7 @@ from . import application, risk
 from .bindings import close_bindings
 from .directory import leaders, teams
 from .risk import StaffError
+from .records import profile, log
 
 MOVES = {
     'hr_review': {'edit':'hr_review', 'hr_approve':'training_review'},
@@ -46,14 +46,6 @@ def actor_lock(db, user, *ids):
         raise StaffError(403)
 
 
-def profile(db, pid, lock=False):
-    suffix = ' FOR UPDATE' if lock and db.db_type=='postgres' else ''
-    row = db.execute('SELECT * FROM staff_profiles WHERE id=?'+suffix,(pid,)).fetchone()
-    if not row:
-        raise StaffError(404)
-    return dict(row)
-
-
 def has_activity(db,uid):
     return bool(db.execute("""SELECT 1 WHERE EXISTS (SELECT 1 FROM staff_invite_links WHERE recruiter_id=?)
         OR EXISTS (SELECT 1 FROM staff_profiles WHERE recruiter_id=?)
@@ -86,14 +78,6 @@ def lead_valid(db,team,lead):
         raise StaffError(409)
     if lead not in {r['id'] for r in leaders(db, team)}:
         raise StaffError(409)
-
-
-def log(db,p,previous,action,actor,note=None,issued=None):
-    db.execute("""INSERT INTO staff_review_log
-        (id,profile_id,from_stage,to_stage,action,actor,note,target_team_id,target_lead_id,issued_number,occurred_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-        (uuid4().hex,p['id'],previous,p['stage'],action,actor,note,p.get('team_id'),p.get('lead_id'),
-         issued,datetime.utcnow()))
 
 
 def log_hits(db,p,actor,hits):
@@ -160,6 +144,18 @@ def number_lock(db,number):
         db.execute("SELECT pg_advisory_xact_lock(107,hashtext(?))",(number,)).fetchone()
 
 
+def provisional_fields(uid, note, now, confirmed=False):
+    if uid is None:
+        return dict(id_recheck_by=None, id_recheck_set_at=None, id_recheck_note='', id_recheck_due_ve=None)
+    return dict(id_recheck_by=uid, id_recheck_set_at=now,
+                id_recheck_note=risk.redact_note(note or 'Documento vencido: aprobación temporal (30 días)'),
+                id_recheck_due_ve=recheck_date(now) if confirmed else None)
+
+
+def recheck_date(now):
+    return ((now - timedelta(hours=4)).date() + timedelta(days=30)).isoformat()
+
+
 def review(db,user,permissions,pid,data):
     uid,role = user['id'], user['role']
     revision = integer(data,'revision')
@@ -210,6 +206,13 @@ def review(db,user,permissions,pid,data):
         if target not in ('hr_review','lead_review'):
             raise StaffError()
     fields = {'revision','action','reason'}
+    temporary, clear = data.get('provisional_id',False), data.get('clear_provisional_id',False)
+    if action in ('hr_approve','training_confirm','training_pass','lead_approve','final_confirm'):
+        fields.update(('provisional_id','clear_provisional_id','note'))
+        if type(temporary) is not bool or type(clear) is not bool or (temporary and clear):
+            raise StaffError()
+        if temporary:
+            note = risk.redact_note(text(data,'note') or note)
     if action=='edit':
         fields.update(application.INPUTS | {'notes'})
     elif action in ('training_pass','lead_approve','final_confirm'):
@@ -222,6 +225,10 @@ def review(db,user,permissions,pid,data):
         risk.check_profile(db,p)
     now,issued = datetime.utcnow(),None
     changes = dict(stage=target,updated_at=now)
+    if temporary or clear:
+        changes.update(provisional_fields(uid if temporary else None, note, now))
+    if target=='confirmed' and not clear and (temporary or p['id_recheck_set_at']):
+        changes['id_recheck_due_ve'] = recheck_date(now)
     if action=='edit':
         changes.update(application.validate(data,p))
         if 'notes' in data:

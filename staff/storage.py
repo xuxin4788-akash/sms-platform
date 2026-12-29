@@ -1,5 +1,6 @@
 """Private Mexico OSS, with authenticated encryption before transport."""
 import hashlib
+from threading import Lock
 import os
 import re
 from uuid import uuid4
@@ -23,7 +24,7 @@ class OSS:
             aws_access_key_id=access, aws_secret_access_key=secret, region_name=region,
             config=Config(s3={'addressing_style':'virtual'}, signature_version='s3',
                 request_checksum_calculation='when_required',response_checksum_validation='when_required',
-                connect_timeout=3,read_timeout=6,retries={'total_max_attempts':2}))
+                tcp_keepalive=True,max_pool_connections=16,connect_timeout=3,read_timeout=8,retries={'total_max_attempts':2}))
 
     def put(self,key,data):
         self.client.put_object(Bucket=self.bucket,Key=key,Body=data,ContentType='application/octet-stream')
@@ -49,7 +50,12 @@ def configured():
                for key in ('BUCKET','ACCESS_KEY_ID','ACCESS_KEY_SECRET'))
 
 
+_lock = Lock()
+_cached = (None, None)
+
+
 def backend():
+    global _cached
     region = os.getenv('STAFF_OSS_REGION') or REGION
     host = (os.getenv('STAFF_OSS_ENDPOINT') or ENDPOINT).removeprefix('https://').rstrip('/')
     bucket = os.getenv('STAFF_OSS_BUCKET','')
@@ -57,7 +63,13 @@ def backend():
             or not re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]',bucket)):
         raise StaffError(503,UNAVAILABLE)
     try:
-        return OSS(bucket,host,region,os.environ['STAFF_OSS_ACCESS_KEY_ID'],os.environ['STAFF_OSS_ACCESS_KEY_SECRET'])
+        import boto3
+        args = (bucket,host,region,os.environ['STAFF_OSS_ACCESS_KEY_ID'],os.environ['STAFF_OSS_ACCESS_KEY_SECRET'])
+        key = (*args, id(boto3.client))
+        with _lock:
+            if _cached[0] != key:
+                _cached = (key, OSS(*args))
+            return _cached[1]
     except Exception:
         raise StaffError(503,UNAVAILABLE) from None
 

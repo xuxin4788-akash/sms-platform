@@ -1,3 +1,4 @@
+import {previewQueue} from './queue.js';
 import {schedule} from './schedule.js';
 import {mountCapture,captureSlot} from './capture.js';
 import {canEditCodes,codeEditor,warning,warningBar} from './workbench.js';
@@ -119,7 +120,7 @@ function changes(r){
     return proposed(r).map(k=>`<p><strong>${esc(fields[k])}</strong> · ${k in r.changes?show(k,r.previous[k])+' → '+show(k,r.changes[k]):'<span>Adjunto para revisión</span>'}</p>`).join('');
 }
 
-function employeeForm(p){
+function employeeForm(p,early){
     if(!p.can_edit)return '';
     if(p.pending_request){
         const pending=p.pending_request;
@@ -127,8 +128,8 @@ function employeeForm(p){
             <p>${proposed(pending).map(k=>`<span>${esc(fields[k])}</span>`).join(' · ')}</p>
             <button data-cancel="${esc(pending.id)}">Retirar solicitud</button><p role="alert"></p></section>`;
     }
-    const order=p.active_correction,first=!order&&p.missing_fields.length>0;
-    const keys=order?order.fields:first?p.missing_fields:correctionKeys.filter(k=>!['identity','front'].includes(k));
+    const order=p.active_correction,first=!early&&!order&&p.missing_fields.length>0;
+    const keys=early?['front']:order?order.fields:first?p.missing_fields:correctionKeys.filter(k=>!['identity','front'].includes(k));
     const rejected=first&&p.rejected_completion;
     const values={...p,...rejected?.changes};
     const required=first||order?'required':'';
@@ -142,9 +143,9 @@ function employeeForm(p){
         if(k==='payout_account')return payField(p,true)+`<p class="flag">${verify}</p>`+(p.country==='ve'?`<p>${payoutInfo}</p>${captureSlot('payout_photo',fields.payout_account)}`:'');
         return `<label><span>${label}</span><input name="${k}" type="${k==='email'?'email':'text'}" maxlength="${({identity:64,full_name:100,power_backup_other:120,email:254})[k]||64}" value="${k==='identity'?'':esc(values[k])}" ${k==='power_backup_other'&&keys.includes('power_backup')?'':required}></label>`;
     };
-    const heading=order?`<h2 class="flag">El administrador solicita corregir o completar estos datos.</h2>${plain(order.reason)}`:
+    const heading=early?'<h2>Presentar nueva cédula para revisión</h2>':order?`<h2 class="flag">El administrador solicita corregir o completar estos datos.</h2>${plain(order.reason)}`:
         first?`<h2 class="flag">Completa tu ficha personal al iniciar sesión por primera vez</h2>${rejected?plain(rejected.review_note):''}`:
-        '<h2>Solicitar cambios</h2><p>Solo puedes cambiar el documento y su foto por solicitud del administrador.</p>';
+        '<h2>Solicitar cambios</h2>'+(p.id_recheck_due_ve?'':'<p>Solo puedes cambiar el documento y su foto por solicitud del administrador.</p>');
     return `<section class="${order?'staff-returned':''}">${heading}<p>Los cambios se aplicarán tras la aprobación del administrador.</p>
         <form ${first?'data-complete':order?'data-correction':'data-edit'} autocomplete="off"><div class="hire-grid">
         ${keys.map(control).join('')}${keys.includes('power_backup')?control('power_backup_other'):''}
@@ -176,7 +177,7 @@ function bindEmployee(root,p){
         for(const field of ['front','portrait']){
             const ticket=camera(field);
             if(ticket)payload[field+'_capture_id']=ticket.capture_id;
-            else if(!self&&form.querySelector('[data-capture="'+field+'"]'))throw Error(t('Toma las fotos solicitadas.'));
+            else if((!self||field==='front')&&form.querySelector('[data-capture="'+field+'"]'))throw Error(t('Toma las fotos solicitadas.'));
         }
         if(!Object.keys(data).length&&!body.has('resume')&&!payload.portrait_capture_id&&!payload.front_capture_id)
             throw Error(t('Sin cambios'));
@@ -196,11 +197,16 @@ function bindEmployee(root,p){
     });
 }
 
-async function personal(root){
+async function personal(root,early=false){
     if(state.user.must_change_password)return password(root,true);
     const p=await api(portal+'me');
+    const eligible=p.can_edit&&p.id_recheck_due_ve&&!p.pending_request&&!p.active_correction;
+    early=early&&eligible;
     root.innerHTML=`<div class="hire-row"><h1>Mi ficha personal</h1><button data-password>Cambiar contraseña</button></div>
-        ${employeeForm(p)}
+        ${p.id_recheck_due_ve?`<section style="background:#fff3df;color:#8c3800;border-left:4px solid #e57914">
+            <strong>Aprobación temporal. Envía una foto del frente de tu cédula vigente antes de</strong> ${esc(p.id_recheck_due_ve)}
+            ${eligible?`<button data-early>${early?'Cancelar':'Presentar nueva cédula para revisión'}</button>`:''}</section>`:''}
+        ${employeeForm(p,early)}
         ${p.read_only?`<strong class="flag"><span>Consulta de nómina hasta (VE)</span> · ${plain(formatDate(p.portal_access_until))}</strong>`:p.last_day?`<strong class="flag"><span>Baja registrada. Último día de acceso en Venezuela</span> · ${esc(p.last_day)} · <span>El acceso termina al día siguiente.</span></strong>`:''}
         <section><div class="hire-row"><h2>${plain(p.number)} · ${plain(p.full_name)}</h2>${countries[p.country]}
         ${p.has_portrait?'<button data-photo>Foto del empleado</button>':'<small>Sin foto</small>'}
@@ -217,6 +223,7 @@ async function personal(root){
     });
     root.querySelector('[data-password]').onclick=()=>password(root,false);
     if(p.has_portrait)root.querySelector('[data-photo]').onclick=()=>attachments(root,p,true);
+    if(eligible)root.querySelector('[data-early]').onclick=()=>personal(root,!early);
     bindEmployee(root,p);
     const cancel=root.querySelector('[data-cancel]');
     if(cancel)cancel.onclick=async()=>{
@@ -291,19 +298,25 @@ function verification(r){
         </section>${pending&&r.attachment_fields.includes('resume')?media('resume'):''}`;
 }
 
+function recheck(p){
+    const date=p.provisional_until_ve||p.id_recheck_due_ve;
+    if(!date)return '';
+    return `<strong class="${p.id_recheck_overdue?'staff-todo':'staff-review'}" data-recheck>${p.id_recheck_overdue?'<span>Revisión de cédula vencida</span> · ':''}<span>Aprobación temporal · Revisar antes de</span> ${esc(date)}</strong>`;
+}
+
 function reviewCard(r){
-    const pending=r.status==='pending',returned=r.status==='rejected'||r.active_correction;
+    const pending=r.status==='pending',returned=r.status==='rejected'||r.active_correction||r.id_recheck_overdue;
     return `<article class="change-card ${returned?'staff-returned':''}" data-request="${esc(r.id)}" data-profile="${esc(r.profile_id)}">
         <h2>${plain(r.number)} · ${plain(r.full_name)}</h2>
         <strong class="${returned?'staff-todo':pending?'staff-review':''}">${esc(statuses[r.status])}</strong>
         <strong>${esc(kinds[r.request_kind])}</strong> ${r.correction_reason?plain(r.correction_reason):''}
-        ${warning(r.blacklist_alert)}
+        ${recheck(r)}${warning(r.blacklist_alert)}
         ${pending&&'payout_account' in r.changes?'<strong class="flag">Verifica el Binance ID con el titular antes de aprobar.</strong>':''}
         ${changes(r)}${plain(r.note)}
         ${pending?'':`<p><span>Revisado por</span> ${plain(r.reviewed_by_name)} · ${plain(formatDate(r.reviewed_at))} (VE)</p>
             ${plain(r.review_note)}${correction({active_correction:r.active_correction,enabled:r.profile_enabled&&!r.profile_has_pending,requests:[]})}`}
         ${verification(r)}
-        ${pending?`<label>Motivo<input name="note" maxlength="500"></label><button data-op="approve">Aprobar</button><button data-op="reject">Rechazar</button>
+        ${pending?`<label>Motivo<input name="note" maxlength="500"></label><button data-op="approve">Aprobar</button><button data-op="provisional">Aprobar temporalmente (revisión en 30 días)</button><button data-op="reject">Rechazar</button>
         <details ${r.request_kind==='self_change'?'':'open'}><summary>Solicitar corrección</summary>${checkboxes(proposed(r))}
         <button data-op="return">Rechazar y solicitar corrección</button></details>`:''}
         <p role="alert"></p></article>`;
@@ -311,10 +324,10 @@ function reviewCard(r){
 
 function reviews(host,records,done){
     const viewer=state.user,dialog=host.closest('dialog'),controller=new AbortController();
-    const {signal}=controller,urls=new Set(),loaders=new Map();
+    const {signal}=controller,urls=new Set(),loaders=new Map(),schedule=previewQueue(signal);
     const valid=()=>!signal.aborted&&host.isConnected&&viewer===state.user&&(!dialog||dialog.open);
     const visible=new IntersectionObserver(entries=>{
-        for(const {target,isIntersecting} of entries)if(isIntersecting&&valid()){
+        for(const {target,isIntersecting} of entries.sort((a,b)=>a.boundingClientRect.top-b.boundingClientRect.top))if(isIntersecting&&valid()){
             visible.unobserve(target);
             loaders.get(target)?.();
             loaders.delete(target);
@@ -334,11 +347,12 @@ function reviews(host,records,done){
     dialog?.addEventListener('close',dispose,{signal});
     window.addEventListener('pagehide',dispose,{signal});
     const options={signal,cache:'no-store',headers:{'X-Work-User':String(viewer.id)}};
-    async function showFile(slot,url,prior=false){
+    function showFile(...args){return schedule(()=>loadFile(...args));}
+    async function loadFile(slot,url,prior){
         if(!valid())return;
         slot.textContent=t('Cargando documento…');
         try{
-            const response=await fetch(url,options);
+            const response=await fetch(url+'?variant=thumb',options);
             if(!valid())return;
             if(prior&&response.status===404){slot.textContent=t('Sin archivo previo');return;}
             if(!response.ok)throw Error();
@@ -355,7 +369,7 @@ function reviews(host,records,done){
             };
             const field=slot.closest('[data-file],[data-compare]')?.dataset;
             const title=fields[field?.file||field?.compare]||'Foto de verificación (VE)';
-            zoomable(img,blob,title);
+            zoomable(img,blob,title,url);
             img.src=src;
             slot.replaceChildren(img);
         }catch{if(valid())slot.textContent=t('No disponible');}
@@ -369,6 +383,7 @@ function reviews(host,records,done){
             if(!valid()||retry.disabled)return;
             retry.disabled=true;
             const read=async url=>{
+                if(url===current+'identity'&&!r.existing_fields.includes('identity'))return t('Sin registrar');
                 const res=await fetch(url,options);
                 if(res.status===404&&url===current+'identity')return t('Sin registrar');
                 if(!res.ok)throw Error();
@@ -376,14 +391,19 @@ function reviews(host,records,done){
             };
             const paths=[current+'identity'];
             if(pending&&r.has_identity_change)paths.push(path+'/identity');
-            const values=await Promise.allSettled(paths.map(read));
+            const values=await Promise.allSettled(paths.map(url=>schedule(()=>read(url))));
             if(valid())card.querySelector('output').textContent=values.map(v=>v.value||t('No disponible')).join(' → ');
             retry.disabled=false;
         }
         retry.onclick=identity;
+        function prior(el,key){
+            const slot=el.querySelector('[data-current]');
+            if(!r.existing_fields.includes(key)){slot.textContent=t('Sin archivo previo');return;}
+            showFile(slot,current+key,true);
+        }
         function compare(pair){
             const key=pair.dataset.compare;
-            showFile(pair.querySelector('[data-current]'),current+key,true);
+            prior(pair,key);
             showFile(pair.querySelector('[data-new]'),path+'/attachments/'+key);
         }
         const resume=card.querySelector('[data-compare=resume]');
@@ -395,12 +415,12 @@ function reviews(host,records,done){
         loaders.set(card,()=>{
             identity();
             card.querySelectorAll('[data-compare]:not([data-compare=resume])').forEach(compare);
-            card.querySelectorAll('[data-file]').forEach(el=>showFile(el.querySelector('[data-current]'),current+el.dataset.file));
+            card.querySelectorAll('[data-file]').forEach(el=>prior(el,el.dataset.file));
             if(r.has_photo)showFile(card.querySelector('[data-selfie]'),path+'/photo');
         });
         visible.observe(card);
         card.querySelectorAll('[data-op]').forEach(b=>b.onclick=async()=>{
-            const again=b.dataset.op==='return',action=again?'reject':b.dataset.op,note=card.querySelector('[name=note]').value.trim();
+            const temporary=b.dataset.op==='provisional',again=b.dataset.op==='return',action=temporary?'approve':again?'reject':b.dataset.op,note=card.querySelector('[name=note]').value.trim();
             try{
                 if(action==='reject'&&!note)throw Error(t('Escribe el motivo.'));
                 if(again&&!checked(card).length)throw Error(t('Selecciona al menos un campo.'));
@@ -408,7 +428,7 @@ function reviews(host,records,done){
                     !card.querySelector('.payout-compare [data-new] img,.payout-compare [data-file] img')?.naturalWidth))
                     throw Error(t('Espere a que se carguen ambas fotos.'));
                 card.inert=true;
-                await post(path+'/review',{action,note,request_correction:again,correction_fields:checked(card)});
+                await post(path+'/review',{action,note,provisional_id:temporary,request_correction:again,correction_fields:checked(card)});
                 done();
             }catch(err){error.textContent=err.message;}
             finally{card.inert=false;}
@@ -425,7 +445,7 @@ async function detail(root,id,leads,refresh){
         <p data-recruiter-name><span>Reclutador</span> · ${plain(p.recruiter_name)}</p>
         ${warning(p.blacklist_alert)}${activity(p)}
         <button data-files>Ver adjuntos</button> ${state.user.staff_roster?'<button data-documents>Editar documento ID</button>':''}
-        ${correction(p)}${p.requests.map(reviewCard).join('')}
+        ${recheck(p)}${correction(p)}${p.requests.map(reviewCard).join('')}
         ${editor(p,leads)}</section><section><h2>Acceso personal</h2>
         ${p.expired?'Acceso vencido':p.portal_user_id?'<button data-op="reset-password">Restablecer contraseña</button>':p.enabled?'<button data-op="portal">Crear cuenta personal</button>':''}
         ${p.resigned_at&&p.portal_user_id&&p.portal_access_until&&!p.expired?'<button class="danger" data-op="revoke-access">Finalizar acceso ahora</button>':''}
@@ -487,12 +507,12 @@ function table(profiles,lead){
     const columns=['Número de empleado','Nombre','País',...lead?['Fecha de contratación (VE)','Cuentas de trabajo']:['Líder','Reclutador',...Object.values(milestones)],'Telefono','Estado',
         ...lead?['Acciones']:['Binance ID','Acceso personal','Solicitudes','Acciones']];
     return `<div class="roster-scroll"><table><thead><tr>${columns.map(c=>`<th>${c}</th>`).join('')}</tr></thead><tbody>
-        ${profiles.map(p=>`<tr data-person="${esc(p.id)}" class="${!lead&&p.pending?'staff-pending-review':p.password_pending||p.identity_missing||!lead&&p.correction_open?'staff-incomplete':''}">
+        ${profiles.map(p=>`<tr data-person="${esc(p.id)}" class="${p.id_recheck_overdue?'staff-returned':!lead&&p.pending?'staff-pending-review':p.password_pending||p.identity_missing||!lead&&p.correction_open?'staff-incomplete':''}">
             <td>${plain(p.number)}</td><td>${plain(p.full_name)}
             ${!lead&&p.pending?'<strong class="staff-review" data-pending-review>En revisión</strong>':!lead&&p.correction_open?'<strong class="staff-todo" data-correction-open>Corrección pendiente</strong>':''}
             ${p.password_pending?'<strong class="staff-todo" data-password-pending>Sin cambiar clave</strong>':''}
             ${p.identity_missing?'<strong class="staff-todo" data-identity-missing>Sin ID</strong>':''}
-            ${lead?'':warning(p.blacklist_alert)}</td><td>${countries[p.country]}</td>
+            ${lead?'':recheck(p)+warning(p.blacklist_alert)}</td><td>${countries[p.country]}</td>
             ${lead?`<td>${plain(p.confirmed_at)}</td><td>${workNames(p)}</td>`:`<td>${plain(p.lead_name)}</td><td>${plain(p.recruiter_name)}</td><td>${plain(p.training_issued_at)}</td><td>${plain(p.confirmed_at)}</td>`}
             <td>${plain(p.contact_phone)} ${lead&&p.contact_phone?'<button data-copy>Copiar teléfono</button>':''}</td>
             <td><span>${p.enabled?'En plantilla':'Baja'}</span>
@@ -526,6 +546,7 @@ export async function mount(container,page){
         <div data-filters class="hire-actions">
         ${select('status','Estado',{all:'Todos',active:'En plantilla',resigned:'Baja'},'active')}
         ${select('identity','Documento ID',{all:'Todos',missing:'Sin documento ID'})}
+        ${lead?'':select('recheck','Revisión de cédula',{all:'Todos',due:'Revisión pendiente',temporary:'Aprobación temporal'})}
         ${lead?select('portal','Acceso personal',{all:'Todos',must_change:'Cambio de clave pendiente'}):select('country','País',{all:'Todos',...countries})+
             '<label>Líder<select name="lead_id"></select></label>'+
             '<label><span>Reclutador</span><select name="recruiter_id"></select></label>'+
@@ -543,7 +564,7 @@ export async function mount(container,page){
     let reviewStatus='pending',query='',reviewPage=1;
     let generation=0,queue=false,weekly=false;
     function reset(status='active'){
-        for(const k of ['country','lead_id','recruiter_id','payout','portal','identity','pending','correction'])if(fields[k])fields[k].value='all';
+        for(const k of ['country','lead_id','recruiter_id','payout','portal','identity','pending','correction','recheck'])if(fields[k])fields[k].value='all';
         fields.status.value=status;
         fields.q.value='';
     }

@@ -13,6 +13,7 @@ const actions={edit_dates:'Corrección de fechas',apply:'Postulación',create:'R
     lead_approve:'Asignar líder y contratar',return_to_training:'Devolver a capacitación',return_to_hr:'Devolver a RR. HH.',
     final_return:'Devolver al líder',final_confirm:'Emitir número de empleado',reject:'Descartar',
     reassign_lead:'Cambiar líder',attachment_cleanup:'Adjunto eliminado'};
+const provisional=p=>p.provisional_id?'<strong class="staff-todo">Cédula vencida · Aprobación temporal (revisión 30 días después de la contratación)</strong>':'';
 const moves={hr_review:['hr_approve'],training_review:['training_confirm','return_to_hr'],
     in_training:['training_pass','retrain'],lead_review:['lead_approve','return_to_training'],
     final_review:['lead_approve','return_to_training']};
@@ -107,12 +108,14 @@ async function review(root,p,refresh){
     dialog.innerHTML=`<div class="hire-row"><h2>${plain(p.full_name)}</h2>
         <select data-review-lang aria-label="Idioma / 语言" translate="no"><option value="es">Español</option><option value="zh">中文</option></select>
         <button data-close>Cerrar</button></div>
-        ${warning(p.blacklist_alert)}<div class="steps">${Object.keys(moves).filter(k=>k!=='final_review'||p.stage===k).map(k=>`<span aria-current="${p.stage===k}">${stages[k]}</span>`).join('')}</div>
+        ${provisional(p)}${warning(p.blacklist_alert)}<div class="steps">${Object.keys(moves).filter(k=>k!=='final_review'||p.stage===k).map(k=>`<span aria-current="${p.stage===k}">${stages[k]}</span>`).join('')}</div>
         <div class="split"><section><strong>${stages[p.stage]}</strong> · ${stamp(p.created_at)}
         ${channel(p)} · ${p.country==='bo'?'Bolivia':'Venezuela'}${activity(p)}<p>${plain(p.number||p.training_number)}</p>${milestones(p)}${flags(p)}
         ${p.history?.length?`<h3>Otras postulaciones</h3>${p.history.map(h=>`<p>${stamp(h.created_at)} · <b>${stages[h.stage]}</b> ${plain(h.reject_reason||'')}</p>`).join('')}`:''}
         <dl>${answers}</dl><p>${plain(p.notes||'')}</p>
         ${choices.length?`<form><div data-placement></div>
+        <label><input type="checkbox" name="provisional_id">Cédula vencida · Aprobación temporal (revisión 30 días después de la contratación)</label>
+        ${p.provisional_id?'<label><input type="checkbox" name="clear_provisional_id">Cédula vigente verificada · Quitar aprobación temporal</label>':''}
         <textarea name="reason" maxlength="500" placeholder="Comentario o motivo (opcional al aprobar, obligatorio al devolver o descartar)"></textarea>
         <div class="hire-actions">${[...choices,'reject'].map((k,i)=>`<button class="${i===0?'primary':k==='reject'?'danger':''}" value="${k}">${actions[k]}</button>`).join('')}</div></form>`:''}
         <p role="alert"></p><h3>Historial de revisión</h3>${eventList(p.events)}
@@ -130,11 +133,17 @@ async function review(root,p,refresh){
     preview(dialog,p);
     const form=dialog.querySelector('form'), error=dialog.querySelector('[role=alert]');
     if(!form) return;
+    for(const box of form.querySelectorAll('[name$="provisional_id"]'))box.onchange=()=>{
+        if(box.checked)for(const other of form.querySelectorAll('[name$="provisional_id"]'))if(box!==other)other.checked=false;
+    };
     form.onsubmit=async e=>{
         e.preventDefault();
         if(form.inert||!e.submitter) return;
         const action=e.submitter.value, reason=form.elements.reason.value.trim();
         const body={action,revision:p.revision,reason};
+        if(['hr_approve','training_confirm','training_pass','lead_approve','final_confirm'].includes(action)){
+            for(const key of ['provisional_id','clear_provisional_id'])if(form.elements[key]?.checked)body[key]=true;
+        }
         if(['return_to_hr','return_to_training','reject','final_return'].includes(action)&&!reason){
             error.textContent='Escribe el motivo.';return;
         }
@@ -316,7 +325,7 @@ export function mount(root){
                     owner=rh?.value||'';
                     const rows=candidates.filter(p=>(!selected||p.stage===selected)&&(!owner||String(p.recruiter_id)===owner));
                     get('.hire-list').innerHTML=rows.map(p=>`<button class="person" data-person="${esc(p.id)}">
-                        <strong>${plain(p.full_name)}</strong>${warning(p.blacklist_alert)}${feedback(p.latest_feedback)}${channel(p)}<span>${stages[p.stage]}</span>
+                        <strong>${plain(p.full_name)}</strong>${provisional(p)}${warning(p.blacklist_alert)}${feedback(p.latest_feedback)}${channel(p)}<span>${stages[p.stage]}</span>
                         ${plain(p.training_number||'')}${milestones(p)}<small>${stamp(p.created_at)}</small>${flags(p)}</button>`).join('')||'Sin solicitudes';
                     handle('[data-person]',async d=>{
                         const p=await request('candidates/'+d.person);

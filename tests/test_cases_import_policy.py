@@ -227,6 +227,8 @@ class Cases(base.PolicyTest):
         call('rules/' + second['id'] + '/activate', {})
         path = 'imports/' + batch['id']
         call(path, status=403, who='other')
+        call('rules/' + first['id'] + '/archive', {})
+        upload(csv+b'\n',rule_version_id=first['id'],status=409)
         detail = call(path)
         self.assertEqual(detail['batch']['rule_version_id'], first['id'])
         self.assertEqual(len(detail['issues']), 2)
@@ -859,6 +861,28 @@ class Analytics(base.PolicyTest):
         self.assertEqual(req(mixed + '&country=bo')['summary']['bonus_micros'], 3)
 
 
+        prior = req(mixed + '&rule_version_id=' + rid)
+        source = next(r for r in req('rules')['rules'] if r['id']==rid)
+        changed = dict(entries[0], bucket='NEW')
+        target = dict(draft, client_id=None, spec=dict(mode='interval',entries=[changed]))
+        req('rules/'+rid+'/archive', {}, status=409)
+        replaced = req('rules', dict(target,replace_version_id=rid),status=201)
+        self.assertTrue(replaced['is_active'])
+        self.assertGreater(replaced['version'],source['version'])
+        self.assertNotIn(rid,[r['id'] for r in req('rules')['rules']])
+        old = next(r for r in req('rules?include_archived=1')['rules'] if r['id']==rid)
+        self.assertTrue(old['archived_at'] and old['archived_by']==team and not old['is_active'])
+        self.assertEqual(req(mixed+'&rule_version_id='+rid),prior)
+        req('rules/'+rid+'/activate',{},status=409)
+        req('rules',dict(target,replace_version_id=rid),status=409)
+        path='rules/'+replaced['id']
+        for action in ('deactivate','deactivate','archive','archive'):
+            req(path+'/'+action,{})
+        fresh=req('rules',dict(target,activate_new=True),status=201)
+        req('rules/'+fresh['id']+'/archive',dict(deactivate=True))
+        req('rules/'+fresh['id']+'/activate',{},status=409)
+
+
 class Cleaning(unittest.TestCase):
     def test_ambiguous_amounts_and_serial_bounds(self):
         for raw in ('1,000', '$5,000', '1.000'):
@@ -1325,10 +1349,25 @@ class CasesV2Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db, runtime=True)
                 db.commit()
+            db.execute("DELETE FROM module_migrations WHERE module='cases' AND version=3")
+            for column in ('archived_at','archived_by'):
+                db.execute('ALTER TABLE case_rule_versions DROP COLUMN '+column)
+            db.execute('''INSERT INTO case_rule_versions
+                (id,team_id,kind,version,name,spec_json,is_active,created_by,created_at)
+                VALUES ('old',?,'bonus_tiers',1,'old','{}',TRUE,?,CURRENT_TIMESTAMP)''',(owner,owner))
+            db.commit()
+            for _ in range(2):
+                schema.init(db,runtime=True)
+                db.commit()
+            self.assertIsNone(db.execute("SELECT archived_at FROM case_rule_versions WHERE id='old'").fetchone()['archived_at'])
+            for update in ("name='changed'","archived_at=CURRENT_TIMESTAMP"):
+                with self.assertRaises(Exception):
+                    db.execute("UPDATE case_rule_versions SET "+update+" WHERE id='old'")
+                db.rollback()
             versions = db.execute(
                 "SELECT version FROM module_migrations WHERE module='cases' ORDER BY version"
             ).fetchall()
-            self.assertEqual([r['version'] for r in versions], [1, 2])
+            self.assertEqual([r['version'] for r in versions], [1, 2, 3])
             self.assertEqual(
                 db.execute(
                     """SELECT count(*) AS n FROM case_stages s JOIN case_account_stages h

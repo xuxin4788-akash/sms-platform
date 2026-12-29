@@ -224,7 +224,7 @@ def install(app,get_db,login_required,admin_required,permissions):
                                       (pid,*args)).fetchone()
             if not reviewer:
                 return jsonify(id=pid,full_name=person['full_name'],stage=person['stage'],
-                               preview_fields=sorted(fields),can_review=False,preview_only=True)
+                               provisional_id=bool(person['id_recheck_set_at']),preview_fields=sorted(fields),can_review=False,preview_only=True)
         else:
             where,args = flow.scope(db,user,permissions)
         if request.args.get('history')=='1' and not pid:
@@ -232,7 +232,7 @@ def install(app,get_db,login_required,admin_required,permissions):
         if not pid and 'recruiter_id' in request.args:
             where = f'({where}) AND recruiter_id=?'
             args = (*args,integer({'id':request.args.get('recruiter_id',type=int)},'id'))
-        cols = 'id,recruiter_id,country,full_name,training_number,training_issued_at,confirmed_at,stage,revision,team_id,lead_id,created_at'
+        cols = 'id,id_recheck_set_at,recruiter_id,country,full_name,training_number,training_issued_at,confirmed_at,stage,revision,team_id,lead_id,created_at'
         if role in ('hr_recruiter','admin'):
             cols+=',number,notes,reject_reason,'+','.join(application.COLUMNS)
         elif role=='trainer':
@@ -248,6 +248,7 @@ def install(app,get_db,login_required,admin_required,permissions):
 
         def present(row,alerts):
             result = application.present(row)
+            result['provisional_id'] = bool(result.pop('id_recheck_set_at'))
             if manager:
                 result.pop('phone_hash')
                 result.pop('identity_hash')

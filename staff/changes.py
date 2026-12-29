@@ -177,7 +177,8 @@ def validate_submission(db, p, kind, cid, values, files, confirmed, camera):
         if not required:
             raise StaffError(409)
     else:
-        if not fields or fields - SELF_FIELDS:
+        allowed = SELF_FIELDS | ({'front'} if p['id_recheck_due_ve'] else set())
+        if not fields or fields - allowed:
             raise StaffError()
         required = None
     data = dict(values)
@@ -219,7 +220,7 @@ def submit(db, kind, cid=None):
     camera = data.pop('capture_id', None)
     photos = {k:data.pop(k+'_capture_id') for k in ('front','portrait') if k+'_capture_id' in data}
     values = data['changes'] if set(data) == {'changes'} else data
-    if set(request.files) - {'resume'} or (kind == 'self_change' and 'front' in photos):
+    if set(request.files) - {'resume'}:
         raise StaffError()
     if (any(not capture.valid_capture_id(v) for v in photos.values()) or
             isinstance(camera, str) and not capture.valid_capture_id(camera)):
@@ -245,6 +246,8 @@ def submit(db, kind, cid=None):
             if cleaned
             else None
         )
+        # Claim before inserting the pending request, while holding the profile lock.
+        claimed = {field: capture.claim(db, fresh, ticket, field) for field, ticket in photos.items()}
         if not db.execute(
             """INSERT INTO staff_profile_change_requests
             (id,profile_id,team_id,requested_by,status,changes_json,previous_json,note,created_at,
@@ -271,7 +274,7 @@ def submit(db, kind, cid=None):
             attachments.audit(db, p['id'], actor, 'identity')
         if 'payout_account' in changes and p['country'] == 've':
             capture.consume(db, fresh, camera, rid)
-        for field, ticket in photos.items():
+        for field, ticket in claimed.items():
             capture.consume_attachment(db, fresh, ticket, field, rid, actor)
         if cid:
             transition(db, fresh, cid, 'open', 'submitted')
@@ -301,7 +304,7 @@ def proposed_identity(row):
     return cleaned
 
 
-def approve(db, p, row):
+def approve(db, p, row, provisional=None):
     active(p)
     previous = json.loads(row['previous_json'])
     meta = json.loads(row['previous_meta_json'])
@@ -348,6 +351,10 @@ def approve(db, p, row):
         )
         db.execute('UPDATE staff_change_attachments SET promoted_at=? WHERE id=?', (now, r['id']))
         attachments.audit(db, p['id'], actor, r['field'])
+    if provisional:
+        changes.update(provisional)
+    elif 'front' in meta:
+        changes.update(workflow.provisional_fields(None, '', now))
     profile.modify(db, p, changes)
 
 
@@ -444,8 +451,13 @@ def install(app, get_db, login_required, managed):
     @login_required
     def change_identity(rid):
         db = get_db()
-        p, row = pending(db, rid)
+        p, row = pending(db, rid, False)
+        db.rollback()
         value = proposed_identity(row)
+        profile.preview_actor(db, p["team_id"])
+        fresh, latest = pending(db, rid, False)
+        if fresh['id'] != p['id'] or latest['identity_ciphertext'] != row['identity_ciphertext']:
+            raise StaffError(409)
         attachments.audit(db, p['id'], g.user['id'], 'identity', 'view')
         db.commit()
         return jsonify(value=value)
@@ -464,7 +476,14 @@ def install(app, get_db, login_required, managed):
             raise StaffError(404)
         db.rollback()
         raw, mime = storage.read(row)
-        pending(db, rid)
+        profile.preview_actor(db, p["team_id"])
+        fresh, _ = pending(db, rid, False)
+        if fresh['id'] != p['id'] or not db.execute(
+            '''SELECT 1 FROM staff_change_attachments WHERE id=? AND request_id=? AND profile_id=?
+               AND field=? AND version=? AND deleted_at IS NULL AND promoted_at IS NULL''',
+            (row['id'], rid, p['id'], field, row['version']),
+        ).fetchone():
+            raise StaffError(409)
         attachments.audit(db, p['id'], g.user['id'], field, 'view')
         db.commit()
         return attachments.binary(field, raw, mime)
@@ -477,6 +496,9 @@ def install(app, get_db, login_required, managed):
         data = profile.payload()
         decision = data.get('action')
         again = data.get('request_correction', False)
+        temporary = data.get('provisional_id', False)
+        if type(temporary) is not bool or temporary and (again or decision != 'approve'):
+            raise StaffError()
         if decision not in ('approve', 'reject') or type(again) != bool or (again and decision != 'reject'):
             raise StaffError()
         note = risk.redact_note(workflow.text(data, 'note', decision == 'reject'))
@@ -488,7 +510,13 @@ def install(app, get_db, login_required, managed):
         ).rowcount:
             raise StaffError(409)
         if status == 'approved':
-            approve(db, p, row)
+            provisional = None
+            if temporary:
+                provisional = workflow.provisional_fields(g.user['id'], note, datetime.utcnow(), True)
+                db.execute('UPDATE staff_profile_change_requests SET provisional_until_ve=? WHERE id=?',
+                           (provisional['id_recheck_due_ve'],rid))
+                workflow.log(db,p,p['stage'],'id_provisional',g.user['id'],provisional['id_recheck_note'])
+            approve(db, p, row, provisional)
         if row['correction_id']:
             target = 'resolved' if status == 'approved' else ('superseded' if again else 'canceled')
             transition(db, p, row['correction_id'], 'submitted', target)

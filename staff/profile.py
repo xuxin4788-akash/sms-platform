@@ -1,6 +1,6 @@
 """Shared profile validation, mutation and employee session checks."""
 
-from auth.session import actor_lock_ids, verify_actor
+from auth.session import actor_lock_ids, impersonating, verify_actor
 from datetime import datetime
 import json
 import re
@@ -124,6 +124,14 @@ def request_values(raw):
     return values
 
 
+def preview_actor(db, team):
+    # Wait for in-flight reviews before checking status. Other readers remain compatible.
+    # verify_actor already locks both switched actors exclusively. Avoid lock upgrades.
+    if not impersonating():
+        share_users(db, team, g.user['id'])
+    return current_user(db)
+
+
 def current_user(db):
     row = verify_actor(db, g.user)
     if not row:
@@ -176,7 +184,7 @@ def own(db, write=True):
 
 def open_order(db, p):
     row = db.execute(
-        """SELECT id,fields_json,reason,created_at FROM staff_profile_corrections
+        """SELECT id,fields_json,reason,created_at,due_date_ve FROM staff_profile_corrections
         WHERE profile_id=? AND team_id=? AND status='open'""",
         (p['id'], p['team_id']),
     ).fetchone()
@@ -184,6 +192,6 @@ def open_order(db, p):
         return dict(
             id=row['id'],
             fields=json.loads(row['fields_json']),
-            reason=row['reason'],
+            reason=row['reason'],due_date_ve=row['due_date_ve'],
             created_at=row['created_at'],
         )

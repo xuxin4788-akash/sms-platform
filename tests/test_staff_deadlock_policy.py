@@ -84,6 +84,78 @@ class Deadlock(base.PolicyTest):
             self.check_errors()
         if a.get_db_type() == "postgres":
             self.race()
+        self.rechecks()
+
+    def rechecks(self):
+        from staff import rechecks, storage
+        from staff_test_storage import employee_photos, Memory
+
+        a = self.a
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertEqual(workflow.recheck_date(datetime(2026, 2, 1, 3, 59)), "2026-03-02")
+            db.execute("""UPDATE staff_profiles SET id_recheck_due_ve='2026-03-02',
+                        id_recheck_by=?,id_recheck_set_at=CURRENT_TIMESTAMP WHERE id=?""", (self.team,self.pid))
+            db.commit()
+            self.assertEqual(rechecks.materialize_due_id_rechecks(db,now=datetime(2026,3,2,3,59)),0)
+            if db.db_type=="postgres":
+                stats = "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()"
+                count = db.execute(stats).fetchone()["deadlocks"]
+            db.rollback()
+
+        def scan():
+            with a.app.app_context():
+                db = a.get_db()
+                barrier.wait(timeout=10)
+                n = rechecks.materialize_due_id_rechecks(db,now=datetime(2026,3,2,4))
+                db.commit()
+                return n
+
+        if a.get_db_type()=="postgres":
+            barrier=Barrier(3)
+            with ThreadPoolExecutor(3) as pool:
+                self.assertCountEqual([f.result() for f in [pool.submit(scan) for _ in range(3)]],[1,0,0])
+        member, boss = self.client(True), self.client()
+        portal = "/api/staff-portal/"
+        with patch("staff.rechecks.today",return_value="2026-03-02"):
+            order = member.get(portal+"me").json["active_correction"]
+            self.assertEqual(order["fields"],["front"])
+            self.assertEqual(order["due_date_ve"],"2026-03-02")
+            self.assertTrue(boss.get("/api/staff/roster?recheck=due").json["profiles"][0]["id_recheck_overdue"])
+            self.assertEqual(member.get(portal+"me").json["active_correction"]["id"],order["id"])
+        self.enterContext(patch.object(storage,"backend",return_value=Memory()))
+        photos = employee_photos(member,["front"])
+        res = member.post(portal+"corrections/"+order["id"]+"/submit",json=photos)
+        self.assertEqual(res.status_code,201,res.json)
+        path = "/api/staff/change-requests/"+res.json["id"]
+        def preview():
+            return self.client().get(path+"/attachments/front?variant=thumb").status_code
+
+        def approve():
+            return self.client().post(path+"/review",json={"action":"approve"}).status_code
+
+        if a.get_db_type()=="postgres":
+            read = storage.read
+            barrier = Barrier(3,timeout=10)
+            def concurrent_read(row):
+                barrier.wait()
+                return read(row)
+            with patch.object(storage,"read",concurrent_read), ThreadPoolExecutor(3) as pool:
+                self.assertEqual([f.result() for f in [pool.submit(preview) for _ in range(3)]],[200]*3)
+            self.concurrent([preview,approve],[409,200])
+        else:
+            self.assertEqual(approve(),200)
+        with a.app.app_context():
+            db = a.get_db()
+            if db.db_type=="postgres":
+                self.assertEqual(db.execute(stats).fetchone()["deadlocks"],count)
+            p=workflow.profile(db,self.pid)
+            self.assertEqual([p[k] for k in ("id_recheck_due_ve","id_recheck_set_at","id_recheck_by","id_recheck_note")],
+                             [None,None,None,""])
+            self.assertEqual((p["enabled"],p["resigned_at"],p["portal_access_until"],p["portal_user_id"]),
+                             (1,None,None,self.employee))
+            self.assertEqual([r["status"] for r in db.execute(
+                "SELECT status FROM staff_profile_corrections WHERE due_date_ve IS NOT NULL").fetchall()],["resolved"])
 
     def client(self, employee=False):
         c = self.a.app.test_client()

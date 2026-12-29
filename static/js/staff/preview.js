@@ -38,7 +38,8 @@ export function preview(dialog,person){
     dialog.addEventListener('close',dispose,{once:true});
     window.addEventListener('pagehide',dispose,{once:true});
     async function load(key,signal){
-        const response=await fetch('/api/staff/'+person.id+'/attachments/'+key,{
+        const original='/api/staff/'+person.id+'/attachments/'+key;
+        const response=await fetch(original+(key==='identity'?'':'?variant=thumb'),{
             headers:{'X-Work-User':String(viewer.id)},signal,cache:'no-store'});
         if(!response.ok) throw new Error();
         if(key==='identity') return (await response.json()).value;
@@ -46,7 +47,7 @@ export function preview(dialog,person){
         if(signal.aborted||viewer!==state.user||!dialog.open||!['image/jpeg','application/pdf'].includes(blob.type)) throw new Error();
         const url=URL.createObjectURL(blob);
         urls.add(url);
-        return {blob,url,pdf:blob.type==='application/pdf'};
+        return {blob,url,original,pdf:blob.type==='application/pdf'};
     }
     panel.querySelectorAll('[data-preview]').forEach(b=>b.onclick=async()=>{
         clear();
@@ -66,7 +67,7 @@ export function preview(dialog,person){
                     const file=[front,portrait][i].value;
                     if(file){
                         img.src=file.url;
-                        zoomable(img,file.blob,img.alt);
+                        zoomable(img,file.blob,img.alt,file.original);
                     }
                     else {
                         const slot=document.createElement('span');
@@ -81,9 +82,12 @@ export function preview(dialog,person){
                 if(!signal.aborted&&dialog.open&&viewer===state.user)target.textContent=value;
                 return;
             }
-            const {url,pdf}=await load(key,signal);
+            const {url,pdf,blob,original}=await load(key,signal);
             if(signal.aborted) return;
-            if(!pdf) return showImage(target,url);
+            if(!pdf){
+                showImage(target,url);
+                return zoomable(target.querySelector('img'),blob,titles[key],original);
+            }
             showPdf(target,url);
         } catch {
             if(signal.aborted) return;
@@ -119,12 +123,12 @@ function showImage(target,url){
     };
 }
 
-export function zoomable(img,blob,title){
+export function zoomable(img,blob,title,original){
     img.tabIndex=0;
     img.setAttribute('role','button');
     img.alt=window.panelText?.(title)||title;
     img.title=window.panelText?.('Clic para ampliar')||'Clic para ampliar';
-    img.onclick=()=>openPhotoLightbox(img,blob,title,{isBlob:true});
+    img.onclick=()=>openPhotoLightbox(img,blob,title,{isBlob:true,original});
     img.onkeydown=e=>{
         if(e.key==='Enter'||e.key===' '){
             e.preventDefault();
@@ -133,17 +137,21 @@ export function zoomable(img,blob,title){
     };
 }
 
-export function openPhotoLightbox(host,blobOrUrl,title,{isBlob=blobOrUrl instanceof Blob}={}){
+export function openPhotoLightbox(host,blobOrUrl,title,{isBlob=blobOrUrl instanceof Blob,original}={}){
     const dialog=document.createElement('dialog');
     dialog.className='hire photo-lightbox';
     dialog.innerHTML='<header class="hire-row"><strong></strong><button type="button">Cerrar</button></header><section></section>';
     dialog.querySelector('strong').textContent=window.panelText?.(title)||title;
     const url=isBlob?URL.createObjectURL(blobOrUrl):blobOrUrl;
-    const owner=host.closest('dialog');
+    const owner=host.closest('dialog'),viewer=state.user,controller=new AbortController();
+    let full;
     const observer=new MutationObserver(()=>{
         if(!host.isConnected||!dialog.isConnected||!dialog.open)close();
     });
     function close(){
+        if(controller.signal.aborted)return;
+        controller.abort();
+        if(full)URL.revokeObjectURL(full);
         observer.disconnect();
         window.removeEventListener('pagehide',close);
         owner?.removeEventListener('close',close);
@@ -151,6 +159,7 @@ export function openPhotoLightbox(host,blobOrUrl,title,{isBlob=blobOrUrl instanc
         dialog.remove();
         if(isBlob)URL.revokeObjectURL(url);
     }
+    dialog.onclose=close;
     dialog.querySelector('button').onclick=close;
     dialog.oncancel=e=>{e.preventDefault();close();};
     dialog.onclick=e=>{
@@ -164,5 +173,24 @@ export function openPhotoLightbox(host,blobOrUrl,title,{isBlob=blobOrUrl instanc
     dialog.showModal();
     observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['open']});
     showImage(dialog.querySelector('section'),url);
-    dialog.querySelector('img').alt=dialog.querySelector('strong').textContent;
+    const img=dialog.querySelector('img');
+    img.alt=dialog.querySelector('strong').textContent;
+    async function upgrade(){
+        const {signal}=controller;
+        const valid=()=>!signal.aborted&&dialog.open&&host.isConnected&&viewer===state.user;
+        try{
+            const res=await fetch(original,{signal,cache:'no-store',headers:{'X-Work-User':String(viewer.id)}});
+            if(!res.ok||!valid())return;
+            const blob=await res.blob();
+            if(blob.type!=='image/jpeg'||!valid())return;
+            const ready=new Image();
+            ready.src=full=URL.createObjectURL(blob);
+            await ready.decode();
+            if(valid())img.src=full;
+        }catch{
+            if(full&&!signal.aborted)URL.revokeObjectURL(full);
+            full=null;
+        }
+    }
+    if(original)upgrade();
 }

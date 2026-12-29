@@ -3,7 +3,7 @@ import {smsText} from '../core/i18n.js';
 import {mappingEditor} from './mapping.js';
 import {editor,conflicts,duplicateMessage,fingerprint,orderError} from './intervals.js';
 import {api} from '../core/api.js';
-import {escapeHtml} from '../core/format.js';
+import {escapeHtml,formatDate} from '../core/format.js';
 import {state} from '../core/state.js';
 
 const esc = value => escapeHtml(String(value ?? '')).replaceAll('"','&quot;').replaceAll("'",'&#39;');
@@ -75,7 +75,7 @@ async function analyticsView(view,tab,clients,rules,team,actions,stages) {
     function versions() {
         const choices=rules.filter(r=>r.kind===kind&&(!r.client_id||r.client_id===f.client_id.value));
         f.rule_version_id.innerHTML='<option value="">Regla activa</option>'+options(
-            choices.map(r=>({...r,name:r.name+' · v'+r.version})));
+            choices.map(r=>({...r,name:r.name+' · v'+r.version+(r.archived_at?' · '+window.panelText('Archivada'):'')})));
     }
     function buckets(){
         const filter=form.querySelector('[data-filter]');
@@ -145,6 +145,7 @@ async function mount(host) {
         if (!team.value) { alert.textContent='Seleccione un equipo'; return; }
         const base='/api/cases/', suffix='?team_id='+team.value;
         const get=path=>api(base+path+suffix);
+        const historyRules=()=>api(base+'rules'+suffix+'&include_archived=1');
         const post=(path,body={},method='POST')=>api(base+path+suffix,{method,body});
         const $=selector=>view.querySelector(selector);
         const {clients}=await get('clients');
@@ -161,7 +162,7 @@ async function mount(host) {
             run(()=>actions.save(Object.fromEntries(new FormData(e.target))));
         };
         if (tab==='performance') {
-            await analyticsView(view,tab,labeled,(await get('rules')).rules,team.value,actions,(await get('stages')).stages);
+            await analyticsView(view,tab,labeled,(await historyRules()).rules,team.value,actions,(await get('stages')).stages);
         } else if (tab==='clients') {
             const {stages}=await get('stages');
             const list=id=>stages.filter(s=>s.client_id===id&&s.is_active).map(s=>esc(s.code)).join(', ');
@@ -292,8 +293,12 @@ async function mount(host) {
                 for(const key of keys)if(!owners.has(key)||owners.get(key).version<r.version)owners.set(key,r);
             }
             const latest=new Map([...owners].map(([key,r])=>[key,r.id]));
-            let previous=null,source=new Set();
-            view.innerHTML=`<form><label>Cliente<select name="client_id"><option value="">Todo el equipo</option>${options(clients.filter(c=>c.is_active))}</select></label>
+            let editing=null,previous=null,source=new Set();
+            const archived=new Map();
+            view.innerHTML=`<form><div data-editing hidden><strong>En edición</strong> · <span translate="no"></span>
+                <span>Se creará una nueva versión y se archivará la anterior.</span>
+                <label><input type="checkbox" data-auto>Activar al guardar</label>${button('Cancelar edición','cancel')}</div>
+                <label>Cliente<select name="client_id"><option value="">Todo el equipo</option>${options(clients.filter(c=>c.is_active))}</select></label>
                 <label>Tipo<select name="kind">${Object.keys(templates).map(k=>`<option value="${k}">${kinds[k]}</option>`).join('')}</select></label>
                 <label>Nombre de la regla<input name="name" required maxlength="120"></label>
                 <strong data-classic hidden>JSON clásico</strong>
@@ -304,8 +309,21 @@ async function mount(host) {
                 <output aria-live="polite"></output></form>`+
                 table(['Cliente','Tipo','Nombre de la regla','Versión','Estado','Acciones'],rules.map(r=>[
                     r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),esc(r.name),
-                    r.version,r.is_active?badge('Activo'):'—',button('Ver','view',r.id)+
-                    (intervals.has(r.id)?button('Copiar','copy',r.id):'')+(r.is_active?'':button('Activar','activate',r.id))]));
+                    r.version,r.is_active?badge('Activo'):badge('Inactivo'),button('Editar','edit',r.id)+
+                    button('Copiar','copy',r.id)+(r.is_active?button('Desactivar','deactivate',r.id):button('Activar','activate',r.id))+
+                    button('Eliminar','archive',r.id)]))+
+                '<details data-history><summary>Mostrar eliminadas e historial</summary><section></section><pre translate="no"></pre></details>';
+            const history=$('[data-history]');
+            history.ontoggle=()=>{
+                if(!history.open||archived.size)return;
+                run(async()=>{
+                    const rows=(await historyRules()).rules.filter(r=>r.archived_at);
+                    for(const row of rows)archived.set(row.id,row);
+                    history.querySelector('section').innerHTML=table(['Cliente','Tipo','Nombre de la regla','Versión','Estado','Acciones'],
+                        rows.map(r=>[r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),esc(r.name),
+                            r.version,badge('Archivada')+' '+esc(formatDate(r.archived_at)),button('Ver','view',r.id)+button('Copiar','copy',r.id)]));
+                });
+            };
             const f=$('form').elements;
             const classic=$('[data-classic]'), root=$('[data-editor]');
             const ui=editor(root,(await get('stages')).stages,f.client_id,check);
@@ -327,7 +345,7 @@ async function mount(host) {
                 }
                 const invalid=mapping&&!mapping.valid();
                 $('form > button.selected').disabled=!!invalid||!!f.client_id.querySelector('[data-legacy]');
-                if(invalid||!classic.hidden||(!root.hidden&&ui.entries().some(e=>!e.bucket))){
+                if(invalid||(!root.hidden&&ui.entries().some(e=>!e.bucket))){
                     $('output').textContent='';
                     return;
                 }
@@ -363,9 +381,7 @@ async function mount(host) {
                 mapping=map.hidden?null:mappingEditor(area,{spec,probe,change:check});
                 f.spec.hidden=visual||!!mapping;
                 f.spec.required=!f.spec.hidden;
-                f.spec.readOnly=!classic.hidden;
                 $('[data-action=format]').hidden=bonus||!!mapping;
-                $('form > button.selected').hidden=!classic.hidden;
                 f.kind.value=kind;
                 f.spec.value=visual?'':raw||pretty(spec);
                 if(visual)ui.load(raw);
@@ -396,7 +412,13 @@ async function mount(host) {
             f.spec.oninput=check;
             actions.format=()=>{f.spec.value=pretty(JSON.parse(f.spec.value));check();};
             function openRule(id,copy){
-                const r=rules.find(x=>x.id===id);
+                const r=archived.get(id)||rules.find(x=>x.id===id);
+                editing=copy?null:r;
+                f.kind.disabled=!!editing;
+                $('[data-editing]').hidden=copy;
+                $('[data-editing] [translate]').textContent=r.name+' v'+r.version;
+                $('[data-auto]').checked=$('[data-auto]').disabled=!!r.is_active;
+                $('form > button.selected').textContent=window.panelText(copy?'Guardar nueva versión':'Guardar cambios');
                 previous=!copy&&intervals.has(id)?r:null;
                 source=new Set(copy?intervals.get(id):[]);
                 selectClient(r.client_id);
@@ -404,20 +426,31 @@ async function mount(host) {
                 edit(r.kind,JSON.parse(r.spec_json),r.spec_json);
                 f.name.focus();
             }
-            actions.view=id=>openRule(id,false);
+            actions.view=id=>{history.querySelector('pre').textContent=pretty(JSON.parse(archived.get(id).spec_json));};
+            actions.edit=id=>openRule(id,false);
+            actions.cancel=()=>render(tab);
+            actions.deactivate=async id=>{await post('rules/'+id+'/deactivate');await render(tab);};
+            actions.archive=async id=>{
+                const r=rules.find(x=>x.id===id);
+                const question=r.is_active?'¿Desactivar y eliminar esta regla?':'¿Eliminar esta regla?';
+                if(!confirm(window.panelText(question)+'\n'+r.name+' v'+r.version+'\n'+
+                    window.panelText('Se conservarán los resultados y las importaciones anteriores.')))return;
+                await post('rules/'+id+'/archive',{deactivate:!!r.is_active});
+                await render(tab);
+            };
             actions.copy=id=>openRule(id,true);
             actions.save=async data=>{
                 if(duplicate()){
                     alert.dataset.duplicate='1';
                     throw Error(smsText(duplicateMessage,'同甲方、同阶段、同员工国家不可保存两套规则，请修改甲方、阶段或员工国家中的至少一项'));
                 }
-                if(!classic.hidden||f.client_id.querySelector('[data-legacy]'))return;
+                if(f.client_id.querySelector('[data-legacy]'))return;
                 if(mapping){
                     if(!mapping.valid())return;
                     data.spec=mapping.value();
                 }
                 if(!root.hidden)data.spec=ui.spec();
-                if(predecessor())data.previous_version_id=predecessor();
+                if(editing)Object.assign(data,{kind:editing.kind,replace_version_id:editing.id,activate_new:$('[data-auto]').checked});
                 await post('rules',data);
                 await render(tab);
             };

@@ -12,7 +12,7 @@ import business_policy
 from auth.passwords import hash_password
 from core.spreadsheet import attachment
 from database.locks import lock_users
-from . import accounts, application, rate_limit, risk, workflow, schedule
+from . import rechecks, accounts, application, rate_limit, risk, workflow, schedule
 from .bindings import close_bindings
 from .directory import teams, leaders
 from .risk import StaffError
@@ -50,12 +50,18 @@ def last_day(p):
         return (until-DAY-timedelta(seconds=1)).date().isoformat()
 
 
+def recheck_info(p):
+    due = p['id_recheck_due_ve']
+    return dict(id_recheck_due_ve=due, id_recheck_overdue=bool(due and due<=rechecks.today()))
+
+
 def view(p):
     fields = {k:p[k] for k in PERSONAL}
     if not (fields['power_backup'] or '').strip() or fields['power_backup'] in ('other','["other"]'):
         fields['power_backup'] = '[]'
     result = application.present(fields)
     result['last_day'] = last_day(p)
+    result.update(recheck_info(p))
     return result
 
 
@@ -68,7 +74,7 @@ def requests_for(db,where,args,limit=None,offset=0):
     extra = joins = ''
     if manager:
         extra = """,COALESCE(NULLIF(TRIM(u.full_name),''),u.username) AS reviewed_by_name,
-            p.revision,p.enabled,p.resigned_at,active.id AS order_id,active.reason,active.fields_json,
+            p.revision,p.enabled,p.resigned_at,p.id_recheck_due_ve,active.due_date_ve,active.id AS order_id,active.reason,active.fields_json,
             active.created_at AS ordered_at,EXISTS(SELECT 1 FROM staff_profile_change_requests q
               WHERE q.team_id=p.team_id AND q.profile_id=p.id AND q.status='pending') AS has_pending"""
         joins = """LEFT JOIN users u ON u.id=c.reviewed_by
@@ -79,7 +85,7 @@ def requests_for(db,where,args,limit=None,offset=0):
         where = f"""c.id IN (SELECT c.id {QUEUE_FROM} AND {where}
             ORDER BY c.created_at DESC,c.id LIMIT ? OFFSET ?)"""
         args = (*args,limit,offset)
-    rows = db.execute(f"""SELECT c.request_kind,c.correction_id,o.reason AS correction_reason,
+    rows = db.execute(f"""SELECT c.provisional_until_ve,c.request_kind,c.correction_id,o.reason AS correction_reason,
         c.identity_hash IS NOT NULL AS has_identity_change,c.id,c.profile_id,c.previous_json,c.changes_json,
         c.status,c.note,c.review_note,c.created_at,c.reviewed_at,c.photo_object_key IS NOT NULL AS has_photo,
         c.photo_captured_at,p.number,p.full_name,p.country,p.contact_phone,p.phone_hash,
@@ -91,7 +97,7 @@ def requests_for(db,where,args,limit=None,offset=0):
         {joins}
         WHERE p.stage='confirmed' AND {where} ORDER BY c.created_at DESC,c.id,a.field""",args).fetchall()
     public = ('id','profile_id','number','full_name','request_kind','correction_id','correction_reason',
-              'status','note','review_note','created_at','reviewed_at')
+              'status','note','review_note','created_at','reviewed_at','provisional_until_ve')
     items,checks = [],[]
     for r in rows:
         if not items or items[-1]['id']!=r['id']:
@@ -102,8 +108,8 @@ def requests_for(db,where,args,limit=None,offset=0):
                               changes=values,previous=request_values(r['previous_json'])))
             if manager:
                 order = dict(id=r['order_id'],reason=r['reason'],fields=json.loads(r['fields_json']),
-                             created_at=r['ordered_at']) if r['order_id'] else None
-                items[-1].update(reviewed_by_name=r['reviewed_by_name'],profile_revision=r['revision'],
+                             created_at=r['ordered_at'],due_date_ve=r['due_date_ve']) if r['order_id'] else None
+                items[-1].update(**recheck_info(r),reviewed_by_name=r['reviewed_by_name'],profile_revision=r['revision'],
                                  profile_enabled=bool(r['enabled'] and not r['resigned_at']),
                                  profile_has_pending=bool(r['has_pending']),active_correction=order)
                 phone = values.get('contact_phone')
@@ -113,6 +119,16 @@ def requests_for(db,where,args,limit=None,offset=0):
         if r['field']:
             items[-1]['attachment_fields'].append(r['field'])
     if checks:
+        ids = sorted({item['profile_id'] for item in items})
+        marks = ','.join('?' for _ in ids)
+        existing = {pid:[] for pid in ids}
+        for row in db.execute(f'''SELECT profile_id,field FROM staff_attachments
+                WHERE deleted_at IS NULL AND profile_id IN ({marks})
+                UNION SELECT profile_id,field FROM staff_documents WHERE profile_id IN ({marks})
+                ORDER BY field''', (*ids,*ids)).fetchall():
+            existing[row['profile_id']].append(row['field'])
+        for item in items:
+            item['existing_fields'] = existing[item['profile_id']]
         alerts = risk.alerts(db,checks)
         for item in items:
             item['blacklist_alert'] = alerts[item['id']]
@@ -161,6 +177,7 @@ def filters(team,lead=False):
             ('payout',{'filled':"p.payout_account<>''",'empty':"p.payout_account=''"}),
             ('portal',{'created':'p.portal_user_id IS NOT NULL','missing':'p.portal_user_id IS NULL',
                        'must_change':PASSWORD_PENDING,'expired':'p.portal_access_until<=?'}),
+            ('recheck',{'temporary':'p.id_recheck_due_ve IS NOT NULL','due':'p.id_recheck_due_ve<=?'}),
             ('correction',{'open':'o.id IS NOT NULL'}),
             ('pending',{'yes':'c.id IS NOT NULL'})):
             value = args.get(key,'all')
@@ -168,6 +185,8 @@ def filters(team,lead=False):
                 if value not in choices:
                     raise StaffError()
                 where.append(choices[value])
+                if value=='due':
+                    params.append(rechecks.today())
                 if value=='expired':
                     params.append(datetime.utcnow())
         if args.get('recruiter_id','all')!='all':
@@ -261,6 +280,8 @@ def install(app,get_db,login_required,permissions):
     def portal_me():
         db = get_db()
         p = own(db,False)
+        if rechecks.ensure_due(db, profile_id=p['id']):
+            p = own(db,False)
         info = db.execute("""SELECT t.username team_name,l.username lead_name
             FROM users t LEFT JOIN users l ON l.id=? AND l.team_creator_id=t.id WHERE t.id=?""",
             (p['lead_id'],p['team_id'])).fetchone()
@@ -310,7 +331,7 @@ def install(app,get_db,login_required,permissions):
         LEFT JOIN staff_profile_corrections o ON o.profile_id=p.id AND o.team_id=p.team_id AND o.status='open'
         LEFT JOIN staff_profile_change_requests c ON c.profile_id=p.id AND c.team_id=p.team_id AND c.status='pending'
         WHERE """
-    columns = f"""SELECT {FLAGS},p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,p.training_issued_at,p.confirmed_at,
+    columns = f"""SELECT {FLAGS},p.id_recheck_due_ve,p.id,p.full_name,p.number,p.contact_phone,p.country,p.enabled,p.lead_id,p.revision,p.training_issued_at,p.confirmed_at,
         p.portal_user_id,p.portal_access_until,u.must_change_password,p.payout_account,c.id AS pending,o.id IS NOT NULL AS correction_open,
         l.username AS lead_name,r.id AS recruiter_id,{workflow.RECRUITER_NAME} AS recruiter_name"""
 
@@ -385,6 +406,7 @@ def install(app,get_db,login_required,permissions):
         db = get_db()
         team,choices = options(db,g.user)
         where,args = filters(team)
+        rechecks.ensure_due(db,team_id=team)
         sql = joins+where
         totals = f"""SELECT count(CASE WHEN {PASSWORD_PENDING} THEN 1 END) password_pending,
             count(CASE WHEN {IDENTITY_MISSING} THEN 1 END) identity_missing,count(*) total,coalesce(sum(p.enabled),0) active,
@@ -410,7 +432,7 @@ def install(app,get_db,login_required,permissions):
         return jsonify(team_id=team,teams=choices,leads=leaders(db,team),page=page,page_size=size,
                        recruiters=[dict(r) for r in recruiters],
                        team_summary=team_summary,filtered_total=summary['total'],can_export=can_export(db,team),
-                       profiles=[dict(r,correction_open=bool(r['correction_open']),**flags(r),**{k:reviews.local(r[k]) for k in reviews.DATES},blacklist_alert=alerts.get(r['id']),expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
+                       profiles=[dict(r,id_recheck_overdue=recheck_info(r)['id_recheck_overdue'],correction_open=bool(r['correction_open']),**flags(r),**{k:reviews.local(r[k]) for k in reviews.DATES},blacklist_alert=alerts.get(r['id']),expired=accounts.expired(r),last_day=last_day(r)) for r in rows],summary=summary)
 
     @app.route('/api/staff/roster/<pid>',methods=['GET','PUT'])
     @login_required
@@ -534,6 +556,7 @@ def install(app,get_db,login_required,permissions):
     def change_queue():
         db = get_db()
         team,_ = options(db,g.user)
+        rechecks.ensure_due(db,team_id=team)
         args = request.args
         status = args.get('status','pending')
         if status not in ('pending','approved','rejected'):

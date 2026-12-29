@@ -133,3 +133,7 @@ blocked "UPDATE system_settings SET value='wrong'" 'Unexpected billing fence'
 blocked "INSERT INTO sms_records VALUES ('pending',NULL)" 'SMS pending'
 blocked "INSERT INTO sms_records VALUES ('scheduled',now())" 'scheduled soon'
 echo "Busy, mail and billing guards OK"
+for pass in 1 2; do query <deploy/install-cases.sql; done
+python -c 'from cases.schema import contract; print(contract())' |
+    PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
+echo "Cases v3 runtime contract OK"

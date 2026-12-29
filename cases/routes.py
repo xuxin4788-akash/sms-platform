@@ -37,18 +37,20 @@ def one(db, team, table, uid):
     return dict(row)
 
 
-def check_interval_version(db, team, client, spec, previous):
+def check_interval_version(db, team, client, spec, previous, replacing=None):
     # The caller holds the team lock. Versions are immutable, so only the
     # newest saved version per key can be used as its explicit predecessor.
     pending = {(e['bucket'], e['country']) for e in spec['entries']}
     found = False
     rows = db.execute(
         """SELECT id,spec_json FROM case_rule_versions
-           WHERE team_id=? AND coalesce(client_id,'')=? AND kind='bonus_tiers'
+           WHERE team_id=? AND coalesce(client_id,'')=? AND kind='bonus_tiers' AND archived_at IS NULL
            ORDER BY version DESC""",
         (team, client or ''),
     ).fetchall()
     for row in rows:
+        if row['id'] == replacing:
+            continue
         saved = json.loads(row['spec_json'])
         if saved.get('mode') != 'interval':
             continue
@@ -65,7 +67,7 @@ def check_interval_version(db, team, client, spec, previous):
         raise rules.DuplicateInterval
 
 
-def new_rule(db, team, client, kind, name, spec):
+def new_rule(db, team, client, kind, name, spec, minimum=1):
     version = db.execute(
         """SELECT coalesce(max(version),0)+1 AS v FROM case_rule_versions
         WHERE team_id=? AND coalesce(client_id,'')=? AND kind=?""",
@@ -77,7 +79,7 @@ def new_rule(db, team, client, kind, name, spec):
         client_id=client,
         kind=kind,
         name=label(name),
-        version=version,
+        version=max(minimum, version),
         spec_json=rules.encode(spec),
         created_by=g.user['id'],
         created_at=datetime.utcnow(),
@@ -112,6 +114,8 @@ def file_import(db, team, body, commit):
         version = one(db, team, 'case_rule_versions', rid)
         if version['kind'] != 'import_mapping' or version['client_id'] not in (cid, None):
             raise PermissionError
+        if commit and version['archived_at']:
+            raise Conflict
         spec = version['spec_json']
     elif override is None:
         active = db.execute(
@@ -191,7 +195,7 @@ def install(app, get_db, login_required):
                         db.execute(
                             "SELECT max(version) AS v FROM module_migrations WHERE module='cases'"
                         ).fetchone()['v']
-                        != 2
+                        != 3
                     ):
                         return jsonify(error='Módulo no instalado / 模块尚未安装'), 503
                     if write:
@@ -380,7 +384,9 @@ def install(app, get_db, login_required):
                 rules=[
                     dict(r)
                     for r in db.execute(
-                        'SELECT * FROM case_rule_versions WHERE team_id=? ORDER BY created_at DESC', (team,)
+                        'SELECT * FROM case_rule_versions WHERE team_id=?'
+                        + ('' if request.args.get('include_archived')=='1' else ' AND archived_at IS NULL')
+                        + ' ORDER BY created_at DESC', (team,)
                     ).fetchall()
                 ]
             )
@@ -388,9 +394,43 @@ def install(app, get_db, login_required):
         if cid and not one(db, team, 'case_clients', cid)['is_active']:
             return jsonify(error='Cliente inactivo / 甲方已停用'), 409
         spec = rules.validate(body['kind'], body.get('spec', body.get('spec_json')))
+        activate = body.get('activate_new', False)
+        require(type(activate) is bool)
+        old = None
+        if 'replace_version_id' in body:
+            require('previous_version_id' not in body)
+            old = one(db, team, 'case_rule_versions', body['replace_version_id'])
+            require(old['kind'] == body['kind'])
+            if old['archived_at']:
+                raise Conflict
+            activate = activate or old['is_active']
         if spec.get('mode') == 'interval':
-            check_interval_version(db, team, cid, spec, body.get('previous_version_id'))
-        return jsonify(new_rule(db, team, cid, body['kind'], body['name'], spec)), 201
+            check_interval_version(db, team, cid, spec, body.get('previous_version_id'), body.get('replace_version_id'))
+        if old:
+            archive(db, team, old['id'])
+        row = new_rule(db, team, cid, body['kind'], body['name'], spec, old['version']+1 if old else 1)
+        if activate:
+            activate_rule(db, team, row)
+            row['is_active'] = True
+        return jsonify(row), 201
+
+    def archive(db, team, rid):
+        db.execute('''UPDATE case_rule_versions SET is_active=FALSE, archived_at=?, archived_by=?
+                   WHERE team_id=? AND id=? AND archived_at IS NULL''', (datetime.utcnow(), g.user['id'], team, rid))
+
+    @route('rules/<rid>/deactivate')
+    def case_deactivate(db, team, body, rid):
+        row = one(db, team, 'case_rule_versions', rid)
+        db.execute('UPDATE case_rule_versions SET is_active=FALSE WHERE team_id=? AND id=?', (team, row['id']))
+        return jsonify(ok=True)
+
+    @route('rules/<rid>/archive')
+    def case_archive(db, team, body, rid):
+        row = one(db, team, 'case_rule_versions', rid)
+        if row['is_active'] and body.get('deactivate') is not True:
+            return jsonify(error='Desactive la regla primero / 请先停用规则'), 409
+        archive(db, team, row['id'])
+        return jsonify(ok=True)
 
     @route('rules/validate', readonly=True)
     def case_validate(db, team, body):
@@ -406,13 +446,18 @@ def install(app, get_db, login_required):
     @route('rules/<rid>/activate')
     def case_activate(db, team, body, rid):
         row = one(db, team, 'case_rule_versions', rid)
+        if row['archived_at']:
+            raise Conflict
+        activate_rule(db, team, row)
+        return jsonify(ok=True)
+
+    def activate_rule(db, team, row):
         db.execute(
-            """UPDATE case_rule_versions SET is_active=0 WHERE team_id=?
+            """UPDATE case_rule_versions SET is_active=FALSE WHERE team_id=?
             AND coalesce(client_id,'')=? AND kind=?""",
             (team, row['client_id'] or '', row['kind']),
         )
-        db.execute('UPDATE case_rule_versions SET is_active=1 WHERE team_id=? AND id=?', (team, rid))
-        return jsonify(ok=True)
+        db.execute('UPDATE case_rule_versions SET is_active=TRUE WHERE team_id=? AND id=?', (team, row['id']))
 
     @route('imports/headers', readonly=True)
     def case_headers(db, team, body):

@@ -197,7 +197,7 @@ def seed(a, *, incentives=False):
             bo['tiers'][0].update(bonus_micros=-13)
             validate('bonus_tiers', spec)
         db.execute(
-            """INSERT INTO case_rule_versions VALUES ('rule',?,'client','bonus_tiers',1,'bonus',?,TRUE,?,CURRENT_TIMESTAMP)""",
+            """INSERT INTO case_rule_versions (id,team_id,client_id,kind,version,name,spec_json,is_active,created_by,created_at) VALUES ('rule',?,'client','bonus_tiers',1,'bonus',?,TRUE,?,CURRENT_TIMESTAMP)""",
             (t, json.dumps(spec), t),
         )
         db.execute(

@@ -45,6 +45,19 @@ class Limits(unittest.TestCase):
                     self.assertEqual(mime,'image/jpeg')
                     self.assertNotIn(b'Exif',data)
 
+    def test_thumbnail(self):
+        from staff.photos import thumbnail
+        small=image()
+        self.assertIs(thumbnail(small),small)
+        stream=io.BytesIO()
+        Image.effect_noise((1600,1000),100).convert('RGB').save(stream,'JPEG',quality=95,exif=b'Exif\0\0')
+        data=thumbnail(stream.getvalue())
+        self.assertLess(len(data),stream.tell())
+        with Image.open(io.BytesIO(data)) as out:
+            self.assertEqual(out.size,(640,400))
+            self.assertTrue(out.info['progressive'])
+            self.assertNotIn('exif',out.info)
+
     def test_transport(self):
         with patch.dict(os.environ,STAFF_OSS_BUCKET=''), self.assertRaises(StaffError):
             storage.backend()
@@ -52,6 +65,11 @@ class Limits(unittest.TestCase):
                 STAFF_OSS_ACCESS_KEY_ID='fake',STAFF_OSS_ACCESS_KEY_SECRET='fake'):
             store=storage.backend()
             cfg=client.call_args.kwargs['config']
+            self.assertIs(store,storage.backend())
+            self.assertEqual(client.call_count,1)
+            self.assertEqual((cfg.tcp_keepalive,cfg.max_pool_connections,cfg.connect_timeout,cfg.read_timeout),(True,16,3,8))
+            with patch.dict(os.environ,STAFF_OSS_ACCESS_KEY_SECRET='rotated'):
+                self.assertIsNot(store,storage.backend())
             self.assertEqual(cfg.signature_version,'s3')
             self.assertEqual(cfg.s3['addressing_style'],'virtual')
             self.assertEqual(cfg.request_checksum_calculation,'when_required')
@@ -213,6 +231,8 @@ class AttachmentPolicy(base.PolicyTest):
         self.enterContext(patch('staff.storage.backend',return_value=store))
         for field in attachments.FIELDS:
             res=view('hr',field)
+            self.assertEqual(view('hr',field+'?variant=thumb').data,res.data)
+            self.assertEqual(view('hr',field+'?variant=invalid').data,res.data)
             self.assertEqual(res.mimetype,'application/pdf' if field=='resume' else 'image/jpeg')
             self.assertEqual(res.headers['Content-Disposition'],f'inline; filename="{field}.'+('pdf"' if field=='resume' else 'jpg"'))
             self.assertNotIn(b'sensitive_metadata',res.data)
