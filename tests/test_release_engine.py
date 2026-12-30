@@ -25,7 +25,264 @@ class Engine(unittest.TestCase):
         e.BASE, e.TARGET = "a" * 40, "b" * 40
         e.OLD, e.NEW = "sha256:" + "1" * 64, "sha256:" + "2" * 64
         e.MIGRATIONS = ()
+        e.OPTIONS = dict(allow_infra=False, allow_delete=False, allow_nginx=False, migrate=[],
+                         baseline_deadlocks=0, fast_code=False, ci_run_id=None)
         e.print = Mock()
+
+    def test_fast_cli_and_signed_options(self):
+        e = self.e
+        prepare = ["--prepare", "--target", "main"]
+        fast = prepare + ["--fast-code"]
+        self.assertIsNone(e.parse_args(fast).ci_run_id)
+        self.assertEqual(e.parse_args(fast + ["--ci-run-id", "123"]).ci_run_id, "123")
+        invalid = [prepare + ["--ci-run-id", "1"]]
+        for value in ("0", "01", "1.0", "+1", "-1", "", "１", "1\n"):
+            invalid.append(fast + ["--ci-run-id", value])
+        for flag in (["--migrate", "staff"], ["--allow-delete"], ["--allow-infra"], ["--allow-nginx"]):
+            invalid.append(fast + flag)
+        for mode in ("--switch", "--check-only", "--check-evidence"):
+            for flag in (["--fast-code"], ["--ci-run-id", "12"]):
+                invalid.append([mode, "--receipt", "x", *flag])
+        for argv in invalid:
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                e.parse_args(argv)
+        opts = dict(e.OPTIONS, fast_code=True, ci_run_id="123")
+        e.validate_options(opts)
+        for bad in (dict(fast_code=1), dict(fast_code=False), dict(migrate=["staff"]),
+                    dict(allow_infra=True), dict(allow_delete=True), dict(allow_nginx=True),
+                    *(dict(ci_run_id=v) for v in (1, False, "", "0", "01", "x"))):
+            with self.assertRaises(RuntimeError):
+                e.validate_options({**opts, **bad})
+        for key in ("fast_code", "ci_run_id"):
+            with self.assertRaises(RuntimeError):
+                e.validate_options({k: v for k, v in opts.items() if k != key})
+
+    def test_fast_scope(self):
+        e = self.e
+        opts = dict(e.OPTIONS, fast_code=True)
+        paths = {"staff/profile.py", "static/js/app.js", "templates/app.html", "tests/test_x.py", "README.md"}
+        e.git = lambda *args: b"" if "--diff-filter=D" in args else b"".join(p.encode()+b"\0" for p in paths)
+        e.versions = Mock(return_value={"staff": 9})
+        e.contract = Mock(return_value=b"same")
+        self.assertEqual(e.validate_scope(opts), paths)
+        for name in ("deploy/README.md", "deploy/install-staff.sql", "deploy/release.py", "deploy/foo.Dockerfile",
+                     "nginx/conf", "test.SQL", "ses_feedback.py", ".dockerignore", "Dockerfile", "docker-compose.yml",
+                     "requirements.txt", "mobile/pnpm-lock.yaml", "gunicorn.conf.py"):
+            paths.add(name)
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                e.validate_scope(opts)
+            paths.remove(name)
+        with patch.object(e, "git", return_value=b"deleted\0"), self.assertRaisesRegex(RuntimeError, "删除"):
+            e.validate_scope(opts)
+        e.contract = lambda m, rev: rev
+        with self.assertRaisesRegex(RuntimeError, "契约"):
+            e.validate_scope(opts)
+        e.versions.side_effect = [{"staff": 9}, {"staff": 10}]
+        with self.assertRaisesRegex(RuntimeError, "迁移"):
+            e.validate_scope(opts)
+
+    def mock_local_release(self):
+        e = self.e
+        for name in ("runtime workspace ports capacity healthy health verify_https contracts dbcheck").split():
+            setattr(e, name, Mock())
+        e.runpy = Mock()
+        e.inspect = Mock(return_value=[dict(Image=e.OLD, RestartCount=0, State=dict(Running=True, OOMKilled=False))]*3)
+        e.config = Mock(return_value={"ses_feedback.py": b"patch"})
+        e.SES = e.sha(b"patch")
+        e.mx_digest = Mock(return_value=b"mx")
+        e.snapshot = Mock(return_value=b"snapshot")
+        e.read_live_stats = Mock(return_value=("1", 3, "", "start"))
+        e.tracked = Mock(return_value={"main.py", "app.js", ".dockerignore", ".github/test", "ses_feedback.py"})
+        e.installer = lambda m, rev: (SCRIPT.parent / f"install-{m}.sql").read_bytes()
+        archive = io.BytesIO()
+        with e.tarfile.open(fileobj=archive, mode="w") as tar:
+            for name in e.tracked(e.BASE):
+                item = e.tarfile.TarInfo(name)
+                item.size = 1
+                tar.addfile(item, io.BytesIO(b"x"))
+
+        def git(*args):
+            if args[0] == "archive":
+                return archive.getvalue()
+            if args[0] == "rev-parse":
+                return (e.BASE if args[1] == "HEAD" else "b" * 40).encode()
+            if args[0] == "diff" and "--diff-filter=D" not in args:
+                return b"main.py\0"
+            return b""
+
+        e.git = git
+        e.run = Mock()
+        return e.parse_args(["--bootstrap-baseline", "--baseline-deadlocks", "3"])
+
+    def test_bootstrap_cli_and_locks(self):
+        e = self.e
+        mode = ["--bootstrap-baseline"]
+        self.assertEqual(e.parse_args(mode).baseline_deadlocks, 0)
+        for flag in ("--prepare", "--switch", "--check-only", "--check-evidence", "--target x", "--receipt x",
+                     "--base-receipt x", "--migrate cases", "--reuse-candidate", "--allow-infra", "--allow-delete",
+                     "--allow-nginx", "--fast-code", "--ci-run-id 1", "--baseline-deadlocks -1"):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                e.parse_args(mode + flag.split())
+        e.sys, e.os, e.lock = Mock(), Mock(), Mock()
+        e.os.environ = {}
+        e.os.geteuid.return_value = 0
+        e.runtime(e.parse_args(mode))
+        self.assertEqual(e.lock.call_args_list, [call("/run/sms-route-deploy.lock"), call("/run/sms-main-4h.lock")])
+
+    def test_bootstrap_recovers_missing_key(self):
+        e = self.e
+        args = self.mock_local_release()
+        old = e.BACKUP / "release-aaaaaaa.json"
+        e.atomic(old, b'{"signature":"missing"}')
+        e.execute(args, None)
+        path = e.BACKUP / "baseline-aaaaaaa.json"
+        self.assertEqual(e.base_receipt(None, e.OLD), path)
+        saved = e.read_signed(path)
+        self.assertTrue(saved["bootstrap"])
+        self.assertEqual(saved["baseline_deadlocks"], 3)
+        self.assertEqual(saved["snapshot"], e.sha(b"snapshot"))
+        manifest = (f"{e.sha(b'x')}  app.js\n{e.sha(b'x')}  main.py\n{e.SES}  ses_feedback.py\n").encode()
+        self.assertEqual(saved["manifest"], e.sha(manifest))
+        e.run.assert_called_once_with(*e.OFFLINE, "--read-only", "-i", "-w", "/app", "--entrypoint",
+                                      "sha256sum", e.OLD, "-c", "-", data=manifest)
+        e.health.assert_called_once_with(e.OLD, b"mx")
+        e.ports.assert_called_once_with()
+        e.verify_https.assert_called_once_with(e.BASE)
+        e.contracts.assert_called_once_with(e.live, False)
+        e.dbcheck.assert_called_once_with(False)
+        e.snapshot.assert_called_once_with(False)
+        e.print.assert_called_with("BASELINE_OK=1", e.BASE, e.OLD, path)
+        with self.assertRaisesRegex(RuntimeError, "已存在有效"):
+            e.execute(args, None)
+        e.initialize(e.parse_args(["--prepare", "--target", "main"]))
+        self.assertEqual(e.PREVIOUS, path)
+
+    def test_bootstrap_refuses_overwrite_and_drift(self):
+        e = self.e
+        args = self.mock_local_release()
+        path = e.BACKUP / "baseline-aaaaaaa.json"
+        path.symlink_to("missing")
+        with self.assertRaisesRegex(RuntimeError, "禁止覆盖"):
+            e.execute(args, None)
+        path.unlink()
+        path.write_bytes(b"original")
+        with self.assertRaisesRegex(RuntimeError, "禁止覆盖"):
+            e.execute(args, None)
+        with self.assertRaises(FileExistsError):
+            e.atomic(path, b"changed", exclusive=True)
+        self.assertEqual(path.read_bytes(), b"original")
+        path.unlink()
+        e.run.side_effect = subprocess.CalledProcessError(1, "sha256sum")
+        with self.assertRaises(subprocess.CalledProcessError):
+            e.execute(args, None)
+        e.run.side_effect = None
+        e.read_live_stats.return_value = ("1", 4, "", "start")
+        with self.assertRaisesRegex(RuntimeError, "死锁"):
+            e.execute(args, None)
+        e.inspect.return_value[0]["RestartCount"] = 1
+        with self.assertRaisesRegex(RuntimeError, "容器"):
+            e.execute(args, None)
+        self.assertFalse(path.exists())
+
+    def prepare_fast(self):
+        e = self.e
+        self.mock_local_release()
+        old = e.BACKUP / "release-aaaaaaa.json"
+        legacy = dict(EVIDENCE_OK=1, target=e.BASE, image=e.OLD,
+                      options={k: v for k, v in e.OPTIONS.items() if k not in ("fast_code", "ci_run_id")})
+        e.atomic(old, json.dumps(e.sign(legacy, old)).encode())
+        candidate = e.NEW
+
+        def run(*cmd, **kwargs):
+            if cmd[0] == "sha256sum":
+                return e.sha(cmd[1].read_bytes()).encode()
+            if cmd[:3] == ("docker", "image", "inspect"):
+                if len(cmd) == 4:
+                    self.assertEqual(cmd[-1], e.NODE)
+                return (e.OLD if "rollback" in cmd[-1] else candidate).encode()
+            if cmd[-1] == "/app/ses_feedback.py":
+                return e.SES.encode()
+            if cmd[-2:] == ("-c", "-"):
+                self.assertEqual(kwargs["data"], e.manifest())
+                self.assertEqual(cmd[-3], candidate)
+            else:
+                self.assertTrue(cmd[0] == "tar" or cmd[:2] == ("docker", "tag") or "retired" in cmd)
+            return b""
+
+        def logged(name, *cmd, **kwargs):
+            result = {"build": "ok", "syntax": "app.js\n", "python-syntax": "main.py\nses_feedback.py\n"}[name]
+            e.atomic(e.D / (name + ".log"), result.encode())
+            return result
+
+        e.run = Mock(side_effect=run)
+        e.logged = Mock(side_effect=logged)
+        e.verify_image = Mock(wraps=e.verify_image)
+        e.qa = e.suites = e.rehearse = e.keep_backup = e.sql = Mock(side_effect=AssertionError("unexpected"))
+        args = e.parse_args(["--prepare", "--target", e.TARGET, "--fast-code", "--ci-run-id", "123",
+                             "--baseline-deadlocks", "3", "--base-receipt", str(old)])
+        e.execute(args, None)
+        self.assertEqual(e.verify_image.call_count, 2)
+        e.run.assert_any_call("docker", "image", "inspect", e.NODE)
+        self.assertEqual([c.args[0] for c in e.logged.call_args_list], ["build", "syntax", "python-syntax"])
+        self.assertIn(e.NODE, e.logged.call_args_list[1].args)
+        self.assertIn(e.NEW, e.logged.call_args_list[2].args)
+        self.assertEqual(e.mx_digest.call_args_list, [call(True), call(True)])
+        return e.read_signed(e.RECEIPT)
+
+    def test_fast_receipt_and_replay(self):
+        e = self.e
+        saved = self.prepare_fast()
+        self.assertEqual(saved["tests"], {"mode": "fast_code", "ci_run_id": "123"})
+        self.assertIsNone(saved["rehearsal"])
+        self.assertEqual(set(saved["files"]), {"build.log", "manifest.sha256", "syntax.log", "python-syntax.log"})
+        e.execute(e.parse_args(["--check-only", "--receipt", str(e.RECEIPT)]), None)
+        e.contracts.assert_called_once_with(e.live, False)
+        e.dbcheck.assert_called_once_with()
+        e.evidence(e.config(), b"mx", True)
+        with patch.dict(e.OPTIONS, ci_run_id="124"), self.assertRaises(RuntimeError):
+            e.evidence(e.config(), b"mx", True)
+        signed = e.RECEIPT.read_bytes()
+        e.atomic(e.RECEIPT, signed.replace(b'"123"', b'"124"'))
+        with self.assertRaisesRegex(RuntimeError, "签名"):
+            e.evidence(e.config(), b"mx")
+        e.atomic(e.RECEIPT, signed)
+        for name in saved["files"]:
+            path = e.D / name
+            original = path.read_bytes()
+            e.atomic(path, b"changed")
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                e.evidence(e.config(), b"mx")
+            e.atomic(path, original)
+            path.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, "权限"):
+                e.evidence(e.config(), b"mx")
+            path.chmod(0o600)
+        e.consume_evidence(e.D / "run")
+        with self.assertRaisesRegex(RuntimeError, "重放"):
+            e.evidence(e.config(), b"mx")
+
+    def test_fast_switch_keeps_backup_and_gates(self):
+        e = self.e
+        self.prepare_fast()
+        e.runpy.run_path.return_value = {"window": lambda now: (0, float("inf"))}
+        e.gate, e.verify, e.keep_backup = Mock(), Mock(), Mock()
+        offline = e.run.side_effect
+        e.run.side_effect = lambda *a, **kw: b"" if a[0] == "bash" else offline(*a, **kw)
+        with patch.object(e, "switch") as switch:
+            e.execute(e.parse_args(["--switch", "--receipt", str(e.RECEIPT)]), None)
+        e.contracts.assert_called_once_with(e.live, False)
+        e.dbcheck.assert_called_once_with()
+        self.assertEqual(e.gate.call_args_list, [call(900), call(900)])
+        e.run.assert_any_call("bash", "deploy/backup-verified.sh", timeout=1100)
+        e.keep_backup.assert_called_once()
+        switch.assert_called_once()
+        self.assertEqual(e.keep_backup.call_args.args[0], switch.call_args.args[0])
+        self.assertTrue((e.D / "switch-used").is_file())
+        for failure in (None, "observe"):
+            with self.subTest(failure=failure):
+                self.exercise_switch(False, failure)
+                e.observe.assert_called_once()
+                self.assertEqual(e.verify_target.call_count, 2)
 
     def test_baseline_deadlocks_cli_and_signature(self):
         e = self.e
@@ -419,7 +676,8 @@ class Engine(unittest.TestCase):
         e.git = Mock(return_value=e.BASE.encode())
         e.workspace = e.runpy = Mock()
         opts = dict(
-            allow_infra=True, allow_delete=False, allow_nginx=False, migrate=["staff"], baseline_deadlocks=3
+            allow_infra=True, allow_delete=False, allow_nginx=False, migrate=["staff"], baseline_deadlocks=3,
+            fast_code=False, ci_run_id=None
         )
         saved = dict(base=e.BASE, target=e.TARGET, previous="base.json", options=opts)
         args = e.parse_args(["--check-only", "--receipt", str(e.D / "release-bbbbbbb.json")])
@@ -769,7 +1027,8 @@ class Test(unittest.TestCase):
         e.PREFIX = "release-bbbbbbb-"
         e.RECEIPT = e.BACKUP / "release-bbbbbbb.json"
         e.OPTIONS = dict(
-            allow_infra=False, allow_delete=False, allow_nginx=False, migrate=[], baseline_deadlocks=1
+            allow_infra=False, allow_delete=False, allow_nginx=False, migrate=[], baseline_deadlocks=1,
+            fast_code=False, ci_run_id=None
         )
         directory = e.PREFIX + "abcdefgh"
         (e.BACKUP / directory).mkdir(mode=0o700)

@@ -105,14 +105,20 @@ def ref(commit,name):
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
-def atomic(path,data,mode=0o600):
+def atomic(path,data,mode=0o600,*,exclusive=False):
     path=Path(path)
     with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as tmp:
         tmp.write(data)
         tmp.flush()
         os.fchmod(tmp.fileno(),mode)
         os.fsync(tmp.fileno())
-    os.replace(tmp.name,path)
+    if exclusive:
+        try:
+            os.link(tmp.name,path)
+        finally:
+            os.unlink(tmp.name)
+    else:
+        os.replace(tmp.name,path)
 
 def system(*args):
     return run('systemctl',*args,timeout=180).strip()
@@ -360,6 +366,16 @@ def tracked(rev):
 def retired():
     return sorted(p for p in (tracked(BASE)|set(RETIRED))-tracked(TARGET) if image_path(p))
 
+def fast_infra(path):
+    name=Path(path).name
+    return (path.startswith(('deploy/','.github/')) or path in {'gunicorn.conf.py','.env.example'}
+            or name in {'pyproject.toml','package.json','package-lock.json','pnpm-lock.yaml',
+                        'yarn.lock','poetry.lock','uv.lock','Pipfile','Pipfile.lock'}
+            or name.endswith(('.Dockerfile','.gradle','.gradle.kts'))
+            or name.startswith('Dockerfile')
+            or (name.startswith(('compose','docker-compose')) and name.endswith(('.yml','.yaml')))
+            or (name.startswith('requirements') and name.endswith(('.txt','.in'))))
+
 def validate_scope(options):
     check(BASE!=TARGET,'目标与基线相同')
     git('merge-base','--is-ancestor',BASE,TARGET)
@@ -374,6 +390,13 @@ def validate_scope(options):
     check(options['allow_delete'] or not git('diff','--no-renames','--diff-filter=D','--name-only',BASE,TARGET),'删除未授权')
     before,after=versions(BASE),versions(TARGET)
     sql_paths={p for p in changes if p.lower().endswith('.sql')}
+    if options.get('fast_code'):
+        check(not any(options[k] for k in ('allow_infra','allow_nginx','allow_delete','migrate')),
+              '快速发布禁止范围豁免或迁移')
+        check(not MIGRATIONS and not sql_paths and before==after,'快速发布禁止迁移或 SQL 变更')
+        check(not any(map(fast_infra,changes)),'快速发布禁止部署或基础设施变更')
+        check(all(contract(m,BASE)==contract(m,TARGET) for m in MODULES),'快速发布禁止契约变化')
+        return changes
     if not MIGRATIONS:
         check(not sql_paths,'纯代码发布禁止 SQL 变更')
     else:
@@ -386,8 +409,7 @@ def validate_scope(options):
             contract(m,rev)
     return changes
 
-def base_receipt(path, image):
-    matches=[]
+def matching_receipts(path, image):
     for p in ([Path(path).absolute()] if path else BACKUP.glob('*.json')):
         try:
             check(p.parent.resolve()==BACKUP.resolve() and p.suffix=='.json','收据路径异常')
@@ -396,14 +418,20 @@ def base_receipt(path, image):
             if path: raise
             continue
         if type(d.get('EVIDENCE_OK')) is int and d['EVIDENCE_OK']==1 and d.get('target')==BASE and d.get('image')==image:
-            matches.append(p)
+            yield p
+
+def base_receipt(path, image):
+    matches=list(matching_receipts(path,image))
     check(len(matches)==1,'没有唯一有效基线收据，请显式指定 --base-receipt')
     return matches[0]
 
-def bind_old():
+def check_running_image():
     items=inspect(*FOUR[:3])
     check(len(items)==3 and all(x['Image']==OLD and x['State']['Running'] and not x['State']['OOMKilled']
           and not x['RestartCount'] for x in items),'运行镜像或容器异常')
+
+def bind_old():
+    check_running_image()
     base_receipt(PREVIOUS, OLD)
     check(sha(PREVIOUS.read_bytes())==PREVIOUS_HASH,'基线收据变化')
 
@@ -777,9 +805,7 @@ def logged(name,*cmd,data=None):
 def sources(suffix):
     return sorted(p for p in tracked(TARGET) if p.endswith(suffix))
 
-def qa(nonce):
-    archive=run(*OFFLINE,'--read-only','-i','-w','/app','--entrypoint','tar',NEW,'-cf','-','--null','-T','-',
-                data=b''.join(p.encode()+b'\0' for p in sorted(image_files())),timeout=300)
+def qa_syntax():
     js=sources('.js')
     syntax=logged('syntax',*OFFLINE,'--read-only','-v',f'{D}/src:/src:ro','-w','/src',NODE,'sh','-ec',
                   'for f do node --input-type=module --check < "$f"; echo "$f"; done','syntax',*js)
@@ -788,6 +814,11 @@ def qa(nonce):
     compiled=logged('python-syntax',*OFFLINE,'--read-only','-w','/app','--entrypoint','python3',NEW,'-IB','-c',
                     'import sys\nfor p in sys.argv[1:]:\n compile(open(p,"rb").read(),p,"exec")\n print(p)',*py)
     check(compiled.splitlines()==py,'Python 语法清单')
+
+def qa(nonce):
+    archive=run(*OFFLINE,'--read-only','-i','-w','/app','--entrypoint','tar',NEW,'-cf','-','--null','-T','-',
+                data=b''.join(p.encode()+b'\0' for p in sorted(image_files())),timeout=300)
+    qa_syntax()
     validate_js(logged('js-tests',*OFFLINE,'-i','-w','/qa',NODE,'sh','-ec','tar -xf - && node --test tests/*.js',data=archive))
     for kind,modules in suites().items():
         args=[REPORTER,nonce,*modules]
@@ -866,26 +897,35 @@ def receipt(original,mx,nonce):
     check_private(D,0o700)
     check(not os.path.lexists(D/'switch-used'),'已消费证据')
     verify_image()
+    fast=OPTIONS['fast_code']
+    names=['manifest.sha256','syntax.log','python-syntax.log','build.log']
+    if not fast:
+        names.extend(['js-tests.log','tests.log','passwords.log','browser.log','modules.log',
+                      'rehearsal.json','before.dump.sha256','before.dump'])
     files={}
-    for name in ['manifest.sha256','syntax.log','python-syntax.log','js-tests.log','tests.log','passwords.log',
-                 'browser.log','modules.log','rehearsal.json','before.dump.sha256','before.dump','build.log']:
+    for name in names:
         p=D/name
         check_private(p,0o600)
         files[name]=run('sha256sum',p,timeout=300).split()[0].decode()
-    dump=D/'before.dump'
-    check(0<=time.time()-dump.stat().st_mtime<=86400 and
-          (D/'before.dump.sha256').read_text().split()[0]==files['before.dump'],'备份过期或变化')
     for name,ext in [('syntax.log','.js'),('python-syntax.log','.py')]:
         check((D/name).read_text().splitlines()==sources(ext),'语法清单变化')
-    tests={'js':validate_js((D/'js-tests.log').read_text())}
-    for kind,modules in suites().items():
-        tests[kind]=validate_report((D/(kind+'.log')).read_text(),nonce,kind,modules)
-    check_offline_output((D/'modules.log').read_text().splitlines())
-    r=json.loads((D/'rehearsal.json').read_bytes())
-    check(r['image']==NEW and r['versions']==versions(TARGET) and r['baseline']==versions(BASE)
-          and r['dump']==files['before.dump'] and r['migration']==[SQL_PINS[m] for m in MIGRATIONS]*2
-          and re.fullmatch('16[0-9]{4}',r['pg']) and all(re.fullmatch('[a-f0-9]{64}',r[k]) for k in ('history','mail_billing')),
-          '演练证据异常')
+    if fast:
+        check(not MIGRATIONS and versions(BASE)==versions(TARGET),'快速发布不能迁移')
+        tests={'mode':'fast_code','ci_run_id':OPTIONS['ci_run_id']}
+        r=None
+    else:
+        dump=D/'before.dump'
+        check(0<=time.time()-dump.stat().st_mtime<=86400 and
+              (D/'before.dump.sha256').read_text().split()[0]==files['before.dump'],'备份过期或变化')
+        tests={'js':validate_js((D/'js-tests.log').read_text())}
+        for kind,modules in suites().items():
+            tests[kind]=validate_report((D/(kind+'.log')).read_text(),nonce,kind,modules)
+        check_offline_output((D/'modules.log').read_text().splitlines())
+        r=json.loads((D/'rehearsal.json').read_bytes())
+        check(r['image']==NEW and r['versions']==versions(TARGET) and r['baseline']==versions(BASE)
+              and r['dump']==files['before.dump'] and r['migration']==[SQL_PINS[m] for m in MIGRATIONS]*2
+              and re.fullmatch('16[0-9]{4}',r['pg']) and all(re.fullmatch('[a-f0-9]{64}',r[k]) for k in ('history','mail_billing')),
+              '演练证据异常')
     return dict(EVIDENCE_OK=1,base=BASE,target=TARGET,script=sha(Path(__file__).read_bytes()),image=NEW,
                 rollback=OLD,previous=PREVIOUS.name,previous_hash=PREVIOUS_HASH,options=OPTIONS,sql=SQL_PINS,
                 directory=D.name,tests=tests,nonce=nonce,files=files,rehearsal=r,mx=sha(mx),ses=SES,
@@ -912,7 +952,8 @@ def evidence(original,mx,reuse=False):
 
 def prepare(reuse):
     global D,NEW
-    for image in ('postgres:16-alpine',NODE,QA):
+    fast=OPTIONS['fast_code']
+    for image in ((NODE,) if fast else ('postgres:16-alpine',NODE,QA)):
         run('docker','image','inspect',image)
     capacity()
     original,mx=config(),mx_digest(True)
@@ -924,8 +965,9 @@ def prepare(reuse):
     if reuse: evidence(original,mx,True)
     D=Path(tempfile.mkdtemp(dir=BACKUP,prefix=PREFIX))
     print('演练目录',D)
-    digest=keep_backup(D)
-    os.close(fds.pop())
+    if not fast:
+        digest=keep_backup(D)
+        os.close(fds.pop())
     src=D/'src'
     src.mkdir()
     target_files()  # Reject special archive entries before extraction.
@@ -946,8 +988,11 @@ def prepare(reuse):
     atomic(D/'manifest.sha256',manifest())
     verify_image()
     nonce=secrets.token_hex(24)
-    qa(nonce)
-    rehearse(digest)
+    if fast:
+        qa_syntax()
+    else:
+        qa(nonce)
+        rehearse(digest)
     payload=receipt(original,mx,nonce)
     workspace()
     bind_old()
@@ -1369,22 +1414,34 @@ def parse_args(argv):
     modes.add_argument('--prepare',action='store_true')
     modes.add_argument('--switch',action='store_true')
     modes.add_argument('--check-only','--check-evidence',action='store_true')
+    modes.add_argument('--bootstrap-baseline',action='store_true')
+    p.add_argument('--fast-code',action='store_true')
+    p.add_argument('--ci-run-id')
     for name in ('target','base-receipt','receipt','migrate'):
         p.add_argument('--'+name)
     for name in ('reuse-candidate','allow-infra','allow-nginx','allow-delete'):
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--baseline-deadlocks')
     a=p.parse_args(argv)
-    if a.prepare:
-        if not a.target or a.receipt is not None: p.error('--prepare requires --target and no --receipt')
+    prepare_only=(a.target is not None or a.base_receipt is not None or a.migrate is not None
+                  or a.reuse_candidate or a.allow_infra or a.allow_nginx or a.allow_delete
+                  or a.fast_code or a.ci_run_id is not None)
+    if a.prepare or a.bootstrap_baseline:
         if a.baseline_deadlocks is not None and not re.fullmatch('[0-9]+',a.baseline_deadlocks):
             p.error('--baseline-deadlocks requires a non-negative integer')
         a.baseline_deadlocks=int(a.baseline_deadlocks or 0)
+    if a.bootstrap_baseline:
+        if prepare_only or a.receipt is not None: p.error('only --baseline-deadlocks is accepted')
+    elif a.prepare:
+        if not a.target or a.receipt is not None: p.error('--prepare requires --target and no --receipt')
+        if a.ci_run_id is not None and not (a.fast_code and re.fullmatch('[1-9][0-9]*',a.ci_run_id)):
+            p.error('--ci-run-id requires --fast-code and a positive decimal ID')
+        if a.fast_code and (a.migrate is not None or a.allow_infra or a.allow_nginx or a.allow_delete):
+            p.error('--fast-code forbids migrations and scope overrides')
         mods=[] if a.migrate is None else a.migrate.split(',')
         if not set(mods)<=set(MODULES) or len(set(mods))!=len(mods): p.error('invalid --migrate')
         a.migrate=[m for m in MODULES if m in mods]
-    elif not a.receipt or a.baseline_deadlocks is not None or any([a.target is not None,a.base_receipt is not None,a.migrate is not None,
-                              a.reuse_candidate,a.allow_infra,a.allow_nginx,a.allow_delete]):
+    elif not a.receipt or a.baseline_deadlocks is not None or prepare_only:
         p.error('only --receipt is accepted and required')
     return a
 
@@ -1399,13 +1456,17 @@ def runtime(args):
     if args.switch:
         check(os.environ.get('TMUX') and sys.stdin.isatty() and os.ttyname(sys.stdin.fileno()).encode() in
               run('tmux','list-panes','-a','-F','#{pane_tty}').splitlines(),'必须在交互 tmux 内运行')
-    if args.switch or args.prepare:
+    if args.switch or args.prepare or args.bootstrap_baseline:
         for name in ('sms-route-deploy','sms-main-4h'):
             lock('/run/'+name+'.lock')
 
 def validate_options(options):
     flags={'allow_infra','allow_delete','allow_nginx'}
-    check(isinstance(options,dict) and options.keys()==flags|{'migrate','baseline_deadlocks'}
+    check(isinstance(options,dict) and options.keys()==flags|{'migrate','baseline_deadlocks','fast_code','ci_run_id'}
+          and type(options['fast_code']) is bool
+          and (options['ci_run_id'] is None or (options['fast_code'] and isinstance(options['ci_run_id'],str)
+               and re.fullmatch('[1-9][0-9]*',options['ci_run_id'])))
+          and (not options['fast_code'] or not (options['migrate'] or any(options[k] for k in flags)))
           and type(options['baseline_deadlocks']) is int and options['baseline_deadlocks']>=0
           and all(type(options[k]) is bool for k in flags)
           and isinstance(options['migrate'],list)
@@ -1422,7 +1483,8 @@ def initialize(args):
         window(1500)
     if args.prepare:
         TARGET=git('rev-parse','--verify','--end-of-options',args.target+'^{commit}').decode().strip()
-        OPTIONS={k:getattr(args,k) for k in ('allow_infra','allow_delete','allow_nginx','migrate','baseline_deadlocks')}
+        OPTIONS={k:getattr(args,k) for k in ('allow_infra','allow_delete','allow_nginx','migrate','baseline_deadlocks','fast_code','ci_run_id')}
+        validate_options(OPTIONS)
         previous=args.base_receipt
         RECEIPT=BACKUP/f'release-{TARGET[:7]}.json'
     else:
@@ -1451,8 +1513,46 @@ def initialize(args):
     PREVIOUS_HASH=sha(PREVIOUS.read_bytes())
     bind_old()
 
+def bootstrap_baseline(args):
+    global BASE, TARGET, OLD, CHANGES, OPTIONS, guard
+    BASE=git('rev-parse','HEAD').decode().strip()
+    check(re.fullmatch('[0-9a-f]{40}',BASE),'生产基线异常')
+    workspace()
+    guard=runpy.run_path('deploy/staff-guard.py')
+    TARGET,CHANGES=BASE,set()
+    OPTIONS=dict(baseline_deadlocks=args.baseline_deadlocks)
+    OLD=inspect(APP)[0]['Image']
+    check(re.fullmatch('sha256:[0-9a-f]{64}',OLD),'线上镜像异常')
+    check_running_image()
+    out_path=BACKUP/f'baseline-{BASE[:7]}.json'
+    check(not any(matching_receipts(None,OLD)),'已存在有效基线收据，无需重建')
+    check(not os.path.lexists(out_path),'禁止覆盖基线收据')
+    base_manifest=manifest()
+    run(*OFFLINE,'--read-only','-i','-w','/app','--entrypoint','sha256sum',OLD,'-c','-',data=base_manifest)
+    original,mx=config(),mx_digest()
+    health(OLD,mx)
+    ports()
+    verify_https(BASE)
+    anchor_live_stats()
+    contracts(live,False)
+    dbcheck(False)
+    snap=snapshot(False)
+    workspace()
+    check_running_image()
+    check(config()==original and mx_digest()==mx,'重建期间配置变化')
+    verify_live_stats()
+    payload=dict(EVIDENCE_OK=1,bootstrap=True,base=BASE,target=BASE,image=OLD,
+                 script=sha(Path(__file__).read_bytes()),manifest=sha(base_manifest),
+                 mx=sha(mx),ses=SES,baseline_deadlocks=args.baseline_deadlocks,
+                 snapshot=sha(snap),versions=versions(BASE),
+                 protected={k:sha(v) for k,v in original.items()})
+    atomic(out_path,json.dumps(sign(payload,out_path),sort_keys=True).encode(),exclusive=True)
+    check(read_signed(out_path)==payload,'基线收据回读不符')
+    print('BASELINE_OK=1',BASE,OLD,out_path)
+
 def execute(args,timing):
     runtime(args)
+    if args.bootstrap_baseline: return bootstrap_baseline(args)
     initialize(args)
     if args.prepare: return prepare(args.reuse_candidate)
     anchor_live_stats()
