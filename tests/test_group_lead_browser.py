@@ -5,7 +5,7 @@ import unittest
 
 from werkzeug.serving import make_server
 try:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 except ImportError:
     sync_playwright = None
 
@@ -168,18 +168,65 @@ class GroupLeadBrowser(unittest.TestCase):
             manager.on('dialog',lambda d:d.accept())
             from datetime import datetime
             self.enterContext(patch('staff.handover.clock',return_value=datetime(2026,12,24,14)))
+            with a.app.app_context():
+                db=a.get_db()
+                spare=db.execute('''INSERT INTO users(username,password_hash,role,team_creator_id)
+                    VALUES ('spare','x','team_member',?) RETURNING id''',(ids['boss'],)).fetchone()['id']
+                for cap in a.access_policy.MEMBER_BUNDLE:
+                    db.execute('INSERT INTO access_grants VALUES (?,?,?,?)',(ids['lead'],ids['boss'],cap,str(spare)))
+                db.commit()
             page.click('[data-staff]')
             page.select_option('dialog tbody select',str(ids['worker']))
             page.click('[data-action=bind]')
-            page.click('[data-action=request]')
+            expect(page.locator('dialog [data-pick]')).to_have_count(1)
+            page.select_option('dialog tbody select',str(spare))
+            page.click('[data-action=bind]')
+            expect(page.locator('dialog [data-pick]')).to_have_count(2)
+            page.locator('dialog td div').filter(has_text='worker').locator('[data-action=request]').click()
             page.locator('dialog tbody',has_text='Pendiente').wait_for()
+            self.enterContext(patch('staff.handover.checkins',return_value={spare:'09:00'}))
             manager.click('dialog [data-refresh]')
-            manager.click('[data-action=approve]')
+            picks=manager.locator('dialog [data-pick]')
+            all_accounts=manager.locator('dialog [data-select-all]')
+            expect(picks).to_have_count(2)
+            picks.first.check()
+            expect(all_accounts).to_have_js_property('indeterminate',True)
+            all_accounts.check()
+            expect(manager.locator('[data-selection]')).to_have_text('Cuentas seleccionadas: 2 · Pendientes: 1')
+            search=manager.locator('dialog input[type=search]')
+            search.fill('no-match')
+            expect(all_accounts).to_be_disabled()
+            expect(manager.locator('[data-selection]')).to_have_text('Cuentas seleccionadas: 0')
+            search.fill('Ana')
+            manager.click('[data-select]')
+            expect(all_accounts).to_have_js_property('indeterminate',True)
+            manager.check('[data-absent]')
+            expect(all_accounts).to_be_checked()
+            all_accounts.uncheck()
+            all_accounts.check()
+            expect(manager.locator('[data-pick]:checked')).to_have_count(1)
+            manager.uncheck('[data-absent]')
+            expect(all_accounts).to_have_js_property('indeterminate',True)
+            all_accounts.check()
+            all_accounts.uncheck()
+            expect(manager.locator('[data-pick]:checked')).to_have_count(0)
+            all_accounts.check()
+            manager.click('[data-batch]')
+            expect(manager.locator('dialog [role=alert]')).to_contain_text('desmarca')
+            manager.click('[data-approve]')
+            expect(manager.locator('dialog dialog h3')).to_have_text('Aprobar en lote · 1 (Sin solicitud, omitidas: 1)')
             manager.check('dialog input[value=none]')
-            manager.click('dialog form button.primary')
-            manager.locator('dialog [data-dismiss]').wait_for()
-            manager.locator('dialog [data-pick]').wait_for(state='detached')
+            with manager.expect_request('**/api/staff/bindings/batch-unbind') as approval:
+                manager.click('dialog form button.primary')
+            payload=approval.value.post_data_json
+            self.assertEqual(payload['action'],'approve')
+            self.assertEqual([i['account'] for i in payload['items']],[ids['worker']])
             manager.click('dialog [data-dismiss]')
+            expect(picks).to_have_count(1)
+            expect(manager.locator('dialog td label')).to_have_text('spare')
+            all_accounts.check()
+            manager.click('[data-approve]')
+            expect(manager.locator('dialog [role=alert]')).to_have_text('No hay solicitudes pendientes en la selección.')
             page.click('dialog [data-refresh]')
             page.locator('[data-action=bind]').wait_for()
             page.click('dialog [data-close]')
@@ -191,9 +238,9 @@ class GroupLeadBrowser(unittest.TestCase):
             self.assertTrue(switch.is_checked())
             switch.uncheck()
             panel.locator('[data-release]').wait_for(state='visible')
-            self.assertFalse(panel.locator('[name=member]').is_visible())
+            self.assertFalse(panel.locator(f'[name=member][value="{ids["worker"]}"]').is_visible())
             switch.check()
-            self.assertTrue(panel.locator('[name=member]').is_checked())
+            self.assertTrue(panel.locator(f'[name=member][value="{ids["worker"]}"]').is_checked())
             switch.uncheck()
             with manager.expect_response('**/api/access/'+str(ids['lead'])) as released:
                 panel.locator('[type=submit]').click()

@@ -539,10 +539,10 @@ export async function mount(container,page){
         ${!lead&&state.user.role==='admin'?'<label>Equipo<select name="team_id"></select></label>':''}
         <button type="button" data-tab="schedule">${lead?t('Horario semanal'):t('Horarios y aprobaciones')}
         ${lead?'':'<b data-duty-count>0</b>'}</button>
-        ${lead?'<button type="button" data-tab="list">Mi equipo</button><button type="button" data-work>Cuentas de trabajo</button>':`<button type="button" data-tab="list"><span>Nómina</span></button>
+        ${lead?'<button type="button" data-tab="list">Mi equipo</button><button type="button" data-work data-tab="work">Cuentas de trabajo</button>':`<button type="button" data-tab="list"><span>Nómina</span></button>
         <button type="button" data-tab="queue"><span>Solicitudes de cambio</span> <b data-badge>0</b></button>
         ${canEditCodes(state.user)?'<button type="button" data-lead-codes disabled>Códigos de líderes</button>':''}
-        <button type="button" data-work>Cuentas de trabajo</button>`}</div>
+        <button type="button" data-work data-tab="work">Cuentas de trabajo</button>`}</div>
         <div data-warnings></div><div data-summary></div>
         <div data-filters class="hire-actions">
         ${select('status','Estado',{all:'Todos',active:'En plantilla',resigned:'Baja'},'active')}
@@ -563,7 +563,7 @@ export async function mount(container,page){
     const fields=form.elements,download=form.querySelector('[data-export]');
     if(shortcut&&fields.team_id)fields.team_id.add(new Option(requestedTeam,requestedTeam));
     let reviewStatus='pending',query='',reviewPage=1;
-    let generation=0,queue=false,weekly=false;
+    let generation=0,tab=shortcut?'work':'list';
     function reset(status='active'){
         for(const k of ['country','lead_id','recruiter_id','payout','portal','identity','pending','correction','recheck'])if(fields[k])fields[k].value='all';
         fields.status.value=status;
@@ -578,7 +578,7 @@ export async function mount(container,page){
         bar.querySelectorAll('button').forEach(b=>b.onclick=()=>{
             const key=b.dataset.count;
             reset('all');
-            queue=key==='pending';
+            tab=key==='pending'?'queue':'list';
             reviewStatus='pending';query='';reviewPage=1;
             if(key==='active'||key==='resigned')fields.status.value=key;
             if(key==='payout_empty')fields.payout.value='empty';
@@ -590,12 +590,12 @@ export async function mount(container,page){
         });
     }
     async function load(n=1){
-        const seq=++generation;
-        const valid=()=>seq===generation&&root.isConnected;
+        const seq=++generation,viewer=state.user;
+        const valid=()=>seq===generation&&root.isConnected&&viewer===state.user;
         const params=new URLSearchParams(new FormData(form));
         params.set('page',n);
-        for(const el of form.querySelectorAll('[data-filters],[data-summary],[data-warnings]'))el.hidden=queue||weekly;
-        form.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.tab===(weekly?'schedule':queue?'queue':'list')));
+        for(const el of form.querySelectorAll('[data-filters],[data-summary],[data-warnings]'))el.hidden=tab!=='list';
+        form.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.tab===tab));
         const upload=form.querySelector('[data-import]');
         const codes=form.querySelector('[data-lead-codes]');
         if(codes)codes.disabled=true;
@@ -608,7 +608,6 @@ export async function mount(container,page){
             if(!valid())return;
             const badge=form.querySelector('[data-duty-count]');
             if(badge)badge.textContent=data.team_summary?.duty_pending||0;
-            if(weekly&&lead)return schedule(area,data.team_id,lead,badge);
             const {profiles,leads}=data;
             if(!lead){
                 const {team_id,lead_id}=fields;
@@ -630,8 +629,15 @@ export async function mount(container,page){
                     };
                 }
                 summary(data);
-                if(weekly)return schedule(area,data.team_id,lead,badge);
-                if(queue){
+            }
+            if(tab==='work'){
+                const {mountStaff}=await import('./directory.js');
+                if(valid())mountStaff(area,data.team_id,{externalTeam:fields.team_id?.value,controls:form});
+                return;
+            }
+            if(tab==='schedule')return schedule(area,data.team_id,lead,badge);
+            if(!lead){
+                if(tab==='queue'){
                     const filters=new URLSearchParams({team_id:data.team_id,status:reviewStatus,q:query,page:reviewPage,page_size:30});
                     const {requests,total,page_size}=await api(staff+'change-requests?'+filters);
                     if(!valid())return;
@@ -726,20 +732,9 @@ export async function mount(container,page){
             }
         }catch(err){if(valid())error.textContent=err.message;}
     }
-    form.querySelector('[data-work]').onclick=async()=>{
-        const viewer=state.user;
-        try{
-            const {openStaff}=await import('./directory.js');
-            if(root.isConnected&&viewer===state.user){
-                const dialog=openStaff(fields.team_id?.value);
-                if(lead)dialog.addEventListener('close',()=>load(),{once:true});
-            }
-        }catch(e){error.textContent=e.message;}
-    };
     form.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
-        queue=b.dataset.tab==='queue';
+        tab=b.dataset.tab;
         reviewStatus='pending';query='';reviewPage=1;
-        weekly=b.dataset.tab==='schedule';
         load();
     });
     form.querySelector('[data-reset]').onclick=()=>{reset();load();};
@@ -749,6 +744,4 @@ export async function mount(container,page){
         if(e.target.tagName==='SELECT')load();
     };
     await load();
-    if(shortcut&&root.isConnected&&String(fields.team_id?.value||state.user?.id)===requestedTeam)
-        form.querySelector('[data-work]').click();
 }

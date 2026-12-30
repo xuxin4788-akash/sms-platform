@@ -848,7 +848,7 @@ async function refreshAttendance(){
         const result=await api('/api/staff/bindings/no-checkin-alerts');
         if(seq!==attendanceSeq||state.user!==viewer)return;
         drawAttendance(result);
-        document.querySelector('dialog[data-attendance]')?.dispatchEvent(new CustomEvent('attendance',{detail:result}));
+        document.querySelector('[data-attendance]')?.dispatchEvent(new CustomEvent('attendance',{detail:result}));
     }catch{
         if(seq===attendanceSeq)drawAttendance({count:0});
     }finally{

@@ -1,5 +1,11 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  'Cuentas seleccionadas: {n}': '已选 {n} 个',
+  'Pendientes: {n}': '其中待审批 {n} 个',
+  'Sin solicitud, omitidas: {n}': '已跳过未申请账号：{n}',
+  'No hay solicitudes pendientes en la selección.': '已选账号中没有待审批的解绑申请。',
+  'Selecciona de 1 a 200 cuentas.': '请选择 1–200 个账号。',
+  'Usa «Aprobar en lote» o desmarca las solicitudes pendientes.': '请先使用「批量批准解绑」或取消勾选待审项。',
   'Sin registrar': '未登记',
   'Sin archivo previo': '无原文件',
   'Cédula vigente verificada · Quitar aprobación temporal': '已核实有效证件，取消临时通过',

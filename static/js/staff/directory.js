@@ -6,17 +6,35 @@ import { escapeHtml, formatDate } from '../core/format.js';
 import { downloadSheet } from '../core/spreadsheet.js';
 
 export function openStaff(initialTeam) {
-    const viewer = state.user, lead = viewer.group_lead, training = viewer.role === 'trainer';
-    const t = smsText, esc = escapeHtml;
     const box = document.createElement('dialog');
     box.style.cssText = 'width:min(960px,96vw);max-height:88vh;overflow:auto;border:1px solid #dce3ee;border-radius:16px;margin:auto;padding:22px;color:inherit';
     document.querySelector('#page-content').append(box);
+    box.onclose = () => box.remove();
+    mountStaff(box, initialTeam);
+    box.showModal();
+    return box;
+}
+
+export function mountStaff(container, initialTeam, options={}) {
+    const modal=container.matches('dialog');
+    const box=modal?container:document.createElement('section');
+    if(!modal){
+        box.className='staff-bindings';
+        container.replaceChildren(box);
+    }
+    const viewer = state.user, lead = viewer.group_lead, training = viewer.role === 'trainer';
+    const t = smsText, esc = escapeHtml;
+    const message=(es,n)=>t(es,window.panelLabels[es]||es).replace('{n}',n);
     const manager=['admin','team_admin'].includes(viewer.role);
     if(manager)box.dataset.attendance='';
     let timer;
-    box.onclose = () => { clearTimeout(timer); box.remove(); };
+    const observer=new MutationObserver(()=>{
+        if(box.isConnected)return;
+        clearTimeout(timer);
+        observer.disconnect();
+    });
     box.innerHTML = `<div class="flex-between"><h2>${training?t('Personal y cuentas','培训绑号'):t('Personal y cuentas de trabajo','员工档案与工作账户')}</h2>
-        <button class="btn btn-secondary btn-sm" data-close>${t('Cerrar','关闭')}</button></div>
+        ${modal?`<button class="btn btn-secondary btn-sm" data-close>${t('Cerrar','关闭')}</button>`:''}</div>
         <p class="text-secondary mb-3">${training?t('Hasta dos cuentas por persona. Desvinculación inmediata.','每人最多两个培训账户，解绑立即生效。'):t('Hasta dos cuentas por persona. Al desvincular se renueva la contraseña y se cierra la sesión.',
         '每人最多两个账户。解绑生效时自动改密并踢下线。')}</p>
         ${training?'':`<div class="mb-3"><button data-bindings class="btn btn-secondary">Cuentas de trabajo</button>
@@ -27,16 +45,18 @@ export function openStaff(initialTeam) {
         <button data-refresh class="btn btn-secondary btn-sm">${t('Actualizar','刷新')}</button></div>
         <p role="alert" style="color:#b42318"></p><div data-body></div>`;
     const $ = s => box.querySelector(s);
-    $('[data-close]').onclick = () => { if(!busy) box.close(); };
-    box.oncancel = e => { if(busy)e.preventDefault(); };
-    box.showModal();
+    if(modal)$('[data-close]').onclick = () => { if(!busy) box.close(); };
+    if(modal)box.oncancel = e => { if(busy)e.preventDefault(); };
     const team = $('[data-team]'), query = $('input'), body = $('[data-body]'), error = $('[role=alert]');
-    const options = rows => rows.map(r => `<option value="${r.id}">${esc(r.username)}</option>`).join('');
+    team.hidden=Boolean(options.externalTeam);
+    const choicesFor = rows => rows.map(r => `<option value="${r.id}">${esc(r.username)}</option>`).join('');
     let journal=false, data, busy = false, generation = 0;
     const valid = () => box.isConnected && state.user === viewer;
     async function refresh() {
         const seq = ++generation;
-        const selected=team.value || initialTeam;
+        clearTimeout(timer);
+        observer.disconnect();
+        const selected=options.externalTeam || team.value || initialTeam;
         query.hidden=journal;
         error.textContent = '';
         body.textContent = t('Cargando…','加载中…');
@@ -45,14 +65,16 @@ export function openStaff(initialTeam) {
             if (!valid() || seq !== generation) return;
             data = next;
             if (training) for (const p of data.profiles) p.number = p.training_number;
-            team.innerHTML = options(data.teams);
+            team.innerHTML = choicesFor(data.teams);
             team.value = data.team;
             if(journal) showJournal();
             else render();
-            clearTimeout(timer);
-            if(!training&&data.morning&&!journal)timer=setTimeout(()=>{
-                if(valid()&&!busy)refresh();
-            },data.cutoff_ms+100);
+            if(!training&&data.morning&&!journal){
+                observer.observe(document.body,{childList:true,subtree:true});
+                timer=setTimeout(()=>{
+                    if(valid()&&!busy)refresh();
+                },data.cutoff_ms+100);
+            }
         } catch(e) {
             if (seq === generation) { body.textContent = ''; error.textContent = e.message; }
         }
@@ -61,6 +83,8 @@ export function openStaff(initialTeam) {
         if (busy || !valid()) return;
         busy = true;
         team.disabled = $('[data-refresh]').disabled = true;
+        // Keep the host mounted until a password receipt can be displayed.
+        if(options.controls)options.controls.inert=true;
         body.inert = true;
         try {
             const result=await api('/api/staff'+(fields.items?'/bindings/batch-unbind':''),{method:'POST',body:{action,team:data.team,...fields},
@@ -75,6 +99,7 @@ export function openStaff(initialTeam) {
             error.scrollIntoView({block:'nearest'});
         } finally {
             busy = false;
+            if(options.controls)options.controls.inert=false;
             body.inert = team.disabled = $('[data-refresh]').disabled = false;
         }
     }
@@ -126,6 +151,18 @@ export function openStaff(initialTeam) {
                 if(cell.hidden||row.hidden)for(const c of cell.querySelectorAll('input'))c.checked=false;
             }
         }
+        syncSelection();
+    }
+    const visibleChecks=()=>[...body.querySelectorAll('[data-pick]:enabled')].filter(c=>!c.closest('[hidden]'));
+    function syncSelection(){
+        const all=body.querySelector('[data-select-all]');
+        if(!all)return;
+        const visible=visibleChecks(), picked=visible.filter(c=>c.checked);
+        all.disabled=!visible.length;
+        all.checked=visible.length>0 && picked.length===visible.length;
+        all.indeterminate=picked.length>0 && !all.checked;
+        $('[data-selection]').textContent=message('Cuentas seleccionadas: {n}',picked.length)+
+            (manager&&picked.length?' · '+message('Pendientes: {n}',picked.filter(c=>c.item.pending).length):'');
     }
     function showJournal(){
         const events={schedule_unbind:t('Desvinculación por horario','排班自动解绑'),same_day_assign:'Asignación',morning_unbind:'Desvinculación matutina',
@@ -133,7 +170,7 @@ export function openStaff(initialTeam) {
         body.innerHTML=`<form class="hire-actions">
             <label>Desde<input type="date" name="date_from" value="${data.work_date_ve}" required></label>
             <label>Hasta<input type="date" name="date_to" value="${data.work_date_ve}" required></label>
-            ${lead?'':`<select name="lead_id"><option value="">Todos los líderes</option>${options(data.leaders)}</select>`}
+            ${lead?'':`<select name="lead_id"><option value="">Todos los líderes</option>${choicesFor(data.leaders)}</select>`}
             <select name="event_type"><option value="">Todos los eventos</option>
             ${Object.entries(events).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select>
             <input name="q" placeholder="${t('Número, nombre o cuenta','工号、姓名或账号')}"><button>Consultar</button>
@@ -167,23 +204,32 @@ export function openStaff(initialTeam) {
         load();
     }
     function batch() {
-        const checks=()=>[...body.querySelectorAll('[data-pick]')];
+        function selectWhere(matches){
+            for(const c of visibleChecks())c.checked=matches(c);
+            syncSelection();
+        }
         $('[data-absent]').onchange=filter;
-        $('[data-select]').onclick=()=>{
-            for(const c of checks())c.checked=!c.closest('[hidden]')&&c.dataset.hit==='0';
-        };
+        $('[data-select-all]').onchange=e=>selectWhere(()=>e.target.checked);
+        $('[data-select]').onclick=()=>selectWhere(c=>c.dataset.hit==='0');
         function submit(approve){
-            const picked=checks().filter(c=>c.checked);
-            if(!picked.length||picked.length>200||(!lead&&picked.some(c=>!!c.item.pending!==approve))){
-                error.textContent=t('Selecciona de 1 a 200 cuentas del mismo estado.','请选择 1–200 个审批状态一致的账号。');
-                return;
-            }
+            const selected=visibleChecks().filter(c=>c.checked);
+            const picked=approve?selected.filter(c=>c.item.pending):selected;
+            const skipped=selected.length-picked.length;
+            error.textContent='';
+            if(approve&&!picked.length)
+                return error.textContent=message('No hay solicitudes pendientes en la selección.');
+            if(!lead&&!approve&&picked.some(c=>c.item.pending))
+                return error.textContent=message('Usa «Aprobar en lote» o desmarca las solicitudes pendientes.');
+            if(!picked.length||picked.length>200)
+                return error.textContent=message('Selecciona de 1 a 200 cuentas.');
             const button=$(approve?'[data-approve]':'[data-batch]');
             const missing=picked.filter(c=>c.alert).length;
             const notice=missing?t(' · Sin sueldo base por ausencia: ',' · 缺卡绑定不计当日底薪：')+missing:'';
+            const title=button.textContent+' · '+picked.length+
+                (skipped?' ('+message('Sin solicitud, omitidas: {n}',skipped)+')':'')+notice;
             if(!lead && missing<picked.length && (approve || !data.morning))
-                return adjudicate(approve?'approve':'release',{items:picked.map(c=>c.item)},button.textContent+' · '+picked.length+notice);
-            if(!confirm(button.textContent+' · '+picked.length+notice+'?'))return;
+                return adjudicate(approve?'approve':'release',{items:picked.map(c=>c.item)},title);
+            if(!confirm(title+'?'))return;
             if(missing===picked.length)confirmAbsence(picked);
             else save(approve?'approve':lead?'request':'release',{items:picked.map(c=>c.item)});
         }
@@ -193,11 +239,9 @@ export function openStaff(initialTeam) {
             save('confirm_absence',{items:picked.map(c=>({...c.item,late_checkin_ve:c.alert.late_checkin_ve}))});
         }
         if(!$('[data-select-absent]'))return;
-        $('[data-select-absent]').onclick=()=>{
-            for(const c of checks())c.checked=!c.closest('[hidden]')&&c.alert?.late_checkin_ve===null;
-        };
+        $('[data-select-absent]').onclick=()=>selectWhere(c=>c.alert?.late_checkin_ve===null);
         $('[data-confirm-absent]').onclick=()=>{
-            const picked=checks().filter(c=>c.checked);
+            const picked=visibleChecks().filter(c=>c.checked);
             if(!picked.length||picked.length>200||picked.some(c=>!c.alert)){
                 error.textContent=t('Seleccione de 1 a 200 cuentas marcadas en rojo.','请选择 1–200 个红标账号。');
                 return;
@@ -246,7 +290,8 @@ export function openStaff(initialTeam) {
             <label><input type="checkbox" data-absent> Solo sin entrada</label>
             <button data-select class="btn btn-secondary btn-sm">Seleccionar sin entrada</button>
             <button data-batch class="btn btn-primary btn-sm">${ask?'Solicitar desvinculación en lote':'Desvincular y renovar claves en lote'}</button>
-            ${lead?'':'<button data-approve class="btn btn-secondary btn-sm">Aprobar en lote</button>'}`}
+            ${lead?'':'<button data-approve class="btn btn-secondary btn-sm">Aprobar en lote</button>'}
+            <strong data-selection aria-live="polite" translate="no"></strong>`}
             ${training && !data.pool_size ? '<p>Solicite al administrador que agregue cuentas de capacitación.</p>' : ''}
             <div class="flex-between mb-3"  style="margin-top:16px"><strong>${list.length} ${t('personas','名员工')} ·
             ${list.flatMap(p=>p.bindings).filter(b=>b.pending).length} ${t('pendientes','项待审批')}</strong>
@@ -254,14 +299,14 @@ export function openStaff(initialTeam) {
             ${lead?'':`<form class="card mb-3" style="padding:14px" hidden>
              <label>${t('Número único · permanente','唯一工号 · 保存后不可改')}<input required name="number" maxlength="40" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,39}" class="form-control"></label>
              <label>${t('Nombre','姓名')}<input required name="full_name" maxlength="100" class="form-control"></label>
-             <label>${t('Líder','所属组长')}<select class="form-control" name="owner"><option value="">${t('Sin asignar','暂不分配')}</option>${options(data.leaders)}</select></label>
+             <label>${t('Líder','所属组长')}<select class="form-control" name="owner"><option value="">${t('Sin asignar','暂不分配')}</option>${choicesFor(data.leaders)}</select></label>
              <label><input name="enabled" type="checkbox"> ${t('Activo','在职')}</label>
              <button class="btn btn-primary btn-sm">${t('Guardar','保存')}</button>
              <button type="button" data-cancel class="btn btn-secondary btn-sm">${t('Cancelar','取消')}</button></form>`}
             <div class="table-container"><table><thead><tr><th>${t('Número','工号')}</th><th>${t('Nombre','姓名')}</th>
             <th>${lead?t('Asignar cuenta','绑定账户'):t('Líder','所属组长')}</th><th>${t('Cuentas vinculadas','已绑定账户')}</th></tr></thead><tbody></tbody></table></div>`;
         if (!lead) $('[data-action=new]').onclick=()=>edit(null);
-        const choices = options(data.accounts);
+        const choices = choicesFor(data.accounts);
         for (const p of list) {
             const row = $('tbody').insertRow();
             row.dataset.search = [p.number,p.full_name,...p.bindings.map(b=>b.username)].join(' ').toLowerCase();
@@ -328,7 +373,7 @@ export function openStaff(initialTeam) {
             };
         }
         if(!training){
-            $('thead tr').insertAdjacentHTML('afterbegin','<th>Seleccionar</th>');
+            $('thead tr').insertAdjacentHTML('afterbegin','<th><label><input type="checkbox" data-select-all> Seleccionar</label></th>');
             $('thead tr').insertAdjacentHTML('beforeend','<th>Entrada de hoy (VE)</th>');
             for(const [i,row] of [...$('tbody').rows].entries()){
                 const left=row.insertCell(0), right=row.insertCell();
@@ -342,6 +387,7 @@ export function openStaff(initialTeam) {
                         const c=document.createElement('input');
                         c.type='checkbox';
                         c.dataset.pick=b.id;
+                        c.onchange=syncSelection;
                         c.alert=alerts.get(b.id);
                         c.dataset.hit=hit;
                         c.item={profile:list[i].id,account:b.account_id,binding:b.id,...(b.pending?{pending:b.pending}:{})};
