@@ -115,11 +115,13 @@ class Attendance(base.PolicyTest):
             db.commit()
         data, days = read()
         self.assertFalse(data['monitored'])
-        self.assertEqual(days['ve'][0], dict(state='worked', accounts=['one'], reason=''))
+        # 'two' ends exactly at VE midnight. Neither Tuesday release erases Monday.
+        self.assertEqual(days['ve'][0], dict(state='worked', accounts=['one', 'two'], reason=''))
+        self.assertEqual(days['bo'][0], dict(state='worked', accounts=['three'], reason=''))
         self.assertEqual(days['bo'][1], dict(state='worked', accounts=['one'], reason=''))
         self.assertEqual(days['ve'][1], dict(state='absent', accounts=[], reason='unbound'))
         self.assertEqual(days['bo'][2:], [None] * 5)
-        self.assertEqual(data['absent_counts'], [1, 1, 0, 0, 0, 0, 0])
+        self.assertEqual(data['absent_counts'], [0, 1, 0, 0, 0, 0, 0])
 
         def millis(hour):
             return int(datetime(2026, 1, 6, hour, tzinfo=timezone.utc).timestamp() * 1000)
@@ -127,6 +129,8 @@ class Attendance(base.PolicyTest):
         with a.app.app_context():
             db = a.get_db()
             db.execute("""UPDATE business_access SET settings='{"work_watch":true}' WHERE uid=?""", (team,))
+            monday = millis(12) - 86400000
+            db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')", (ids['three'], team, monday, monday))
             for hour in (4, 14):
                 ms = millis(hour)
                 db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')", (ids['one'], team, ms, ms))
@@ -135,13 +139,14 @@ class Attendance(base.PolicyTest):
         self.assertTrue(data['monitored'])
         self.assertFalse(data['after_cutoff'])
         self.assertEqual(days['ve'][0]['reason'], 'no_checkin')
+        self.assertEqual(days['bo'][0], dict(state='worked', accounts=['three'], reason=''))
         self.assertEqual(days['ve'][1], dict(state='worked', accounts=['one'], reason=''))
         self.assertEqual(days['bo'][1], dict(state='bound', accounts=['one'], reason=''))
         clock.return_value = datetime(2026, 1, 6, 13, 30)
         data, days = read(admin)
         self.assertTrue(data['after_cutoff'])
         self.assertEqual(days['bo'][1], dict(state='absent', accounts=['one'], reason='no_checkin'))
-        self.assertEqual(data['absent_counts'], [2, 1, 0, 0, 0, 0, 0])
+        self.assertEqual(data['absent_counts'], [1, 1, 0, 0, 0, 0, 0])
         with a.app.app_context():
             db = a.get_db()
             db.execute("INSERT INTO work_watch VALUES (?,?,'break',?,?,'start')",
@@ -154,6 +159,46 @@ class Attendance(base.PolicyTest):
         future, days = read(admin, '&week=next')
         self.assertEqual(future['absent_counts'], [0] * 7)
         self.assertEqual(days['bo'], [None] * 7)
+
+        # Review on Wednesday, with one cross-day binding per employee.
+        clock.return_value = datetime(2026, 1, 7, 14)
+        unbound = dict(state='absent', accounts=[], reason='unbound')
+        worked = dict(state='worked', accounts=['three'], reason='')
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("DELETE FROM staff_bindings WHERE id IN ('moved','one')")
+            db.execute("UPDATE staff_bindings SET ended_at='2026-01-06 13:40:00' WHERE id='two'")
+            db.execute("UPDATE business_access SET settings='{}' WHERE uid=?", (team,))
+            db.commit()
+        _, days = read()
+        self.assertEqual(days['ve'][:2], [dict(state='worked', accounts=['two'], reason=''), unbound])
+        self.assertEqual(days['bo'][:2], [worked, unbound])
+
+        for reason, end, expected in (
+            ('schedule_missing_unbind', '05:00:00', unbound),
+            ('morning_unbind', '12:30:00', unbound),
+            ('morning_unbind', '13:30:00', unbound),
+            ('morning_unbind', '13:30:01', worked),
+        ):
+            with self.subTest(reason=reason, end=end):
+                with a.app.app_context():
+                    db = a.get_db()
+                    db.execute("UPDATE staff_bindings SET end_reason=?,ended_at=? WHERE id='three'",
+                               (reason, '2026-01-06 ' + end))
+                    db.commit()
+                self.assertEqual(read()[1]['bo'][:2], [worked, expected])
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_bindings SET ended_at='2026-01-06 12:30:00' WHERE id='three'")
+            db.execute('''UPDATE business_access SET settings='{"work_watch":true}' WHERE uid=?''', (team,))
+            db.commit()
+        self.assertEqual(read()[1]['bo'][:2], [worked, unbound])
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')",
+                       (ids['three'], team, millis(12), millis(12)))
+            db.commit()
+        self.assertEqual(read()[1]['bo'][:2], [worked, worked])
 
 
 class SchedulingScope(base.PolicyTest):

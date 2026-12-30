@@ -78,8 +78,7 @@ def attendance(db, team, lead, dates, now, monitored):
         WHERE p.team_id=? AND p.stage='confirmed' AND p.enabled=1 AND p.resigned_at IS NULL{scope}
         AND (p.confirmed_at IS NULL OR b.started_at>=p.confirmed_at)
         AND b.started_at<? AND b.started_at<=?
-        AND (b.ended_at IS NULL OR (b.ended_at>? AND b.ended_at>b.started_at))
-        AND (b.end_reason IS NULL OR b.end_reason NOT IN ('schedule_off_unbind','schedule_missing_unbind'))""",
+        AND (b.ended_at IS NULL OR (b.ended_at>? AND b.ended_at>b.started_at))""",
         (team, *((lead,) if lead else ()), bounds[-1], now, bounds[0]),
     ).fetchall()
     marks = defaultdict(list)
@@ -111,10 +110,17 @@ def attendance(db, team, lead, dates, now, monitored):
                 continue
             pos = bisect_left(times, left)
             hit = pos < len(times) and times[pos] < right
-            if day == today and end and not hit:
-                continue
-            if day < today and not monitored and b['end_reason'] == 'no_checkin_unbind':
-                continue
+            # A release can exclude only its own VE day, never an earlier shift.
+            ended_day = end is not None and end < bounds[i + 1]
+            if ended_day and not hit:
+                reason = b['end_reason']
+                if (
+                    day == today
+                    or reason in ('schedule_off_unbind', 'schedule_missing_unbind')
+                    or (reason == 'morning_unbind' and end <= bounds[i] + timedelta(hours=9, minutes=30))
+                    or (not monitored and reason == 'no_checkin_unbind')
+                ):
+                    continue
             key = (b['profile_id'], i)
             accounts[key].add(b['username'])
             if hit or not monitored:
