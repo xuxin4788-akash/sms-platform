@@ -42,8 +42,9 @@ def busy(db):
 def serve(app, get_db, routes, parse_time, *, enforce=None):
     from watch import scanner
     def periodic(db):
-        from staff import rechecks
+        from staff import handover, rechecks
         rechecks.scan(db)
+        handover.scan_expired_requests(db)
         if enforce:
             enforce(db)
     return scanner.serve(app, get_db, routes, parse_time, is_busy=busy, tick=scan,

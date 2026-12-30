@@ -1,6 +1,7 @@
 """Formal work-account handovers. Callers own the transaction and user locks."""
 
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
+import logging
 import secrets
 from uuid import uuid4
 
@@ -17,6 +18,54 @@ def clock():
 
 def local(stamp):
     return stamp.replace(tzinfo=timezone.utc).astimezone(VE_TZ)
+
+
+def request_cutoff(now):
+    stamp = local(now)
+    start = stamp.replace(hour=2, minute=0, second=0, microsecond=0)
+    if stamp < start:
+        start -= timedelta(days=1)
+    return start.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def expire_unbind_requests(db, now=None, *, team=None):
+    """Close stale requests only. Callers own the transaction."""
+    now = now or clock()
+    where = "q.decision IS NULL AND q.requested_at < ?"
+    args = [request_cutoff(now)]
+    if team is not None:
+        where += """ AND EXISTS (SELECT 1 FROM staff_bindings b
+            JOIN staff_profiles p ON p.id=b.profile_id
+            WHERE b.id=q.binding_id AND p.team_id=?)"""
+        args.append(team)
+    source = f"FROM staff_requests q WHERE {where}"
+    if not db.execute(f"SELECT EXISTS (SELECT 1 {source}) AS stale", args).fetchone()['stale']:
+        return 0
+    if db.db_type == 'postgres':
+        rows = db.execute(
+            f"SELECT q.id {source} ORDER BY q.id FOR UPDATE OF q SKIP LOCKED", args
+        ).fetchall()
+        if not rows:
+            return 0
+        where = "q.id = ANY(?) AND q.decision IS NULL"
+        args = [[r['id'] for r in rows]]
+    return db.execute(
+        f"""UPDATE staff_requests AS q SET decision='closed', decided_by=NULL, decided_at=?
+        WHERE {where}""", (now, *args)
+    ).rowcount
+
+
+def scan_expired_requests(db):
+    try:
+        if db.db_type == 'postgres':
+            db.execute("SET LOCAL statement_timeout='3s'")
+            db.execute("SET LOCAL lock_timeout='250ms'")
+        if expire_unbind_requests(db):
+            db.commit()
+    except Exception:
+        logging.getLogger(__name__).warning("Unbind request expiry deferred")
+    finally:
+        db.rollback()
 
 
 def boundary(now):

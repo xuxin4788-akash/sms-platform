@@ -58,9 +58,11 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
             team = int(team)
             if request.path.startswith('/api/staff/handover-log'):
                 return shift_api.journal(db,user,team,request.path.endswith('/export'))
-            result = directory(db,team,lead,training)
+            now = handover.clock()
+            if not training and handover.expire_unbind_requests(db, now, team=team):
+                db.commit()
+            result = directory(db,team,lead,training,now=now)
             if not training:
-                now = handover.clock()
                 day, cutoff = handover.boundary(now)
                 result['cutoff_ms'] = int((cutoff-now).total_seconds()*1000)
                 if not lead:

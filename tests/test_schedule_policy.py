@@ -479,3 +479,121 @@ class Upgrade(base.PolicyTest):
                 ],
                 9,
             )
+
+
+class RequestExpiry(base.PolicyTest):
+    def check_policy(self, a):
+        from payroll.calc import ledger
+        from staff import shift_api
+
+        ids = seed(a)
+        team, account = ids['boss'], ids['one']
+        boss, lead = client(a, team), client(a, ids['lead'])
+        pid, bid = 'a' * 32, 'b' * 32
+        item = dict(profile=pid, binding=bid, account=account)
+        clock = self.enterContext(patch('staff.handover.clock', return_value=datetime(2026, 1, 7, 19)))
+        with a.app.app_context():
+            db = a.get_db()
+            for cap in a.access_policy.MEMBER_BUNDLE:
+                db.execute("INSERT INTO access_grants VALUES (?,?,?,?)", (ids['lead'], team, cap, str(account)))
+            db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,lead_id,enabled,created_by,
+                created_at,confirmed_at,country) VALUES (?,'X-001','QA',?,?,1,?,'2026-01-07','2026-01-07','ve')""",
+                (pid, team, ids['lead'], team))
+            db.execute("""INSERT INTO staff_bindings(id,profile_id,account_id,slot,bound_by,started_at)
+                VALUES (?,?,?,1,?,'2026-01-07 10:00:00')""", (bid, pid, account, team))
+            db.commit()
+
+        def submit(actor, action, status=200, **extra):
+            body = dict(item, team=team, action=action, **extra)
+            if action == 'approve':
+                body['ruling'] = 'none'
+            response = actor.post('/api/staff', json=body)
+            self.assertEqual(response.status_code, status)
+            return response.json
+
+        def pending():
+            result = boss.get('/api/staff')
+            self.assertEqual(result.status_code, 200)
+            return next(b['pending'] for p in result.json['profiles'] for b in p['bindings'] if b['id'] == bid)
+
+        def snapshot(db):
+            day = '2026-01-07'
+            pay, _ = ledger(db, team, dict(date_from=day, date_to=day), as_of=day)
+            self.assertTrue(any(e['entry']['profile_id'] == pid and e['items'][0]['bound'] for e in pay))
+            attendance = schedule.attendance(db, team, None, [day], clock.return_value, False)
+            self.assertIn((pid, 0), attendance[1])
+            binding = db.execute("""SELECT b.ended_at,u.password_hash,u.session_token FROM staff_bindings b
+                JOIN users u ON u.id=b.account_id WHERE b.id=?""", (bid,)).fetchone()
+            self.assertIsNone(binding['ended_at'])
+            counts = [db.execute(f'SELECT COUNT(*) AS n FROM {table}').fetchone()['n']
+                      for table in ('staff_handover_log', 'payroll_unbind_rulings')]
+            return pay, attendance, dict(binding), counts
+
+        def closed(db, rid):
+            row = db.execute("SELECT decision,decided_by,decided_at FROM staff_requests WHERE id=?", (rid,)).fetchone()
+            self.assertEqual((row['decision'], row['decided_by']), ('closed', None))
+            self.assertEqual(datetime.fromisoformat(str(row['decided_at'])), clock.return_value)
+
+        self.assertTrue(submit(lead, 'request')['requested'])
+        rid = pending()
+        self.assertTrue(rid)
+        clock.return_value = datetime(2026, 1, 8, 5, 59, 59)
+        with a.app.app_context():
+            db = a.get_db()
+            handover.scan_expired_requests(db)
+            before = snapshot(db)
+        self.assertEqual(pending(), rid)
+        # Simulate a lock wait completing exactly at 02:00 after reading the old pending ID.
+        validate = shift_api.validate
+
+        def cross_boundary(*args):
+            rows = validate(*args)
+            if len(args) == 6:
+                clock.return_value = datetime(2026, 1, 8, 6)
+            return rows
+
+        with patch.object(shift_api, 'validate', cross_boundary):
+            submit(boss, 'reject', 409, pending=rid)
+        self.assertEqual(handover.request_cutoff(clock.return_value), datetime(2026, 1, 8, 6))
+        # The stale page must fail even before a scanner has visited this row.
+        for action in ('approve', 'reject'):
+            submit(boss, action, 409, pending=rid)
+        with a.app.app_context():
+            db = a.get_db()
+            self.assertEqual(handover.expire_unbind_requests(db, team=ids['other']), 0)
+            if db.db_type == 'postgres':
+                db.execute("SELECT id FROM staff_requests WHERE id=? FOR UPDATE", (rid,)).fetchone()
+                with a.app.app_context():
+                    other = a.get_db()
+                    other.execute("SET LOCAL lock_timeout='250ms'")
+                    self.assertEqual(handover.expire_unbind_requests(other), 0)
+                    self.assertIsNone(pending())
+                db.rollback()
+            handover.scan_expired_requests(db)
+            closed(db, rid)
+            self.assertEqual(handover.expire_unbind_requests(db), 0)
+            self.assertEqual(snapshot(db), before)
+        self.assertIsNone(pending())
+
+        # Directory fallback commits expiry without a worker tick.
+        clock.return_value = datetime(2026, 1, 8, 14)
+        self.assertTrue(submit(lead, 'request')['requested'])
+        rid = pending()
+        clock.return_value = datetime(2026, 1, 9, 6)
+        self.assertIsNone(pending())
+        with a.app.app_context():
+            closed(a.get_db(), rid)
+
+        # No intermediate directory read on either write path.
+        for day in (9, 10):
+            clock.return_value = datetime(2026, 1, day, 14)
+            self.assertTrue(submit(lead, 'request')['requested'])
+            if day == 10:
+                with a.app.app_context():
+                    closed(a.get_db(), rid)
+            rid = pending()
+            self.assertTrue(rid)
+        clock.return_value = datetime(2026, 1, 11, 12, 30)
+        self.assertFalse(submit(lead, 'release')['requested'])
+        with a.app.app_context():
+            closed(a.get_db(), rid)

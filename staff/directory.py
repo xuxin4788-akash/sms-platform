@@ -1,6 +1,7 @@
 """Read the existing permission policies and return only permitted profiles and accounts."""
 import access_policy
 import business_policy
+from . import handover
 
 
 def teams(db, user, permissions):
@@ -38,7 +39,7 @@ TRAINING = """stage='in_training' AND training_number IS NOT NULL AND EXISTS (
     SELECT 1 FROM users r WHERE r.id=staff_profiles.recruiter_id AND r.team_creator_id=?)"""
 
 
-def directory(db, team, lead, training=False):
+def directory(db, team, lead, training=False, *, now):
     scope = access_policy.lead_members(db,lead,team) if lead else None
     if training:
         profiles = {r['id']:dict(r, bindings=[]) for r in db.execute(
@@ -59,10 +60,10 @@ def directory(db, team, lead, training=False):
         for r in db.execute("""SELECT b.id,b.profile_id,b.account_id,u.username,b.started_at,
                     q.id AS pending, a.username AS requester FROM staff_bindings b
                     JOIN staff_profiles p ON p.id=b.profile_id JOIN users u ON u.id=b.account_id
-                    LEFT JOIN staff_requests q ON q.binding_id=b.id AND q.decision IS NULL
+                    LEFT JOIN staff_requests q ON q.binding_id=b.id AND q.decision IS NULL AND q.requested_at >= ?
                     LEFT JOIN users a ON a.id=q.requested_by
                     WHERE p.team_id=? AND u.team_creator_id=p.team_id AND b.ended_at IS NULL
-                    ORDER BY b.started_at""",(team,)).fetchall():
+                    ORDER BY b.started_at""",(handover.request_cutoff(now),team)).fetchall():
             if r['profile_id'] in profiles and (not lead or r['account_id'] in scope):
                 profiles[r['profile_id']]['bindings'].append(dict(r,started_at=str(r['started_at'])))
     free = []

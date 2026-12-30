@@ -41,11 +41,11 @@ def validate(db, user, permissions, team, items, previous=None):
         u.username,q.id AS pending,q.requested_by FROM staff_bindings b
         JOIN staff_profiles p ON p.id=b.profile_id AND p.stage='confirmed'
         JOIN users u ON u.id=b.account_id AND u.team_creator_id=p.team_id
-        LEFT JOIN staff_requests q ON q.binding_id=b.id AND q.decision IS NULL
+        LEFT JOIN staff_requests q ON q.binding_id=b.id AND q.decision IS NULL AND q.requested_at >= ?
         WHERE b.id IN ({marks}) AND u.role='team_member' AND u.is_active=1 AND u.deleted_at IS NULL
         AND b.ended_at IS NULL ORDER BY b.account_id"""
         + (' FOR UPDATE OF p,b' if previous and db.db_type == 'postgres' else ''),
-        tuple(i['binding'] for i in items),
+        (h.request_cutoff(h.clock()), *(i['binding'] for i in items)),
     ).fetchall()
     by_id = {i['binding']: i for i in items}
     for row in rows:
@@ -112,6 +112,16 @@ def unbind(db, user, permissions, team, items, action, write_ruling, *, ruling=N
     rows = validate(db, user, permissions, team, items, original)
     uid, now = user['id'], h.clock()
     requested = lead and now >= h.boundary(now)[1]
+    # Do not apply a decision if the lock wait crossed the shift boundary.
+    if any(r['pending'] for r in rows) and h.request_cutoff(before) != h.request_cutoff(now):
+        raise StaffError(409, 'Actualice los datos / 绑定或申请已变更，请刷新')
+    # Free the unique pending slot even if the background scan has not run.
+    marks = ','.join('?' for _ in rows)
+    db.execute(
+        f"""UPDATE staff_requests SET decision='closed', decided_by=NULL, decided_at=?
+        WHERE binding_id IN ({marks}) AND decision IS NULL AND requested_at < ?""",
+        (now, *(r['id'] for r in rows), h.request_cutoff(now)),
+    )
     receipts = []
     if requested:
         if any(r['pending'] for r in rows):

@@ -110,7 +110,10 @@ class ScannerAndLogs(unittest.TestCase):
         from unittest.mock import Mock
         app = SimpleNamespace(app_context=nullcontext)
         db = Mock()
-        db.execute.return_value.fetchone.side_effect=[RuntimeError('defer')]+[{'due':False}]*5
+        # Both independent scans must release their transactions even on failure.
+        db.execute.return_value.fetchone.side_effect = [
+            RuntimeError('defer rechecks'), RuntimeError('defer expiry'),
+        ] + [{'due': False}, {'stale': False}] * 5
         ticks = []
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ,WATCH_STATE_DIR=root), \
                 patch.object(work_watch, 'busy', side_effect=[True,True,True,False]), \
@@ -122,7 +125,12 @@ class ScannerAndLogs(unittest.TestCase):
                 work_watch.serve(app,lambda:db,None,None,
                                  enforce=lambda connection: checks.append((connection,sleep.call_count)))
             self.assertEqual(checks,[(db,i) for i in range(6)])
-            self.assertEqual(db.rollback.call_count,6)
-            self.assertEqual(db.execute.return_value.fetchone.call_count,6)
+            self.assertEqual(db.rollback.call_count, 12)
+            self.assertEqual(db.execute.return_value.fetchone.call_count, 12)
+            db.commit.assert_not_called()
+            reads = [c.args[0] for c in db.execute.call_args_list if c.args[0].startswith('SELECT')]
+            self.assertEqual(len(reads), 12)
+            for index, query in enumerate(reads):
+                self.assertIn('staff_profiles' if index % 2 == 0 else 'staff_requests', query)
             self.assertEqual(ticks,[0,3,5])
             self.assertEqual(touch.call_count,3)
