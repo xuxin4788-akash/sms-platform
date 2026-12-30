@@ -264,6 +264,7 @@ def add_cache_headers(response):
         return response
     if request.path in ('/', '/home', '/login', '/panel', '/empleado') or request.path.startswith('/api/'):
         if (request.path.startswith(('/api/payroll/','/api/staff-portal/','/api/staff/roster','/api/staff/change-requests','/api/staff/lead-roster','/api/staff/schedule'))
+                or (request.endpoint == 'agent_report' and request.args.get('kind') == 'promises')
                 or request.endpoint in ('staff_archive','staff_retention','staff_candidates','staff_review','staff_directory','training_accounts','trainer_passwords','lead_password','case_stage_export','case_client_template')
                 or request.path in ('/api/voice/cdr-recording', '/api/agent/voice/cdr-recording')):
             response.headers['Cache-Control'] = 'private, no-store'

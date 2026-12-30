@@ -427,11 +427,28 @@ async function renderAgentReport(container) {
         </div></details>
         <button class="btn btn-primary">Consultar</button>
         <button type="button" class="btn btn-secondary" data-reset>Restablecer</button>
-        <button type="button" class="btn btn-secondary" data-export disabled>Excel</button></form>
+        <button type="button" class="btn btn-secondary" data-export disabled>Excel</button>
+        ${viewer.group_lead && analyst ? '<button type="button" class="btn btn-secondary" data-export-promises disabled>Promesas (.xlsx)</button>' : ''}</form>
         <section aria-live="polite"></section><dialog></dialog></div>`;
     const form = container.querySelector('form'), {start,end,country,query,team,lead} = form.elements;
     const output = container.querySelector('section'), modal = container.querySelector('dialog');
     const picker = form.querySelector('details'), excel = form.querySelector('[data-export]');
+    const promises = form.querySelector('[data-export-promises]');
+    let loading = true, downloading = false;
+    function updatePromises() {
+        if (promises) promises.disabled = loading || downloading || !data || !visible.length ||
+            !visible.every(r => r.export && r.can_reset);
+    }
+    if (promises) promises.onclick = async () => {
+        if (!active() || promises.disabled) return;
+        const args = new URLSearchParams({kind: 'promises', export: 1});
+        visible.forEach(r => args.append('member', r.id));
+        downloading = true;
+        updatePromises();
+        try { await downloadCsvExport('/api/agent/report?' + args, 'promesas.xlsx'); }
+        catch (err) { showToast(err.message, 'error'); }
+        finally { downloading = false; updatePromises(); }
+    };
     let data, visible=[], sequence=0, sort='name', sign=1;
     const bulk = container.querySelector('[data-training-passwords]');
     if (bulk) bulk.onclick = () => trainingPasswords(container,data?.rows.filter(r=>r.can_reset) || []);
@@ -553,6 +570,7 @@ async function renderAgentReport(container) {
         visible = data.rows.filter(r => !hidden.has(r.id) && matches(r));
         visible.sort(compareRows);
         excel.disabled = !visible.length || !visible.every(r=>r.export);
+        updatePromises();
         const total = agentRollup(visible);
         const cards = {members:'Miembros',calls:'Llamadas',answered:'Conectadas',rate:'Conexión',
             seconds:'Duración',sms:'SMS',mail:'Correos'};
@@ -693,6 +711,8 @@ async function renderAgentReport(container) {
     }
     async function refresh(mode='start', background=false) {
         const token=++sequence;
+        loading = true;
+        updatePromises();
         if (!pinned && start.value === end.value && data && data.start === start.value)
             start.value = end.value = todayLocalStr();
         if (!background) {
@@ -733,6 +753,7 @@ async function renderAgentReport(container) {
                 if (!team.value) team.value='';
             }
             refreshLeads();
+            loading = false;
             rebuildPicker();
             draw();
             const grid = output.querySelector('.agent-grid');
@@ -744,6 +765,7 @@ async function renderAgentReport(container) {
             data=null;
             picker.querySelector('div').replaceChildren();
             excel.disabled=true;
+            updatePromises();
             output.textContent=err.message;
             container.querySelector('[data-report-updates]')?.remove();
         }

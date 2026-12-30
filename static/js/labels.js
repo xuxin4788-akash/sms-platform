@@ -600,6 +600,7 @@ window.panelLabels = {
   "País de cuenta": "账户国家",
   "Todos": "全部",
   "Buscar cuenta": "搜索账户",
+  "Promesas (.xlsx)": "承诺汇总 (.xlsx)",
   "Empleado vinculado": "绑定员工",
   "Cuenta o empleado": "用户名或工号",
   "Nombre de usuario": "用户名",

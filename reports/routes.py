@@ -14,7 +14,7 @@ import infinity_archive
 import sms_billing
 from core.http_utils import date_range_params
 from core.time_utils import REPORT_TZ_CHOICES, _today_range_sql, ve_day_utc_bounds
-from . import team_summary
+from . import promises, team_summary
 
 
 def install(app, deps):
@@ -33,7 +33,6 @@ def install(app, deps):
     _mail_baseline = deps._mail_baseline
     _mail_micros = deps._mail_micros
     _make_sms_price_resolver = deps._make_sms_price_resolver
-    _phone_digits_tail = deps._phone_digits_tail
     _real_infin8linx_rows = deps._real_infin8linx_rows
     _scope_user_ids = deps._scope_user_ids
     _team_scope_owner_id = deps._team_scope_owner_id
@@ -1181,70 +1180,6 @@ def install(app, deps):
         return {uid: sorted(countries - complete) for uid,countries in required.items()}
 
 
-    def _quality_touches(db, routes, contacts, now):
-        """Match only the contact owner's activity. Never infer a CDR owner from a number."""
-        phones, emails = set(), set()
-        for c in contacts:
-            if c['_key']:
-                phones.add((c['created_by'], c['_key']))
-            if c['_email']:
-                emails.add((c['created_by'], c['_email']))
-        last_phone, last_mail = {}, {}
-        cutoff = (now - timedelta(days=180)).isoformat(' ', timespec='seconds')
-        until = now.isoformat(' ', timespec='microseconds')
-
-        def collect(cursor, keys, result, normalize):
-            while (row := cursor.fetchone()) is not None:
-                key = (row['uid'], normalize(row['destination']))
-                if key in keys:
-                    result[key] = max(result.get(key, ''), _utc_to_ve(row['ts']))
-
-        def matched(table, column, keys):
-            # Only group destinations that can match an existing owner/contact.
-            # Preserve Python's Unicode normalization: non-ASCII values use a
-            # per-owner sentinel and are verified by collect() without SQL folding.
-            join = ''
-            args = [cutoff, until]
-            if db.db_type == 'postgres':
-                normalized = (
-                    "CASE WHEN translate(r.phone,'0123456789+','')='' THEN right(replace(r.phone,'+',''),10) "
-                    "ELSE right(regexp_replace(r.phone, '[^0-9]', '', 'g'), 10) END"
-                    if column == 'phone' else
-                    "lower(btrim(r.recipient_email, chr(32)||chr(9)||chr(10)||chr(11)||chr(12)||chr(13)||"
-                    "chr(28)||chr(29)||chr(30)||chr(31)) COLLATE \"C\")"
-                )
-                wanted = keys | {(uid, '') for uid, _ in keys}
-                join = f"""
-                JOIN jsonb_to_recordset(?::jsonb) AS k(owner_id integer, destination_key text)
-                  ON k.owner_id=r.created_by AND k.destination_key =
-                     CASE WHEN octet_length(r.{column})=length(r.{column})
-                          THEN {normalized} ELSE '' END"""
-                args.insert(0, json.dumps([dict(owner_id=u, destination_key=d) for u,d in wanted]))
-            return db.execute(f"""SELECT r.created_by AS uid, r.{column} AS destination,
-                     MAX(r.created_at) AS ts FROM {table} r {join}
-                     WHERE r.created_at>=? AND r.created_at<? AND r.created_by IS NOT NULL
-                     GROUP BY r.created_by,r.{column}""", args)
-
-        if emails:
-            collect(matched('email_records', 'recipient_email', emails), emails, last_mail,
-                    lambda value: (value or '').strip().lower())
-        if phones:
-            collect(matched('sms_attempts', 'phone', phones), phones, last_phone, _phone_digits_tail)
-            dest = ("c.raw_json::jsonb->>'destnumber'" if db.db_type == 'postgres'
-                    else "json_extract(c.raw_json,'$.destnumber')")
-            for cfg in routes:
-                collect(db.execute(f"""SELECT c.account_id AS uid,{dest} AS destination,MAX(c.started_at) AS ts
-                    FROM infinity_cdr c JOIN infinity_progress p ON p.source=c.source AND p.country=c.country
-                    JOIN users u ON u.id=c.account_id AND u.team_creator_id=c.team_id
-                    WHERE c.source=? AND c.country=? AND c.binding='matched'
-                    AND TRIM(COALESCE(c.account_name,''))<>'' AND TRIM(COALESCE(c.team_name,''))<>''
-                    AND c.started_at>=p.first_start AND c.started_at<p.through_utc
-                    AND c.started_at>=? AND c.started_at<? GROUP BY c.account_id,{dest}""",
-                        (infinity_archive.source(cfg), cfg['country'], cutoff, until)),
-                        phones, last_phone, _phone_digits_tail)
-        return last_phone, last_mail
-
-
     @app.route('/api/admin/work-quality', methods=['GET'])
     @manager_required
     def admin_work_quality():
@@ -1265,7 +1200,6 @@ def install(app, deps):
         scoped = (scope,) if scope else ()
         utc_now = datetime.utcnow()
         now = utc_now - timedelta(hours=4)
-        now_s = now.strftime('%Y-%m-%d %H:%M:%S')
         stale_cut = (now - timedelta(days=stale_days)).strftime('%Y-%m-%d %H:%M:%S')
         lo, hi = ve_day_utc_bounds(date_from, date_to)
         routes = _real_infin8linx_rows()
@@ -1287,25 +1221,11 @@ def install(app, deps):
         SELECT id, name, phone, email, created_by, next_follow_up_at, follow_up_note FROM contacts"""
         + (' WHERE created_by IN (SELECT id FROM users WHERE team_creator_id=?)' if scope else '')
         + ' ORDER BY id', scoped).fetchall()
-        crows = []
-        for c in contacts:
-            if c['created_by'] not in people:
-                continue
-            cd = dict(c)
-            v = cd.get('next_follow_up_at')
-            if isinstance(v, datetime):
-                cd['next_follow_up_at'] = v.strftime('%Y-%m-%d %H:%M:%S')
-            elif isinstance(v, str) and '.' in v and len(v.split('.', 1)[0]) == 19:
-                cd['next_follow_up_at'] = v.split('.', 1)[0]
-            cd['_key'] = _phone_digits_tail(cd.get('phone'))
-            cd['_email'] = (cd.get('email') or '').strip().lower()
-            crows.append(cd)
-
+        crows = [promises.contact_keys(c) for c in contacts if c['created_by'] in people]
         owner_contacts = {}
-        for cd in crows:
-            owner_contacts.setdefault(cd['created_by'], []).append(cd)
+        for cd, touch, bucket, delay in promises.classify(db, routes, crows, utc_now):
+            owner_contacts.setdefault(cd['created_by'], []).append((cd, touch, bucket, delay))
 
-        phone_touch, mail_touch = _quality_touches(db, routes, crows, utc_now)
         accounts = []
         for u in users:
             uid = u['id']
@@ -1314,32 +1234,21 @@ def install(app, deps):
             overdue_days_max = 0
             overdue_list = []
             last_touch_overall = ''
-            for cd in mcs:
-                lt = max(phone_touch.get((uid, cd['_key']), ''), mail_touch.get((uid, cd['_email']), ''))
-                if lt and lt > last_touch_overall:
-                    last_touch_overall = lt
-                promise = cd.get('next_follow_up_at') or ''
-                if not promise:
+            for cd, lt, bucket, d in mcs:
+                last_touch_overall = max(last_touch_overall, lt)
+                if bucket == 'no_promise':
                     no_promise += 1
-                    bucket = 'no_promise'
-                elif promise > now_s:
+                elif bucket == 'upcoming':
                     upcoming += 1
-                    bucket = 'upcoming'
-                elif lt and lt >= promise:
+                elif bucket == 'promised_done':
                     promised_done += 1
-                    bucket = 'done'
-                else:
+                elif bucket == 'overdue':
                     overdue += 1
-                    bucket = 'overdue'
-                    try:
-                        d = (now - datetime.strptime(promise, '%Y-%m-%d %H:%M:%S')).days
-                        overdue_days_max = max(overdue_days_max, d)
-                    except ValueError:
-                        d = 0
+                    overdue_days_max = max(overdue_days_max, d)
                     if len(overdue_list) < 50:
                         overdue_list.append({
                             'contact_id': cd['id'], 'name': cd['name'], 'phone': cd['phone'],
-                            'promised_at': promise, 'overdue_days': d,
+                            'promised_at': cd['next_follow_up_at'], 'overdue_days': d,
                             'note': cd.get('follow_up_note') or '',
                         })
                 # stale: no touch in stale window
@@ -1806,6 +1715,6 @@ def install(app, deps):
         _sms_reconciliation_block=_sms_reconciliation_block,
         _settlement_report=_settlement_report,
         _quality_voice_gaps=_quality_voice_gaps,
-        _quality_touches=_quality_touches,
+        _quality_touches=promises.quality_touches,
         _admin_team_rows=_admin_team_rows,
     )

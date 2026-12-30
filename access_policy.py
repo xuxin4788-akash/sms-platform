@@ -267,6 +267,74 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, parse_time=None,
     return people, coverage, windows
 
 
+def export_promises(db, uid, team, routes, can_export, rights, scope):
+    from reports.promises import summarize_member_promises
+    from staff.attribution import current_numbers
+
+    if not team or can_export is not True:
+        return jsonify(error='Acceso denegado'), 403
+    allowed = lead_members(db, uid, team)
+    exports = {resource for capability, resource in rights if capability == 'read_export'}
+    # Resolve names against live team-scoped grants, including the derived training pool.
+    rows = db.execute("SELECT m.id,m.username" + scope +
+                      " AND t.id=? AND a.capability='read_export' ORDER BY m.username",
+                      (uid, team)).fetchall()
+    accounts = {str(r['id']): r['username'] for r in rows
+                if r['id'] in allowed and str(r['id']) in exports}
+    if not accounts:
+        return jsonify(error='Acceso denegado'), 403
+    if 'export' not in request.args:
+        return jsonify(error='Se requiere exportar'), 400
+    selected = list(dict.fromkeys(request.args.getlist('member'))) or list(accounts)
+    if any(not mid.isascii() or not mid.isdecimal() or mid.startswith('0') for mid in selected):
+        return jsonify(error='Cuenta no válida'), 400
+    if any(mid not in accounts for mid in selected):
+        return jsonify(error='Acceso denegado'), 403
+
+    ids = [int(mid) for mid in selected]
+    utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = utc_now - timedelta(hours=4)
+    numbers = current_numbers(db, ids)
+    stats = summarize_member_promises(db, routes(), ids, utc_now)
+    rows = [(accounts[str(mid)], numbers.get((mid, team), ('', False))[0], stats[mid]) for mid in ids]
+    return promise_workbook(rows, now)
+
+
+def promise_workbook(rows, now):
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = 'Promesas'
+    sheet.append(['Cuenta', 'Empleado vinculado', 'Contactos', 'Promesas', 'Vencidas', 'Cumplidas',
+                  'Próximas', 'Sin promesa', 'Vencidas (%)', 'Máx. atraso (días)', 'Últ. contacto VE'])
+    fields = ('total_contacts', 'promised', 'overdue', 'promised_done', 'upcoming', 'no_promise')
+    total = {key: sum(row[key] for _, _, row in rows) for key in fields}
+    total['overdue_rate'] = round(100 * total['overdue'] / total['promised'], 2) if total['promised'] else 0.0
+    total['overdue_days_max'] = max(row['overdue_days_max'] for _, _, row in rows)
+    total['last_touch'] = max(row['last_touch'] for _, _, row in rows)
+    for index, (name, number, row) in enumerate(rows + [('Total', '', total)], 2):
+        sheet.append([name, number, *(row[k] for k in fields), row['overdue_rate'],
+                      row['overdue_days_max'], row['last_touch']])
+        sheet.cell(index, 9).number_format = '0.00'
+    sheet.freeze_panes = 'B2'
+    sheet.auto_filter.ref = f'A1:K{len(rows) + 1}'
+    info = book.create_sheet('Info')
+    info.append(['Generado VE', now.strftime('%Y-%m-%d %H:%M:%S')])
+    info.append(['Alcance', 'Solo conteo de promesas, sin datos de clientes'])
+    info.append(['Cuentas', len(rows)])
+    for page in book:
+        for column in page.columns:
+            page.column_dimensions[column[0].column_letter].width = 52 if page is info and column[0].column == 2 else 23
+            for cell in column:
+                if isinstance(cell.value, str):
+                    cell.data_type = 's'
+    buf = io.BytesIO()
+    book.save(buf)
+    return Response(buf.getvalue(), mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    headers={'Content-Disposition': f'attachment; filename="promesas-{now.date()}.xlsx"'})
+
+
 def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, manager=False, parse_time=None):
     export = 'export' in request.args
     selected = request.args.getlist('member')
@@ -557,6 +625,8 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                            export=can_export and ['read_export',str(r['id'])] in rights)
                            for r in rows if r['capability'] in REPORTS])
         key = request.args.get('kind')
+        if key == 'promises':
+            return export_promises(db, uid, team, routes, can_export, rights, scope)
         day = request.args.get('day', today)
         end = request.args.get('end', day)
         try:
