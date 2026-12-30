@@ -118,8 +118,17 @@ dialog.sheet-import [role=alert] {color:#b42318}
 .hire.roster .weekly td{white-space:nowrap;text-align:center}
 .hire.roster .weekly td:first-child{text-align:left}
 .hire.roster .weekly td.duty{background:#e0efff;color:#194b87}
-.hire.roster .weekly td.off{background:#e9f7f3;color:#195849}
-.hire.roster .weekly td.waiting{background:#fff0b3;color:#724900}
+.hire.roster .weekly td.duty-worked,.weekly-legend [data-state="duty-worked"]{background:#dcfce7;color:#166534}
+.hire.roster .weekly td.duty-bound,.weekly-legend [data-state="duty-bound"]{background:#dbeafe;color:#1d4ed8}
+.hire.roster .weekly td.duty-absent,.weekly-legend [data-state="duty-absent"]{background:#fee2e2;color:#991b1b;box-shadow:inset 0 0 0 1px #fca5a5}
+.hire.roster .weekly td.off,.weekly-legend [data-state="off"]{background:#f1f5f9;color:#475569}
+.hire.roster .weekly td.waiting,.weekly-legend [data-state="waiting"]{background:#fff0b3;color:#724900}
+.hire.roster .weekly th.today-col{background:#e0e7ff;color:#3730a3;box-shadow:inset 0 -3px #4b43bd}
+.weekly .absent-count{color:#991b1b}
+.hire .weekly .duty-accounts{display:block;white-space:pre-line;color:inherit;font-size:12px;font-weight:500;margin-top:3px}
+.weekly-legend{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:16px 0}
+.weekly-legend span{padding:4px 10px;border-radius:6px;font-size:13px;font-weight:600}
+.weekly-legend label{margin-inline-start:auto;cursor:pointer}
 .hire.roster .weekly td button{width:100%;background:transparent;color:inherit;border-color:transparent}
 .hire.roster .weekly td button:hover{border-color:#316aba}
 .hire.roster [data-duty-count]:not(:empty){padding:2px 6px;border-radius:12px;background:#dbeafe;color:#164988}

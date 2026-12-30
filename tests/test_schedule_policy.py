@@ -87,6 +87,75 @@ class Duty(base.PolicyTest):
             self.assertIsNone(schedule.effective_status(db, p, '2027-01-02'))
 
 
+class Attendance(base.PolicyTest):
+    def check_policy(self, a):
+        ids = seed(a)
+        team = ids['boss']
+        clock = self.enterContext(patch('staff.handover.clock', return_value=datetime(2026, 1, 6, 13, 29)))
+        url = '/api/staff/schedule?team_id=' + str(team)
+        boss, lead, admin = [client(a, ids[k]) for k in ('boss', 'lead', 'admin')]
+
+        def read(c=boss, week=''):
+            response = c.get(url + week)
+            self.assertEqual(response.status_code, 200, response.data)
+            data = response.json
+            return data, {p['id']: p['days'] for p in data['people']}
+
+        with a.app.app_context():
+            db = a.get_db()
+            for pid in ('ve', 'bo'):
+                for day in ('05', '06', '07'):
+                    db.execute("INSERT INTO staff_duty_schedules VALUES (?,?,?,'duty',?,CURRENT_TIMESTAMP)",
+                               (team, pid, '2026-01-' + day, ids['lead']))
+            db.execute("UPDATE staff_bindings SET ended_at='2026-01-06 12:00:00' WHERE id='one'")
+            db.execute("UPDATE staff_bindings SET ended_at='2026-01-06 04:00:00',end_reason='no_checkin_unbind' WHERE id='two'")
+            db.execute("UPDATE staff_bindings SET end_reason='schedule_off_unbind',ended_at='2026-01-06 05:00:00' WHERE id='three'")
+            db.execute("""INSERT INTO staff_bindings(id,profile_id,account_id,slot,bound_by,started_at)
+                VALUES ('moved','bo',?,1,?,'2026-01-06 12:00:00')""", (ids['one'], team))
+            db.commit()
+        data, days = read()
+        self.assertFalse(data['monitored'])
+        self.assertEqual(days['ve'][0], dict(state='worked', accounts=['one'], reason=''))
+        self.assertEqual(days['bo'][1], dict(state='worked', accounts=['one'], reason=''))
+        self.assertEqual(days['ve'][1], dict(state='absent', accounts=[], reason='unbound'))
+        self.assertEqual(days['bo'][2:], [None] * 5)
+        self.assertEqual(data['absent_counts'], [1, 1, 0, 0, 0, 0, 0])
+
+        def millis(hour):
+            return int(datetime(2026, 1, 6, hour, tzinfo=timezone.utc).timestamp() * 1000)
+
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("""UPDATE business_access SET settings='{"work_watch":true}' WHERE uid=?""", (team,))
+            for hour in (4, 14):
+                ms = millis(hour)
+                db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')", (ids['one'], team, ms, ms))
+            db.commit()
+        data, days = read(lead)
+        self.assertTrue(data['monitored'])
+        self.assertFalse(data['after_cutoff'])
+        self.assertEqual(days['ve'][0]['reason'], 'no_checkin')
+        self.assertEqual(days['ve'][1], dict(state='worked', accounts=['one'], reason=''))
+        self.assertEqual(days['bo'][1], dict(state='bound', accounts=['one'], reason=''))
+        clock.return_value = datetime(2026, 1, 6, 13, 30)
+        data, days = read(admin)
+        self.assertTrue(data['after_cutoff'])
+        self.assertEqual(days['bo'][1], dict(state='absent', accounts=['one'], reason='no_checkin'))
+        self.assertEqual(data['absent_counts'], [2, 1, 0, 0, 0, 0, 0])
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("INSERT INTO work_watch VALUES (?,?,'break',?,?,'start')",
+                       (ids['one'], team, millis(12), millis(12)))
+            db.execute("UPDATE staff_profiles SET lead_id=NULL WHERE id='bo'")
+            db.commit()
+        self.assertEqual(read()[1]['bo'][1]['state'], 'worked')
+        self.assertEqual(set(read(lead)[1]), {'ve'})
+        self.assertEqual(client(a, ids['other']).get(url).status_code, 403)
+        future, days = read(admin, '&week=next')
+        self.assertEqual(future['absent_counts'], [0] * 7)
+        self.assertEqual(days['bo'], [None] * 7)
+
+
 class SchedulingScope(base.PolicyTest):
     def check_policy(self, a):
         from staff import bindings

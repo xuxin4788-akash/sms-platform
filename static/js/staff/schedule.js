@@ -4,7 +4,8 @@ import {escapeHtml} from '../core/format.js';
 
 const url='/api/staff/schedule';
 const esc=v=>escapeHtml(String(v??''));
-const status=v=>v==='duty'?t('Turno','值班'):v==='off'?t('Descanso','休息'):t('Sin horario','漏填');
+const label=es=>t(es,window.panelLabels[es]||es);
+const status=v=>v==='duty'?label('Turno'):v==='off'?label('Descanso'):t('Sin horario','漏填');
 const weekDay=i=>t(['Lu','Ma','Mi','Ju','Vi','Sá','Do'][i],'周'+'一二三四五六日'[i]);
 const shifted=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
 
@@ -34,7 +35,16 @@ export async function schedule(area,team,lead,badge){
         const waiting=new Set(pending.map(r=>r.profile_id+':'+r.work_date_ve));
         const labels={pending:t('Pendiente','待审'),approved:t('Aprobada','已批准'),
             rejected:t('Rechazada','已驳回'),canceled:t('Cancelada','已撤回')};
+        const legend=[['duty-worked','Trabajó'],['duty-bound','Turno · Entrada pendiente'],
+            ['duty-absent','Ausencia en turno'],['off','Descanso'],['waiting','En revisión']];
+        function heading(day,i){
+            const today=day===data.today, absent=data.absent_counts?.[i];
+            return `<th${today?' class="today-col"':''}>${today?t('Hoy','今日')+' · ':''}${weekDay(i)} · ${esc(day.slice(5))}
+                ${lead?'':`<br>${label('En turno')} ${counts[i]}`}
+                ${!lead&&absent>0?`<br><b class="absent-count">${label('Ausentes')} ${absent}</b>`:''}</th>`;
+        }
         host.innerHTML=`<div class="hire-actions"><button data-move="-7">← ${t('Anterior','上周')}</button>
+            <button data-current-week>${label('Esta semana')}</button>
             <strong>${esc(data.week)} — ${esc(dates[6])} · VE</strong>
             <button data-move="7">${t('Siguiente','下周')} →</button></div>
             <p class="window">${data.transition?t('Transición hasta el 01/01/2027','过渡期至 2027-01-01')+' · ':''}
@@ -48,8 +58,12 @@ export async function schedule(area,team,lead,badge){
             <div class="hire-actions"><select data-filter><option value="">${t('Todos los líderes','全部组长')}</option>
             ${progress.map(l=>`<option translate="no" value="${Number(l.id)}">${esc(l.username)}</option>`).join('')}</select>
             ${progress.map(l=>`<span translate="no">${esc(l.username)} · ${l.filled}/${l.total}</span>`).join('')}</div>`}
+            <div class="weekly-legend">
+                ${legend.map(([cls,text])=>`<span data-state="${cls}">${label(text)}</span>`).join('')}
+                ${dates[0]<=data.today?`<label><input type="checkbox" data-absent-only> ${label('Solo ausentes')}</label>`:''}
+            </div>
             <div class="table-container"><table><thead><tr><th>${t('Empleado','员工')}</th>
-            ${dates.map((d,i)=>`<th>${weekDay(i)} · ${esc(d.slice(5))}${lead?'':`<br>${t('En turno','在岗')} ${counts[i]}`}</th>`).join('')}
+            ${dates.map(heading).join('')}
             </tr></thead><tbody></tbody></table></div>
             <h3>${lead?t('Mis solicitudes','我的申请'):t('Solicitudes pendientes','待审申请')} · ${pending.length}</h3>
             ${requests.map((r,i)=>`<article><b translate="no">${esc(r.username)} · ${esc(r.number)} · ${esc(r.work_date_ve)}</b>
@@ -91,20 +105,35 @@ export async function schedule(area,team,lead,badge){
             };
             d.showModal();
         }
+        const only=$('[data-absent-only]');
+        const todayIndex=dates.indexOf(data.today);
         function paint(){
             const body=$('tbody');
             body.replaceChildren();
             for(const p of people){
                 if(filter&&String(p.lead_id)!==filter)continue;
+                if(only?.checked&&!p.days?.some((info,i)=>info?.state==='absent'&&(!current||i===todayIndex)))continue;
                 const row=body.insertRow(), name=row.insertCell();
                 name.translate=false;
                 name.textContent=p.number+' · '+p.full_name;
                 dates.forEach((day,i)=>{
                     const cell=row.insertCell(), k=key(p,i), v=changes.get(k)?.status||p.statuses[i];
                     const wait=waiting.has(k);
-                    cell.className=wait?'waiting':v||'missing';
+                    const info=!wait&&!changes.has(k)&&v==='duty'?p.days?.[i]:null;
+                    cell.className=wait?'waiting':info?'duty-'+info.state:v||'missing';
                     const b=document.createElement(lead?'button':'span');
                     b.textContent=status(v)+(wait?' · '+labels.pending:'');
+                    if(info?.state==='absent'){
+                        b.textContent=day!==data.today?label('No trabajó'):
+                            label(info.reason==='unbound'?'Sin cuenta vinculada':'Sin entrada');
+                    }
+                    if(info?.accounts.length){
+                        const accounts=document.createElement('small');
+                        accounts.className='duty-accounts';
+                        accounts.translate=false;
+                        accounts.textContent=info.accounts.join('\n');
+                        b.append(accounts);
+                    }
                     b.disabled=wait||(!editable&&!canRequest(day));
                     if(lead)b.onclick=()=>{
                         const item={profile_id:p.id,work_date_ve:day,status:v==='duty'?'off':'duty'};
@@ -143,6 +172,8 @@ export async function schedule(area,team,lead,badge){
             $('[data-filter]').value=filter;
             $('[data-filter]').onchange=e=>{filter=e.target.value;paint();};
         }
+        if(only)only.onchange=paint;
+        $('[data-current-week]').onclick=()=>load(null);
         for(const b of host.querySelectorAll('[data-move]'))b.onclick=()=>load(shifted(data.week,Number(b.dataset.move)));
         for(const b of host.querySelectorAll('article button'))b.onclick=()=>{
             const r=requests[Number(Object.values(b.dataset)[0])];

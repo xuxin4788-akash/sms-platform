@@ -1,5 +1,18 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  'Esta semana': '本周',
+  'Trabajó': '已上班',
+  'Turno · Entrada pendiente': '待打卡·值班',
+  'Ausencia en turno': '应上班未上班',
+  'Descanso': '休息',
+  'En revisión': '待审',
+  'Solo ausentes': '仅看未上班',
+  'Ausentes': '未上班',
+  'Sin cuenta vinculada': '未绑账号',
+  'Sin entrada': '未打卡',
+  'No trabajó': '未上班',
+  'Turno': '值班',
+  'En turno': '在岗',
   'Cuentas seleccionadas: {n}': '已选 {n} 个',
   'Pendientes: {n}': '其中待审批 {n} 个',
   'Sin solicitud, omitidas: {n}': '已跳过未申请账号：{n}',

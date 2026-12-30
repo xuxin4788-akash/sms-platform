@@ -1,13 +1,15 @@
 """Weekly schedules. Serialize edits and releases on the same team and lead locks."""
 
 import logging
-from collections import Counter
-from datetime import date, datetime, timedelta
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from datetime import date, datetime, time, timedelta, timezone
 from uuid import uuid4
 
 from flask import g, jsonify, request
 
 from auth.session import actor_lock_ids, verify_actor
+from core.time_utils import VE_TZ
 from database.locks import lock_users
 from . import handover as h
 from .directory import teams, leaders
@@ -60,7 +62,67 @@ def save(db, team, pid, day, status, now):
 ACTIVE = "stage='confirmed' AND enabled=1 AND resigned_at IS NULL"
 
 
-def matrix(db, team, lead, info):
+def attendance(db, team, lead, dates, now, monitored):
+    """Index accounts and their activity by profile and VE date, never by account-day alone."""
+    today = h.local(now).date()
+    days = [date.fromisoformat(d) for d in dates if d <= today.isoformat()]
+    bounds = [
+        datetime.combine(day, time.min, VE_TZ).astimezone(timezone.utc).replace(tzinfo=None)
+        for day in days + [days[-1] + timedelta(days=1)]
+    ]
+    scope = ' AND p.lead_id=?' if lead else ''
+    bindings = db.execute(
+        f"""SELECT b.profile_id,b.account_id,u.username,b.started_at,b.ended_at,b.end_reason
+        FROM staff_profiles p JOIN staff_bindings b ON b.profile_id=p.id
+        JOIN users u ON u.id=b.account_id AND u.team_creator_id=p.team_id AND u.role='team_member'
+        WHERE p.team_id=? AND p.stage='confirmed' AND p.enabled=1 AND p.resigned_at IS NULL{scope}
+        AND (p.confirmed_at IS NULL OR b.started_at>=p.confirmed_at)
+        AND b.started_at<? AND b.started_at<=?
+        AND (b.ended_at IS NULL OR (b.ended_at>? AND b.ended_at>b.started_at))
+        AND (b.end_reason IS NULL OR b.end_reason NOT IN ('schedule_off_unbind','schedule_missing_unbind'))""",
+        (team, *((lead,) if lead else ()), bounds[-1], now, bounds[0]),
+    ).fetchall()
+    marks = defaultdict(list)
+    if monitored:
+        epoch = datetime(1970, 1, 1)
+        ms = timedelta(milliseconds=1)
+        lo = (bounds[0] - epoch) // ms
+        hi = min((bounds[-1] - epoch) // ms - 1, (now - epoch) // ms)
+        rows = db.execute(
+            """SELECT uid,at_ms FROM work_activity_mark WHERE team=? AND at_ms BETWEEN ? AND ?
+            UNION ALL SELECT uid,since_ms FROM work_watch
+            WHERE team=? AND phase IN ('working','break') AND since_ms BETWEEN ? AND ?""",
+            (team, lo, hi, team, lo, hi),
+        ).fetchall()
+        for row in rows:
+            marks[row['uid']].append(epoch + row['at_ms'] * ms)
+        for times in marks.values():
+            times.sort()
+
+    accounts, worked = defaultdict(set), set()
+    for b in bindings:
+        start = datetime.fromisoformat(str(b['started_at']))
+        end = datetime.fromisoformat(str(b['ended_at'])) if b['ended_at'] else None
+        times = marks.get(b['account_id'], ())
+        for i, day in enumerate(days):
+            left = max(start, bounds[i])
+            right = min(end, bounds[i+1]) if end else bounds[i+1]
+            if left >= right:
+                continue
+            pos = bisect_left(times, left)
+            hit = pos < len(times) and times[pos] < right
+            if day == today and end and not hit:
+                continue
+            if day < today and not monitored and b['end_reason'] == 'no_checkin_unbind':
+                continue
+            key = (b['profile_id'], i)
+            accounts[key].add(b['username'])
+            if hit or not monitored:
+                worked.add(key)
+    return accounts, worked
+
+
+def matrix(db, team, lead, info, now=None):
     args = (team, lead) if lead else (team,)
     scope = ' AND p.lead_id=?' if lead else ''
     people = db.execute(
@@ -69,6 +131,14 @@ def matrix(db, team, lead, info):
         args,
     ).fetchall()
     dates = info['dates']
+    now = now or h.clock()
+    today, cutoff = h.boundary(now)
+    monitored = h.monitored(db, team)
+    after_cutoff = now >= cutoff
+    accounts, worked = {}, set()
+    if people and dates[0] <= today:
+        accounts, worked = attendance(db, team, lead, dates, now, monitored)
+    absent_counts = [0] * 7
     previous = [(date.fromisoformat(d) - timedelta(days=7)).isoformat() for d in dates]
     entries = db.execute(
         f"""SELECT s.profile_id,s.work_date_ve,s.status FROM staff_duty_schedules s
@@ -84,6 +154,22 @@ def matrix(db, team, lead, info):
         confirmed = p.pop('confirmed_at')
         cells = [status_for(confirmed, day, explicit.get((p['id'], day))) for day in previous + dates]
         p.update(previous=cells[:7], statuses=cells[7:])
+        p['days'] = [None] * 7
+        for i, day in enumerate(dates):
+            if day > today or p['statuses'][i] != 'duty':
+                continue
+            key = (p['id'], i)
+            names = sorted(accounts.get(key, ()))
+            reason = ''
+            if key in worked:
+                state = 'worked'
+            elif names and monitored and day == today and not after_cutoff:
+                state = 'bound'
+            else:
+                state = 'absent'
+                reason = 'no_checkin' if names else 'unbound'
+                absent_counts[i] += 1
+            p['days'][i] = dict(state=state, accounts=names, reason=reason)
         result.append(p)
         totals[p['lead_id']] += 7
         filled[p['lead_id']] += sum(bool(v) for v in cells[7:])
@@ -107,6 +193,9 @@ def matrix(db, team, lead, info):
     return jsonify(
         **info,
         team_id=team,
+        monitored=monitored,
+        after_cutoff=after_cutoff,
+        absent_counts=absent_counts,
         people=result,
         progress=progress,
         counts=[counts[d] for d in dates],
@@ -157,7 +246,7 @@ def install(app, get_db, login_required, permissions):
         week = request.args.get('week')
         if week == 'next':
             week = (date.fromisoformat(calendar(now)['week']) + timedelta(days=7)).isoformat()
-        return matrix(db, team, u['id'] if lead else None, calendar(now, week))
+        return matrix(db, team, u['id'] if lead else None, calendar(now, week), now)
 
     @app.put('/api/staff/schedule')
     @app.post('/api/staff/schedule/requests')
