@@ -12,7 +12,10 @@ export function decimal(value,digits){
     if(!digits)return raw;
     return (raw.slice(0,-digits)+'.'+raw.slice(-digits)).replace(/0+$/,'').replace(/\.$/,'');
 }
-const metrics={collected_amount:'Cobrado',amount_recovery_rate:'Recuperación (%)',collected_count:'Pagos',count_recovery_rate:'Recup. cant. (%)'};
+const metrics={
+    collected_amount:'Monto cobrado', amount_recovery_rate:'Recuperación monto (%)',
+    collected_count:'Cantidad de pagos (entero)', count_recovery_rate:'Recuperación cant. (%)'
+};
 const scale=m=>m==='collected_amount'?6:m==='collected_count'?0:2;
 const quote=JSON.stringify;
 function signed(input){
@@ -167,6 +170,7 @@ export function editor(root,stages,client,check){
         return row;
     }
     function sync(el){
+        el.querySelector('[data-rate-hint]').hidden=!value(el,'metric').endsWith('_recovery_rate');
         const bo=value(el,'country')==='bo', advanced=el.classList.contains('custom');
         const rows=[...el.querySelectorAll('tbody tr')];
         rows.forEach((row,i)=>{
@@ -193,6 +197,7 @@ export function editor(root,stages,client,check){
         el.innerHTML=`<div class="bonus-bar"><strong translate="no"></strong>
             <label>Indicador<select data-key="metric">${choices(metrics)}</select></label>
             ${button('duplicate','Duplicar')}${button('paste','Pegar Excel')}${button('remove','Quitar regla')}</div>
+            <p data-rate-hint hidden>Ingrese porcentaje (ej. 40 = 40%)</p>
             <div class="bonus-context"><label>Etapa o tramo<select data-key="bucket" required></select></label>
             <label>País del empleado<select data-key="country">${choices(countries)}</select></label>
             ${button('bounds','Editar límites')}</div>

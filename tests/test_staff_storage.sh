@@ -134,6 +134,28 @@ blocked "INSERT INTO sms_records VALUES ('pending',NULL)" 'SMS pending'
 blocked "INSERT INTO sms_records VALUES ('scheduled',now())" 'scheduled soon'
 echo "Busy, mail and billing guards OK"
 for pass in 1 2; do query <deploy/install-cases.sql; done
-python -c 'from cases.schema import contract; print(contract())' |
-    PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
-echo "Cases v3 runtime contract OK"
+cases_contract() {
+    python -c 'from cases.schema import contract; print(contract())' |
+        PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
+}
+cases_contract
+# Reproduce the v3 index on an existing database, including a live rule.
+query <<'SQL'
+DROP INDEX case_live_rule;
+CREATE UNIQUE INDEX case_live_rule ON case_rule_versions(team_id,coalesce(client_id,''),kind) WHERE is_active;
+INSERT INTO case_rule_versions(id,team_id,kind,version,name,spec_json,is_active,created_by,created_at)
+ VALUES ('historic',1,'bonus_tiers',1,'Historic','{}',TRUE,1,CURRENT_TIMESTAMP);
+SQL
+if cases_contract 2>"$tmp/error"; then exit 1; fi
+grep -q 'Invalid case_live_rule' "$tmp/error"
+query -c "DELETE FROM module_migrations WHERE module='cases' AND version=4"
+query <deploy/install-payroll.sql
+for pass in 1 2; do
+    query <deploy/install-cases.sql
+    cases_contract
+    python -c 'from payroll.schema import contract; print(contract())' |
+        PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
+done
+[[ $(query -c "SELECT count(*),max(version) FROM module_migrations WHERE module='cases'") == '4|4' ]]
+[[ $(query -c "SELECT name,is_active FROM case_rule_versions WHERE id='historic'") == 'Historic|t' ]]
+echo "Cases v4 and payroll v3 runtime contracts OK"

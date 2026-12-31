@@ -1380,7 +1380,7 @@ class CasesV2Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db, runtime=True)
                 db.commit()
-            db.execute("DELETE FROM module_migrations WHERE module='cases' AND version=3")
+            db.execute("DELETE FROM module_migrations WHERE module='cases' AND version>=3")
             for column in ('archived_at','archived_by'):
                 db.execute('ALTER TABLE case_rule_versions DROP COLUMN '+column)
             db.execute('''INSERT INTO case_rule_versions
@@ -1390,6 +1390,19 @@ class CasesV2Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db,runtime=True)
                 db.commit()
+            # Restore the v3 predicate and repeat the owner upgrade with a live rule.
+            db.execute("DELETE FROM module_migrations WHERE module='cases' AND version=4")
+            db.execute("DROP INDEX case_live_rule")
+            db.execute("""CREATE UNIQUE INDEX case_live_rule ON case_rule_versions
+                (team_id,coalesce(client_id,''),kind) WHERE is_active""")
+            db.commit()
+            for _ in range(2):
+                schema.init(db, runtime=True)
+                db.commit()
+            db.execute("""INSERT INTO case_rule_versions
+                (id,team_id,kind,version,name,spec_json,is_active,created_by,created_at)
+                VALUES ('second',?,'bonus_tiers',2,'second','{}',TRUE,?,CURRENT_TIMESTAMP)""",(owner,owner))
+            db.commit()
             self.assertIsNone(db.execute("SELECT archived_at FROM case_rule_versions WHERE id='old'").fetchone()['archived_at'])
             for update in ("name='changed'","archived_at=CURRENT_TIMESTAMP"):
                 with self.assertRaises(Exception):
@@ -1398,7 +1411,7 @@ class CasesV2Upgrade(base.PolicyTest):
             versions = db.execute(
                 "SELECT version FROM module_migrations WHERE module='cases' ORDER BY version"
             ).fetchall()
-            self.assertEqual([r['version'] for r in versions], [1, 2, 3])
+            self.assertEqual([r['version'] for r in versions], [1, 2, 3, 4])
             self.assertEqual(
                 db.execute(
                     """SELECT count(*) AS n FROM case_stages s JOIN case_account_stages h
@@ -1418,3 +1431,54 @@ class CasesV2Upgrade(base.PolicyTest):
                     'case_stage_client_code_ci',
                     [r['name'] for r in db.execute('PRAGMA index_list(case_stages)').fetchall()],
                 )
+
+
+class IndependentBonusRules(base.PolicyTest):
+    def check_policy(self, a):
+        from test_payroll_policy import seed
+        ids = seed(a)
+        c = a.app.test_client()
+        with c.session_transaction() as session:
+            session.update(user_id=ids['boss'], session_token='pay')
+        url = '/api/cases/rules'
+
+        def save(spec, kind='bonus_tiers', **options):
+            data = dict(client_id='client', name='Rule', kind=kind, spec=spec, activate_new=True)
+            data.update(options)
+            result = c.post(url, json=data)
+            self.assertEqual(result.status_code, 201, result.json)
+            return result.json['id']
+
+        def active(kind='bonus_tiers'):
+            return {r['id'] for r in c.get(url).json['rules'] if r['is_active'] and r['kind'] == kind}
+
+        def interval(stage, cc, amount):
+            entry = dict(bucket=stage, country=cc, metric='collected_count', tl_mode='fixed',
+                         tiers=[dict(min=1, min_op='>=', max=None, max_op=None, bonus_micros=amount)])
+            if cc == 'bo':
+                entry.update(tl_mode='percent', tl_rate_bps=1000)
+            return dict(mode='interval', entries=[entry])
+
+        classic = save(dict(metric='recovery_rate', buckets={
+            'T0': [dict(min=0, max=10000, rate_bps=100, flat_bonus_micros=1)]}))
+        self.assertEqual(active(), {classic})
+        rules = {(stage, cc): save(interval(stage, cc, 10), name=f'RG_{stage}_{cc.upper()}')
+                 for stage in ('T0', 'T-1') for cc in ('ve', 'bo')}
+        self.assertEqual(active(), set(rules.values()))
+        old = rules['T-1','bo']
+        rules['T-1','bo'] = save(interval('T-1', 'bo', 20), replace_version_id=old)
+        self.assertEqual(active(), set(rules.values()))
+        archived = [r['id'] for r in c.get(url+'?include_archived=1').json['rules'] if r['archived_at']]
+        self.assertEqual(archived, [old])
+        rules['T0','ve'] = save(interval('T0', 've', 30), previous_version_id=rules['T0','ve'])
+        self.assertEqual(active(), set(rules.values()))
+        for kind, spec in [('import_mapping', dict(columns={'external_case_id':['Caso']})),
+                           ('priority_scoring', dict(dpd_weights={'M0':1}, amount_weights={'large':2},
+                                                     no_touch_days_bonus=0, promise_overdue_bonus=1))]:
+            first = save(spec, kind)
+            self.assertEqual(active(kind), {first})
+            second = save(spec, kind)
+            self.assertEqual(active(kind), {second})
+        self.assertEqual(active(), set(rules.values()))
+        self.assertEqual(c.post(url+'/'+classic+'/activate', json={}).status_code, 200)
+        self.assertEqual(active(), {classic})

@@ -13,7 +13,7 @@ def enabled(db, actor):
         or (actor['role'] == 'team_admin' and business_policy.case_access(db, actor['id']))
     ) and db.execute("SELECT max(version) AS v FROM module_migrations WHERE module='cases'").fetchone()[
         'v'
-    ] in (2, 3)
+    ] in (2, 3, 4)
 
 
 def annotate(db, actor, users):

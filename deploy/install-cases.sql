@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS case_rule_versions (
  FOREIGN KEY(team_id,client_id) REFERENCES case_clients(team_id,id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS case_general_version ON case_rule_versions(team_id,kind,version) WHERE client_id IS NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS case_live_rule ON case_rule_versions(team_id,coalesce(client_id,''),kind) WHERE is_active;
+CREATE UNIQUE INDEX IF NOT EXISTS case_live_rule ON case_rule_versions(team_id,coalesce(client_id,''),kind) WHERE is_active AND kind<>'bonus_tiers';
 CREATE TABLE IF NOT EXISTS case_import_batches (
  id TEXT PRIMARY KEY, team_id INTEGER NOT NULL, client_id TEXT NOT NULL,
  kind TEXT NOT NULL CHECK(kind IN ('assignment','repayment')), rule_version_id TEXT NOT NULL,
@@ -101,7 +101,17 @@ INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',2,CURRE
  ON CONFLICT(module,version) DO NOTHING;
 INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',3,CURRENT_TIMESTAMP)
  ON CONFLICT(module,version) DO NOTHING;
+INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',4,CURRENT_TIMESTAMP)
+ ON CONFLICT(module,version) DO NOTHING;
 -- END CASES
+DO $live_rule$
+BEGIN
+ IF EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('case_live_rule')
+     AND pg_get_expr(indpred,indrelid) IS DISTINCT FROM '(is_active AND (kind <> ''bonus_tiers''::text))') THEN
+   DROP INDEX IF EXISTS case_live_rule;
+   CREATE UNIQUE INDEX IF NOT EXISTS case_live_rule ON case_rule_versions(team_id,coalesce(client_id,''),kind) WHERE is_active AND kind<>'bonus_tiers';
+ END IF;
+END $live_rule$;
 ALTER TABLE case_rule_versions
  ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP,
  ADD COLUMN IF NOT EXISTS archived_by INTEGER REFERENCES users(id);
@@ -150,6 +160,14 @@ BEGIN
      AND tgname='case_rule_frozen' AND tgenabled IN ('O','A')) THEN
    RAISE EXCEPTION 'Missing immutable rule trigger';
  END IF;
+ IF NOT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('case_live_rule')
+     AND indrelid='case_rule_versions'::regclass AND indisunique AND indisvalid AND indisready
+     AND indnkeyatts=3 AND pg_get_indexdef(indexrelid,1,true)='team_id'
+     AND pg_get_indexdef(indexrelid,2,true)='COALESCE(client_id, ''''::text)'
+     AND pg_get_indexdef(indexrelid,3,true)='kind'
+     AND pg_get_expr(indpred,indrelid)='(is_active AND (kind <> ''bonus_tiers''::text))') THEN
+   RAISE EXCEPTION 'Invalid case_live_rule';
+ END IF;
  FOREACH idx IN ARRAY ARRAY['case_live_account_stage','case_general_version','case_live_rule','case_live_file','case_live_assignment','case_live_payment'] LOOP
    IF NOT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid=to_regclass(idx)
      AND indisunique AND indisvalid AND indisready AND indpred IS NOT NULL) THEN
@@ -172,7 +190,7 @@ BEGIN
  IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8,9) THEN
    RAISE EXCEPTION 'Expected staff v5/v6/v7/v8/v9';
  END IF;
- IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 3 THEN
+ IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 4 THEN
    RAISE EXCEPTION 'Invalid cases version';
  END IF;
  IF has_schema_privilege('sms_runtime',current_schema(),'CREATE') OR has_database_privilege('sms_runtime',current_database(),'CREATE') THEN

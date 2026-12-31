@@ -194,7 +194,7 @@ def install(app, get_db, login_required):
                         db.execute(
                             "SELECT max(version) AS v FROM module_migrations WHERE module='cases'"
                         ).fetchone()['v']
-                        != 3
+                        != 4
                     ):
                         return jsonify(error='Módulo no instalado / 模块尚未安装'), 503
                     if write:
@@ -451,11 +451,22 @@ def install(app, get_db, login_required):
         return jsonify(ok=True)
 
     def activate_rule(db, team, row):
-        db.execute(
-            """UPDATE case_rule_versions SET is_active=FALSE WHERE team_id=?
-            AND coalesce(client_id,'')=? AND kind=?""",
-            (team, row['client_id'] or '', row['kind']),
-        )
+        # The team lock serializes the read / compare / activate sequence.
+        scope = (team, row['client_id'] or '', row['kind'], row['id'])
+        where = "team_id=? AND coalesce(client_id,'')=? AND kind=? AND id<>? AND is_active=TRUE"
+        spec = json.loads(row['spec_json']) if row['kind'] == 'bonus_tiers' else {}
+        if spec.get('mode') == 'interval':
+            targets = {(e['bucket'], e['country']) for e in spec['entries']}
+            active = db.execute('SELECT id,spec_json FROM case_rule_versions WHERE ' + where, scope)
+            for other in active.fetchall():
+                saved = json.loads(other['spec_json'])
+                if saved.get('mode') != 'interval' or any(
+                    (e['bucket'], e['country']) in targets for e in saved['entries']
+                ):
+                    db.execute('UPDATE case_rule_versions SET is_active=FALSE WHERE team_id=? AND id=?',
+                               (team, other['id']))
+        else:
+            db.execute('UPDATE case_rule_versions SET is_active=FALSE WHERE ' + where, scope)
         db.execute('UPDATE case_rule_versions SET is_active=TRUE WHERE team_id=? AND id=?', (team, row['id']))
 
     @route('imports/headers', readonly=True)

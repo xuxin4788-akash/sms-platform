@@ -10,6 +10,7 @@ def contract():
     for name in (
         'case_stage_client_code_ci',
         'case_rule_active_unarchived',
+        'case_live_rule',
         'case_stages',
         'case_account_stages',
         'case_live_account_stage',
@@ -41,8 +42,24 @@ def init(db, *, runtime=False):
             for idx in ('case_live_account_stage', 'case_account_stage_hist'):
                 db.execute('DROP INDEX IF EXISTS ' + idx)
     for statement in shared.split('-- BEGIN CASES')[1].split(';'):
-        if statement.strip():
-            db.execute(statement)
+        statement = statement.strip()
+        if not statement:
+            continue
+        if db.db_type == 'sqlite' and statement.startswith('CREATE UNIQUE INDEX IF NOT EXISTS case_live_rule '):
+            # SQLite omits IF NOT EXISTS in sqlite_master. Preserve a matching index on repeat installs.
+            index = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name='case_live_rule'").fetchone()
+            if index and index['sql'] != statement.replace(' IF NOT EXISTS', ''):
+                db.execute('SAVEPOINT live_rule_upgrade')
+                try:
+                    db.execute('DROP INDEX case_live_rule')
+                    db.execute(statement)
+                except Exception:
+                    db.execute('ROLLBACK TO live_rule_upgrade')
+                    raise
+                finally:
+                    db.execute('RELEASE live_rule_upgrade')
+                continue
+        db.execute(statement)
     if db.db_type == 'postgres':
         db.execute(pg.split('REVOKE ALL')[0])
     else:

@@ -252,6 +252,16 @@ class CasesBrowser(unittest.TestCase):
             expect(panel.locator('[name=spec]')).to_be_hidden()
             expect(panel.locator('[data-mode]')).to_have_count(0)
             expect(panel.locator('.bonus-grid th')).to_have_count(3)
+            expect(panel.locator('[data-key=metric] option')).to_have_text([
+                'Monto cobrado', 'Recuperación monto (%)', 'Cantidad de pagos (entero)', 'Recuperación cant. (%)'])
+            expect(panel.locator('[data-rate-hint]')).to_be_hidden()
+            p.select_option('.topbar .language-picker', 'zh')
+            expect(panel.locator('[data-key=metric] option')).to_have_text([
+                '已回款金额', '金额催回率 (%)', '回款笔数（整数）', '个数催回率 (%)'])
+            panel.locator('[data-key=metric]').select_option('count_recovery_rate')
+            expect(panel.locator('[data-rate-hint]')).to_have_text('请填百分数，如 40 表示 40%')
+            panel.locator('[data-key=metric]').select_option('collected_amount')
+            p.select_option('.topbar .language-picker', 'es')
             bucket = panel.locator('select[data-key=bucket]')
             expect(bucket.locator('option[value=S1]')).to_have_attribute('translate', 'no')
             bucket.select_option('S1')
@@ -273,6 +283,7 @@ class CasesBrowser(unittest.TestCase):
             panel.locator('tr').filter(has_text='Interval').locator('[data-action=activate]').click()
             expect(panel.locator('tr').filter(has_text='Interval')).to_contain_text('Activo')
             interval=panel.locator('tr').filter(has_text='Interval')
+            expect(interval.locator('small[translate=no]')).to_have_text('S1 · VE')
             interval.locator('[data-action=edit]').click()
             expect(panel.locator('[data-auto]')).to_be_checked()
             panel.locator('[name=name]').fill('Interval updated')
@@ -306,6 +317,8 @@ class CasesBrowser(unittest.TestCase):
             block = panel.locator('[data-blocks] fieldset').first
             block.locator('[data-key=bucket]').select_option('M2')
             block.locator('[data-key=metric]').select_option('amount_recovery_rate')
+            expect(block.locator('[data-rate-hint]')).to_be_visible()
+            expect(block.locator('[data-rate-hint]')).to_contain_text('40 = 40%')
             block.locator('[data-edit=paste]').click()
             block.locator('dialog textarea').fill('0%\t-2\t-0.1\n15%\t3.000001\t1')
             p.once('dialog', lambda d: d.accept())
@@ -332,6 +345,9 @@ class CasesBrowser(unittest.TestCase):
             panel.locator('[name=country]').select_option('ve')
             panel.locator('form button').click()
             expect(panel.locator('thead')).to_contain_text('Recup. cant.')
+            from urllib.parse import parse_qs, urlsplit
+            link = panel.locator('a[download]').get_attribute('href')
+            self.assertNotIn('rule_version_id', parse_qs(urlsplit(link).query))
             expect(panel.locator('tbody')).to_contain_text('1.000001 USDT')
             p.click('[data-id=history]')
             p.once('dialog', lambda d: d.accept('test'))

@@ -204,7 +204,7 @@ def bonuses(db, team, lo, hi, people, hints, marks, excluded):
             part[r['metric'] + '_count'] += 1
             part[r['metric'] + '_amount_micros'] += r['amount']
         if groups or marks:
-            rule, spec = analytics.select_rule(db, team, cid, 'bonus_tiers', None)
+            rule, spec, rule_by_key, _ = analytics.select_bonus_bundle(db, team, cid)
             entries = (
                 {(e['bucket'], e['country']): e for e in spec.get('entries', [])}
                 if spec.get('mode') == 'interval'
@@ -236,7 +236,7 @@ def bonuses(db, team, lo, hi, people, hints, marks, excluded):
                     continue
                 if key != stages.UNASSIGNED:
                     best.setdefault((d, key), []).append(row)
-                hit = calculate_bonus(client, rule, spec, cc, key, part)
+                hit = calculate_bonus(client, rule_by_key.get((key, cc), rule), spec, cc, key, part)
                 if hit:
                     result[pid][d].append(hit)
             for rows in best.values():

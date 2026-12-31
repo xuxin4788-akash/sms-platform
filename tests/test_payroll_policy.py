@@ -819,3 +819,76 @@ class LeadPay(base.PolicyTest):
             'tl_bonus_micros',
         ):
             self.assertNotIn(field, receipt.text)
+
+
+class MultiStagePay(base.PolicyTest):
+    def check_policy(self, a):
+        from payroll.calc import ledger
+        ids = seed(a)
+        team = ids['boss']
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE case_rule_versions SET is_active=FALSE,archived_at=CURRENT_TIMESTAMP WHERE id='rule'")
+            db.execute("UPDATE case_stages SET code='T0' WHERE id='s'")
+            db.execute("""INSERT INTO case_stages(id,team_id,code,name,client_id,created_by,created_at,updated_at)
+                VALUES ('next',?,'T-1','Next','client',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", (team, team))
+            db.execute("UPDATE case_account_stages SET ended_at='2026-01-06 04:00:00'")
+            db.execute("""INSERT INTO case_account_stages(id,team_id,account_id,stage_id,started_at,assigned_by,created_at)
+                SELECT 'next-'||id,team_id,account_id,'next',ended_at,assigned_by,CURRENT_TIMESTAMP
+                FROM case_account_stages WHERE stage_id='s'""")
+            db.commit()
+        client = a.app.test_client()
+        with client.session_transaction() as s:
+            s.update(user_id=team, session_token='pay')
+
+        def save(stage, cc, amount, cid='client'):
+            entry = dict(bucket=stage, country=cc, metric='collected_count', tl_mode='fixed',
+                         tiers=[dict(min=1, min_op='>=', max=None, max_op=None, bonus_micros=amount)])
+            if cc == 'bo':
+                entry.update(tl_mode='percent', tl_rate_bps=1000)
+            result = client.post('/api/cases/rules', json=dict(kind='bonus_tiers', name=stage+cc,
+                client_id=cid, spec=dict(mode='interval', entries=[entry]), activate_new=True))
+            self.assertEqual(result.status_code, 201, result.json)
+            return result.json['id']
+
+        period = dict(date_from='2026-01-05', date_to='2026-01-06')
+        def report(**opts):
+            response = client.get('/api/cases/performance', query_string=dict(client_id='client', **period, **opts))
+            self.assertEqual(response.status_code, 200, response.json)
+            return response.json
+
+        def verify(expected):
+            data = report()
+            totals = data['summary']
+            self.assertEqual((totals['bonus_usdt_micros'], totals['bonus_bob_micros']),
+                             (40, 20 + expected['T-1','bo'][1]))
+            self.assertEqual({(b['bucket'], b['staff_country']): (b['rule_id'], b['bonus_micros'])
+                              for row in data['items'] for b in row['buckets']}, expected)
+            with a.app.app_context():
+                rows, _ = ledger(a.get_db(), team, period, as_of=period['date_to'])
+            seen = {}
+            for row in rows:
+                cc = row['entry']['country']
+                for day in row['items']:
+                    hit, = day['bonus_detail']
+                    seen[hit['stage'], cc] = hit['rule_id'], hit['bonus_micros']
+                    self.assertEqual(hit['currency'], 'BOB' if cc == 'bo' else 'USDT')
+                    self.assertEqual(day['tl_bonus_micros'], hit['bonus_micros']//10 if cc == 'bo' else 0)
+            self.assertEqual(seen, expected)
+
+        expected = {(stage, cc): (save(stage, cc, amount), amount)
+                    for stage, cc, amount in [('T0','ve',10), ('T0','bo',20), ('T-1','ve',30), ('T-1','bo',40)]}
+        verify(expected)
+        self.assertEqual(len(report()['active_rules']), 4)
+        specific = expected['T-1','bo'][0]
+        save('T0','ve',900,None)
+        fallback = save('T-1','bo',80,None)
+        verify(expected)
+        self.assertEqual(report()['rule']['id'], specific)
+        self.assertEqual(client.post('/api/cases/rules/'+specific+'/deactivate', json={}).status_code, 200)
+        expected['T-1','bo'] = fallback, 80
+        verify(expected)
+        explicit = report(rule_version_id=specific)
+        self.assertEqual(explicit['active_rules'], [explicit['rule']])
+        self.assertEqual(explicit['summary']['bonus_bob_micros'], 40)
+        self.assertEqual(explicit['summary']['bonus_usdt_micros'], 0)

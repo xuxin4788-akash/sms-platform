@@ -740,16 +740,16 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 以 UTC 的 rejected_at 为起点，满 60 × 24 小时且仍为 rejected 才进入附件清理范围。独立 worker 按委内瑞拉日调度，删除 OSS 对象后标记 deleted_at，在 staff_review_log 追加 attachment_cleanup 系统操作，不计为人工审核或招聘转化。保留档案摘要、审批流水、证件号和电话的匹配指纹、黑名单。附件预览记入 staff_document_log。此规则不改变历史统计或计费。
 
-## 阶段 3A · 甲方分案与回款（cases v3）
+## 阶段 3A · 甲方分案与回款（cases v4）
 
 ### 安装和访问
 
-- 依赖 staff v5/v6/v7/v8/v9。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在同一事务内新装八张表或将旧阶段字典和规则升级至 v3，在 `module_migrations` 保留版本 1、2 并登记版本 3。升级保留历史阶段 ID、分配记录和原规则版本。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
+- 依赖 staff v5/v6/v7/v8/v9。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在同一事务内新装八张表或将旧阶段字典和规则升级至 v4，在 `module_migrations` 保留版本 1、2、3 并登记版本 4。升级保留历史阶段 ID、分配记录和原规则版本。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
 - `#/case-imports`、`#/users` 的阶段管理 与 `/api/cases/*` 共用授权。系统管理员必须选择团队，可跨团队逐一管理。团队管理员仅能操作自己的团队，要求账号启用未归档、`business_access` 归属一致、`case_import === true` 且具备 manage（沿用现有缺省授权）。仅系统管理员能在团队 Permisos 开关，沿用 access_history 审计。关闭后保留所有批次与版本。普通员工、组长、招聘和培训无权访问。
 - 所有查询按团队隔离，甲方代码在团队内唯一。甲方可编辑代号和名称，停用后默认隐藏，可重新启用。停用后拒绝新导入、新阶段分配及为该甲方新建规则（POST /api/cases/rules 返回 409），保留历史批次、规则、业绩与工资。币种和国家在创建时确定，避免旧金额更换口径。导入不写入通讯录、员工档案、发送流水或计费表，也不触发发送。
 
 - 甲方在用账号数按查询时刻已生效且未结束的阶段归属去重，只计本队启用且未归档的工作账号。批次数包含已作废批次。
-- `POST /api/cases/imports/headers` 为只读探测，沿用团队、case_import 和 cases v3 校验。文件上限 10 MiB，XLSX 解压上限 64 MiB，最多 256 列。可选工作表、表头行（1–50000）、导入类型和 rule_version_id。仅接受本团队已保存的 import_mapping 版本，仅读取其中 external_case_id 的别名，与内置别名共同用于 CSV 分隔符判断和表头定位，不允许通过请求自定义探测别名。自动在前 15 行优先识别案件编号，否则选非空列最多的首行。仅返回工作表名、表头行号、非空列名、规范化重名及类型对应的内置别名建议，不返回明细行、个人资料或原始异常。样本须有表头，勿将个人资料写在表头或工作表名中。疑似数据行拒绝解析，重名须更正后导入。
+- `POST /api/cases/imports/headers` 为只读探测，沿用团队、case_import 和 cases v4 校验。文件上限 10 MiB，XLSX 解压上限 64 MiB，最多 256 列。可选工作表、表头行（1–50000）、导入类型和 rule_version_id。仅接受本团队已保存的 import_mapping 版本，仅读取其中 external_case_id 的别名，与内置别名共同用于 CSV 分隔符判断和表头定位，不允许通过请求自定义探测别名。自动在前 15 行优先识别案件编号，否则选非空列最多的首行。仅返回工作表名、表头行号、非空列名、规范化重名及类型对应的内置别名建议，不返回明细行、个人资料或原始异常。样本须有表头，勿将个人资料写在表头或工作表名中。疑似数据行拒绝解析，重名须更正后导入。
 - 奖金阶段按启用甲方及阶段维护，团队通用选项按阶段码去重。历史规则保留原阶段值。业绩按账号阶段试算可查已停用阶段及 SIN_ETAPA，案件账龄仍按文本筛选。
 
 ### 规则版本
@@ -757,7 +757,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - `case_rule_frozen` 保护版本内容。编辑向 `POST /api/cases/rules` 提交同团队同类型的 replace_version_id，允许调整甲方与阶段。原版和目标维度最大版本号取较大值加一。源版本已启用或指定 activate_new=true 时，原子切换目标维度的生效版本。
 - `deactivate` 只停用。`archive` 记录 archived_at（UTC）及 archived_by，启用中须明确 deactivate=true。两者可重复调用。归档后禁止激活，查询默认隐藏，include_archived=1 可回查旧内容及归档时间，保留历史外键和按版本试算，归档映射不再接受新批次提交。
 
-- 规则在团队、可选甲方、类型内递增版本，团队通用规则的 client_id 为空。新增版本默认未激活，激活仅切换同一范围和类型的版本。历史批次保留原版本 ID，禁止原地编辑规则。JSON 限 32 KiB、容器深度 6，拒绝未知字段，无表达式执行。
+- 规则在团队、可选甲方、类型内递增版本，团队通用规则的 client_id 为空。新增版本默认未激活，激活仅切换同一范围和类型的版本。导入映射和优先级规则各自最多启用一条。启用经典奖金规则会停用该范围全部其他奖金规则。启用区间奖金规则只停用经典规则及存在相同 (bucket, country) 的整条区间规则，其他阶段和国家的独立规则继续启用。历史批次保留原版本 ID，禁止原地编辑规则。JSON 限 32 KiB、容器深度 6，拒绝未知字段，无表达式执行。
 - 上传指定 rule_version_id，或传临时 override（完整映射 JSON），二者互斥。都未指定则按甲方已激活、团队已激活、自动识别顺序查找。未引用已有版本时，提交在同一事务内保存实际映射为未激活版本。预览只返回推荐映射、前 20 行摘要及全表统计，不保存文件、不建版本。提交重新解析相同文件并计算统计，页面回传预览 SHA256、业务日期及规则 ID 或已识别映射。
 - 同一条激活的 import_mapping 可同时配置分案和回款。每次只匹配通用字段（案件编号、催收员、币种）及当前导入类型的专属字段。显式配置的列必须全部命中且不得共用同一列，内置别名仅匹配尚未占用的列。例如 Saldo 显式映射为本金后不会再识别为应还总额，paid_date 指定为 paid_date_ve 后不会再识别为 paid_at。规范化后重复的非空表头仍拒绝导入。
 - import_mapping 可选 `ignored_columns` 是字段名列表，名称须合法、互不重复且不与 columns 重叠，数量不超过字段总数。省略时沿用内置别名匹配。上传页主动清空的列不参与自动匹配，重新选择后恢复。切换表头或工作表仍保留排除项，预览和提交只传当前类型的配置，另存规则保留另一类型的配置。
@@ -788,7 +788,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 ## 阶段 3B · 账户阶段与业绩奖金试算
 
-cases v3 沿用原有权限和既有数据。系统管理员必须指定团队，团队管理员须拥有本队 case_import 与 manage。所有查询限定该团队的一个甲方，委案额、回款额沿用该甲方币种，区间奖金按员工国家定币种。日期按 America/Caracas 自然日，含首尾日。指定规则版本必须属于本团队、当前甲方或团队通用且类型相符，可试算未激活版本。未指定时按甲方激活版本、团队通用激活版本顺序选取。无规则返回 rule=null，奖金为零。所有计算使用整数，超出 JS 安全整数的 JSON 值以十进制字符串传输。分析操作不改数据、不派案、不触发短信或外呼、不计费。
+cases v4 沿用原有权限和既有数据。系统管理员必须指定团队，团队管理员须拥有本队 case_import 与 manage。所有查询限定该团队的一个甲方，委案额、回款额沿用该甲方币种，区间奖金按员工国家定币种。日期按 America/Caracas 自然日，含首尾日。指定规则版本必须属于本团队、当前甲方或团队通用且类型相符，可试算未激活版本。未指定时，试算、导出和工资共用生效规则选择逻辑。甲方专属规则优先，团队通用规则补齐缺失的 (bucket, country)。同一优先级按版本号、ID 降序取首个匹配项。首条为经典规则时仅按该条试算，经典规则不参与算薪。试算的 rule 保留首条元数据，active_rules 列出所选规则，工资奖金明细 rule_id 指向实际命中的版本。无规则返回 rule=null，奖金为零。所有计算使用整数，超出 JS 安全整数的 JSON 值以十进制字符串传输。分析操作不改数据、不派案、不触发短信或外呼、不计费。
 
 ### 账户阶段
 
@@ -804,7 +804,7 @@ cases v3 沿用原有权限和既有数据。系统管理员必须指定团队�
 
 - GET `/api/cases/performance` 默认本月首日至今天。委案取 assigned_date 范围内 active 的应还及件数。回款独立取 paid_date_ve 范围内 matched 的实收及笔数，即使对应委案在期外也计入。回款账龄取关联分案。按分案、回款各自保存的 staff_profile_id（默认，跨账号合并）或 lead_id 汇总。作废排除，未匹配行、缺少员工或所选归属的记录只计入 unmatched_count 与 unmatched_amount_micros（未归属委案应还与回款实收合计），不计入个人或组长合计。
 - 旧版无 mode 规则仅供 cases v1 历史试算。每个主体、每个阶段或账龄分别计算。回款率基点为实收 micros × 10000 整除委案 micros，分母为零取零。展示实际值，recovery_rate 阶梯匹配最高取 10000，collected_amount 按实际实收 micros 匹配。沿用 simulate 的闭区间阶梯，奖金为实收 micros × rate_bps 整除 10000 再加 flat_bonus_micros，无规则或未命中取零。主体奖金累加各阶段或账龄结果，总奖金累加各主体结果，汇总回款率按汇总金额重新计算。
-- cases v3 的 bonus_tiers 使用 mode=interval。按阶段或账龄及员工国家精确匹配 (bucket, country)，只允许 ve（USDT）和 bo（BOB）。不设通用国家，缺少国家或未命中时奖金为零。组长视角下同一组长含两国员工时，未筛国家则该组长及下属阶段不试算，bonus_micros=0，bonus_currency=null。按国家筛选后重新聚合计算。
+- cases v4 的 bonus_tiers 使用 mode=interval。按阶段或账龄及员工国家精确匹配 (bucket, country)，只允许 ve（USDT）和 bo（BOB）。不设通用国家，缺少国家或未命中时奖金为零。组长视角下同一组长含两国员工时，未筛国家则该组长及下属阶段不试算，bonus_micros=0，bonus_currency=null。按国家筛选后重新聚合计算。
 - 员工、组长、阶段及 CSV 明细带 bonus_currency，汇总分别累计 bonus_usdt_micros 和 bonus_bob_micros。仅一种币种时 bonus_currency 及 bonus_micros 为该币种与合计，多币种时分别为 null 和 0，界面分列金额，禁止跨币种相加。
 - 区间指标为实收金额 micros、金额催回率 bps、有效回款笔数或个数催回率 bps。个数催回率为有效回款笔数 × 10000 整除有效委案笔数。两种比率分母为零取零，汇总后重算，区间试算不截断超过 100% 的比率。上下界使用显式开闭符号，可缺首档下限或末档上限。每档包含 min、min_op、max、max_op 和 bonus_micros，固定提成模式可加 tl_bonus_micros。四种指标只用于命中判断，每次命中直接取该档固定奖金（−(2^63−1) 至 2^63−1 的整数 micros），不按比例或笔数乘算。全程整数试算，不入账。
 - GET `/api/cases/performance/export` 使用相同筛选与试算逻辑。UTF-8 BOM CSV 每个主体一行，含 staff_country 和 count_recovery_rate_bps，buckets 为分阶段或分账龄 JSON，文本前导公式字符加单引号转义。导出不含证件、手机号或原始导入行。
@@ -813,7 +813,7 @@ cases v3 沿用原有权限和既有数据。系统管理员必须指定团队�
 
 ### 存储与访问
 
-- 本模块提供实时查询，不做结算或转账。依赖 staff v5/v6/v7/v8/v9 和 cases v2 或 v3。由数据库所有者显式执行 `deploy/install-payroll.sql`，在单事务内支持新装及 v1、v2 升级。module_migrations 保留 payroll 1、2，登记 3。已有组长配置默认为 points，金额原值不变，不回填出勤。重复安装保留各版本记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对七表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
+- 本模块提供实时查询，不做结算或转账。依赖 staff v5/v6/v7/v8/v9 和 cases v2、v3 或 v4。由数据库所有者显式执行 `deploy/install-payroll.sql`，在单事务内支持新装及 v1、v2 升级。module_migrations 保留 payroll 1、2，登记 3。已有组长配置默认为 points，金额原值不变，不回填出勤。重复安装保留各版本记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对七表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
 - admin 指定团队，team_admin 须为本队活跃管理员且有 case_import、manage。写操作按用户 ID 升序锁操作人与团队并复验会话和授权。团队导出（含日薪模板）还要求 export。员工端要求有效 staff_member、完成首登改密、未拉黑并在 staff 允许的访问期限内，仅展示本人，隐藏作废项、调整 ID 和内部操作人。响应禁止缓存。
 - 每个 stage=confirmed 的员工每个 VE 日显示一行，包括无业务日及离职员工。时间戳存 naive UTC，业务日使用 America/Caracas。按周为 ISO 周一至周日（YYYY-Www），按半月为 1–15 日和 16 日至月末（YYYY-MM-H1/H2）。提供含本期在内的最近 26 期，也支持指定对齐起止日期，最多 16 天。周期只用于筛选，不创建周期实体或工资快照。同一天在两种查询中读取相同的绑定、裁定、调整和业务数据。**历史显示会随生效标准、激活规则、档案、绑定、阶段、委案、回款、裁定和调整变化。** 如需保留某次查询结果，可导出当次工作簿。
 
@@ -828,7 +828,7 @@ cases v3 沿用原有权限和既有数据。系统管理员必须指定团队�
 ### 奖金与调整
 
 - 按 VE 日、甲方、员工、账户阶段逐组计算后累加。包括有历史业务的停用甲方。委案按 assigned_date 和 active，金额优先 total_due_micros 再取 principal_micros。回款按 paid_date_ve 和 matched，以付款笔数、实际回款额为准。阶段沿用 cases v2 的同人委案账号回退、绑定重叠、甲方隔离与 SIN_ETAPA 兜底。金额和笔数催回率各自为回款 × 10000 整除委案，分母 0 时为 0。
-- 选择当前激活的甲方 bonus_tiers，缺省回退团队通用规则。只有 interval 规则计入工资，按阶段和员工国家精确命中固定 bonus_micros，未命中为 0。逐日分别判档后累加；案件绩效报表按整个区间判档，仅供参考。未匹配提示按本队期间内非作废且未 matched 或无员工档案的回款计数。已匹配但阶段为 SIN_ETAPA 的回款单独提示。两个提示均不随员工筛选缩小。
+- 合并当前激活的甲方 bonus_tiers，缺失的阶段与国家组合由团队通用区间规则补齐。只有 interval 规则计入工资，按阶段和员工国家精确命中固定 bonus_micros，未命中为 0。逐日分别判档后累加；案件绩效报表按整个区间判档，仅供参考。未匹配提示按本队期间内非作废且未 matched 或无员工档案的回款计数。已匹配但阶段为 SIN_ETAPA 的回款单独提示。两个提示均不随员工筛选缩小。
 - payroll_adjustments 按团队、档案及 VE 日期登记 allowance 补贴或 deduction 扣款，日期不晚于 VE 今日，正整数 micros，原因去首尾空白后 1–200 字。按员工国家记录币种、创建人和时间。作废记录保留作废人和时间，重复作废返回 409。只累计未作废项。
 - 期间实发 = max(0, 底薪合计 + 绩效奖代数和 + 排名奖合计 + 补贴合计 − 扣款合计)。员工期间超额扣款 deduction_excess_micros = max(0, 扣款合计 − 底薪合计 − 绩效奖代数和 − 排名奖合计 − 补贴合计)，在员工行、详情和两张分币种员工表提示，不再从实发中扣减。管理页按团队和周期加载一次，员工筛选与分币种汇总在本地完成，切换团队、周期或写入后刷新。全程整数 micros，1 单位 = 1000000 micros，溢出返回 400。委内瑞拉按 USDT、玻利维亚按 BOB，不做汇率换算。团队和组长按国家分币种汇总，绝不跨币种相加。导出使用同一筛选条件，VE_USDT、BO_BOB、Resumen_Lideres、Detalle_diario 四页均写入纯文本，保留 Binance ID 前导零。
 

@@ -16,6 +16,17 @@ const kinds = {import_mapping:'Mapa de columnas',priority_scoring:'Prioridad',bo
     repayment:'Pagos',assignment:'Asignaciones'};
 const results = {unmatched_staff:'Sin gestor',unmatched_case:'Sin caso',invalid_row:'Fila inválida',
     active:'Asignado',matched:'Vinculado',duplicate:'Duplicado',committed:'Importado',voided:'Anulado'};
+function ruleName(rule) {
+    const name = esc(rule.name);
+    if (rule.kind !== 'bonus_tiers') return name;
+    const spec = JSON.parse(rule.spec_json);
+    const keys = spec.mode === 'interval'
+        ? spec.entries.map(e=>e.bucket+' · '+e.country.toUpperCase())
+        : Object.keys(spec.buckets || {}).map(key=>key+' · —');
+    const extra = keys.length > 3 ? ' +'+(keys.length-3) : '';
+    return name+'<br><small translate="no">'+esc(keys.slice(0,3).join(' / ')+extra)+'</small>';
+}
+
 const pretty = obj => JSON.stringify(obj,null,2);
 const button = (text,action,id='') => `<button type="button" data-action="${action}" data-id="${esc(id)}">${text}</button>`;
 const options = rows => rows.map(r=>`<option translate="no" value="${esc(r.id)}">${esc(r.name)}</option>`).join('');
@@ -104,8 +115,10 @@ async function analyticsView(view,tab,clients,rules,team,actions,stages) {
             f[k].value=data[k];
             params.set(k,data[k]);
         }
-        if(data.rule) params.set('rule_version_id',data.rule.id);
-        const info=data.rule?`<span translate="no">${esc(data.rule.name)} · v${data.rule.version}</span>`:
+        // Preserve the empty selector for CSV so all active rules participate.
+        const applied=data.active_rules || (data.rule?[data.rule]:[]);
+        const info=applied.length?applied.map(r=>
+            `<span translate="no">${esc(r.name)} · v${esc(r.version)}</span>`).join(' / '):
             '<span>Sin regla de bonos activa</span>';
         const currency=clients.find(c=>c.id===f.client_id.value).currency;
         results.innerHTML=`<p>${info} · ${esc(currency)}</p>`+(data.items.length?'':'<p>Sin datos</p>')+
@@ -308,8 +321,8 @@ async function mount(host) {
                 ${button('Formatear JSON','format')}<button class="selected">Guardar nueva versión</button>
                 <output aria-live="polite"></output></form>`+
                 table(['Cliente','Tipo','Nombre de la regla','Versión','Estado','Acciones'],rules.map(r=>[
-                    r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),esc(r.name),
-                    r.version,r.is_active?badge('Activo'):badge('Inactivo'),button('Editar','edit',r.id)+
+                    r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),ruleName(r),
+                    esc(r.version),r.is_active?badge('Activo'):badge('Inactivo'),button('Editar','edit',r.id)+
                     button('Copiar','copy',r.id)+(r.is_active?button('Desactivar','deactivate',r.id):button('Activar','activate',r.id))+
                     button('Eliminar','archive',r.id)]))+
                 '<details data-history><summary>Mostrar eliminadas e historial</summary><section></section><pre translate="no"></pre></details>';
@@ -320,8 +333,8 @@ async function mount(host) {
                     const rows=(await historyRules()).rules.filter(r=>r.archived_at);
                     for(const row of rows)archived.set(row.id,row);
                     history.querySelector('section').innerHTML=table(['Cliente','Tipo','Nombre de la regla','Versión','Estado','Acciones'],
-                        rows.map(r=>[r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),esc(r.name),
-                            r.version,badge('Archivada')+' '+esc(formatDate(r.archived_at)),button('Ver','view',r.id)+button('Copiar','copy',r.id)]));
+                        rows.map(r=>[r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),ruleName(r),
+                            esc(r.version),badge('Archivada')+' '+esc(formatDate(r.archived_at)),button('Ver','view',r.id)+button('Copiar','copy',r.id)]));
                 });
             };
             const f=$('form').elements;

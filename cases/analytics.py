@@ -27,13 +27,42 @@ def select_rule(db, team, cid, kind, rid):
         sql += ' AND id=?'
         params.append(label(rid))
     else:
-        sql += ' AND is_active=1 ORDER BY client_id IS NULL LIMIT 1'
+        sql += ' AND is_active=1 ORDER BY client_id IS NULL, version DESC, id DESC LIMIT 1'
     row = db.execute(sql, params).fetchone()
     if not row:
         if rid:
             raise PermissionError
         return None, {}
     return {k: row[k] for k in ('id', 'name', 'version')}, rules.validate(kind, row['spec_json'], stored=True)
+
+
+def select_bonus_bundle(db, team, cid, rid=None):
+    """Explicit versions stand alone. Client rules win each key before team defaults."""
+    if rid:
+        meta, spec = select_rule(db, team, cid, 'bonus_tiers', rid)
+        keys = {(e['bucket'], e['country']): meta for e in spec.get('entries', [])}
+        return meta, spec, keys, [meta]
+
+    rows = db.execute("""SELECT id,name,version,spec_json FROM case_rule_versions
+        WHERE team_id=? AND (client_id=? OR client_id IS NULL) AND kind='bonus_tiers'
+        AND is_active=1 ORDER BY client_id IS NULL ASC, version DESC, id DESC""", (team, cid)).fetchall()
+    if not rows:
+        return None, {}, {}, []
+    active, entries, by_key = [], [], {}
+    for row in rows:
+        meta = {k: row[k] for k in ('id', 'name', 'version')}
+        spec = rules.validate('bonus_tiers', row['spec_json'], stored=True)
+        if spec.get('mode') != 'interval':
+            if not active:
+                return meta, spec, {}, [meta]
+            continue
+        active.append(meta)
+        for entry in spec['entries']:
+            key = entry['bucket'], entry['country']
+            if key not in by_key:
+                entries.append(entry)
+                by_key[key] = meta
+    return active[0], dict(mode='interval', entries=entries), by_key, active
 
 
 def lead_names(db, team):
@@ -76,7 +105,7 @@ def performance(db, team, cid, args, now):
     match = stages.matcher(db, team, lo, hi, client_id=cid) if source == 'account_stage' else None
     group = args.get('group_by', 'staff')
     require(group in ('staff', 'lead'))
-    rule, spec = select_rule(db, team, cid, 'bonus_tiers', args.get('rule_version_id'))
+    rule, spec, rule_by_key, active_rules = select_bonus_bundle(db, team, cid, args.get('rule_version_id'))
     staff, leads = case_staff(db, team), lead_names(db, team)
     groups = defaultdict(lambda: defaultdict(totals))
     summary = dict(unmatched_count=0, unmatched_amount_micros=0, **totals())
@@ -141,6 +170,7 @@ def performance(db, team, cid, args, now):
                     summary[field] += value
             if interval:
                 part['bonus_currency'] = currency
+                part['rule_id'] = rule_by_key.get((bucket, origin), {}).get('id')
             buckets.append(
                 dict(
                     bucket=bucket,
@@ -179,7 +209,8 @@ def performance(db, team, cid, args, now):
     summary['count_recovery_rate_bps'] = count_rate(summary)
     summary['recovery_rate_bps'] = rate(summary)
     return dict(
-        rule=rule, stage_source=source, group_by=group, date_from=lo, date_to=hi, items=items, summary=summary
+        rule=rule, active_rules=active_rules, stage_source=source, group_by=group,
+        date_from=lo, date_to=hi, items=items, summary=summary
     )
 
 
