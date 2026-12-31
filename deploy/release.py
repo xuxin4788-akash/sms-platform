@@ -1012,7 +1012,21 @@ def prepare(reuse):
 
 def guarded_snapshot():
     # staff-snapshot.sql quiet=true checks sessions, heartbeat, pending and 15-minute SMS queue.
+    if OPTIONS.get('allow_active_switch'):
+        sms_idle=sql("""SELECT NOT EXISTS (SELECT FROM sms_records WHERE status='pending'
+            OR (status='scheduled' AND (scheduled_at IS NULL OR scheduled_at<=now()+interval '15 minutes')));""")
+        check(sms_idle==b't\n','存在待发或15分钟内定时短信')
+        print('已授权跳过员工会话和心跳检查，短信队列空闲')
+        return snapshot(False)
     return snapshot(True)
+
+def verify_after_open(original, frozen):
+    post_snap = snapshot(False)
+    check(git('rev-parse', 'HEAD').strip() == TARGET.encode() and config() == original
+          and post_snap.splitlines()[0] == frozen.splitlines()[0], '开放后版本或摘要变化')
+    if post_snap != frozen:
+        check(OPTIONS['allow_active_switch'], '开放后版本或摘要变化')
+        print('警告：业务时段开放流量后账号或权限摘要变化，保留已上线版本，请复核')
 
 def health(image,mx,isolated=False):
     healthy(image,isolated)
@@ -1357,8 +1371,7 @@ def switch(out, baseline, original, mx, online, timing):
         verify_https(TARGET)
         if clone: verify_frozen(name, clone)
         ports()
-        check(git('rev-parse', 'HEAD').strip() == TARGET.encode()
-                and snapshot(False) == frozen and config() == original, '开放后版本或摘要变化')
+        verify_after_open(original, frozen)
         verify_live_stats()
         print('发布通过', TARGET, '保留禁连副本', name if clone else '无迁移')
     except BaseException:
@@ -1427,12 +1440,12 @@ def parse_args(argv):
     p.add_argument('--ci-run-id')
     for name in ('target','base-receipt','receipt','migrate'):
         p.add_argument('--'+name)
-    for name in ('reuse-candidate','allow-infra','allow-nginx','allow-delete'):
+    for name in ('reuse-candidate','allow-active-switch','allow-infra','allow-nginx','allow-delete'):
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--baseline-deadlocks')
     a=p.parse_args(argv)
     prepare_only=(a.target is not None or a.base_receipt is not None or a.migrate is not None
-                  or a.reuse_candidate or a.allow_infra or a.allow_nginx or a.allow_delete
+                  or a.reuse_candidate or a.allow_active_switch or a.allow_infra or a.allow_nginx or a.allow_delete
                   or a.fast_code or a.ci_run_id is not None)
     if a.prepare or a.bootstrap_baseline:
         if a.baseline_deadlocks is not None and not re.fullmatch('[0-9]+',a.baseline_deadlocks):
@@ -1470,7 +1483,8 @@ def runtime(args):
 
 def validate_options(options):
     flags={'allow_infra','allow_delete','allow_nginx'}
-    check(isinstance(options,dict) and options.keys()==flags|{'migrate','baseline_deadlocks','fast_code','ci_run_id'}
+    check(isinstance(options,dict) and options.keys()==flags|{'allow_active_switch','migrate','baseline_deadlocks','fast_code','ci_run_id'}
+          and type(options['allow_active_switch']) is bool
           and type(options['fast_code']) is bool
           and (options['ci_run_id'] is None or (options['fast_code'] and isinstance(options['ci_run_id'],str)
                and re.fullmatch('[1-9][0-9]*',options['ci_run_id'])))
@@ -1486,12 +1500,10 @@ def initialize(args):
     BASE=git('rev-parse','HEAD').decode().strip()
     workspace()
     guard=runpy.run_path('deploy/staff-guard.py')
-    if args.switch:
-        START,END=guard['window'](datetime.now(timezone.utc))
-        window(1500)
     if args.prepare:
         TARGET=git('rev-parse','--verify','--end-of-options',args.target+'^{commit}').decode().strip()
-        OPTIONS={k:getattr(args,k) for k in ('allow_infra','allow_delete','allow_nginx','migrate','baseline_deadlocks','fast_code','ci_run_id')}
+        OPTIONS={k:getattr(args,k) for k in ('allow_infra','allow_delete','allow_nginx','allow_active_switch',
+                                            'migrate','baseline_deadlocks','fast_code','ci_run_id')}
         validate_options(OPTIONS)
         previous=args.base_receipt
         RECEIPT=BACKUP/f'release-{TARGET[:7]}.json'
@@ -1505,6 +1517,13 @@ def initialize(args):
               '前序收据必须是纯文件名')
         check(saved['base']==BASE and RECEIPT.name==f'release-{TARGET[:7]}.json','基线或收据错误')
         previous=BACKUP/saved['previous']
+    if args.switch:
+        if OPTIONS['allow_active_switch']:
+            now_ts=int(time.time())
+            START,END=now_ts,now_ts+3600
+        else:
+            START,END=guard['window'](datetime.now(timezone.utc))
+        window(1500)
     check(re.fullmatch('[a-f0-9]{40}',TARGET),'目标无效')
     PREFIX='release-'+TARGET[:7]+'-'
     MIGRATIONS=tuple(m for m in MODULES if m in OPTIONS['migrate'])

@@ -26,8 +26,97 @@ class Engine(unittest.TestCase):
         e.OLD, e.NEW = "sha256:" + "1" * 64, "sha256:" + "2" * 64
         e.MIGRATIONS = ()
         e.OPTIONS = dict(allow_infra=False, allow_delete=False, allow_nginx=False, migrate=[],
-                         baseline_deadlocks=0, fast_code=False, ci_run_id=None)
+                         baseline_deadlocks=0, fast_code=False, ci_run_id=None, allow_active_switch=False)
         e.print = Mock()
+
+    def test_active_switch_prepare_only(self):
+        e = self.e
+        prepare = ["--prepare", "--target", "main"]
+        flag = "--allow-active-switch"
+        self.assertFalse(e.parse_args(prepare).allow_active_switch)
+        for extra in ([], ["--migrate", "cases,desktop"], ["--fast-code"]):
+            args = e.parse_args(prepare + extra + [flag])
+            self.assertTrue(args.allow_active_switch)
+            e.validate_options(dict(e.OPTIONS, allow_active_switch=True, fast_code=args.fast_code, migrate=args.migrate))
+        for argv in (["--bootstrap-baseline"], ["--switch", "--receipt", "x"], ["--check-only", "--receipt", "x"]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                e.parse_args(argv + [flag])
+        opts = dict(e.OPTIONS, fast_code=True, allow_active_switch=True)
+        for key in ("allow_infra", "allow_delete", "allow_nginx"):
+            with self.assertRaises(RuntimeError):
+                e.validate_options({**opts, key: True})
+        for value in (1, 0, None, "true"):
+            with self.assertRaises(RuntimeError):
+                e.validate_options(dict(opts, allow_active_switch=value))
+        del opts["allow_active_switch"]
+        with self.assertRaises(RuntimeError):
+            e.validate_options(opts)
+
+    def test_active_switch_signed_window(self):
+        e = self.e
+        e.workspace, e.runpy, e.time, e.window = Mock(), Mock(), Mock(), Mock()
+        e.time.time.return_value = 1234.9
+        guard_window = Mock(return_value=(100, 200))
+        e.runpy.run_path.return_value = {"window": guard_window}
+        e.validate_scope = Mock(side_effect=RuntimeError("scope reached"))
+        for active in (True, False):
+            e.git = Mock(side_effect=[e.BASE.encode(), e.TARGET.encode(), e.BASE.encode()])
+            argv = ["--prepare", "--target", "main"] + (["--allow-active-switch"] if active else [])
+            with self.assertRaisesRegex(RuntimeError, "scope reached"):
+                e.initialize(e.parse_args(argv))
+            self.assertIs(e.OPTIONS["allow_active_switch"], active)
+            saved = dict(base=e.BASE, target=e.TARGET, previous="base.json", options=e.OPTIONS)
+            e.atomic(e.RECEIPT, json.dumps(e.sign(saved, e.RECEIPT)).encode())
+            e.window.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "scope reached"):
+                e.initialize(e.parse_args(["--switch", "--receipt", str(e.RECEIPT)]))
+            e.window.assert_called_once_with(1500)
+            self.assertEqual((e.START, e.END), (1234, 4834) if active else (100, 200))
+            if active:
+                guard_window.assert_not_called()
+            else:
+                guard_window.assert_called_once()
+
+    def test_active_switch_sms_gate(self):
+        e = self.e
+        e.snapshot = Mock(return_value=b"summary")
+        e.sql = Mock(return_value=b"f\n")
+        self.assertEqual(e.guarded_snapshot(), b"summary")
+        e.snapshot.assert_called_once_with(True)
+        e.sql.assert_not_called()
+        e.snapshot.reset_mock()
+        e.OPTIONS["allow_active_switch"] = True
+        with self.assertRaisesRegex(RuntimeError, "存在待发或15分钟内定时短信"):
+            e.guarded_snapshot()
+        e.snapshot.assert_not_called()
+        query, = e.sql.call_args.args
+        self.assertEqual(e.sql.call_args.kwargs, {})
+        self.assertIn("SELECT NOT EXISTS (SELECT FROM sms_records WHERE status='pending' "
+                      "OR (status='scheduled' AND (scheduled_at IS NULL OR scheduled_at<=now()+interval '15 minutes')))",
+                      " ".join(query.split()))
+        e.sql.return_value = b"t\n"
+        self.assertEqual(e.guarded_snapshot(), b"summary")
+        e.snapshot.assert_called_once_with(False)
+        self.assertEqual(e.sql.call_count, 2)
+
+    def test_after_open_drift(self):
+        e = self.e
+        frozen = b"mail\nusers\n"
+        e.git = Mock(return_value=e.TARGET.encode())
+        e.config = Mock(return_value=b"original")
+        e.snapshot = Mock(return_value=b"mail\nchanged\n")
+        with self.assertRaisesRegex(RuntimeError, "开放后"):
+            e.verify_after_open(b"original", frozen)
+        e.OPTIONS["allow_active_switch"] = True
+        e.verify_after_open(b"original", frozen)
+        e.snapshot.assert_called_with(False)
+        e.print.assert_called_once()
+        self.assertIn("请复核", e.print.call_args.args[0])
+        for snap, config, head in ((b"changed\nusers\n", b"original", e.TARGET),
+                                   (frozen, b"changed", e.TARGET), (frozen, b"original", e.BASE)):
+            e.snapshot.return_value, e.config.return_value, e.git.return_value = snap, config, head.encode()
+            with self.assertRaisesRegex(RuntimeError, "开放后"):
+                e.verify_after_open(b"original", frozen)
 
     def test_fast_cli_and_signed_options(self):
         e = self.e
@@ -680,7 +769,7 @@ class Engine(unittest.TestCase):
         e.workspace = e.runpy = Mock()
         opts = dict(
             allow_infra=True, allow_delete=False, allow_nginx=False, migrate=["staff"], baseline_deadlocks=3,
-            fast_code=False, ci_run_id=None
+            fast_code=False, ci_run_id=None, allow_active_switch=False
         )
         saved = dict(base=e.BASE, target=e.TARGET, previous="base.json", options=opts)
         args = e.parse_args(["--check-only", "--receipt", str(e.D / "release-bbbbbbb.json")])
@@ -1045,7 +1134,7 @@ class Test(unittest.TestCase):
         e.RECEIPT = e.BACKUP / "release-bbbbbbb.json"
         e.OPTIONS = dict(
             allow_infra=False, allow_delete=False, allow_nginx=False, migrate=[], baseline_deadlocks=1,
-            fast_code=False, ci_run_id=None
+            fast_code=False, ci_run_id=None, allow_active_switch=False
         )
         directory = e.PREFIX + "abcdefgh"
         (e.BACKUP / directory).mkdir(mode=0o700)
@@ -1161,6 +1250,14 @@ class Test(unittest.TestCase):
                 with self.subTest(migration=migrate, failure=failure):
                     self.exercise_switch(migrate, failure)
 
+    def test_active_switch_observed_user_change(self):
+        e = self.e
+        e.OPTIONS["allow_active_switch"] = True
+        self.exercise_switch(False, None, post_snap=b"fixed\nupdated")
+        e.observe.assert_called_once()
+        self.assertFalse(e.rollback)
+        self.assertTrue(any("保留已上线版本" in str(c) for c in e.print.call_args_list))
+
     def test_snapshot_drift_during_rollback(self):
         self.exercise_switch(False, "observe", changed=True)
         self.assertTrue(any("保留线上写入" in str(c) for c in self.e.print.call_args_list))
@@ -1200,7 +1297,7 @@ class Test(unittest.TestCase):
                 e.verify_live_stats()
             self.assertEqual(e.LIVE_DB_STATS, stats)
 
-    def exercise_switch(self, migration, failure, changed=False, deadlock=False):
+    def exercise_switch(self, migration, failure, changed=False, deadlock=False, post_snap=None):
         e = self.e
         e.rollback = False
         e.MIGRATIONS = ("staff",) if migration else ()
@@ -1224,6 +1321,15 @@ class Test(unittest.TestCase):
             "verify_https excluded"
         ).split():
             setattr(e, name, Mock(return_value=b"fixed"))
+        frozen = b"fixed\nusers"
+        e.gate.return_value = e.guarded_snapshot.return_value = e.snapshot.return_value = frozen
+        if post_snap is not None:
+            def after_observe(quiet):
+                e.observe.assert_called_once()
+                self.assertFalse(quiet)
+                return post_snap
+
+            e.snapshot.side_effect = after_observe
         expected = "injected"
         if deadlock:
             increased = ("2", 4, "", "start")
@@ -1242,11 +1348,11 @@ class Test(unittest.TestCase):
         elif failure:
             getattr(e, failure).side_effect = RuntimeError("injected")
         if changed:
-            e.snapshot.side_effect = [b"fixed", b"changed"] if migration else [b"changed"]
+            e.snapshot.side_effect = [frozen, b"changed"] if migration else [b"changed"]
             if migration or failure == "verify_target":
                 expected = "恢复后邮件或授权计费摘要变化"
         with self.assertRaisesRegex(RuntimeError, expected) if failure else contextlib.nullcontext():
-            e.switch(e.D, (), b"fixed", b"mx", b"fixed", e.WebTiming())
+            e.switch(e.D, (), b"fixed", b"mx", frozen, e.WebTiming())
         if changed:
             e.snapshot.assert_called_with(False)
         reset = failure in ("verify_target", "isolate", "observe")
