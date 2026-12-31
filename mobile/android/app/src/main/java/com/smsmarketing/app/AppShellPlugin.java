@@ -5,6 +5,8 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -28,6 +30,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.URI;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -53,6 +56,59 @@ public class AppShellPlugin extends Plugin {
     }
 
     private final Map<String, Pending> pending = new HashMap<>();
+
+    @PluginMethod
+    public void getAppVersion(PluginCall call) {
+        String packageName = getContext().getPackageName();
+        int code = BuildConfig.VERSION_CODE;
+        String name = BuildConfig.VERSION_NAME;
+        try {
+            PackageInfo info = getContext().getPackageManager().getPackageInfo(packageName, 0);
+            code = Build.VERSION.SDK_INT >= 28 ? (int) info.getLongVersionCode() : info.versionCode;
+            if (info.versionName != null) name = info.versionName;
+        } catch (PackageManager.NameNotFoundException ignored) {
+            // Keep the build metadata if PackageManager cannot resolve this package.
+        }
+        JSObject result = new JSObject();
+        result.put("packageName", packageName);
+        result.put("versionCode", code);
+        result.put("versionName", name);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void openExternalUrl(PluginCall call) {
+        String url = call.getString("url", "").trim();
+        Uri uri = Uri.parse(url);
+        // Android Uri tolerates malformed authorities. Require both parsers to agree.
+        try {
+            URI parsed = URI.create(url);
+            String host = parsed.getHost();
+            if (url.isEmpty() || !"https".equalsIgnoreCase(uri.getScheme())
+                    || parsed.getRawUserInfo() != null || uri.getUserInfo() != null
+                    || host == null || !host.equalsIgnoreCase(uri.getHost()) || parsed.getPort() > 65535
+                    || !("github.com".equalsIgnoreCase(host)
+                        || "objects.githubusercontent.com".equalsIgnoreCase(host)
+                        || "pagoserve.com".equalsIgnoreCase(host))) {
+                call.reject("URL no permitida");
+                return;
+            }
+        } catch (IllegalArgumentException invalid) {
+            call.reject("URL no permitida");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            call.reject("No se pudo abrir el enlace");
+            return;
+        }
+        JSObject result = new JSObject();
+        result.put("opened", true);
+        call.resolve(result);
+    }
 
     @PluginMethod
     public void setOrientation(PluginCall call) {

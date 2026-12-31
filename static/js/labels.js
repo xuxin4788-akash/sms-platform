@@ -1,5 +1,8 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  'Nueva versión disponible': '发现新版本',
+  'Descargar actualización': '下载更新',
+  'Más tarde': '稍后',
   'Esta semana': '本周',
   'Trabajó': '已上班',
   'Turno · Entrada pendiente': '待打卡·值班',

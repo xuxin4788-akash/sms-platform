@@ -261,6 +261,69 @@
         var plugins = getPlugins();
         return plugins && plugins.AppShell ? plugins.AppShell : null;
     }
+    var updateBanner = null;
+    var dismissedKey = 'sms_apk_update_dismissed';
+
+    function refreshUpdateLabels() {
+        if (!updateBanner) return;
+        var zh = document.documentElement.lang.startsWith('zh');
+        function label(es) { return zh ? window.panelLabels[es] : es; }
+        updateBanner.querySelector('strong').textContent =
+            label('Nueva versión disponible') + ' (v' + updateBanner.dataset.version + ')';
+        updateBanner.querySelector('[data-download-update]').textContent = label('Descargar actualización');
+        updateBanner.querySelector('[data-dismiss-update]').textContent = label('Más tarde');
+    }
+
+    async function openUpdate(url) {
+        try {
+            var plugin = shellPlugin();
+            if (plugin && typeof plugin.openExternalUrl === 'function') {
+                await plugin.openExternalUrl({ url: url });
+                return;
+            }
+        } catch (e) { /* Older native bridges may reject unknown methods. */ }
+        window.open(url, '_blank', 'noopener');
+    }
+
+    nativeBridge.checkAppUpdate = async function () {
+        if (!nativeBridge.isApp()) return;
+        var local = 1;
+        try {
+            var plugin = shellPlugin();
+            if (plugin && typeof plugin.getAppVersion === 'function') {
+                var info = await plugin.getAppVersion();
+                if (Number.isSafeInteger(info.versionCode) && info.versionCode > 0) local = info.versionCode;
+            }
+        } catch (e) { /* APK 1.0 has no version method. */ }
+        try {
+            var response = await fetch('/api/app/android-version', { credentials: 'same-origin' });
+            if (response.status !== 200) return;
+            var remote = await response.json();
+            var code = remote.version_code;
+            if (!Number.isSafeInteger(code) || code <= local || updateBanner) return;
+            var url = new URL(remote.download_url);
+            if (url.protocol !== 'https:' || url.username || url.password ||
+                !['github.com', 'objects.githubusercontent.com', 'pagoserve.com'].includes(url.hostname)) return;
+            if (sessionStorage.getItem(dismissedKey) === String(code)) return;
+            var bar = document.createElement('aside');
+            bar.className = 'apk-update';
+            bar.setAttribute('translate', 'no');
+            bar.setAttribute('role', 'status');
+            bar.dataset.version = remote.version_name || String(code);
+            bar.innerHTML = '<strong></strong><button type="button" data-download-update></button>' +
+                '<button type="button" data-dismiss-update></button>';
+            bar.querySelector('[data-download-update]').onclick = function () { return openUpdate(url.href); };
+            bar.querySelector('[data-dismiss-update]').onclick = function () {
+                try { sessionStorage.setItem(dismissedKey, String(code)); } catch (e) {}
+                bar.remove();
+                updateBanner = null;
+            };
+            updateBanner = bar;
+            refreshUpdateLabels();
+            document.body.prepend(bar);
+        } catch (e) { /* Update availability must never block login or work. */ }
+    };
+
     function landscapeRole(user) {
         return !!user && (user.role === 'team_admin' || user.role === 'data_agent' || !!user.group_lead);
     }
@@ -436,12 +499,16 @@
         if (!document.fullscreenElement && isFullscreen() && !nativeBridge.isApp()) setFullscreen(false);
     });
     document.addEventListener('change', function (event) {
-        if (event.target && event.target.matches && event.target.matches('.language-picker')) setTimeout(renderScreenButtons, 0);
+        if (event.target && event.target.matches && event.target.matches('.language-picker')) {
+            refreshUpdateLabels();
+            setTimeout(renderScreenButtons, 0);
+        }
     });
 
     window.MobileNative = nativeBridge;
 
     document.addEventListener('DOMContentLoaded', function () {
+        nativeBridge.checkAppUpdate();
         if (nativeBridge.isApp() || nativeBridge.isEmbedded()) {
             document.documentElement.classList.add('native-app');
         }

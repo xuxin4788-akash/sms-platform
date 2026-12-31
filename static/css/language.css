@@ -24,3 +24,30 @@
 @media (max-height: 540px) {
     .login-screen { padding-top: 76px; align-items: flex-start; overflow: auto; }
 }
+
+/* Shared by the public landing page and the two portal shells. */
+.apk-update {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    padding: max(8px, env(safe-area-inset-top)) 12px 8px;
+    background: #eff6ff;
+    border-bottom: 1px solid #bfdbfe;
+    color: #1e3a8a;
+    font-size: 14px;
+    overflow-wrap: anywhere;
+}
+.apk-update button {
+    min-height: 40px;
+    padding: 6px 12px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: #1d4ed8;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+.apk-update [data-download-update] { background: #1d4ed8; color: white; }

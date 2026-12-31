@@ -2304,3 +2304,9 @@ body.report-fullscreen .page-content {
     body.report-fullscreen .table-container td:first-child { position: sticky; left: 0; z-index: 1; background: var(--surface); }
     body.report-fullscreen .table-container th:first-child { position: sticky; left: 0; z-index: 2; }
 }
+
+/* Keep the update prompt in normal flow, clear of the fixed sidebar and login picker. */
+.apk-update ~ #app .login-screen { position: relative; padding-top: 76px; }
+@media (min-width: 769px) {
+    .apk-update { padding-left: calc(var(--sidebar-width) + 12px); }
+}

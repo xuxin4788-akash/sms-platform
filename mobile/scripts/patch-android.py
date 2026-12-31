@@ -21,6 +21,8 @@ text = manifest.read_text(encoding="utf-8")
 
 permissions = [
     '<uses-permission android:name="android.permission.INTERNET" />',
+    '<uses-permission android:name="android.permission.CAMERA" />',
+    '<uses-feature android:name="android.hardware.camera" android:required="false" />',
     '<uses-permission android:name="android.permission.READ_CONTACTS" />',
     '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
 ]

@@ -221,6 +221,20 @@ def _sms_report_source():
 # Frontend route
 # ============================================================
 
+@app.get('/api/app/android-version')
+def android_version():
+    raw = os.getenv('ANDROID_APP_VERSION_CODE', '')
+    code = int(raw) if re.fullmatch('[1-9][0-9]{0,9}', raw) else 2
+    return jsonify(
+        version_code=code if code <= 2147483647 else 2,
+        version_name=os.getenv('ANDROID_APP_VERSION_NAME', '').strip() or '1.1',
+        download_url=os.getenv('ANDROID_APP_DOWNLOAD_URL', '').strip() or
+            'https://github.com/xuxin4788-akash/sms-platform/releases/latest/download/sms-marketing-android.apk',
+        release_notes_es='Cámara en /empleado, modo horizontal, pantalla completa y descarga de archivos.',
+        release_notes_zh='支持 /empleado 实拍相机、横屏切换、报表全屏与原生文件导出保存。',
+    )
+
+
 @app.before_request
 def mark_report_read():
     if request.method == 'GET' and request.headers.get('X-Report-Refresh') in ('start', 'check'):
