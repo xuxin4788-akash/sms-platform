@@ -827,7 +827,7 @@ def qa(nonce):
                        '--entrypoint','sh',QA,'-ec','tar -xf -; python3 -B -c "$1"; echo VOICE_SMOKE_OK=1; shift; exec python3 -Bu -c "$@"',
                        'qa',VOICE_SMOKE,*args,data=archive)
         else:
-            with postgres('postgres:16-alpine','--memory','640m','--cpus','0.6','--tmpfs','/var/lib/postgresql/data:rw,size=384m') as cid:
+            with postgres('postgres:16-alpine','--memory','1536m','--cpus','0.6','--tmpfs','/var/lib/postgresql/data:rw,size=1024m') as cid:
                 log=logged(kind,*DOCKER,'--network','container:'+cid,'--memory','768m','--cpus','1',*ENV,
                            '-w','/app','-e','TEST_POSTGRES_URL=postgresql://postgres@127.0.0.1:5432/postgres',
                            '--entrypoint','python3',NEW,'-Bu','-c',*args)

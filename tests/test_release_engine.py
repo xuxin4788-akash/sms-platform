@@ -1083,6 +1083,30 @@ class Test(unittest.TestCase):
         e.owner(b"exact", "sms_runtime")
         e.sql.assert_called_with(b"exact", role="sms_runtime")
 
+    def test_qa_postgres_capacity(self):
+        e = self.e
+        e.image_files = Mock(return_value={})
+        e.run = Mock(return_value=b"archive")
+        e.qa_syntax = e.logged = e.validate_js = e.validate_report = Mock()
+        e.suites = Mock(return_value={"passwords": [e.PASSWORD], "tests": ["fixture"]})
+        e.postgres = Mock(side_effect=lambda *args: contextlib.nullcontext("ephemeral"))
+        e.qa("nonce")
+
+        self.assertEqual(e.postgres.call_count, 2)
+        for invocation in e.postgres.call_args_list:
+            image, *args = invocation.args
+            self.assertEqual(image, "postgres:16-alpine")
+            self.assertEqual(args[args.index("--cpus") + 1], "0.6")
+            memory = args[args.index("--memory") + 1]
+            mount = args[args.index("--tmpfs") + 1]
+            self.assertRegex(memory, r"^[0-9]+m$")
+            self.assertRegex(mount, r"^/var/lib/postgresql/data:rw,size=[0-9]+m$")
+            memory_mb = int(memory[:-1])
+            tmpfs_mb = int(mount.split("size=")[1][:-1])
+            self.assertGreaterEqual(tmpfs_mb, 1024)
+            self.assertGreaterEqual(memory_mb, 1536)
+            self.assertGreater(memory_mb, tmpfs_mb)
+
     def test_verify_all_tests_before_restore_or_signing(self):
         e = self.e
         e.OFFLINE = ["docker", "run", "--network", "none"]
