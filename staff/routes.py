@@ -67,12 +67,13 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
                 result['cutoff_ms'] = int((cutoff-now).total_seconds()*1000)
                 if not lead:
                     result['no_checkin_alerts'] = handover.overdue_no_checkin(db,[team],now)
-                hits = handover.checkins(db,team,now)
+                bindings = [b for profile in result['profiles'] for b in profile['bindings']]
+                hits = handover.binding_first_marks(db, [dict(b, team_id=team) for b in bindings], now)
                 result.update(work_date_ve=day,morning=now<cutoff,monitored=handover.monitored(db,team),
                               can_export=shift_api.can_export(db,user,team))
-                for profile in result['profiles']:
-                    for b in profile['bindings']:
-                        b.update(checked_in=b['account_id'] in hits,checkin_time_ve=hits.get(b['account_id']))
+                for b in bindings:
+                    ms = hits.get(b['id'])
+                    b.update(checked_in=ms is not None, checkin_time_ve=handover.mark_time(ms) if ms is not None else None)
             return shift_api.private(jsonify(teams=options,team=team,**result))
 
         data = request.get_json(silent=True)
@@ -212,7 +213,7 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
                 return stale
             if not training:
                 handover.record(db,dict(team_id=team,lead_id=lead,profile_id=pid,account_id=account),
-                                uid,'same_day_assign',now,account in handover.checkins(db,team,now))
+                                uid,'same_day_assign',now,False)
         else:
             # Only training releases reach here. They do not rotate formal work accounts.
             bid = data['binding']

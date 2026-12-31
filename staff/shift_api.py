@@ -37,7 +37,7 @@ def validate(db, user, permissions, team, items, previous=None):
     scope = lead_members(db, uid, team) if lead else None
     marks = ','.join('?' for _ in items)
     rows = db.execute(
-        f"""SELECT b.id,b.profile_id,b.account_id,p.team_id,p.lead_id,p.enabled,
+        f"""SELECT b.id,b.started_at,b.profile_id,b.account_id,p.team_id,p.lead_id,p.enabled,
         u.username,q.id AS pending,q.requested_by FROM staff_bindings b
         JOIN staff_profiles p ON p.id=b.profile_id AND p.stage='confirmed'
         JOIN users u ON u.id=b.account_id AND u.team_creator_id=p.team_id
@@ -171,7 +171,7 @@ def unbind(db, user, permissions, team, items, action, write_ruling, *, ruling=N
             if not prepared:
                 raise StaffError(409)
             event = 'morning_unbind' if lead else 'approved_unbind'
-            hits = h.checkins(db, team, now)
+            hits = h.binding_first_marks(db, rows, now)
             for absent in (False, True):
                 group = [(r, pwd) for r, pwd in zip(rows, prepared, strict=True)
                          if (r['id'] in alerts) == absent]
@@ -180,8 +180,8 @@ def unbind(db, user, permissions, team, items, action, write_ruling, *, ruling=N
                 subset, passwords = zip(*group)
                 reason = 'no_checkin_unbind' if absent else event
                 close_bindings(db, [r['id'] for r in subset], uid, reason, now=now)
-                # For absences the journal reflects the 09:30 snapshot, even after late arrival.
-                receipts.extend(h.rotate(db, subset, uid, reason, now, passwords, {} if absent else hits,
+                # The reason uses the cutoff, but the journal records activity through unbind.
+                receipts.extend(h.rotate(db, subset, uid, reason, now, passwords, hits,
                                          journal_note if not absent else '', receipt=True))
     response = private(jsonify(ok=True, requested=requested, rotated_passwords=receipts))
     db.commit()

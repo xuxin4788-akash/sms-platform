@@ -72,7 +72,7 @@ def attendance(db, team, lead, dates, now, monitored):
     ]
     scope = ' AND p.lead_id=?' if lead else ''
     bindings = db.execute(
-        f"""SELECT b.profile_id,b.account_id,u.username,b.started_at,b.ended_at,b.end_reason
+        f"""SELECT b.id,b.slot,b.profile_id,b.account_id,u.username,b.started_at,b.ended_at,b.end_reason
         FROM staff_profiles p JOIN staff_bindings b ON b.profile_id=p.id
         JOIN users u ON u.id=b.account_id AND u.team_creator_id=p.team_id AND u.role='team_member'
         WHERE p.team_id=? AND p.stage='confirmed' AND p.enabled=1 AND p.resigned_at IS NULL{scope}
@@ -98,7 +98,7 @@ def attendance(db, team, lead, dates, now, monitored):
         for times in marks.values():
             times.sort()
 
-    accounts, worked = defaultdict(set), set()
+    intervals, worked = defaultdict(list), set()
     for b in bindings:
         start = datetime.fromisoformat(str(b['started_at']))
         end = datetime.fromisoformat(str(b['ended_at'])) if b['ended_at'] else None
@@ -122,9 +122,16 @@ def attendance(db, team, lead, dates, now, monitored):
                 ):
                     continue
             key = (b['profile_id'], i)
-            accounts[key].add(b['username'])
+            intervals[key].append((start, b['slot'], b['id'], b['username'], left, right))
             if hit or not monitored:
                 worked.add(key)
+    # Attendance covers the whole day. Display only the last coexisting accounts.
+    accounts = {}
+    for key, spans in intervals.items():
+        _, _, anchor_id, _, at, _ = max(spans)
+        visible = sorted((start, slot, name) for start, slot, bid, name, left, right in spans
+                         if bid == anchor_id or left <= at < right)
+        accounts[key] = list(dict.fromkeys(name for _, _, name in visible))
     return accounts, worked
 
 
@@ -165,7 +172,7 @@ def matrix(db, team, lead, info, now=None):
             if day > today or p['statuses'][i] != 'duty':
                 continue
             key = (p['id'], i)
-            names = sorted(accounts.get(key, ()))
+            names = accounts.get(key, [])
             reason = ''
             if key in worked:
                 state = 'worked'
@@ -396,7 +403,7 @@ def _release_reason(row, day, cutoff, now, monitored, hits):
         now >= cutoff
         and row['team_id'] in monitored
         and datetime.fromisoformat(str(row['started_at'])) < cutoff
-        and (row['team_id'], row['account_id']) not in hits
+        and hits.get(row['id']) is None
     ):
         return 'auto_0940'
     return None
@@ -425,7 +432,7 @@ def enforce_daily(db, now=None):
             WHERE b.team_id=b.uid AND u.role='team_admin' AND u.is_active=1 AND u.deleted_at IS NULL"""
         ).fetchall()
         watched = {r['uid'] for r in settings if enabled(r['settings'])} & {r['team_id'] for r in rows}
-    hits = h.first_marks(db, sorted(watched), cutoff) if watched else {}
+    hits = h.binding_first_marks(db, [r for r in rows if r['team_id'] in watched], cutoff)
     db.rollback()
     total = 0
     for old in rows:
@@ -456,7 +463,7 @@ def enforce_daily(db, now=None):
                 cutoff,
                 now,
                 [team] if live else [],
-                h.first_marks(db, [team], cutoff) if live else {},
+                h.binding_first_marks(db, [row], cutoff) if live else {},
             )
             if not reason:
                 continue

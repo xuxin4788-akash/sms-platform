@@ -40,13 +40,13 @@ def close_bindings(db, ids, actor, reason, *, now=None):
         if reason in ('lead_removed','account_change','resigned'):
             # Implicit revocations also invalidate the previous operator's login.
             # Never deliver passwords through user-management or resignation APIs.
-            rows = db.execute(f"""SELECT b.account_id,b.profile_id,p.team_id,p.lead_id,u.username
+            rows = db.execute(f"""SELECT b.id,b.started_at,b.account_id,b.profile_id,p.team_id,p.lead_id,u.username
                 FROM staff_bindings b JOIN staff_profiles p ON p.id=b.profile_id
                 JOIN users u ON u.id=b.account_id WHERE b.id IN ({marks})
                 AND b.ended_at IS NULL AND p.stage='confirmed' ORDER BY b.account_id""",tuple(batch)).fetchall()
             for team in {r['team_id'] for r in rows}:
                 group = [r for r in rows if r['team_id']==team]
-                hits = handover.checkins(db,team,now)
+                hits = handover.binding_first_marks(db,group,now)
                 for i in range(0,len(group),32):
                     chunk = group[i:i+32]
                     handover.rotate(db,chunk,actor,'approved_unbind',now,

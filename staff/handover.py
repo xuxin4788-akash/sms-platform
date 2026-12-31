@@ -74,29 +74,42 @@ def boundary(now):
     return day.isoformat(), cutoff.replace(tzinfo=None)
 
 
-def first_marks(db, teams, now):
-    """Earliest observed sign-in or activity in the VE day, inclusive through now."""
+def _utc_ms(stamp):
+    return (stamp - datetime(1970, 1, 1)) // timedelta(milliseconds=1)
+
+
+def binding_first_marks(db, bindings, now):
+    """First mark per binding, inclusive through the supplied UTC snapshot."""
     midnight = local(now).replace(hour=0, minute=0, second=0, microsecond=0)
-    lo, hi = int(midnight.timestamp() * 1000), int(now.replace(tzinfo=timezone.utc).timestamp() * 1000)
-    marks = ','.join('?' for _ in teams)
-    rows = db.execute(
-        f"""SELECT team,uid,min(at_ms) AS first_ms FROM (
-        SELECT team,uid,since_ms AS at_ms FROM work_watch
-          WHERE team IN ({marks}) AND phase IN ('working','break') AND since_ms BETWEEN ? AND ?
-        UNION ALL SELECT team,uid,at_ms FROM work_activity_mark
-          WHERE team IN ({marks}) AND at_ms BETWEEN ? AND ?
-        ) AS activity GROUP BY team,uid""",
-        (*teams, lo, hi, *teams, lo, hi),
-    ).fetchall()
-    return {(r['team'], r['uid']): r['first_ms'] for r in rows}
+    lo = _utc_ms(midnight.astimezone(timezone.utc).replace(tzinfo=None))
+    hi = _utc_ms(now)
+    hits = {b['id']: None for b in bindings}
+    # Keep five parameters per interval below SQLite's legacy 999-variable limit.
+    for offset in range(0, len(bindings), 190):
+        params = []
+        for b in bindings[offset:offset + 190]:
+            start = _utc_ms(datetime.fromisoformat(str(b['started_at'])))
+            end = b['ended_at'] if 'ended_at' in b.keys() else None
+            until = min(hi, _utc_ms(datetime.fromisoformat(str(end)))) if end else hi
+            params.extend((b['id'], b['team_id'], b['account_id'], max(lo, start), until))
+        values = ','.join(['(?,?,?,?,?)'] * (len(params) // 5))
+        rows = db.execute(
+            f"""WITH spans(bid,team,uid,lo,hi) AS (VALUES {values})
+            SELECT bid,min(at_ms) AS first_ms FROM (
+                SELECT s.bid,w.since_ms AS at_ms FROM spans s JOIN work_watch w
+                  ON w.team=s.team AND w.uid=s.uid AND w.since_ms BETWEEN s.lo AND s.hi
+                WHERE w.phase IN ('working','break')
+                UNION ALL
+                SELECT s.bid,m.at_ms FROM spans s JOIN work_activity_mark m
+                  ON m.team=s.team AND m.uid=s.uid AND m.at_ms BETWEEN s.lo AND s.hi
+            ) AS activity GROUP BY bid""", params
+        ).fetchall()
+        hits.update((r['bid'], r['first_ms']) for r in rows)
+    return hits
 
 
 def mark_time(ms):
     return datetime.fromtimestamp(ms / 1000, VE_TZ).strftime('%H:%M:%S')
-
-
-def checkins(db, team, now):
-    return {uid: mark_time(ms) for (_, uid), ms in first_marks(db, [team], now).items()}
 
 
 def overdue_no_checkin(db, teams, now):
@@ -105,7 +118,7 @@ def overdue_no_checkin(db, teams, now):
     result = dict(active=now >= cutoff, work_date_ve=day, count=0, items=[])
     if not result['active'] or not teams:
         return result
-    limit = int(cutoff.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    limit = _utc_ms(cutoff)
     for start in range(0, len(teams), 400):
         scope = teams[start:start+400]
         marks = ','.join('?' for _ in scope)
@@ -115,7 +128,7 @@ def overdue_no_checkin(db, teams, now):
         if not watched:
             continue
         marks = ','.join('?' for _ in watched)
-        rows = db.execute(f"""SELECT b.id AS binding_id,b.account_id,b.profile_id,p.team_id,
+        rows = db.execute(f"""SELECT b.id,b.started_at,b.account_id,b.profile_id,p.team_id,
             coalesce(nullif(trim(t.full_name),''),t.username) AS team_name,
             coalesce(nullif(trim(l.full_name),''),l.username) AS lead_name,
             u.username,p.number AS employee_number,p.full_name,p.confirmed_at,s.status
@@ -128,13 +141,15 @@ def overdue_no_checkin(db, teams, now):
             ORDER BY p.team_id,p.number,b.account_id""", (day, *watched, cutoff)).fetchall()
         if not rows:
             continue
-        hits = first_marks(db, watched, now)
+        hits = binding_first_marks(db, rows, now)
         for row in rows:
             row = dict(row)
             status = status_for(row.pop('confirmed_at'),day,row.pop('status'))
             if day>=SCHEDULE_ENFORCE_FROM and status!='duty':
                 continue
-            ms = hits.get((row['team_id'],row['account_id']))
+            row['binding_id'] = row.pop('id')
+            del row['started_at']
+            ms = hits.get(row['binding_id'])
             if ms is None or ms > limit:
                 result['items'].append(dict(row,late_checkin_ve=mark_time(ms) if ms is not None else None))
     result['count'] = len(result['items'])
@@ -211,10 +226,10 @@ def rotate(db, rows, actor, event, now, prepared, hits, note='', *, receipt=Fals
             != 1
         ):
             raise StaffError(409)
-        record(db, row, actor, event, now, account in hits, note)
+        record(db, row, actor, event, now, hits.get(row['id']) is not None, note)
         if actor is not None and receipt:
             receipts.append(dict(account_id=account, username=row['username'], password=plain))
-    stop_at(db, [r['account_id'] for r in rows], int(now.replace(tzinfo=timezone.utc).timestamp() * 1000))
+    stop_at(db, [r['account_id'] for r in rows], _utc_ms(now))
     return receipts
 
 

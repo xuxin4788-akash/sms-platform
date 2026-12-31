@@ -303,7 +303,12 @@ class Handovers(base.PolicyTest):
                 VALUES (?,?,'{"work_watch":true,"export":false}')""",(team,team))
             ms=int(cutoff.replace(tzinfo=timezone.utc).timestamp()*1000)
             db.execute("INSERT INTO work_watch VALUES (?,?,'break',?,?,'lunch')",(accounts[0],team,ms-60000,ms-60000))
-            self.assertEqual(handover.checkins(db,team,cutoff)[accounts[0]],'09:29:00')
+            prior = dict(id='prior', team_id=team, account_id=accounts[0],
+                         started_at=morning.replace(minute=28), ended_at=morning.replace(second=0))
+            before = dict(prior, id='before', ended_at=morning.replace(minute=28, microsecond=999000))
+            current = dict(prior, id='current', started_at=morning, ended_at=None)
+            self.assertEqual(handover.binding_first_marks(db, [prior, before, current], cutoff),
+                             {'prior': ms-60000, 'before': None, 'current': None})
             db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')",(accounts[2],team,ms,ms))
             db.execute("INSERT INTO work_watch VALUES (?,?,'working',?,?,'')",(accounts[3],team,ms+120000,ms+120000))
             db.commit()
@@ -355,7 +360,7 @@ class Handovers(base.PolicyTest):
             self.assertTrue(all(not r['note'] for r in rows))
             self.assertFalse(db.execute("SELECT 1 FROM payroll_unbind_rulings WHERE profile_id=?",(pending['profile'],)).fetchone())
             self.assertCountEqual([(r['account_id'],r['checked_in'],r['password_rotated'],r['actor_id']) for r in rows],
-                                  [(accounts[3],0,1,team),(accounts[5],0,1,team)])
+                                  [(accounts[3],1,1,team),(accounts[5],0,1,team)])
             self.assertEqual(db.execute("SELECT decision FROM staff_requests WHERE id=?",
                                         (pending['pending'],)).fetchone()['decision'],'approve')
             self.assertIsNone(db.execute('SELECT session_token FROM users WHERE id=?',(accounts[3],)).fetchone()['session_token'])

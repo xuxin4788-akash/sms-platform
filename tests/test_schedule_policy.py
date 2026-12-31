@@ -201,6 +201,109 @@ class Attendance(base.PolicyTest):
         self.assertEqual(read()[1]['bo'][:2], [worked, worked])
 
 
+class BindingOwnership(base.PolicyTest):
+    def check_policy(self, a):
+        ids = seed(a)
+        team, account = ids['boss'], ids['one']
+        lead = client(a, ids['lead'])
+        first, second = 'a' * 32, 'b' * 32
+        clock = self.enterContext(patch('staff.handover.clock', return_value=datetime(2027, 1, 1, 12, 50)))
+
+        def post(action, profile, **extra):
+            res = lead.post('/api/staff', json=dict(team=team, account=account, action=action,
+                                                    profile=profile, **extra))
+            self.assertEqual(res.status_code, 200, res.data)
+
+        def binding(pid):
+            people = lead.get('/api/staff').json['profiles']
+            return next(p for p in people if p['id'] == pid)['bindings'][0]
+
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_bindings SET ended_at='2026-12-31' WHERE id='three'")
+            db.execute("""UPDATE business_access SET settings='{"work_watch":true}' WHERE uid=?""", (team,))
+            for cap in a.access_policy.MEMBER_BUNDLE:
+                db.execute("INSERT INTO access_grants VALUES (?,?,?,?)", (ids['lead'], team, cap, str(account)))
+            for pid in (first, second):
+                db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,lead_id,enabled,created_by,created_at)
+                    VALUES (?,?,'QA',?,?,1,?,'2026-12-01')""", (pid, pid[:4], team, ids['lead'], team))
+                db.execute("INSERT INTO staff_duty_schedules VALUES (?,?,'2027-01-01','duty',?,CURRENT_TIMESTAMP)",
+                           (team, pid, ids['lead']))
+            db.commit()
+
+        post('bind', first)
+        with a.app.app_context():
+            db = a.get_db()
+            ms = int(datetime(2027, 1, 1, 12, 51, tzinfo=timezone.utc).timestamp()) * 1000
+            db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')", (account, team, ms, ms))
+            db.commit()
+        clock.return_value = datetime(2027, 1, 1, 12, 54)
+        post('request', first, binding=binding(first)['id'])
+        clock.return_value = datetime(2027, 1, 1, 12, 55)
+        post('bind', second)
+        current = binding(second)
+        self.assertIs(current['checked_in'], False)
+        self.assertIsNone(current['checkin_time_ve'])
+        with a.app.app_context():
+            db = a.get_db()
+            logs = db.execute("SELECT * FROM staff_handover_log ORDER BY occurred_at").fetchall()
+            self.assertEqual([(r['event_type'], r['checked_in']) for r in logs],
+                             [('same_day_assign', 0), ('morning_unbind', 1), ('same_day_assign', 0)])
+            cutoff = datetime(2027, 1, 1, 13, 30)
+            alert, = handover.overdue_no_checkin(db, [team], cutoff)['items']
+            self.assertEqual(alert['binding_id'], current['id'])
+            self.assertIsNone(alert['late_checkin_ve'])
+            late = datetime(2027, 1, 1, 13, 35)
+            stamp = ms + 44 * 60000
+            db.execute("INSERT INTO work_watch VALUES (?,?,'working',?,?,'')", (account, team, stamp, stamp))
+            alert, = handover.overdue_no_checkin(db, [team], late)['items']
+            self.assertEqual(alert['late_checkin_ve'], '09:35:00')
+            db.rollback()  # Replay without the late check-in for the 09:40 sweep.
+            self.assertEqual(schedule.enforce_daily(db, datetime(2027, 1, 1, 13, 40)), 1)
+            row = db.execute("SELECT end_reason FROM staff_bindings WHERE id=?", (current['id'],)).fetchone()
+            self.assertEqual(row['end_reason'], 'no_checkin_unbind')
+
+
+class DisplayAccounts(base.PolicyTest):
+    def check_policy(self, a):
+        ids = seed(a)
+        team = ids['boss']
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("DELETE FROM staff_bindings")
+            db.execute("""UPDATE business_access SET settings='{"work_watch":true}' WHERE uid=?""", (team,))
+            db.execute("INSERT INTO staff_duty_schedules VALUES (?,'ve','2026-01-05','duty',?,CURRENT_TIMESTAMP)",
+                       (team, team))
+            now = datetime(2026, 1, 5, 18)
+            ms = int(datetime(2026, 1, 5, 10, tzinfo=timezone.utc).timestamp()) * 1000
+
+            def add(name, slot, hour):
+                db.execute("""INSERT INTO staff_bindings(id,profile_id,account_id,slot,bound_by,started_at)
+                    VALUES (?,'ve',?,?,?,?)""", (name, ids[name], slot, team, now.replace(hour=hour)))
+
+            def check(names):
+                data = schedule.matrix(db, team, None, schedule.calendar(now), now).json
+                monday = next(p for p in data['people'] if p['id'] == 've')['days'][0]
+                self.assertEqual(monday, dict(state='worked', accounts=names, reason=''))
+
+            db.commit()
+            for old, new, slot in [('two', 'one', 1), ('one', 'two', 2)]:
+                add(old, 1, 9)
+                db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')", (ids[old], team, ms, ms))
+                db.execute("UPDATE staff_bindings SET ended_at='2026-01-05 12:00:00' WHERE id=?", (old,))
+                add(new, slot, 12)
+                check([new])
+                db.rollback()
+
+            add('two', 1, 9)
+            add('one', 2, 9)
+            db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')", (ids['one'], team, ms, ms))
+            check(['two', 'one'])
+            db.execute("UPDATE staff_bindings SET ended_at='2026-01-05 12:00:00' WHERE id='one'")
+            add('three', 2, 12)
+            check(['two', 'three'])
+
+
 class SchedulingScope(base.PolicyTest):
     def check_policy(self, a):
         from staff import bindings
