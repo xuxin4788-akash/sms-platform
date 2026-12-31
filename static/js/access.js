@@ -84,6 +84,10 @@ async function showPermModal(uid, onSaved) {
                 check('staff_onboarding',smsText('Habilitar contratación y capacitación','开启招聘与培训'),
                     cfg.staff_onboarding === true, d.active ? '' : 'disabled'),
                 d.active ? form => putPolicy({staff_onboarding:form.elements.staff_onboarding.checked}) : null);
+            if (d.root) tab(smsText('Navegador de trabajo','专用浏览器'),
+                check('desktop_required',smsText('Exigir navegador de trabajo y cuenta vinculada','强制使用专用浏览器及本人绑定账号'),
+                    cfg.desktop_required === true, d.active ? '' : 'disabled'),
+                d.active ? form => putPolicy({desktop_required:form.elements.desktop_required.checked}) : null);
             if (d.root) tab(smsText('Turnos','签到监控'),
                 check('work_watch', smsText('Exigir inicio de turno y verificar conexión','强制签到并开启在线心跳'), cfg.work_watch === true, d.active ? '' : 'disabled') +
                 '<p>'+smsText('Solo para miembros de este equipo. Al activar, deben iniciar turno antes de trabajar. El almuerzo cierra la sesión y suspende la supervisión durante la pausa. Si supera los 70 minutos se avisa al Data Agent asignado.',
@@ -377,6 +381,89 @@ function watchReport(host, key, result, reload, dirty = () => false) {
     select.onchange=()=>{ intervals[key]=select.value; schedule(); };
     manual.onclick=()=>{ if (active()) { clearTimeout(timer); reload('start'); } };
     schedule();
+}
+
+// Shared by the quality report and the lead overview. All values are text nodes.
+async function renderDesktopStats(parent, day, team) {
+    parent.querySelector('[data-desktop-stats]')?.remove();
+    const panel = document.createElement('div');
+    panel.dataset.desktopStats = '';
+    panel.className = 'card mb-4';
+    parent.append(panel);
+    const viewer = state.user;
+    const active = () => panel.isConnected && viewer === state.user;
+    function add(parent, tag, value, className) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (value != null) node.textContent = String(value);
+        parent.append(node);
+        return node;
+    }
+    function table(target, headings, rows, fields, select) {
+        if (!rows.length) {
+            add(target,'p',smsText('Sin datos','暂无数据'),'empty-state');
+            return;
+        }
+        const grid = add(add(target,'div',null,'table-container'),'table');
+        const head = add(add(grid,'thead'),'tr');
+        for (const label of headings) add(head,'th',label);
+        const body = add(grid,'tbody');
+        for (const row of rows) {
+            const tr = add(body,'tr');
+            for (const value of fields(row)) add(tr,'td',value ?? '—');
+            if (select) {
+                const button = add(add(tr,'td'),'button',smsText('Sitios','站点'),'btn btn-secondary btn-sm');
+                button.type = 'button';
+                button.onclick = () => select(row);
+            }
+        }
+    }
+    const args = new URLSearchParams();
+    if (day) args.set('date',day);
+    if (team) args.set('team_id',team);
+    const url = '/api/work/desktop-stats?';
+    const header = add(panel,'div',null,'card-header card-header-wrap');
+    add(header,'h3',smsText('Actividad del navegador de trabajo','专用浏览器活跃统计'));
+    const status = add(header,'span','…','text-secondary');
+    const list = add(panel,'div');
+    const detail = add(panel,'div');
+    let sequence = 0;
+    async function drill(person) {
+        const ticket = ++sequence;
+        detail.replaceChildren();
+        const line = add(detail,'div',null,'card-header');
+        add(line,'strong',person.staff_number+' · '+person.full_name);
+        add(line,'button',smsText('Cerrar','关闭'),'btn btn-ghost btn-sm').onclick = () => {
+            ++sequence;
+            detail.replaceChildren();
+        };
+        try {
+            const query = new URLSearchParams(args);
+            query.set('profile_id',person.profile_id);
+            const data = await api(url+query);
+            if (!active() || ticket !== sequence) return;
+            table(detail, smsText('Sitio|Visitas|Estancia (s)|Activo (s)|Primera (VE)|Última (VE)',
+                '站点|访问次数|停留秒数|活跃秒数|首次 (VE)|末次 (VE)').split('|'), data.sites,
+                s => [s.host+s.path_group,s.visit_count,s.stay_sec,s.active_sec,s.first_seen_ve,s.last_seen_ve]);
+        } catch (error) {
+            if (active() && ticket === sequence) add(detail,'p',error.message);
+        }
+    }
+    try {
+        const data = await api(url+args);
+        if (!active()) return;
+        args.set('date',data.date);
+        status.textContent = data.date+' · Venezuela';
+        table(list, smsText('Código|Nombre|Estado|Foco|Activo|Inactivo|Sin foco|Máx. inactivo|5 min|10 min|Versión|Detalle',
+            '工号|姓名|在线状态|聚焦状态|活跃|静默|失焦|最长静默|5 分钟次数|10 分钟次数|版本|详情').split('|'),
+            data.rows, r => [r.staff_number,r.full_name,
+                r.online_state==='online'?smsText('En línea','在线'):smsText('Desconectado','离线'),
+                r.focused_state==='focused'?smsText('Sí','聚焦'):r.focused_state==='unfocused'?smsText('No','失焦'):'—',
+                ...[r.active_sec,r.idle_sec,r.unfocused_sec,r.max_idle_sec].map(v=>voiceCdrClock(v)),
+                r.idle_5m_count,r.idle_10m_count,r.app_version], drill);
+    } catch (error) {
+        if (active()) status.textContent = error.message;
+    }
 }
 
 async function renderAgentReport(container) {
@@ -756,6 +843,7 @@ async function renderAgentReport(container) {
             loading = false;
             rebuildPicker();
             draw();
+            if (viewer.role === 'data_agent' && viewer.group_lead) renderDesktopStats(form.parentElement, data.end);
             const grid = output.querySelector('.agent-grid');
             if (grid) { grid.scrollLeft = left; grid.scrollTop = top; }
             watchReport(form.parentElement,'overview',data,refresh,

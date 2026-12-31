@@ -271,6 +271,7 @@ def install(app,get_db,login_required,permissions):
         own(db)
         db.execute('UPDATE users SET password_hash=?,must_change_password=0,session_token=? WHERE id=?',
                    (hashed,token,g.user['id']))
+        accounts.revoke_desktop_sessions(db, g.user['id'], 'password_change')
         db.commit()
         session['session_token'] = token
         return jsonify(ok=True)
@@ -508,6 +509,7 @@ def install(app,get_db,login_required,permissions):
                 AND deleted_at IS NULL AND is_active=1""",(hash_password('123456'),p['portal_user_id'])).rowcount:
                 raise StaffError(409)
             event = 'portal_password_reset'
+            accounts.revoke_desktop_sessions(db, p['portal_user_id'], event)
         modify(db,p,{})
         return finish(db,p,event)
 
@@ -538,6 +540,7 @@ def install(app,get_db,login_required,permissions):
         close_bindings(db,list(bindings.values()),g.user['id'],'resigned')
         modify(db,p,dict(enabled=0,resigned_at=now,resigned_by=g.user['id'],resign_reason=reason,
                          portal_access_until=accounts.deadline(now,by_lead=by_lead)))
+        accounts.revoke_desktop_sessions(db, p['portal_user_id'], 'resign')
         return finish(db,p,'resign',reason)
 
     @app.post('/api/staff/roster/<pid>/revoke-access')
@@ -549,6 +552,7 @@ def install(app,get_db,login_required,permissions):
             raise StaffError(409)
         modify(db,p,dict(portal_access_until=datetime.utcnow()))
         db.execute("UPDATE users SET session_token=NULL WHERE id=? AND role='staff_member'",(p['portal_user_id'],))
+        accounts.revoke_desktop_sessions(db, p['portal_user_id'], 'portal_access_revoked')
         return finish(db,p,'portal_access_revoked')
 
     @app.get('/api/staff/change-requests')

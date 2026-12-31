@@ -39,6 +39,7 @@ from sms import api as sms_api
 from staff import api as staff_api, schedule as staff_schedule
 from cases import routes as case_routes
 from payroll import routes as payroll_routes
+from desktop_watch import routes as desktop_routes
 from staff import schema as staff_schema
 import work_watch
 from users import api as users_api
@@ -277,7 +278,7 @@ def add_cache_headers(response):
         response.headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'"
         return response
     if request.path in ('/', '/home', '/login', '/panel', '/empleado') or request.path.startswith('/api/'):
-        if (request.path.startswith(('/api/payroll/','/api/staff-portal/','/api/staff/roster','/api/staff/change-requests','/api/staff/lead-roster','/api/staff/schedule'))
+        if (request.path.startswith(('/api/work/desktop-','/api/payroll/','/api/staff-portal/','/api/staff/roster','/api/staff/change-requests','/api/staff/lead-roster','/api/staff/schedule'))
                 or (request.endpoint == 'agent_report' and request.args.get('kind') == 'promises')
                 or request.endpoint in ('staff_archive','staff_retention','staff_candidates','staff_review','staff_directory','training_accounts','trainer_passwords','lead_password','case_stage_export','case_client_template')
                 or request.path in ('/api/voice/cdr-recording', '/api/agent/voice/cdr-recording')):
@@ -744,6 +745,7 @@ _publish_names(_reports, """
 staff_api.install(app, get_db, login_required, admin_required, lock_user_row, _resolve_user_permissions, payroll_routes.write_ruling)
 case_routes.install(app, get_db, login_required)
 payroll_routes.install(app, get_db, login_required)
+desktop_routes.install(app, get_db, login_required, _resolve_user_permissions)
 work_watch.install(app, get_db, login_required, lock_user_row, _resolve_user_permissions)
 business_policy.install(SimpleNamespace(
     app=app, get_db=get_db, admin_required=admin_required, manager_required=manager_required,

@@ -1,5 +1,6 @@
 from database import provider_secrets
 from staff import schema as staff_schema
+from desktop_watch import schema as desktop_schema
 from types import SimpleNamespace
 from users.permissions import DEFAULT_ROLE_PERMISSIONS
 import access_policy
@@ -868,6 +869,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
                     print(f"Index warning: {e}")
             conn.commit()
             staff_schema.init(DBWrapper(conn, "postgres"))
+            desktop_schema.init(DBWrapper(conn, "postgres"))
             access_policy.init_policy(DBWrapper(conn, "postgres"))
             _init_mail_billing(DBWrapper(conn, "postgres"))
             infinity_archive.init(DBWrapper(conn, "postgres"))
@@ -2109,6 +2111,7 @@ ALTER TABLE sms_api_configs ADD COLUMN IF NOT EXISTS sms_prefix TEXT NOT NULL DE
                 db.rollback()
 
             staff_schema.init(DBWrapper(db, "sqlite"))
+            desktop_schema.init(DBWrapper(db, "sqlite"))
             access_policy.init_policy(DBWrapper(db, "sqlite"))
             _init_mail_billing(DBWrapper(db, "sqlite"))
             infinity_archive.init(DBWrapper(db, "sqlite"))

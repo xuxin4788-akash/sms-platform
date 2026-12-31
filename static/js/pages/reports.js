@@ -959,6 +959,7 @@ export function createPage({
 
             state.workQualityData = data;
             container.innerHTML = html;
+            window.renderDesktopStats(container, state.workQuality.dateTo, admin && state.workQuality.team);
         } catch (err) { if (!pendingView?.isConnected) return;
             container.innerHTML = '<div class="empty-state"><h3>Error</h3><p>' + escapeHtml(err.message) + '</p></div>';
         }

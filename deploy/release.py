@@ -35,7 +35,7 @@ MX_SOURCE = Path('/etc/sms-platform/ses-mx-credentials')
 QA = 'sms-local:staff-browser-qa'
 
 NG_TEMPLATE = 'nginx/templates/default.conf.template'
-MODULES = ('staff', 'cases', 'payroll')
+MODULES = ('staff', 'cases', 'payroll', 'desktop')
 START, END = 0, float('inf')
 
 def print(*args,**kwargs):
@@ -311,6 +311,8 @@ def check_output(out, upgraded=True, expected_deadlocks=0):
               f"档案 v{v['staff']} 全部字段、权限及索引契约通过",
               f"工资逐日明细账 v{v['payroll']} 字段、外键、索引与最小权限检查通过",
               f"分案与回款 v{v['cases']} 权限、规则冻结及去重索引检查通过"}
+    if v.get('desktop'):
+        required.add(f"专用浏览器 desktop v{v['desktop']} 字段、外键、索引与最小权限检查通过")
     check(any(re.fullmatch(r'档案字段、表权限和.+索引检查 True',line) for line in out),'档案索引检查未通过')
     check(required<=set(out),'模块验收缺少 '+str(required-set(out)))
     check(any(re.fullmatch(r"只读、PG版本、运行账户匹配、非超级用户 \('on', '16[0-9]{4}', True, True\)",x)
@@ -344,6 +346,10 @@ def installer(module, rev):
 def versions(rev):
     result={}
     for m in MODULES:
+        # The initial desktop migration has no installer on the old baseline.
+        if m == 'desktop' and rev == BASE and not git('ls-tree','--name-only',rev,'--','deploy/install-desktop.sql'):
+            result[m]=0
+            continue
         sql_text=installer(m,rev).decode()
         found=re.findall(r"(?im)^\s*INSERT\s+INTO\s+module_migrations\s*\(\s*module\s*,\s*version\b[^)]*\)\s*VALUES\s*\(\s*'"+m+r"'\s*,\s*(\d+)\b",sql_text)
         check(found,'缺少迁移登记 '+m)
@@ -403,10 +409,11 @@ def validate_scope(options):
         # A dependent module may update its read-only contract without installing DDL.
         check(sql_paths <= {f'deploy/install-{m}.sql' for m in MODULES},'存在非模块 SQL 变更')
         check({f'deploy/install-{m}.sql' for m in MIGRATIONS} <= sql_paths,'已声明的迁移缺少 SQL 变更')
-    for m in MODULES:
+    for m in after:
         check(after[m]>=before[m] and (after[m]==before[m] or m in MIGRATIONS),'模块版本异常 '+m)
-        for rev in BASE,TARGET:
-            contract(m,rev)
+        if before[m]:
+            contract(m,BASE)
+        contract(m,TARGET)
     return changes
 
 def matching_receipts(path, image):
@@ -537,12 +544,13 @@ def owner(data, role='sms_user'):
 
 def contracts(query, upgraded, *, rehearsal=False):
     rev=TARGET if upgraded else BASE
+    v=versions(rev)
     for m in MODULES:
-        query(contract(m,rev),'sms_runtime')
+        if v.get(m):
+            query(contract(m,rev),'sms_runtime')
     query(runtime_sql(0 if rehearsal else LIVE_DB_STATS[1]),'sms_runtime')
     if rehearsal:
         check(query(NO_WAITERS,'sms_runtime').strip()==b't','演练库存在未授予锁')
-    v=versions(rev)
     rows=query(b"SELECT module,version FROM module_migrations ORDER BY module,version;",'sms_runtime').decode().splitlines()
     check(rows==[f'{m}|{i}' for m in sorted(v) for i in range(1,v[m]+1)],'模块版本异常')
     check(query(b"""SELECT to_regclass('payroll_periods') IS NULL AND to_regclass('payroll_entries') IS NULL

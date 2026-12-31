@@ -102,6 +102,8 @@ class Engine(unittest.TestCase):
                 tar.addfile(item, io.BytesIO(b"x"))
 
         def git(*args):
+            if args[0] == "ls-tree":
+                return b"deploy/install-desktop.sql\n"
             if args[0] == "archive":
                 return archive.getvalue()
             if args[0] == "rev-parse":
@@ -524,6 +526,7 @@ class Engine(unittest.TestCase):
 
     def test_staff_contract_history(self):
         e = self.e
+        e.MODULES = ("staff","cases","payroll")  # Historical revisions precede desktop.
         e.MIGRATIONS = ("staff",)
         opts = dict(allow_infra=False, allow_nginx=False, allow_delete=False)
         paths = {f"deploy/install-{m}.sql" for m in e.MODULES}
@@ -568,9 +571,9 @@ class Engine(unittest.TestCase):
         delta = b"".join(p.encode()+b"\0" for p in paths)
         e.git = lambda *a: b"" if "--diff-filter=D" in a else delta
         e.installer = lambda m, rev: (SCRIPT.parent / f"install-{m}.sql").read_bytes()
-        self.assertEqual(e.versions(e.TARGET),dict(staff=9,cases=3,payroll=3))
+        self.assertEqual(e.versions(e.TARGET),dict(staff=9,cases=3,payroll=3,desktop=1))
         versions=e.versions
-        e.versions=lambda rev: dict(staff=8,cases=2,payroll=3) if rev==e.BASE else versions(rev)
+        e.versions=lambda rev: dict(staff=8,cases=2,payroll=3,desktop=1) if rev==e.BASE else versions(rev)
         self.assertEqual(e.validate_scope(vars(args)), paths)
 
     def test_image_scope_and_host_checks(self):
@@ -741,6 +744,20 @@ class Engine(unittest.TestCase):
             e.main()
         e.print.assert_any_call("失败程序", "docker", "退出码", 42)
         self.assertNotIn("secret", str(e.print.call_args_list))
+
+    def test_first_desktop_install(self):
+        from desktop_watch.schema import contract
+        e = self.e
+        e.ref = lambda rev, p: (SCRIPT.parents[1] / p).read_bytes()
+        e.git = lambda *args: b"deploy/install-desktop.sql\0" if args[0]=="diff" and "-z" in args else b""
+        self.assertEqual(e.versions(e.BASE)["desktop"], 0)
+        self.assertEqual(e.versions(e.TARGET)["desktop"], 1)
+        self.assertEqual(e.contract("desktop", e.TARGET).strip(), contract().encode().strip())
+        with self.assertRaises(RuntimeError):
+            e.validate_scope(e.OPTIONS)
+        e.MIGRATIONS = ("desktop",)
+        self.assertEqual(e.validate_scope(e.OPTIONS), {"deploy/install-desktop.sql"})
+        self.assertEqual(e.excluded(), {"desktop": 0})
 
     def test_versions_and_contracts(self):
         e = self.e

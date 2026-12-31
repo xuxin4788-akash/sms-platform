@@ -1,6 +1,7 @@
 from database import provider_secrets
 from database.locks import lock_users
 from staff import schema as staff_schema
+from desktop_watch import schema as desktop_schema
 from types import SimpleNamespace
 import sys
 
@@ -80,6 +81,7 @@ def install(app, deps):
                 raise RuntimeError('Invalid runtime database privileges')
             provider_secrets.check_runtime(db)
             db.execute(staff_schema.contract())
+            db.execute(desktop_schema.contract())
             db.execute('SELECT quota_country,quota_used FROM sms_attempts LIMIT 0')
             db.execute('SELECT billing_country,billing_micros,quota_used FROM sms_billed_attempts LIMIT 0')
             db.execute('SELECT chargeable FROM sms_records LIMIT 0')

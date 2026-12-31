@@ -37,6 +37,7 @@ class ModuleBoundaries(unittest.TestCase):
                          'database.legacy_schema','database.runtime','auth.api','auth.routes','auth.scope',
                          'reports.pricing','reports.cache','contacts.normalization',
                          'core','core.time_utils','core.http_utils','core.errors','cli',
+                         'desktop_watch.routes','desktop_watch.sessions','desktop_watch.activity','desktop_watch.schema',
                          'sms','sms.api','sms.dispatch','sms.dr','sms.records','sms.routes','sms.shortlinks',
                          'voice','voice.api','voice.routes','voice.extensions','voice.infinity','voice.callbacks',
                          'mailer','mailer.api','mailer.config','mailer.queue','mailer.feedback','mailer.routes',
@@ -94,7 +95,7 @@ with ExitStack() as stack:
         pass
     else:
         stack.enter_context(patch.object(psycopg2, 'connect', forbidden))
-    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms','settings','staff','cases','payroll'):
+    for name in ('core','reports','database','auth','users','contacts','watch','mailer','voice','sms','settings','staff','cases','payroll','desktop_watch'):
         package = importlib.import_module(name)
         for item in pkgutil.walk_packages(package.__path__, name+'.'):
             importlib.import_module(item.name)

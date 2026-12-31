@@ -1,5 +1,6 @@
 """Explicit channel assignments. Missing policy means legacy routing and limits."""
-from auth.session import actor_lock_ids, verify_actor
+from auth.session import actor_lock_ids, verify_actor, impersonating
+from desktop_watch.sessions import owns_work_account
 from database.locks import lock_users
 import sms_numbers
 import hashlib
@@ -51,7 +52,7 @@ def case_access(db, team):
 
 
 def allowed(settings, key):
-    if key in ('staff_onboarding','case_import'):
+    if key in ('staff_onboarding','case_import','desktop_required'):
         return settings.get(key) is True
     if key == 'settlement':
         return settings.get('settlement') is True and settings.get('cost', True) is True
@@ -164,6 +165,10 @@ def channel_enabled(db, user, channel):
 
 def guard(db, user):
     endpoint = request.endpoint
+    if (user['role'] == 'team_member' and endpoint not in ('get_me','work_shift','work_pulse')
+            and not impersonating() and allowed(load(db, user['team_creator_id']), 'desktop_required')
+            and not owns_work_account(db, user)):
+        return jsonify(desktop_required=True, error='Use el navegador de trabajo con su cuenta / 请用本人专用工作浏览器登录'), 403
     if user['role'] != 'admin' and endpoint in ('send_sms','voice_place_call_route','send_email'):
         channel = {'send_sms':'sms','voice_place_call_route':'voice','send_email':'mail'}[endpoint]
         if not channel_enabled(db, user, channel):
@@ -462,7 +467,7 @@ def install(api, archive_report):
             if not db.execute("""SELECT id FROM users WHERE id=? AND role='team_admin'
                     AND is_active=1 AND deleted_at IS NULL""", (team,)).fetchone():
                 return jsonify(error='Equipo inactivo'), 409
-            flags = (set(MANAGEMENT) | {'work_watch','staff_onboarding','case_import'}) if leader else {'sms','mail','voice'}
+            flags = (set(MANAGEMENT) | {'work_watch','staff_onboarding','case_import','desktop_required'}) if leader else {'sms','mail','voice'}
             nums = {'manager_channel_id','sms_cap','mail_cap', *('sms_cap_' + cc for cc in COUNTRIES)} if leader else {'mail_limit','extension','channel_id'}
             extra = {'sms_countries','voice_countries'} if leader else {'sms_country','voice_country'}
             if set(patch) - flags - nums - extra:
