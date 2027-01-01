@@ -1,6 +1,6 @@
 {
   "name": "pagoserve-work-browser",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Navegador de trabajo Pagoserve para Windows",
   "main": "main.js",
   "author": "Pagoserve",
@@ -15,6 +15,8 @@
     "electron-builder": "^26.18.0"
   },
   "build": {
+    "compression": "maximum",
+    "electronLanguages": ["es", "es-419", "zh-CN", "en-US"],
     "appId": "com.pagoserve.workbrowser",
     "productName": "Pagoserve Work Browser",
     "directories": {

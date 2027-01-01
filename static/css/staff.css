@@ -162,3 +162,5 @@ dialog.hire.photo-lightbox::backdrop{background:rgba(11,22,40,.74)}
 @media(max-width:760px){
     .hire .verification-grid,.hire .verification-grid[data-payout],.hire .payout-compare{grid-template-columns:1fr}
 }
+.hire.roster .weekly td button[data-quick-bind]{display:block;margin:4px auto 0;padding:4px 6px;background:#fff;color:#174ea6;border:1px solid #a7c5f6;font-size:12px;border-radius:6px}
+.hire.roster .weekly td button[data-quick-bind]:disabled{color:#805210;background:#fff7df;border-color:#e9cd85}

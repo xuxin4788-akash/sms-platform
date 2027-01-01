@@ -20,8 +20,10 @@ const contactEntry = (() => {
         if (!lines.length) throw Error('empty');
         if (text.length > 250000) throw Error('size');
         if (mode === 'auto') {
-            const first = lines[0].split('\t').map(field);
-            mode = first.includes('name') && first.includes('phone') ? 'header' : 'detail';
+            const cells = lines[0].split('\t');
+            const first = cells.map(field);
+            mode = first.includes('name') && first.includes('phone') ? 'header' :
+                !first[0] && cells.length>1 && /^[+()\d .-]+$/.test(cells[1]) ? 'plain' : 'detail';
         }
         if (mode === 'detail') {
             const row = {};
@@ -60,7 +62,7 @@ const contactEntry = (() => {
         return {rows, ignored:columns.length-known.length};
     }
 
-    async function open() {
+    async function open(embedded=false) {
         const t = smsText;
         const labels = {
             name:t('Nombre','姓名'), phone:t('Teléfono','电话'), app_name:'APP',
@@ -77,11 +79,13 @@ const contactEntry = (() => {
             columns:t('Revise las columnas. Use tabulaciones y conserve las celdas vacías.','列数不符，请使用制表符分列并保留空单元格。'),
             existing:t('Ya existe','已有联系人'), duplicate:t('Repetido en la lista','本批重复')
         };
-        showModal(t('Registro rápido','快速录入'), `
+        const title = t('Registro rápido','快速录入');
+        const markup = `
             <div id="quick-entry" translate="no">
               <div class="qe-controls">
                 <label>${t('Origen','来源')}<select id="qe-mode">
                   <option value="auto">${t('Automático','自动识别')}</option>
+                  ${embedded ? `<option value="single">${t('Formulario individual','单条快捷表单')}</option>` : ''}
                   <option value="detail">${t('Detalle de un cliente','单个客户详情')}</option>
                   <option value="header">${t('Tabla con encabezados','表格 · 含表头')}</option>
                   <option value="plain">${t('Tabla sin encabezados','表格 · 无表头')}</option>
@@ -90,6 +94,9 @@ const contactEntry = (() => {
                 <label>${t('APP si falta','空白时使用此 APP')}<input id="qe-app" list="qe-apps" autocomplete="off" placeholder="${t('Opcional','可选')}"></label>
                 <datalist id="qe-apps"></datalist>
               </div>
+              ${embedded ? `<div id="qe-single" class="qe-controls" hidden>${keys.map(k=>
+                  `<label>${labels[k]}${['name','phone'].includes(k)?' *':''}<input name="${k}" autocomplete="off"
+                  ${k==='app_name'?'list="qe-apps"':k==='phone'?'type="tel"':''}></label>`).join('')}</div>` : ''}
               <div id="qe-source">
                 <p id="qe-tip"></p>
                 <textarea id="qe-text" rows="7" autocomplete="off" spellcheck="false" aria-label="${t('Pegar datos','粘贴资料')}"></textarea>
@@ -98,34 +105,71 @@ const contactEntry = (() => {
               <div id="qe-grid" hidden></div>
               <p>${t('No se sobrescriben contactos con el mismo teléfono y APP. No se envían mensajes.','同手机号、同 APP 的已有联系人不会被覆盖。录入不会发送消息。')}</p>
               <div class="qe-actions">
-                <button class="btn btn-secondary" id="qe-back" hidden>${t('Volver al texto','返回原文')}</button>
+                <button class="btn btn-secondary" id="qe-back" hidden>${t('Volver','返回编辑')}</button>
                 <button class="btn btn-secondary" id="qe-next" hidden>${t('Guardar y continuar','保存并继续')}</button>
                 <button class="btn btn-primary" id="qe-check" disabled>${t('Vista previa','预览并检查')}</button>
                 <button class="btn btn-primary" id="qe-save" hidden>${t('Confirmar y guardar','确认保存')}</button>
               </div>
-            </div>`);
+            </div>`;
+        if (embedded) {
+            document.body.className='embed-body';
+            document.body.innerHTML='<main class="contact-embed" translate="no"></main><div id="toast-container"></div>';
+            const main=document.querySelector('.contact-embed');
+            if (state.user.role!=='admin' && !state.user.permissions?.includes('contacts')) {
+                main.textContent=t('Sin acceso a contactos','没有联系人权限');
+                return;
+            }
+            main.innerHTML=`<header class="embed-head"><h1>${title}</h1></header>${markup}<section hidden><h2>${t('Recientes','最近录入')}</h2>
+                <ul id="qe-recent"></ul></section>`;
+            const viewer=state.user;
+            if (viewer.work_watch) WorkWatch.mount(viewer);
+            // A revoked session must not leave customer data in an idle floating panel.
+            async function refreshSession() {
+                if (state.user!==viewer) return;
+                try {
+                    const {user}=await api('/api/auth/me');
+                    if (state.user!==viewer) return;
+                    if (user.id!==viewer.id || user.role!==viewer.role ||
+                        user.can_call!==viewer.can_call || ['contacts','send'].some(page=>
+                            user.permissions.includes(page)!==viewer.permissions.includes(page) ||
+                            user.blocked_pages?.includes(page)!==viewer.blocked_pages?.includes(page))) {
+                        return location.reload();
+                    }
+                } catch { /* api handles expired sessions */ }
+                if (state.user===viewer) setTimeout(refreshSession,30000);
+            }
+            setTimeout(refreshSession,30000);
+        } else showModal(title,markup);
         const root = document.getElementById('quick-entry');
         const el = id => root.querySelector('#qe-'+id);
         const mode = el('mode'), source = el('text'), grid = el('grid'), status = el('status');
         let preview = false, busy = false, ignored = 0;
+        const single = () => mode.value==='single';
         function hint() {
+            if (embedded) {
+                el('single').hidden = preview || !single();
+                el('source').hidden = preview || single();
+            }
             const detail = ['auto','detail'].includes(mode.value);
             el('tip').textContent = mode.value==='auto'
-                ? t('Pegue un detalle con etiquetas o una tabla con encabezados. Para una tabla sin encabezados, cambie el origen.',
-                    '粘贴带字段名的客户详情，或带表头的网页表格。无表头时请切换来源。')
+                ? t('Pegue datos con etiquetas o una tabla. Sin encabezados, empiece por nombre y teléfono.',
+                    '粘贴客户详情或表格。无表头时，前两列为姓名和电话。')
                 : detail ? t('Pegue una etiqueta por línea.','粘贴客户详情，每行一个字段。') :
                 mode.value==='header' ? t('Copie la tabla con sus encabezados. Hasta 200 filas.','复制网页表格，保留表头，最多 200 行。') :
                 t('Orden de columnas con tabulaciones: ','按以下顺序粘贴，使用制表符分列：') + Object.values(labels).join(' · ');
-            source.placeholder = detail ? 'Nombre: Ana López\nTeléfono: 5512345678\nAPP: …\nMonto: 1500.00\nLink de pago: https://example.com/' :
+            source.placeholder = detail ? t('Nombre: Ana López\nTeléfono: 5512345678\nAPP: …\nMonto: 1500.00\nLink de pago: https://example.com/',
+                '姓名：Ana López\n电话：5512345678\nAPP：…\n金额：1500.00\n付款链接：https://example.com/') :
                 (mode.value==='header' ? 'Nombre\tTeléfono\tAPP\n' : '')+'Ana López\t5512345678\t…';
         }
         function buttons(ok) {
             el('check').hidden = ok;
             el('check').textContent = preview ? t('Validar cambios','重新检查') : t('Vista previa','预览并检查');
-            el('save').hidden = el('next').hidden = !ok;
+            el('save').hidden = !ok;
+            el('next').hidden = embedded || !ok;
             el('back').hidden = !preview;
             grid.hidden = !preview;
-            el('source').hidden = preview;
+            el('source').hidden = preview || single();
+            if (embedded) el('single').hidden = preview || !single();
             mode.disabled = el('app').disabled = preview;
         }
         function reset() {
@@ -133,7 +177,7 @@ const contactEntry = (() => {
             grid.replaceChildren();
             status.textContent = '';
             buttons(false);
-            source.focus();
+            (single()?el('single').querySelector('input'):source).focus();
         }
         function draw(results) {
             preview = true;
@@ -158,7 +202,9 @@ const contactEntry = (() => {
                     input.value = row[k];
                     if (k==='app_name') input.setAttribute('list','qe-apps');
                     if (errors.includes(k)) input.setAttribute('aria-invalid','true');
-                    tr.insertCell().append(input);
+                    const cell=tr.insertCell();
+                    cell.dataset.label=labels[k];
+                    cell.append(input);
                 }
                 const remove = document.createElement('button');
                 remove.className='btn btn-secondary btn-sm';
@@ -181,7 +227,9 @@ const contactEntry = (() => {
             try {
                 let rows;
                 if (!preview) {
-                    const parsed = parse(source.value,mode.value);
+                    const parsed = single() ? {ignored:0,rows:[Object.fromEntries(
+                        Array.from(el('single').querySelectorAll('input'), i=>[i.name,i.value.trim()]))]} :
+                        parse(source.value,mode.value);
                     ignored = parsed.ignored;
                     rows = parsed.rows;
                     rows.forEach(r=>{ if (!r.app_name) r.app_name=el('app').value.trim(); });
@@ -195,17 +243,21 @@ const contactEntry = (() => {
                 }});
                 if (!root.isConnected) return;
                 if (confirm && result.created===rows.length) {
+                    if (embedded) {
+                        el('single').querySelectorAll('input').forEach(i=>i.value='');
+                        addRecent(rows);
+                    }
                     source.value='';
                     root.inert=false;
                     reset();
                     const message = t('Contactos guardados: ','已保存联系人数量：')+result.created;
-                    if (more) status.textContent = message;
+                    if (embedded || more) status.textContent = message;
                     else {
                         root.dataset.saving='false';
                         hideModal();
                         showToast(message,'success');
                     }
-                    if (state.currentPage==='contacts')
+                    if (!embedded && state.currentPage==='contacts')
                         renderContacts(document.getElementById('page-content'));
                 } else draw(result.rows);
             } catch(e) {
@@ -215,6 +267,47 @@ const contactEntry = (() => {
                 busy=false;
                 root.inert=false;
                 root.dataset.saving='false';
+            }
+        }
+        function addRecent(rows) {
+            const recent=document.getElementById('qe-recent');
+            recent.parentElement.hidden=false;
+            const viewer=state.user;
+            for (const {name,phone} of rows) {
+                const li=document.createElement('li');
+                const text=document.createElement('span');
+                text.textContent=name+' · '+phone;
+                li.append(text);
+                function action(label,run) {
+                    const b=document.createElement('button');
+                    b.className='btn btn-secondary btn-sm';
+                    b.textContent=label;
+                    b.onclick=run;
+                    li.append(b);
+                }
+                if (viewer.role==='admin' || (viewer.permissions.includes('send') && !viewer.blocked_pages?.includes('send'))) {
+                    action(t('SMS','短信'),async ()=>{
+                        const main=root.closest('main');
+                        await renderQuickSendEmbed();
+                        const input=document.getElementById('quick-phone-input');
+                        if (!input || viewer!==state.user) return;
+                        input.value=phone;
+                        input.focus();
+                        const back=document.createElement('button');
+                        back.className='btn btn-secondary btn-sm';
+                        back.textContent=t('Volver','返回录入');
+                        back.onclick=()=>{
+                            if (viewer!==state.user) return;
+                            const toast=document.createElement('div');
+                            toast.id='toast-container';
+                            document.body.replaceChildren(main,toast);
+                            if (viewer.work_watch) WorkWatch.mount(viewer);
+                        };
+                        document.querySelector('.embed-head').prepend(back);
+                    });
+                }
+                if (viewer.can_call) action(t('Llamar','外呼'),()=>dialZoiper(phone,name));
+                recent.prepend(li);
             }
         }
         source.onkeydown = event => {
@@ -236,6 +329,20 @@ const contactEntry = (() => {
             if (!root.isConnected) return;
             groups.forEach(g=>el('group').add(new Option(g.name,g.id)));
             apps.forEach(a=>el('apps').append(new Option(a,a)));
+            if (embedded) {
+                const key='quick-contact.defaults.'+state.user.id;
+                const group=el('group'), app=el('app');
+                try {
+                    const prefs=JSON.parse(localStorage.getItem(key)||'{}');
+                    if (groups.some(g=>String(g.id)===prefs.group)) group.value=prefs.group;
+                    if (apps.includes(prefs.app)) app.value=prefs.app;
+                } catch {}
+                function remember() {
+                    try { localStorage.setItem(key,JSON.stringify({group:group.value,app:app.value})); } catch {}
+                }
+                group.addEventListener('change',remember);
+                app.addEventListener('change',remember);
+            }
             el('check').disabled=false;
         } catch(e) { status.textContent=e.message; }
     }

@@ -14,19 +14,19 @@ export async function schedule(area,team,lead,badge){
     host.className='weekly';
     area.replaceChildren(host);
     let seq=0,filter='',busy=false;
-    async function load(week){
+    async function load(week,draft){
         const id=++seq, params=new URLSearchParams();
         if(team)params.set('team_id',team);
         if(week)params.set('week',week);
         host.textContent=t('Cargando…','加载中…');
         try{
             const data=await api(url+'?'+params);
-            if(host.isConnected&&seq===id)render(data);
+            if(host.isConnected&&seq===id)render(data,draft);
         }catch(e){if(id===seq)host.textContent=e.message;}
     }
-    function render(data){
+    function render(data,draft){
         const {dates,requests,people,progress,counts}=data;
-        const editable=lead?data.direct:dates[6]>=data.today, changes=new Map();
+        const editable=lead?data.direct:dates[6]>=data.today, changes=new Map(draft);
         const current=dates.includes(data.today);
         const canRequest=day=>current&&day>=data.today;
         const pending=requests.filter(r=>r.status==='pending');
@@ -105,6 +105,48 @@ export async function schedule(area,team,lead,badge){
             };
             d.showModal();
         }
+        async function quickBind(p,action,title){
+            if(busy)return;
+            busy=host.inert=true;
+            error.textContent='';
+            try{
+                const roster=await api('/api/staff?team='+data.team_id);
+                if(!host.isConnected)return;
+                if(!roster.accounts.length){
+                    error.textContent=label('No hay cuentas libres');
+                    error.scrollIntoView({block:'nearest'});
+                    return;
+                }
+                const d=document.createElement('dialog');
+                d.className='hire';
+                d.innerHTML=`<form><h3 translate="no">${esc(p.number)} · ${esc(p.full_name)}</h3>
+                    <label>${t('Cuenta','工作账号')}<select required translate="no"></select></label>
+                    <p role="alert"></p><button type="button">${t('Cancelar','取消')}</button>
+                    <button class="primary">${esc(title)}</button></form>`;
+                const select=d.querySelector('select');
+                select.add(new Option(t('Elegir cuenta','选择账户'),''));
+                for(const a of roster.accounts)select.add(new Option(a.username,a.id));
+                d.querySelector('button').onclick=()=>d.close();
+                d.onclose=()=>d.remove();
+                d.oncancel=e=>{if(busy)e.preventDefault();};
+                d.querySelector('form').onsubmit=async e=>{
+                    e.preventDefault();
+                    if(busy)return;
+                    busy=d.inert=true;
+                    try{
+                        await api('/api/staff',{method:'POST',body:{team:data.team_id,profile:p.id,
+                            account:Number(select.value),action}});
+                        d.close();
+                        if(host.isConnected)await load(data.week,changes);
+                    }catch(err){d.querySelector('[role=alert]').textContent=err.message;}
+                    finally{busy=d.inert=false;}
+                };
+                host.append(d);
+                host.inert=false;
+                d.showModal();
+            }catch(err){error.textContent=err.message;}
+            finally{busy=host.inert=false;}
+        }
         const only=$('[data-absent-only]');
         const todayIndex=dates.indexOf(data.today);
         function paint(){
@@ -142,6 +184,19 @@ export async function schedule(area,team,lead,badge){
                         paint();
                     };
                     cell.append(b);
+                    if(day===data.today && info && info.active_count<2){
+                        const request=lead && info.active_count===1;
+                        const quick=document.createElement('button');
+                        quick.dataset.quickBind='';
+                        quick.disabled=request && info.pending_bind;
+                        quick.textContent=info.active_count===0?t('Vincular','绑定账号'):
+                            label(!lead?'+ 2.ª cuenta':quick.disabled?'2.ª pendiente':'Solicitar 2.ª cuenta');
+                        quick.onclick=e=>{
+                            e.stopPropagation();
+                            quickBind(p,request?'request_bind':'bind',quick.textContent);
+                        };
+                        cell.append(quick);
+                    }
                 });
             }
         }

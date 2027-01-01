@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from flask import g, jsonify, request
 
+from access_policy import lead_members
 from auth.session import actor_lock_ids, verify_actor
 from core.time_utils import VE_TZ
 from database.locks import lock_users
@@ -65,7 +66,7 @@ def save(db, team, pid, day, status, now):
 ACTIVE = "stage='confirmed' AND enabled=1 AND resigned_at IS NULL"
 
 
-def attendance(db, team, lead, dates, now, monitored):
+def attendance(db, team, lead, dates, now, monitored, permitted=None):
     """Index accounts and their activity by profile and VE date, never by account-day alone."""
     today = h.local(now).date()
     days = [date.fromisoformat(d) for d in dates if d <= today.isoformat()]
@@ -101,6 +102,8 @@ def attendance(db, team, lead, dates, now, monitored):
         for times in marks.values():
             times.sort()
 
+    if permitted is not None:
+        permitted = {b['id'] for b in bindings if b['account_id'] in permitted}
     intervals, worked = defaultdict(list), set()
     for b in bindings:
         start = datetime.fromisoformat(str(b['started_at']))
@@ -132,9 +135,10 @@ def attendance(db, team, lead, dates, now, monitored):
     accounts = {}
     for key, spans in intervals.items():
         _, _, anchor_id, _, at, _ = max(spans)
-        visible = sorted((start, slot, name) for start, slot, bid, name, left, right in spans
+        visible = sorted((start, slot, name, bid) for start, slot, bid, name, left, right in spans
                          if bid == anchor_id or left <= at < right)
-        accounts[key] = list(dict.fromkeys(name for _, _, name in visible))
+        accounts[key] = list(dict.fromkeys(name for _, _, name, bid in visible
+                                          if permitted is None or bid in permitted))
     return accounts, worked
 
 
@@ -151,9 +155,24 @@ def matrix(db, team, lead, info, now=None):
     today, cutoff = h.boundary(now)
     monitored = h.monitored(db, team)
     after_cutoff = now >= cutoff
+    permitted = lead_members(db, lead, team) if lead else None
+    active, pending = Counter(), set()
+    if today in dates:
+        rows = db.execute("""SELECT b.profile_id,b.account_id,0 AS pending FROM staff_bindings b
+            JOIN staff_profiles p ON p.id=b.profile_id WHERE p.team_id=? AND b.ended_at IS NULL
+            UNION ALL SELECT profile_id,account_id,1 FROM staff_bind_requests
+            WHERE team_id=? AND decision IS NULL AND expires_at>?""" + (' AND requested_by=?' if lead else ''),
+            (team, team, now, *((lead,) if lead else ()))).fetchall()
+        for row in rows:
+            if permitted is not None and row['account_id'] not in permitted:
+                continue
+            if row['pending']:
+                pending.add(row['profile_id'])
+            else:
+                active[row['profile_id']] += 1
     accounts, worked = {}, set()
     if people and dates[0] <= today:
-        accounts, worked = attendance(db, team, lead, dates, now, monitored)
+        accounts, worked = attendance(db, team, lead, dates, now, monitored, permitted)
     absent_counts = [0] * 7
     previous = [(date.fromisoformat(d) - timedelta(days=7)).isoformat() for d in dates]
     entries = db.execute(
@@ -189,6 +208,9 @@ def matrix(db, team, lead, info, now=None):
                 reason = 'no_checkin' if names else 'unbound'
                 absent_counts[i] += 1
             p['days'][i] = dict(state=state, accounts=names, reason=reason)
+        if today in dates:
+            i = dates.index(today)
+            p['days'][i] = dict(p['days'][i] or {}, active_count=active[p['id']], pending_bind=p['id'] in pending)
         result.append(p)
         totals[p['lead_id']] += 7
         filled[p['lead_id']] += sum(bool(v) for v in cells[7:])

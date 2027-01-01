@@ -122,7 +122,67 @@ class ContactAppBrowser(unittest.TestCase):
             with a.app.app_context():
                 saved = a.get_db().execute('SELECT app_name FROM contacts WHERE id=?',(row['id'],)).fetchone()
                 self.assertEqual(saved['app_name'],'Crédito VIP')
+            self.check_embed(page,server.server_port)
             browser.close()
+
+    def check_embed(self,page,port):
+        page.set_viewport_size(dict(width=300,height=680))
+        page.goto(f'http://127.0.0.1:{port}/panel#/quick-contact-embed')
+        expect(page.locator('#qe-check')).to_be_enabled()
+        expect(page.locator('#main-layout')).to_have_count(0)
+        page.select_option('#qe-group',label='Fixture')
+        page.fill('#qe-app','Demo 001')
+        page.fill('#qe-text','<b>Ana</b>\t5512345699')
+        with page.expect_request('**/api/contacts/quick') as preview:
+            page.click('#qe-check')
+        self.assertFalse(preview.value.post_data_json['confirm'])
+        expect(page.locator('#qe-save')).to_be_visible()
+        self.assertTrue(page.evaluate('document.body.scrollWidth <= innerWidth'))
+        with page.expect_request('**/api/contacts/quick') as saved:
+            page.click('#qe-save')
+        self.assertTrue(saved.value.post_data_json['confirm'])
+        self.assertTrue(saved.value.post_data_json['group_id'])
+        expect(page.locator('#qe-recent li')).to_have_count(1)
+        expect(page.locator('#qe-recent b')).to_have_count(0)
+        expect(page.locator('#qe-text')).to_have_value('')
+        expect(page.locator('#qe-recent button')).to_have_count(0)
+        # Verify shortcut visibility and phone prefill without contacting a provider.
+        page.evaluate("""() => {
+            state.user.permissions.push('send');
+            state.user.blocked_pages=[];
+            state.user.can_call=true;
+        }""")
+        page.set_viewport_size(dict(width=400,height=680))
+        page.select_option('#qe-mode','single')
+        page.fill('#qe-single [name=name]','Bo')
+        phone=page.locator('#qe-single [name=phone]')
+        phone.fill('5512345699')
+        page.click('#qe-check')
+        expect(page.locator('#qe-grid .qe-error')).to_be_visible()
+        expect(page.locator('#qe-save')).to_be_hidden()
+        page.click('#qe-back')
+        phone.fill('5512345698')
+        page.click('#qe-check')
+        page.click('#qe-save')
+        expect(page.locator('#qe-recent li')).to_have_count(2)
+        expect(phone).to_have_value('')
+        actions=page.locator('#qe-recent li').first.locator('button')
+        expect(actions).to_have_count(2)
+        actions.first.click()
+        expect(page.locator('#quick-phone-input')).to_have_value('+525512345698')
+        page.click('.embed-head button.btn-secondary')
+        expect(page.locator('#qe-recent li')).to_have_count(2)
+        page.reload()
+        expect(page.locator('#qe-app')).to_have_value('Demo 001')
+        expect(page.locator('#qe-group option:checked')).to_have_text('Fixture')
+        expect(page.locator('#qe-recent li')).to_have_count(0)
+        page.context.clear_cookies()
+        page.evaluate("api('/api/auth/me').catch(()=>{})")
+        page.fill('#embed-user','worker')
+        page.fill('#embed-pass','sample123')
+        page.press('#embed-pass','Enter')
+        expect(page.locator('#qe-check')).to_be_enabled()
+        self.assertTrue(page.url.endswith('#/quick-contact-embed'))
 
     def check_entry(self,page,a):
         page.click('#open-quick-entry')

@@ -856,12 +856,12 @@ export function createPage({
             '<div class="embed-shell">' +
                 '<div class="embed-head">' +
                     '<div class="embed-title">Pagoserve SMS</div>' +
-                    '<button class="embed-close" onclick="MobileNative && MobileNative.closePanel && MobileNative.closePanel()" aria-label="Cerrar">×</button>' +
+                    '<button class="embed-close" onclick="window.MobileNative?.closePanel?.()" aria-label="Cerrar">×</button>' +
                 '</div>' +
                 '<form class="embed-form" onsubmit="embedLogin(event)">' +
-                    '<label>Usuario<input id="embed-user" type="text" autocomplete="username" required></label>' +
-                    '<label>Contraseña<input id="embed-pass" type="password" autocomplete="current-password" required></label>' +
-                    '<button class="btn btn-primary w-full" type="submit">Entrar</button>' +
+                    '<label>' + smsText('Usuario','用户名') + '<input id="embed-user" type="text" autocomplete="username" required></label>' +
+                    '<label>' + smsText('Contraseña','密码') + '<input id="embed-pass" type="password" autocomplete="current-password" required></label>' +
+                    '<button class="btn btn-primary w-full" type="submit">' + smsText('Entrar','登录') + '</button>' +
                     '<div id="embed-err" class="embed-err"></div>' +
                 '</form>' +
             '</div>';
@@ -875,6 +875,7 @@ export function createPage({
         err.textContent = '';
         try {
             await api('/api/auth/login', { method: 'POST', body: { username: u, password: p } });
+            if (location.hash === '#/quick-contact-embed') return location.reload();
             var d = await api('/api/auth/me');
             state.user = d.user;
             renderQuickSendEmbed();
@@ -895,7 +896,7 @@ export function createPage({
             '<div class="embed-shell">' +
                 '<div class="embed-head">' +
                     '<div class="embed-title">Envío rápido</div>' +
-                    '<button class="embed-close" onclick="MobileNative.closePanel && MobileNative.closePanel()" aria-label="Cerrar">×</button>' +
+                    '<button class="embed-close" onclick="window.MobileNative?.closePanel?.()" aria-label="Cerrar">×</button>' +
                 '</div>' +
                 '<div class="embed-body-inner">' +
                     '<div class="embed-user">' + escapeHtml(state.user.full_name || state.user.username) + '</div>' +

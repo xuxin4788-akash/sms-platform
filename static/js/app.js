@@ -423,12 +423,17 @@ document.getElementById('login-form').addEventListener('submit', async function(
 async function checkAuth() {
     // Embedded bubble panel: skip sidebar/dashboard, render the compact
     // quick-send view directly inside the native WebView panel.
-    var isEmbed = (window.location.hash || '').indexOf('#/quick-send-embed') === 0;
+    const contact = location.hash === '#/quick-contact-embed';
+    const isEmbed = contact || location.hash.startsWith('#/quick-send-embed');
     if (isEmbed && !employeePortal) {
         try {
             var d = await api('/api/auth/me');
             state.user = d.user;
             if(state.user.role==='staff_member')return showMainApp();
+            if (contact) {
+                if (WorkWatch.required(state.user)) return;
+                return contactEntry.open(true);
+            }
             renderQuickSendEmbed();
         } catch (e) {
             renderEmbedLogin();
@@ -455,6 +460,12 @@ function goLogin() {
 function showLogin() {
     document.getElementById('account-switch')?.remove();
     window.MobileNative?.applyScreen?.(null);
+    if (document.body.classList.contains('embed-body')) {
+        scheduleEmployeeExpiry(null);
+        WorkWatch.clear();
+        clearBatch();
+        return renderEmbedLogin();
+    }
     document.getElementById('login-form').hidden=false;
     document.getElementById('wrong-portal').hidden=true;
     clearAttendance();
@@ -465,7 +476,6 @@ function showLogin() {
     clearExtensionPanel();
     document.querySelectorAll('dialog.sms-check').forEach(d=>d.close());
     clearBatch();
-    if (document.body.classList.contains('embed-body')) return renderEmbedLogin();
     if (['/', '/panel'].includes(location.pathname) && /^https?:$/.test(location.protocol) &&
         !window.Capacitor?.isNativePlatform?.()) {
         history.replaceState(history.state, '', '/login' + location.search + location.hash);
@@ -678,7 +688,7 @@ function showMainApp() {
 let managerRefresh = 0;
 async function refreshManagerMenu() {
     const prior = state.user;
-    if (prior?.role !== 'team_admin' || document.hidden) return;
+    if (document.hidden || document.body.classList.contains('embed-body') || prior?.role !== 'team_admin') return;
     const generation = ++managerRefresh;
     try {
         const {user} = await api('/api/auth/me');
@@ -848,7 +858,7 @@ function drawAttendance(result){
 async function refreshAttendance(){
     clearTimeout(attendanceTimer);
     const viewer=state.user, seq=++attendanceSeq;
-    if(!viewer?.staff_roster || !['admin','team_admin'].includes(viewer.role))return clearAttendance();
+    if(document.body.classList.contains('embed-body') || !viewer?.staff_roster || !['admin','team_admin'].includes(viewer.role))return clearAttendance();
     if(document.hidden)return;
     try{
         const result=await api('/api/staff/bindings/no-checkin-alerts?with_dual=1');
@@ -1037,6 +1047,8 @@ function navigateTo(page) {
 }
 
 window.addEventListener('hashchange', function() {
+    if (!employeePortal && (document.body.classList.contains('embed-body') ||
+        location.hash === '#/quick-contact-embed')) return location.reload();
     if(employeePortal && state.user?.role!=='staff_member')return;
     var hash = hashPage() || 'dashboard';
     // Sin sesion: solo las paginas publicas de solo lectura pueden mostrarse.

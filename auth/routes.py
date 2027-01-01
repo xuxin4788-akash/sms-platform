@@ -630,6 +630,7 @@ def install(app, deps):
                 'category_retention_days': category_retention_days,
                 'team_country_code': team_country_code,
                 'sms_country': routes.get('sms_country'),
+                'can_call': role == 'admin' or bool(routes.get('voice')),
                 'voice_country': routes.get('voice_country'),
                 'environment': app.config['APP_ENVIRONMENT'],
                 'app_label': app.config['APP_LABEL'],

@@ -1,5 +1,9 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  '+ 2.ª cuenta': '+ 绑第 2 个',
+  '2.ª pendiente': '第 2 个待审',
+  'Solicitar 2.ª cuenta': '+ 申请第 2 个',
+  'No hay cuentas libres': '暂无空闲工作账号',
   'Resumen diario': '绩效日报汇总',
   'Fecha del informe': '日报日期',
   'Departamento': '部门',

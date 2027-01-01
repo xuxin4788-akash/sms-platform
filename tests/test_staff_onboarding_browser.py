@@ -300,6 +300,10 @@ class ReviewBrowser(unittest.TestCase):
                     if '/attachments/' in req.url or req.url.endswith('/photo'):
                         requests.append(req.url)
                 tab.on('request',track)
+                # A visible thumbnail can still be decoding. Wait for the load handlers
+                # to revoke their temporary URLs before measuring lightbox ownership.
+                tab.wait_for_function("""() => [...document.querySelectorAll('[data-compare] img')]
+                    .every(i => i.complete && !activeURLs.has(i.src))""")
                 before=tab.evaluate('activeURLs.size')
                 img.click()
                 dialog=tab.locator('.photo-lightbox[open]')
@@ -1242,4 +1246,66 @@ class ReviewBrowser(unittest.TestCase):
                 self.assertEqual(saved.value.status,200)
                 expect(form).not_to_be_visible()
             self.assertFalse(errors,errors)
+            browser.close()
+
+    def test_today_quick_binding(self):
+        from datetime import datetime
+        import voice_test_util as V
+        from test_payroll_policy import seed
+        a = V.setup_db()
+        self.addCleanup(V.teardown_db)
+        ids = seed(a)
+        team = ids['boss']
+        self.enterContext(patch('staff.handover.clock', return_value=datetime(2027,1,5,12)))
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_bindings SET ended_at='2026-01-07' WHERE ended_at IS NULL")
+            for name in ('one','two'):
+                for cap in a.access_policy.MEMBER_BUNDLE:
+                    db.execute("INSERT INTO access_grants VALUES (?,?,?,?)",(ids['lead'],team,cap,str(ids[name])))
+            for i in range(2):
+                pid = str(i+1)*32
+                db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,lead_id,enabled,created_by,created_at)
+                    VALUES (?,?,?,?,?,1,?,'2026-01-01')""",(pid,'QA'+str(i),'Ana <b>',team,ids['lead'],team))
+                db.execute("INSERT INTO staff_duty_schedules VALUES (?,?,'2027-01-05','duty',?,CURRENT_TIMESTAMP)",(team,pid,team))
+            db.execute("INSERT INTO users(username,password_hash,role,team_creator_id) VALUES ('four','x','team_member',?)",(team,))
+            db.execute("INSERT INTO users(username,password_hash,role,team_creator_id) VALUES ('five','x','team_member',?)",(team,))
+            db.commit()
+        server = make_server('127.0.0.1',0,a.app,threaded=True,request_handler=Quiet)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+            for user,route,number,first,second in [('lead','lead-staff','QA0','one','two'),('boss','staff-roster','QA1','three','four')]:
+                p = browser.new_page()
+                p.set_default_timeout(5000)
+                p.route('https://**/*',lambda route:route.abort())
+                p.goto(f'http://127.0.0.1:{server.server_port}/login#/'+route)
+                p.fill('#login-username',user)
+                p.fill('#login-password','Sample123!')
+                p.press('#login-password','Enter')
+                p.click('[data-tab=schedule]')
+                if user=='boss':
+                    expect(p.locator('[data-quick-bind]')).to_have_count(0)
+                    p.click('[data-current-week]')
+                row = p.locator('.weekly tbody tr').filter(has_text=number)
+                quick = row.locator('[data-quick-bind]')
+                expect(row.locator('td').nth(2).locator('[data-quick-bind]')).to_have_count(1)
+                expect(p.locator('.weekly tbody tr').filter(has_text='ve-001').locator('[data-quick-bind]')).to_have_count(0)
+                for name in (first,second):
+                    quick.click()
+                    expect(p.locator('.weekly dialog h3')).to_contain_text('Ana <b>')
+                    if user=='lead':
+                        expect(p.locator('.weekly dialog select')).not_to_contain_text('three')
+                    p.select_option('.weekly dialog select',label=name)
+                    with p.expect_response(lambda r:r.request.method=='POST' and r.url.endswith('/api/staff')) as saved:
+                        p.click('.weekly dialog .primary')
+                    self.assertTrue(saved.value.ok)
+                    expect(row.locator('.duty-accounts')).to_contain_text(first)
+                if user=='lead':
+                    expect(quick).to_be_disabled()
+                else:
+                    expect(quick).to_have_count(0)
+                    expect(row.locator('.duty-accounts')).to_contain_text(second)
             browser.close()

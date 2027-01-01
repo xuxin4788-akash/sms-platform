@@ -4,7 +4,7 @@
 
 1. 默认连接 https://pagoserve.com。仅使用可信的服务器地址。测试连接不携带密码或员工令牌。开发时仅 localhost 和 127.0.0.1 支持 HTTP。
 2. 以员工工号和个人密码登录，按提示完成首次改密。在登录页右上角切换 Español / 中文。工作账号 1、2 在各自的 /panel 中独立登录。分区色标区分账号，绑定和审批权限仍由服务端决定。
-3. “并列录入”可调宽度。“置顶小窗”适合手动复制粘贴，两者均打开 /panel#/quick-contact-embed 并跟随工作账号。服务端尚未启用该路由时展示现有面板或登录页。
+3. “并列录入”可调宽度。“置顶小窗”适合手动复制粘贴，两者均打开 /panel#/quick-contact-embed 并跟随工作账号。支持智能粘贴与单条表单，预览校验后再确认保存。
 4. WhatsApp 仅通过专用按钮打开。独立窗口不提供外链、桌面令牌、输入采样、水印或访问统计。日常关闭保留登录态。交班请主动退出，清除两个工作分区和 WhatsApp 分区。
 5. 启动时验证桌面会话。令牌优先使用 Electron safeStorage 加密。系统加密不可用时使用模式 0600 的本地文件，Windows 实际访问权限取决于用户目录 ACL。不会保存个人密码。会话被吊销时清除本地数据，网络故障时禁止离线进入工作区。
 
@@ -16,6 +16,6 @@
 
 ## 构建和验证
 
-在 desktop 目录使用 Node 24 和 npm ci 安装依赖。npm test 运行无 GUI 的单测，npm start 启动开发版，npm run dist:win 构建 Windows x64。GitHub Actions 的 Build Desktop Client 上传安装版、便携版、差分元数据和 latest.yml，保留 30 天，不发布 Release。
+在 desktop 目录使用 Node 24 和 npm ci 安装依赖。npm test 运行无 GUI 的单测，npm start 启动开发版，npm run dist:win 构建 Windows x64。GitHub Actions 的 Build Desktop Client 上传安装版、便携版、差分元数据和 latest.yml，保留 30 天。main 构建成功后同步更新 [desktop-latest](https://github.com/xuxin4788-akash/sms-platform/releases/tag/desktop-latest)，不改变安卓的 Latest 标记。
 
 Windows 验收时请用测试员工验证首次改密、两分区不同登录态、切换时的分屏和置顶窗、WhatsApp 扫码与重启保留、吊销后退出清理。通过服务端核对脱敏日统计。不要使用生产凭证做自动化测试。

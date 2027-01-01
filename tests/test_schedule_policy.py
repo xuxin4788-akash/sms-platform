@@ -118,8 +118,8 @@ class Attendance(base.PolicyTest):
         # 'two' ends exactly at VE midnight. Neither Tuesday release erases Monday.
         self.assertEqual(days['ve'][0], dict(state='worked', accounts=['one', 'two'], reason=''))
         self.assertEqual(days['bo'][0], dict(state='worked', accounts=['three'], reason=''))
-        self.assertEqual(days['bo'][1], dict(state='worked', accounts=['one'], reason=''))
-        self.assertEqual(days['ve'][1], dict(state='absent', accounts=[], reason='unbound'))
+        self.assertEqual(days['bo'][1], dict(state='worked', accounts=['one'], reason='', active_count=1, pending_bind=False))
+        self.assertEqual(days['ve'][1], dict(state='absent', accounts=[], reason='unbound', active_count=0, pending_bind=False))
         self.assertEqual(days['bo'][2:], [None] * 5)
         self.assertEqual(data['absent_counts'], [0, 1, 0, 0, 0, 0, 0])
 
@@ -135,17 +135,25 @@ class Attendance(base.PolicyTest):
                 ms = millis(hour)
                 db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')", (ids['one'], team, ms, ms))
             db.commit()
+        self.assertEqual(read(lead)[1]['bo'][1]['active_count'], 0)
+        self.assertEqual(read(lead)[1]['bo'][1]['accounts'], [])
+        with a.app.app_context():
+            db = a.get_db()
+            for name in ('one','three'):
+                for cap in a.access_policy.MEMBER_BUNDLE:
+                    db.execute('INSERT INTO access_grants VALUES (?,?,?,?)',(ids['lead'],team,cap,str(ids[name])))
+            db.commit()
         data, days = read(lead)
         self.assertTrue(data['monitored'])
         self.assertFalse(data['after_cutoff'])
         self.assertEqual(days['ve'][0]['reason'], 'no_checkin')
         self.assertEqual(days['bo'][0], dict(state='worked', accounts=['three'], reason=''))
-        self.assertEqual(days['ve'][1], dict(state='worked', accounts=['one'], reason=''))
-        self.assertEqual(days['bo'][1], dict(state='bound', accounts=['one'], reason=''))
+        self.assertEqual(days['ve'][1], dict(state='worked', accounts=['one'], reason='', active_count=0, pending_bind=False))
+        self.assertEqual(days['bo'][1], dict(state='bound', accounts=['one'], reason='', active_count=1, pending_bind=False))
         clock.return_value = datetime(2026, 1, 6, 13, 30)
         data, days = read(admin)
         self.assertTrue(data['after_cutoff'])
-        self.assertEqual(days['bo'][1], dict(state='absent', accounts=['one'], reason='no_checkin'))
+        self.assertEqual(days['bo'][1], dict(state='absent', accounts=['one'], reason='no_checkin', active_count=1, pending_bind=False))
         self.assertEqual(data['absent_counts'], [1, 1, 0, 0, 0, 0, 0])
         with a.app.app_context():
             db = a.get_db()
@@ -284,7 +292,7 @@ class DisplayAccounts(base.PolicyTest):
             def check(names):
                 data = schedule.matrix(db, team, None, schedule.calendar(now), now).json
                 monday = next(p for p in data['people'] if p['id'] == 've')['days'][0]
-                self.assertEqual(monday, dict(state='worked', accounts=names, reason=''))
+                self.assertEqual(monday, dict(state='worked', accounts=names, reason='', active_count=len(names), pending_bind=False))
 
             db.commit()
             for old, new, slot in [('two', 'one', 1), ('one', 'two', 2)]:
@@ -745,6 +753,25 @@ class AdminSchedule(base.PolicyTest):
         self.assertEqual(lead.post(url+'/requests',json=dict(items=[req],reason='swap')).status_code,200)
         save(boss,'duty')
         bind(admin,'one',200)
+        with a.app.app_context():
+            db = a.get_db()
+            for name in ('one', 'two'):
+                for cap in a.access_policy.MEMBER_BUNDLE:
+                    db.execute('INSERT INTO access_grants VALUES (?,?,?,?)',(ids['lead'],team,cap,str(ids[name])))
+            db.commit()
+
+        def today():
+            people = lead.get(url+'?team_id='+str(team)).json['people']
+            return next(p for p in people if p['id']==pid)['days'][1]
+
+        self.assertEqual(today()['active_count'], 1)
+        self.assertFalse(today()['pending_bind'])
+        for name, code in [('three',403), ('two',200)]:
+            r = lead.post('/api/staff', json=dict(team=team,profile=pid,action='request_bind',account=ids[name]))
+            self.assertEqual(r.status_code, code, r.data)
+        self.assertTrue(today()['pending_bind'])
+        clock.return_value = datetime(2027,1,5,12,11)
+        self.assertFalse(today()['pending_bind'])
         bind(boss,'two',200)
         bind(boss,'three',409)
         for value in ('off','absent'):

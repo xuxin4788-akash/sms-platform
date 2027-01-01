@@ -8,7 +8,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -20,6 +24,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -44,10 +50,42 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: Pagoserve-Work-Browser-win-x64
+          name: Pagoserve-Work-Setup-win-x64
           path: |
-            desktop/dist/*.exe
+            desktop/dist/Pagoserve-Work-Setup-*.exe
             desktop/dist/*.blockmap
             desktop/dist/latest.yml
           retention-days: 30
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pagoserve-Work-Portable-win-x64
+          path: desktop/dist/Pagoserve-Work-Portable-*.exe
+          retention-days: 30
+          if-no-files-found: error
+      - name: Publish desktop downloads without changing Android Latest
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          cd dist
+          for kind in Setup Portable; do
+            cp "Pagoserve-Work-$kind-$version.exe" "Pagoserve-Work-$kind.exe"
+          done
+          title="Pagoserve Work Browser $version (Windows x64)"
+          if gh release view desktop-latest >/dev/null 2>&1; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/desktop-latest" -f sha="$GITHUB_SHA" -F force=true
+            gh release edit desktop-latest --latest=false --title "$title"
+          else
+            gh release create desktop-latest --latest=false --target "$GITHUB_SHA" --title "$title" --notes "Windows x64 · Setup / Portable"
+          fi
+          gh release upload desktop-latest ./*.exe ./*.blockmap latest.yml --clobber
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = android-latest
+          for kind in Setup Portable; do
+            file="Pagoserve-Work-$kind.exe"
+            echo "https://github.com/$GITHUB_REPOSITORY/releases/download/desktop-latest/$file"
+            wc -c < "$file" | awk '{printf "%d bytes (%.2f MB)\n",$1,$1/1000000}'
+            sha256sum "$file"
+          done
