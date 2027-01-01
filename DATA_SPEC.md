@@ -632,7 +632,9 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - sms.impersonation 记录 IMPERSONATE_START 与 IMPERSONATE_END。来源 IP 优先采用 Nginx 覆写的 X-Real-IP。silent 为默认且不得携带非空备注，note 另记写操作的方法、路由模板、状态和双方身份。手动切回与退出登录仅记结束事件。备注单行最多 200 字，禁止输入敏感信息。日志不采集请求体、查询参数、密码、证件或令牌。业务审计按当前操作身份记录。
 - 分案规则表单和列表统一使用 Nombre de la regla（规则名称），联系人与员工继续使用 Nombre（姓名）。
 
-### 员工入职 staff v10
+### 员工入职 staff v11
+
+- v11 扩展排班与申请前后状态约束，保留旧行与最小权限。具花名册权限的管理员可对本队在职正式员工直接绑定第一或第二个空闲正式账号，复核账号占用、待审占位、风控与值班，操作人记入 bound_by，归属仍按员工组长。管理员可直编 VE 今日起排班，同一事务取消对应人日待审申请并记录审核人、时间和原因。
 
 #### 正式员工第二个工作账户
 
@@ -661,10 +663,10 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - `#/users` 的「绑定员工 / 组长」替代姓名列，编辑框保留姓名。GET /api/users 先限制角色和团队，批量关联当前未结束的绑定及本队有效组长授权。仅 team_member 显示 bound_employee_number（正式工号或培训号）、bound_employee_training、bound_lead_name（用户名）和 in_training_pool。正式档案按团队、在训按招聘人所属团队核对。无绑定时仍显示已分配组长或培训池。列表与按筛选导出均可按用户名、工号、培训号、组长名搜索。
 - staff v7 新增 staff_duty_schedules 和 staff_duty_change_requests。前者按团队、员工、VE 日期唯一，后者同员工同日只允许一条 pending。sms_runtime 对两表仅有 SELECT、INSERT、UPDATE，对 staff_handover_log 仍只有 SELECT、INSERT。时间戳存 naive UTC，业务日与窗口均为 America/Caracas。
 - GET /api/staff/schedule 按 team_id 和周一 week（YYYY-MM-DD，省略取本周，next 取下周）查询。具备员工管理、报表和 group_lead 权限的组长仅看本人在职正式员工和本人申请。本队具 users 和 manage 的 team_admin 或 admin 查看进度、每日在岗数、矩阵及待审队列。排班响应 private, no-store。
-- 组长 PUT 同一路径提交 items，每项含 profile_id、work_date_ve、status（duty 或 off）。2027-01-01 00:00 VE 前可直接反复保存本周和下周，之后仅周五零点至周日结束可直编下周。仅已锁定的本周可申请，日期限 VE 当日至周日，不得提前占用下周直编窗口。通过 POST /api/staff/schedule/requests 提交单日或多日调整和 1–500 字 reason。组长可 POST requests/<rid>/cancel 撤回。管理员 POST requests/<rid>/review 提交 action=approve 或 reject 和可选 review_note。批准时复核在职、团队、组长和原排班并立即写入，驳回保留原值。过期申请不得批准。批准当日休息前须先解除所有活跃工作账号绑定。转组、停用、离职或撤销组长时同步取消相关待审申请，记录处理时间及操作人。
-- 显式排班优先。无记录且已正式入职的，从 confirmed_at 对应 VE 入职日至该周日默认连续值班，其他空白为漏填。2027-01-01 VE 起仅值班可绑定正式账号，休息和漏填返回 409，培训不受影响。09:30 提醒只检查有效值班员工。
-- 同日起，sms-work-watch 每轮独立扫描。00:00 起释放在职正式员工的休息或漏填绑定，分别记 schedule_off_unbind、schedule_missing_unbind，交接事件 schedule_unbind。09:40 起仅对启用 work_watch 团队的值班账号，若绑定早于 09:40 且当日零点至 09:40（含）无打卡和业务活动，则记 no_checkin_unbind、auto_0940。按用户 ID 升序锁定后复核，PG 跳过忙锁下轮重试。自动释放仅处理有效且未删除的工作账号，将关联待审申请标为 closed，随机改密、清会话、停止监控并记系统交接，不返回明文密码。
-- 管理员批准非缺卡解绑或 09:30 起直接解绑非缺卡账号时必填 ruling，可附不含控制字符的 200 字以内 note。裁定按人日同事务写 payroll_unbind_rulings 并在交接备注记录 [none]、[half] 或 [full]。未安装工资模块时跳过工资写入。全选缺卡时走 confirm_absence。混合审批中缺卡绑定只记 no_checkin_unbind，不写裁定或裁定备注。
+- 组长 PUT 同一路径提交 items，每项含 profile_id、work_date_ve、status（duty、off 或 absent）。2027-01-01 00:00 VE 前可直接反复保存本周和下周，之后仅周五零点至周日结束可直编下周。仅已锁定的本周可申请，日期限 VE 当日至周日，不得提前占用下周直编窗口。通过 POST /api/staff/schedule/requests 提交单日或多日调整和 1–500 字 reason。组长可 POST requests/<rid>/cancel 撤回。管理员 POST requests/<rid>/review 提交 action=approve 或 reject 和可选 review_note。批准时复核在职、团队、组长和原排班并立即写入，驳回保留原值。过期申请不得批准。直编或批准当日休息、缺勤前须先解除所有活跃工作账号绑定。转组、停用、离职或撤销组长时同步取消相关待审申请，记录处理时间及操作人。
+- 显式排班优先。无记录且已正式入职的，从 confirmed_at 对应 VE 入职日至该周日默认连续值班，其他空白为漏填。2027-01-01 VE 起仅值班可绑定正式账号，休息、缺勤和漏填返回 409，培训不受影响。09:30 提醒只检查有效值班员工。
+- 同日起，sms-work-watch 每轮独立扫描。00:00 起释放在职正式员工的休息、缺勤或漏填绑定，分别记 schedule_off_unbind、schedule_absent_unbind、schedule_missing_unbind，交接事件 schedule_unbind。09:40 起仅对启用 work_watch 团队的值班账号，若绑定早于 09:40 且当日零点至 09:40（含）无打卡和业务活动，则记 no_checkin_unbind、auto_0940。按用户 ID 升序锁定后复核，PG 跳过忙锁下轮重试。自动释放仅处理有效且未删除的工作账号，将关联待审申请标为 closed，随机改密、清会话、停止监控并记系统交接，不返回明文密码。
+- 管理员批准非缺卡解绑或 09:30 起直接解绑非缺卡账号时必填 ruling，可附不含控制字符的 200 字以内 note。裁定按人日同事务写 payroll_unbind_rulings 并在交接备注记录 [none]、[half]（定额时附 micros 金额）或 [full]。未安装工资模块时跳过工资写入。全选缺卡时走 confirm_absence。混合审批中缺卡绑定只记 no_checkin_unbind，不写裁定或裁定备注。
 
 #### 正式员工资料审核与整改
 
@@ -750,7 +752,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 ### 安装和访问
 
-- 依赖 staff v5/v6/v7/v8/v9/v10。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在同一事务内新装九张表或升级至 v5，在 `module_migrations` 保留版本 1–4 并登记版本 5。升级保留历史阶段 ID、分配记录和原规则版本。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
+- 依赖 staff v5/v6/v7/v8/v9/v10/v11。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在同一事务内新装九张表或升级至 v5，在 `module_migrations` 保留版本 1–4 并登记版本 5。升级保留历史阶段 ID、分配记录和原规则版本。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
 - `#/case-imports`、`#/users` 的阶段管理 与 `/api/cases/*` 共用授权。系统管理员必须选择团队，可跨团队逐一管理。团队管理员仅能操作自己的团队，要求账号启用未归档、`business_access` 归属一致、`case_import === true` 且具备 manage（沿用现有缺省授权）。仅系统管理员能在团队 Permisos 开关，沿用 access_history 审计。关闭后保留所有批次与版本。普通员工、组长、招聘和培训无权访问。
 - 所有查询按团队隔离，甲方代码在团队内唯一。甲方可编辑代号和名称，停用后默认隐藏，可重新启用。停用后拒绝新导入、新阶段分配及为该甲方新建规则（POST /api/cases/rules 返回 409），保留历史批次、规则、业绩与工资。币种和国家在创建时确定，避免旧金额更换口径。导入不写入通讯录、员工档案、发送流水或计费表，也不触发发送。
 
@@ -822,11 +824,11 @@ cases v5 沿用原有权限和既有数据。系统管理员必须指定团队�
 - 区间指标为实收金额 micros、金额催回率 bps、有效回款笔数或个数催回率 bps。个数催回率为有效回款笔数 × 10000 整除有效委案笔数。两种比率分母为零取零，汇总后重算，区间试算不截断超过 100% 的比率。上下界使用显式开闭符号，可缺首档下限或末档上限。每档包含 min、min_op、max、max_op 和 bonus_micros，固定提成模式可加 tl_bonus_micros。四种指标只用于命中判断，每次命中直接取该档固定奖金（−(2^63−1) 至 2^63−1 的整数 micros），不按比例或笔数乘算。全程整数试算，不入账。
 - GET `/api/cases/performance/export` 使用相同筛选与试算逻辑。UTF-8 BOM CSV 每个主体一行，含 staff_country 和 count_recovery_rate_bps，buckets 为分阶段或分账龄 JSON，文本前导公式字符加单引号转义。导出不含证件、手机号或原始导入行。
 
-## 员工工资与奖金逐日明细账（payroll v3）
+## 员工工资与奖金逐日明细账（payroll v4）
 
 ### 存储与访问
 
-- 本模块提供实时查询，不做结算或转账。依赖 staff v5/v6/v7/v8/v9/v10 和 cases v2、v3、v4 或 v5。由数据库所有者显式执行 `deploy/install-payroll.sql`，在单事务内支持新装及 v1、v2 升级。module_migrations 保留 payroll 1、2，登记 3。已有组长配置默认为 points，金额原值不变，不回填出勤。重复安装保留各版本记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对七表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
+- 本模块提供实时查询，不做结算或转账。依赖 staff v5/v6/v7/v8/v9/v10/v11 和 cases v2、v3、v4 或 v5。由数据库所有者显式执行 `deploy/install-payroll.sql`，在单事务内支持新装及 v1–v3 升级。module_migrations 保留 payroll 1–3，登记 4。已有组长配置默认为 points，金额原值不变，不回填出勤。重复安装保留各版本记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对七表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
 - admin 指定团队，team_admin 须为本队活跃管理员且有 case_import、manage。写操作按用户 ID 升序锁操作人与团队并复验会话和授权。团队导出（含日薪模板）还要求 export。员工端要求有效 staff_member、完成首登改密、未拉黑并在 staff 允许的访问期限内，仅展示本人，隐藏作废项、调整 ID 和内部操作人。响应禁止缓存。
 - 每个 stage=confirmed 的员工每个 VE 日显示一行，包括无业务日及离职员工。时间戳存 naive UTC，业务日使用 America/Caracas。按周为 ISO 周一至周日（YYYY-Www），按半月为 1–15 日和 16 日至月末（YYYY-MM-H1/H2）。提供含本期在内的最近 26 期，也支持指定对齐起止日期，最多 16 天。周期只用于筛选，不创建周期实体或工资快照。同一天在两种查询中读取相同的绑定、裁定、调整和业务数据。**历史显示会随生效标准、激活规则、档案、绑定、阶段、委案、回款、裁定和调整变化。** 如需保留某次查询结果，可导出当次工作簿。
 
@@ -836,7 +838,10 @@ cases v5 沿用原有权限和既有数据。系统管理员必须指定团队�
 
 - payroll_daily_rates 以团队、阶段、员工国家及生效日唯一，按不晚于业务日的最新标准计日薪，缺标准为 0。模板只列本队活跃甲方下有启用账号在用的活跃阶段。按当前正式绑定员工国家列行，没有绑定员工时列 VE、BO 两行。导入最多 500 行，跳过空新日薪，按甲方代码、阶段代码、国家和生效日校验，不接受同批重复键或公式。金额非负且最多六位小数。整批通过才写入，同键覆盖。
 - VE 日的 UTC 半开区间为 [lo,hi)。只计 confirmed_at 之后（含该时刻）的正式绑定，confirmed_at 为空时兼容历史记录。要求 started_at < hi 且 ended_at 为空或大于 lo。多账号按绑定开始时间倒序取首个有重叠阶段的账号，阶段按开始时间最新优先。每人每日最多一份底薪，无绑定日为 0。
-- 当日 09:30 VE 及之前的 morning_unbind 和当日 no_checkin_unbind、schedule_off_unbind、schedule_missing_unbind（包括延迟执行）对应绑定不计当日底薪、不触发裁定，其他绑定与此前日期独立计算。只统计其余重叠绑定中 lo < ended_at < hi 的最晚解绑时间，零点结束不触发次日裁定。payroll_unbind_rulings 以团队、档案及 VE 日期唯一，记录裁定人和 UTC 时间。仅实际解绑日可更新，否则返回 409。无记录 pending 暂按全额计并显示待确认。none、half、full 分别为不扣、扣半、全扣，计 2、1、0 个半天，半薪按日薪 micros 整除 2。half 保留阶段积分，full 积分为零。两者均扣除绩效奖、排名奖和对应组长提成，不参与排名比较。no_checkin_unbind 当日无其他有效绑定且无显式考勤记录时默认 absent，底薪、奖金、排名奖与积分均为零，可在薪资页覆盖考勤。
+- 当日 09:30 VE 及之前的 morning_unbind 和当日 no_checkin_unbind、schedule_off_unbind、schedule_absent_unbind、schedule_missing_unbind（包括延迟执行）对应绑定不计当日底薪、不触发裁定，其他绑定与此前日期独立计算。只统计其余重叠绑定中 lo < ended_at < hi 的最晚解绑时间，零点结束不触发次日裁定。payroll_unbind_rulings 以团队、档案及 VE 日期唯一，记录裁定人和 UTC 时间。仅实际解绑日可更新，否则返回 409。无记录 pending 暂按全额计并显示待确认。none、half、full 分别为不扣、半勤、全扣，计 2、0、0 个半天。半勤按缺勤计，休息日为零，否则按 custom_base_micros（0 至标准日薪的整数）发放，历史或未填 NULL 时按每人日薪整除 2。非半勤金额必须为 NULL。半勤及全扣积分为零。两者均扣除绩效奖、排名奖和对应组长提成，不参与排名比较。no_checkin_unbind 当日无其他有效绑定且无显式考勤记录时默认 absent，底薪、奖金、排名奖与积分均为零，可在薪资页覆盖考勤。
+
+- 通过 staff.attribution.payroll_schedules 读取显式缺勤，无工资页显式考勤时按 absent 处理。排班缺勤人数统计截至 VE 今日。
+- 每年 VE 12-25 和 01-01 截至当日的有效出勤（present 且非 half/full）按双倍计底薪、正绩效档、排名奖、积分和正固定组长提成。比例提成基于实际奖励，负档和手动调整不变。标准日薪及排名奖写入值始终单倍，编辑使用 rank_base_micros，显示和导出使用实发值。按件指标或零委案金额且有件数时导出件数回收率。
 
 ### 奖金与调整
 
@@ -856,7 +861,7 @@ cases v5 沿用原有权限和既有数据。系统管理员必须指定团队�
 - `period_base_micros` 在 weekly 为周底薪，基数天数 B = 7。在 semimonthly 为月薪基数，B = 当月实际日历天数（28、29、30 或 31）。旧半月配置按原金额作为月薪基数读取，升级前应核对是否需另设生效配置。金额全程使用整数 micros，每期只在最后整除一次。
 - `pay_mode=points` 为默认积分制。日目标 T 必须大于零，展示目标为 T × 当期完整日历天数；计薪分母 `points_denominator_hundredths` 为 T × B。底薪 = 基数 × 截至 VE 今日实际积分 // (T × B)，不封顶。员工关键词与待裁定筛选仅改变可见员工贡献及提成，不改变目标和分母。
 - `pay_mode=protected` 按组长本人上班天数计薪，日目标固定为零。计薪起点取期初和配置生效日的较晚者，终点取期末和 VE 今日的较早者，含首尾，空区间计零。底薪 = 基数 × 上班半天数 // (2 × B)。员工筛选不折减保护底薪，Bono TL 仍按可见员工原规则累加。例如 31 天月份月薪 600，下半月满勤 16 天得 309.677419，休半天得 300.000000。
-- `payroll_lead_daily_marks` 按团队、组长和 VE 自然日唯一，不分国家。缺省或 present 计 2 个半天，half 计 1，off 与 absent 计 0。管理端可查询当期每日标记，仅可修改截至 VE 今日的考勤，updated_at 存 naive UTC。组长本人出勤不改变员工考勤、积分和提成。员工门户不返回组长配置、考勤或薪资。
+- `payroll_lead_daily_marks` 按团队、组长和 VE 自然日唯一，不分国家。缺省或 present 计 2 个半天（双旦计 4 个），half 计 1，off 与 absent 计 0。管理端可查询当期每日标记，仅可修改截至 VE 今日的考勤，updated_at 存 naive UTC。组长本人出勤不改变员工考勤、积分和提成。员工门户不返回组长配置、考勤或薪资。
 - 未传员工关键字且未筛选待裁定时，按组长和国家筛选纳入期末已有配置、名下零员工的在职组长，员工合计为零。Excel 的 Resumen_Lideres 与页面同口径，显示计薪方式、保护期上班天数与基数天数、积分、目标、底薪、提成、应发及配置状态。
 
 ### 阶段录入与统计查询补充

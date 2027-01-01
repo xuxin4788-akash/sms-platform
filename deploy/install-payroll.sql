@@ -5,9 +5,9 @@ SET LOCAL lock_timeout='5s';
 SELECT pg_advisory_xact_lock(hashtext('sms_platform_init_db'));
 DO $requirements$
 BEGIN
- IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8,9,10)
+ IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8,9,10,11)
  OR COALESCE((SELECT max(version) FROM module_migrations WHERE module='cases'),0) NOT IN (2,3,4,5)
- THEN RAISE EXCEPTION 'Expected staff v5/v6/v7/v8/v9/v10 and cases v2/v3/v4/v5'; END IF;
+ THEN RAISE EXCEPTION 'Expected staff v5/v6/v7/v8/v9/v10/v11 and cases v2/v3/v4/v5'; END IF;
 END $requirements$;
 -- BEGIN PAYROLL
 CREATE TABLE IF NOT EXISTS payroll_daily_rates (
@@ -119,6 +119,19 @@ CREATE TABLE IF NOT EXISTS payroll_lead_daily_marks (
 );
 INSERT INTO module_migrations(module,version,applied_at) VALUES ('payroll',3,CURRENT_TIMESTAMP)
  ON CONFLICT(module,version) DO NOTHING;
+-- BEGIN PAYROLL V4
+ALTER TABLE payroll_unbind_rulings ADD COLUMN IF NOT EXISTS custom_base_micros BIGINT;
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='payroll_unbind_rulings'::regclass AND conname='payroll_custom_base') THEN
+   ALTER TABLE payroll_unbind_rulings ADD CONSTRAINT payroll_custom_base CHECK(custom_base_micros IS NULL OR custom_base_micros>=0);
+ END IF;
+ IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='payroll_unbind_rulings'::regclass AND conname='payroll_half_only') THEN
+   ALTER TABLE payroll_unbind_rulings ADD CONSTRAINT payroll_half_only CHECK(ruling='half' OR custom_base_micros IS NULL);
+ END IF;
+END $$;
+INSERT INTO module_migrations(module,version,applied_at) VALUES ('payroll',4,CURRENT_TIMESTAMP)
+ ON CONFLICT(module,version) DO NOTHING;
 -- END PAYROLL
 REVOKE ALL ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments, payroll_daily_marks, payroll_stage_settings, payroll_lead_configs, payroll_lead_daily_marks FROM PUBLIC, sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON payroll_daily_rates, payroll_unbind_rulings, payroll_adjustments, payroll_daily_marks, payroll_stage_settings, payroll_lead_configs, payroll_lead_daily_marks TO sms_runtime;
@@ -133,9 +146,9 @@ END $legacy$;
 DO $contract$
 DECLARE r record; obj regclass; priv text;
 BEGIN
- IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8,9,10)
+ IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8,9,10,11)
  OR COALESCE((SELECT max(version) FROM module_migrations WHERE module='cases'),0) NOT IN (2,3,4,5)
- OR (SELECT max(version) FROM module_migrations WHERE module='payroll') IS DISTINCT FROM 3
+ OR (SELECT max(version) FROM module_migrations WHERE module='payroll') IS DISTINCT FROM 4
  THEN RAISE EXCEPTION 'Invalid payroll dependencies or version'; END IF;
  IF has_schema_privilege('sms_runtime',current_schema(),'CREATE') OR has_database_privilege('sms_runtime',current_database(),'CREATE')
  THEN RAISE EXCEPTION 'Excess runtime privileges'; END IF;
@@ -207,7 +220,7 @@ BEGIN
       'UNIQUE (team_id, stage_id, country, effective_from)']),
  ('payroll_unbind_rulings',
     ARRAY['id:text!', 'team_id:integer!', 'profile_id:text!', 'work_date_ve:text!',
-          'ruling:text!', 'ruled_by:integer!', 'ruled_at:timestamp without time zone!'],
+          'ruling:text!', 'ruled_by:integer!', 'ruled_at:timestamp without time zone!', 'custom_base_micros:bigint'],
     ARRAY['PRIMARY KEY (id)', 'FOREIGN KEY (team_id) REFERENCES users(id)',
           'FOREIGN KEY (profile_id) REFERENCES staff_profiles(id)',
           'FOREIGN KEY (ruled_by) REFERENCES users(id)', 'UNIQUE (team_id, profile_id, work_date_ve)']),
@@ -239,6 +252,10 @@ BEGIN
    THEN RAISE EXCEPTION 'Invalid public or column privileges'; END IF;
  END LOOP;
  FOR r IN SELECT * FROM (VALUES
+   ('payroll_unbind_rulings','payroll_custom_base',
+    $$CHECK (((custom_base_micros IS NULL) OR (custom_base_micros >= 0)))$$),
+   ('payroll_unbind_rulings','payroll_half_only',
+    $$CHECK (((ruling = 'half'::text) OR (custom_base_micros IS NULL)))$$),
    ('payroll_lead_configs','payroll_lead_mode',
     $$CHECK ((pay_mode = ANY (ARRAY['points'::text, 'protected'::text])))$$),
    ('payroll_lead_configs','payroll_lead_target',

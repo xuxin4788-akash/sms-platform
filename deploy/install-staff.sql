@@ -282,7 +282,7 @@ CREATE TABLE IF NOT EXISTS staff_duty_schedules (
     team_id INTEGER NOT NULL REFERENCES users(id),
     profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
     work_date_ve TEXT NOT NULL CHECK(work_date_ve ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
-    status TEXT NOT NULL CHECK(status IN ('duty','off')),
+    status TEXT NOT NULL CHECK(status IN ('duty','off','absent')),
     updated_by INTEGER NOT NULL REFERENCES users(id),
     updated_at TIMESTAMP NOT NULL,
     PRIMARY KEY(team_id,profile_id,work_date_ve)
@@ -294,8 +294,8 @@ CREATE TABLE IF NOT EXISTS staff_duty_change_requests (
     profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
     lead_id INTEGER NOT NULL REFERENCES users(id),
     work_date_ve TEXT NOT NULL CHECK(work_date_ve ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
-    previous_status TEXT CHECK(previous_status IN ('duty','off')),
-    requested_status TEXT NOT NULL CHECK(requested_status IN ('duty','off')),
+    previous_status TEXT CHECK(previous_status IN ('duty','off','absent')),
+    requested_status TEXT NOT NULL CHECK(requested_status IN ('duty','off','absent')),
     reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 500),
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','canceled')),
     requested_by INTEGER NOT NULL REFERENCES users(id),
@@ -318,8 +318,24 @@ CREATE INDEX IF NOT EXISTS staff_apply_capture_link ON staff_apply_capture_token
 INSERT INTO module_migrations(module,version) VALUES ('staff',8) ON CONFLICT(module,version) DO NOTHING;
 INSERT INTO module_migrations(module,version) VALUES ('staff',9) ON CONFLICT(module,version) DO NOTHING;
 INSERT INTO module_migrations(module,version) VALUES ('staff',10) ON CONFLICT(module,version) DO NOTHING;
+INSERT INTO module_migrations(module,version) VALUES ('staff',11) ON CONFLICT(module,version) DO NOTHING;
 -- END SHARED SCHEMA
 -- PG INVARIANTS
+DO $$
+DECLARE r record; cname text;
+BEGIN
+ FOR r IN SELECT * FROM (VALUES ('staff_duty_schedules','status'),
+   ('staff_duty_change_requests','previous_status'),('staff_duty_change_requests','requested_status')) AS fields(tab,col)
+ LOOP
+   cname := r.tab || '_' || r.col || '_check';
+   IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass(r.tab) AND conname=cname
+      AND convalidated AND pg_get_expr(conbin,conrelid)=format(
+        $expr$(%I = ANY (ARRAY['duty'::text, 'off'::text, 'absent'::text]))$expr$,r.col)) THEN
+     EXECUTE format('ALTER TABLE %I DROP CONSTRAINT IF EXISTS %I, ADD CONSTRAINT %I CHECK(%I IN (''duty'',''off'',''absent''))',
+                    r.tab,cname,cname,r.col);
+   END IF;
+ END LOOP;
+END $$;
 ALTER TABLE staff_profiles
     ADD COLUMN IF NOT EXISTS id_recheck_due_ve TEXT CONSTRAINT staff_recheck_date CHECK(id_recheck_due_ve IS NULL OR id_recheck_due_ve ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
     ADD COLUMN IF NOT EXISTS id_recheck_note TEXT NOT NULL DEFAULT '',
@@ -391,8 +407,8 @@ GRANT SELECT, INSERT, UPDATE ON staff_bind_requests TO sms_runtime;
 DO $contract$
 DECLARE problem text;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=10)
-       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>10) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=11)
+       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>11) THEN
         RAISE EXCEPTION 'Unexpected staff migration version';
     END IF;
     IF (SELECT array_agg(attname::text||':'||format_type(atttypid,atttypmod)||
@@ -483,14 +499,14 @@ BEGIN
         ('staff_profile_change_requests','FOREIGN KEY (correction_id) REFERENCES staff_profile_corrections(id)'),
         ('staff_profile_change_requests','CHECK ((request_kind = ANY (ARRAY[''self_change''::text, ''first_complete''::text, ''correction''::text])))'),
         ('staff_duty_schedules','CHECK ((work_date_ve ~ ''^[0-9]{4}-[0-9]{2}-[0-9]{2}$''::text))'),
-        ('staff_duty_schedules','CHECK ((status = ANY (ARRAY[''duty''::text, ''off''::text])))'),
+        ('staff_duty_schedules','CHECK ((status = ANY (ARRAY[''duty''::text, ''off''::text, ''absent''::text])))'),
         ('staff_duty_schedules','PRIMARY KEY (team_id, profile_id, work_date_ve)'),
         ('staff_duty_schedules','FOREIGN KEY (team_id) REFERENCES users(id)'),
         ('staff_duty_schedules','FOREIGN KEY (profile_id) REFERENCES staff_profiles(id)'),
         ('staff_duty_schedules','FOREIGN KEY (updated_by) REFERENCES users(id)'),
         ('staff_duty_change_requests','CHECK ((work_date_ve ~ ''^[0-9]{4}-[0-9]{2}-[0-9]{2}$''::text))'),
-        ('staff_duty_change_requests','CHECK ((previous_status = ANY (ARRAY[''duty''::text, ''off''::text])))'),
-        ('staff_duty_change_requests','CHECK ((requested_status = ANY (ARRAY[''duty''::text, ''off''::text])))'),
+        ('staff_duty_change_requests','CHECK ((previous_status = ANY (ARRAY[''duty''::text, ''off''::text, ''absent''::text])))'),
+        ('staff_duty_change_requests','CHECK ((requested_status = ANY (ARRAY[''duty''::text, ''off''::text, ''absent''::text])))'),
         ('staff_duty_change_requests','CHECK (((length(TRIM(BOTH FROM reason)) >= 1) AND (length(TRIM(BOTH FROM reason)) <= 500)))'),
         ('staff_duty_change_requests','CHECK ((status = ANY (ARRAY[''pending''::text, ''approved''::text, ''rejected''::text, ''canceled''::text])))'),
         ('staff_duty_change_requests','PRIMARY KEY (id)'),
@@ -531,7 +547,7 @@ BEGIN
         WHERE adrelid='public.staff_profile_change_requests'::regclass AND
         ((attname='request_kind' AND pg_get_expr(adbin,adrelid)='''self_change''::text')
         OR (attname='previous_meta_json' AND pg_get_expr(adbin,adrelid)='''{}''::text')))<>2 THEN
-        RAISE EXCEPTION 'Invalid staff v10 duty or correction contract';
+        RAISE EXCEPTION 'Invalid staff v11 duty or correction contract';
     END IF;
     IF (SELECT count(*) FROM pg_attribute WHERE attrelid='public.staff_profiles'::regclass AND NOT attisdropped
         AND attnotnull=(attname='id_recheck_note') AND
@@ -592,7 +608,7 @@ BEGIN
         SELECT FROM pg_attribute WHERE attrelid='public.users'::regclass AND attname='must_change_password' AND attnotnull AND NOT attisdropped)
        OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_lead_codes'::regclass AND contype='p'
            AND pg_get_constraintdef(oid)='PRIMARY KEY (lead_id, country)') THEN
-        RAISE EXCEPTION 'Invalid staff v10 runtime or portal contract';
+        RAISE EXCEPTION 'Invalid staff v11 runtime or portal contract';
     END IF;
     IF (SELECT count(*) FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass
         AND convalidated AND contype='c' AND conname IN ('staff_stage','staff_confirmed','staff_disabled','staff_trained',
@@ -661,7 +677,7 @@ BEGIN
             AND ARRAY(SELECT pg_get_indexdef(i.indexrelid,n,true) FROM generate_series(1,i.indnkeyatts) n)=cols))
         OR has_any_column_privilege('sms_runtime','public.staff_bind_requests',
             'REFERENCES,SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION,UPDATE WITH GRANT OPTION')
-    THEN RAISE EXCEPTION 'Invalid staff v10 binding approval contract'; END IF;
+    THEN RAISE EXCEPTION 'Invalid staff v11 binding approval contract'; END IF;
 END $contract$;
 -- END STAFF CONTRACT
 COMMIT;

@@ -21,18 +21,25 @@ from . import calc, reports, rates as bases
 def version(db):
     return (
         db.execute("SELECT max(version) AS v FROM module_migrations WHERE module='payroll'").fetchone()['v']
-        == 3
+        == 4
     )
 
 
-def write_ruling(db, team, pid, day, ruling, uid, now):
-    if version(db):
+def write_ruling(db, team, pid, day, ruling, uid, now, custom_base_micros=None):
+    if ruling != 'half':
+        custom_base_micros = None
+    installed = version(db)
+    if custom_base_micros is not None:
+        require(installed)
+        records, _ = calc.ledger(db, team, dict(date_from=day, date_to=day), employee(db, team, pid), as_of=day)
+        integer(custom_base_micros, records[0]['items'][0]['rate_micros'])
+    if installed:
         db.execute(
             """INSERT INTO payroll_unbind_rulings
-            (id,team_id,profile_id,work_date_ve,ruling,ruled_by,ruled_at) VALUES (?,?,?,?,?,?,?)
+            (id,team_id,profile_id,work_date_ve,ruling,ruled_by,ruled_at,custom_base_micros) VALUES (?,?,?,?,?,?,?,?)
             ON CONFLICT(team_id,profile_id,work_date_ve) DO UPDATE SET ruling=excluded.ruling,
-            ruled_by=excluded.ruled_by,ruled_at=excluded.ruled_at""",
-            (uuid4().hex, team, pid, day, ruling, uid, now),
+            custom_base_micros=excluded.custom_base_micros, ruled_by=excluded.ruled_by,ruled_at=excluded.ruled_at""",
+            (uuid4().hex, team, pid, day, ruling, uid, now, custom_base_micros),
         )
 
 
@@ -381,7 +388,9 @@ def install(app, get_db, login_required):
         records, _ = calc.ledger(db, team, dict(date_from=day, date_to=day), person)
         if not records[0]['items'][0]['unbound_today']:
             raise calc.Conflict('Sin desvinculación en esta fecha / 当天没有解绑记录')
-        write_ruling(db,team,person['id'],day,ruling,g.user['id'],datetime.utcnow())
+        custom = data.get('custom_base_micros')
+        require(custom is None or ruling == 'half')
+        write_ruling(db,team,person['id'],day,ruling,g.user['id'],datetime.utcnow(),custom)
         return dict(ok=True)
 
     @route('adjustments', ('POST',))

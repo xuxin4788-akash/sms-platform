@@ -107,7 +107,7 @@ class Contract(base.PolicyTest):
                     db.rollback()
 
 
-def seed(a, *, incentives=False):
+def seed(a, *, incentives=False, holidays=False):
     import json
 
     with a.app.app_context():
@@ -195,6 +195,8 @@ def seed(a, *, incentives=False):
             ve['tiers'][0].update(bonus_micros=-12, tl_bonus_micros=-3)
             bo.update(tl_mode='percent', tl_rate_bps=1000)
             bo['tiers'][0].update(bonus_micros=-13)
+            if holidays:
+                ve["tiers"][0].update(bonus_micros=12, tl_bonus_micros=3)
             validate('bonus_tiers', spec)
         db.execute(
             """INSERT INTO case_rule_versions (id,team_id,client_id,kind,version,name,spec_json,is_active,created_by,created_at) VALUES ('rule',?,'client','bonus_tiers',1,'bonus',?,TRUE,?,CURRENT_TIMESTAMP)""",
@@ -205,7 +207,7 @@ def seed(a, *, incentives=False):
             (t, t),
         )
         for cc, account in [('ve', 'one'), ('bo', 'three')]:
-            for day in ('2026-01-05', '2026-01-06'):
+            for day in (('2026-12-25','2027-01-01') if holidays else ('2026-01-05', '2026-01-06')):
                 db.execute(
                     """INSERT INTO case_repayments(id,team_id,client_id,batch_id,external_case_id,dedup_key,paid_amount_micros,currency,paid_at_utc,paid_date_ve,staff_profile_id,account_id,match_status,created_at)
                 VALUES (?,?,'client','b','case',?,11,'MXN',?,?,?,?,'matched',CURRENT_TIMESTAMP)""",
@@ -294,6 +296,16 @@ class Payroll(base.PolicyTest):
             else:
                 self.assertEqual(d['bonus_micros'],10)
         self.assertEqual(req(path + half)['items'][5]['base_micros'], 3)
+        for bad in (-1, 8, True, 1.5, '3'):
+            req('rulings', dict(rule, custom_base_micros=bad), 400, 'PUT')
+        req('rulings', dict(rule, ruling='full', custom_base_micros=0), 400, 'PUT')
+        for amount in (0, 5, 7, None):
+            req('rulings', dict(rule, custom_base_micros=amount), method='PUT')
+            d = req(path + half)['items'][5]
+            self.assertEqual(d['attendance'], 'absent')
+            self.assertEqual(d['custom_base_micros'], amount)
+            self.assertEqual(d['base_micros'], 3 if amount is None else amount)
+            self.assertEqual((d['points_hundredths'], d['bonus_micros'], d['rank_bonus_micros']), (0, 0, 0))
         change = dict(
             profile_id='ve', work_date_ve='2026-01-06', kind='allowance', amount_micros=4, reason='=Travel'
         )
@@ -482,7 +494,7 @@ class PayrollUpgrade(base.PolicyTest):
                                 "SELECT version FROM module_migrations WHERE module='payroll' ORDER BY version"
                             ).fetchall()
                         ],
-                        [1, 2, 3],
+                        [1, 2, 3, 4],
                     )
                     db.commit()
                     with self.assertRaises(Exception):
@@ -492,7 +504,7 @@ class PayrollUpgrade(base.PolicyTest):
                     db.execute(
                         "SELECT max(version) v FROM module_migrations WHERE module='payroll'"
                     ).fetchone()['v'],
-                    version,
+                    4 if version == 3 else version,
                 )
                 self.assertEqual(
                     db.execute("SELECT amount_micros FROM payroll_adjustments WHERE id='old'").fetchone()[
@@ -540,7 +552,7 @@ class Incentives(base.PolicyTest):
             )
         target = dict(profile_id='ve', work_date_ve='2026-01-06')
         put('marks', dict(target, rank_type='top1'))
-        for ruling, points, rank in [('half',150,0), ('full',0,0), ('none',150,33)]:
+        for ruling, points, rank in [('half',0,0), ('full',0,0), ('none',150,33)]:
             put('rulings',dict(target,ruling=ruling))
             item=get('employees/ve/days')['items'][1]
             self.assertEqual((item['points_hundredths'],item['rank_bonus_micros']),(points,rank))
@@ -702,8 +714,10 @@ class LeadPay(base.PolicyTest):
                     {},
                     '2027-01-01',
                 )
-                self.assertEqual(result['points_salary_micros'], expected, (key, mode))
-                self.assertEqual(result['lead_total_micros'], expected + 7)
+                # New Year's Day counts twice for protected pay only.
+                salary = 309677419 if mode == 'protected' and key == '2026-01-H1' else expected
+                self.assertEqual(result['points_salary_micros'], salary, (key, mode))
+                self.assertEqual(result['lead_total_micros'], salary + 7)
                 if mode == 'points':
                     self.assertEqual(result['period_points_target_hundredths'], length * 1000)
 
@@ -741,7 +755,7 @@ class LeadPay(base.PolicyTest):
         h2 = h1.replace('H1', 'H2')
         for cc, g in groups(h1).items():
             self.assertNotEqual(g['tl_bonus_micros'], 0, cc)
-            self.assertEqual(g['lead_total_micros'], 290322580 + g['tl_bonus_micros'])
+            self.assertEqual(g['lead_total_micros'], 309677419 + g['tl_bonus_micros'])
         self.assertEqual(groups(h2)['ve']['points_salary_micros'], 309677419)
         mark = dict(lead_id=lid, work_date_ve='2026-01-18', attendance='half')
         for state, pay in [('off', 290322580), ('absent', 290322580), ('half', 300000000)]:
@@ -957,3 +971,64 @@ class DailyRanking(base.PolicyTest):
             self.assertIs(winner['candidate'],expected is not False)
             self.assertEqual(client.post('/api/cases/imports/'+resp.json['id']+'/void',
                                          json=dict(void_reason='replace')).status_code,200)
+
+
+class HolidayPay(base.PolicyTest):
+    def check_policy(self, a):
+        from datetime import date
+        from unittest.mock import patch
+        from payroll import calc, reports
+
+        self.enterContext(patch('payroll.calc.today', return_value=date(2027, 1, 2)))
+        ids = seed(a, incentives=True, holidays=True)
+        t = ids['boss']
+        c = a.app.test_client()
+        with c.session_transaction() as session:
+            session.update(user_id=t, session_token='pay')
+        root = '/api/payroll/'
+        days = ('2026-12-25', '2027-01-01')
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_bindings SET ended_at='2027-01-01 22:00:00' WHERE id='one'")
+            for day in days:
+                db.execute("INSERT INTO staff_duty_schedules VALUES (?,'ve',?,'absent',?,CURRENT_TIMESTAMP)",(t,day,t))
+            db.commit()
+
+        def put(path, **kw):
+            r = c.put(root+path,json=kw)
+            self.assertEqual(r.status_code,200,r.data)
+
+        def item(pid):
+            with a.app.app_context():
+                records,_ = calc.ledger(a.get_db(),t,dict(date_from=day,date_to=day))
+                return next(r['items'][0] for r in records if r['entry']['profile_id']==pid)
+
+        r = c.post(root+'rates',json=dict(stage_id='s',country='ve',daily_base_micros=7,effective_from='2026-01-05'))
+        self.assertEqual(r.status_code,200,r.data)
+        put('stage-settings',stage_id='s',country='ve',top1_micros=33,top2_micros=15,points_weight_hundredths=150)
+        for day in days:
+            target = dict(profile_id='ve',work_date_ve=day)
+            d = item('ve')
+            self.assertEqual((d['attendance'],d['base_micros'],d['bonus_micros'],d['points_hundredths']),('absent',0,0,0))
+            put('marks',**target,attendance='present',rank_type='top1',rank_bonus_micros=39)
+            for halves in (1,2):
+                put('marks',**target,acta_halves=halves)
+                d = item('ve')
+                self.assertEqual((d['rate_micros'],d['base_micros'],d['bonus_micros'],d['tl_bonus_micros']),(7,14,24,6))
+                self.assertEqual((d['rank_base_micros'],d['rank_bonus_micros'],d['points_hundredths']),(39,78,300))
+            put('marks',profile_id='bo',work_date_ve=day,rank_type='top1',rank_bonus_micros=39)
+            bo = item('bo')
+            self.assertEqual((bo['bonus_micros'],bo['tl_bonus_micros']),(-13,6))
+            put('marks',**target,attendance='off')
+            self.assertEqual(item('ve')['holiday_multiplier'],1)
+        put('rulings',**target,ruling='half',custom_base_micros=5)
+        self.assertEqual(item('ve')['base_micros'],0)
+        put('marks',**target,attendance='present')
+        d = item('ve')
+        self.assertEqual((d['holiday_multiplier'],d['base_micros'],d['factor'],d['rank_candidate']),(1,5,0,False))
+        row = dict(metric='recovery_rate',assigned_amount_micros=0,assigned_count=1,
+                   count_recovery_rate_bps=4567,recovery_rate_bps=1234)
+        self.assertEqual(reports.displayed_rate(row),'45.67%')
+        row.update(assigned_amount_micros=10)
+        self.assertEqual(reports.displayed_rate(row),'12.34%')
+        self.assertEqual(reports.displayed_rate(dict(row,metric='count_recovery_rate')),'45.67%')

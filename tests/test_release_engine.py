@@ -649,20 +649,20 @@ class Engine(unittest.TestCase):
                         changes = e.validate_scope(opts)
                 self.assertEqual({p for p in changes if p.endswith(".sql")}, paths)
 
-    def test_staff_cases_upgrade_scope(self):
+    def test_staff_payroll_upgrade_scope(self):
         e = self.e
-        e.BASE, e.TARGET = "9fae63f", "HEAD"
-        args = e.parse_args(["--prepare","--target","HEAD","--migrate","staff,cases","--baseline-deadlocks","3"])
+        e.BASE, e.TARGET = "6d9141f", "HEAD"
+        args = e.parse_args(["--prepare","--target","HEAD","--migrate","staff,payroll","--baseline-deadlocks","3"])
         e.MIGRATIONS = tuple(args.migrate)
-        self.assertEqual(e.MIGRATIONS, ("staff","cases"))
+        self.assertEqual(e.MIGRATIONS, ("staff","payroll"))
         self.assertEqual(args.baseline_deadlocks, 3)
         paths = {f"deploy/install-{m}.sql" for m in e.MODULES}
         delta = b"".join(p.encode()+b"\0" for p in paths)
         e.git = lambda *a: b"" if "--diff-filter=D" in a else delta
         e.installer = lambda m, rev: (SCRIPT.parent / f"install-{m}.sql").read_bytes()
-        self.assertEqual(e.versions(e.TARGET),dict(staff=10,cases=5,payroll=3,desktop=1))
+        self.assertEqual(e.versions(e.TARGET),dict(staff=11,cases=5,payroll=4,desktop=1))
         versions=e.versions
-        e.versions=lambda rev: dict(staff=8,cases=2,payroll=3,desktop=1) if rev==e.BASE else versions(rev)
+        e.versions=lambda rev: dict(staff=10,cases=5,payroll=3,desktop=1) if rev==e.BASE else versions(rev)
         self.assertEqual(e.validate_scope(vars(args)), paths)
 
     def test_image_scope_and_host_checks(self):

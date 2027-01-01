@@ -1,4 +1,4 @@
-"""Live ledger v3. Owner installation preserves v1 and v2 records."""
+"""Live ledger v4. Owner installation preserves v1–v3 records."""
 
 from pathlib import Path
 
@@ -23,7 +23,7 @@ def init(db, *, runtime=False):
         "AND name IN ('payroll_periods','payroll_entries','payroll_daily_items')"
     ).fetchone():
         raise ValueError('Database owner must first clean up legacy payroll v1 tables')
-    for module, versions in [('staff', (5, 6, 7, 8, 9, 10)), ('cases', (2, 3, 4, 5))]:
+    for module, versions in [('staff', (5, 6, 7, 8, 9, 10, 11)), ('cases', (2, 3, 4, 5))]:
         if (
             db.execute(
                 "SELECT max(version) AS v FROM module_migrations WHERE module=?", (module,)
@@ -36,7 +36,7 @@ def init(db, *, runtime=False):
         db.executescript(ddl)
         return
     old, upgrade = ddl.split('-- BEGIN PAYROLL V3')
-    db.execute('SAVEPOINT payroll_v3')
+    db.execute('SAVEPOINT payroll_v4')
     try:
         _statements(db, old)
         columns = db.execute('PRAGMA table_info(payroll_lead_configs)').fetchall()
@@ -66,12 +66,19 @@ def init(db, *, runtime=False):
                 f'INSERT INTO payroll_lead_configs({names}) SELECT {names} FROM payroll_lead_configs_v2'
             )
             db.execute('DROP TABLE payroll_lead_configs_v2')
-        _statements(db, upgrade.split('-- BEGIN LEAD MARKS')[1])
+        prior, v4 = upgrade.split('-- BEGIN PAYROLL V4')
+        _statements(db, prior.split('-- BEGIN LEAD MARKS')[1])
+        columns = db.execute('PRAGMA table_info(payroll_unbind_rulings)').fetchall()
+        if not any(row['name'] == 'custom_base_micros' for row in columns):
+            db.execute("""ALTER TABLE payroll_unbind_rulings ADD COLUMN custom_base_micros BIGINT
+                CHECK(custom_base_micros IS NULL OR custom_base_micros>=0)
+                CHECK(ruling='half' OR custom_base_micros IS NULL)""")
+        _statements(db, v4.split('END $$;')[1])
     except Exception:
-        db.execute('ROLLBACK TO payroll_v3')
+        db.execute('ROLLBACK TO payroll_v4')
         raise
     finally:
-        db.execute('RELEASE payroll_v3')
+        db.execute('RELEASE payroll_v4')
 
 
 def _statements(db, ddl):

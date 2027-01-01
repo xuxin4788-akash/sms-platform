@@ -30,7 +30,7 @@ class Duty(base.PolicyTest):
             self.assertEqual(r.headers['Cache-Control'], 'private, no-store')
             self.assertTrue(r.json['transition'] and r.json['direct'])
         self.assertEqual(outside.get(url + '?team_id=' + str(team)).status_code, 403)
-        self.assertEqual(boss.put(url, json=dict(items=[item])).status_code, 403)
+        self.assertEqual(boss.put(url, json=dict(items=[item])).status_code, 200)
         self.assertEqual(lead.put(url, json=dict(items=[item])).status_code, 200)
         self.assertEqual(
             lead.put(url, json=dict(items=[dict(item, profile_id='outside')])).status_code, 403
@@ -580,7 +580,7 @@ class Upgrade(base.PolicyTest):
                 db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()[
                     'v'
                 ],
-                10,
+                11,
             )
 
 
@@ -700,3 +700,71 @@ class RequestExpiry(base.PolicyTest):
         self.assertFalse(submit(lead, 'release')['requested'])
         with a.app.app_context():
             closed(a.get_db(), rid)
+
+
+class AdminSchedule(base.PolicyTest):
+    def check_policy(self, a):
+        ids = seed(a)
+        team, pid = ids['boss'], 'a' * 32
+        lead, boss, admin = (client(a, ids[k]) for k in ('lead', 'boss', 'admin'))
+        url = '/api/staff/schedule'
+        clock = self.enterContext(patch('staff.handover.clock', return_value=datetime(2027, 1, 5, 12)))
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,lead_id,enabled,created_by,created_at,country)
+                VALUES (?,'TEST','Amy',?,?,1,?,'2026-01-01','ve')""", (pid,team,ids['lead'],team))
+            db.commit()
+            if db.db_type == 'sqlite':
+                db.execute('PRAGMA foreign_keys=ON')
+                for table in ('staff_duty_schedules','staff_duty_change_requests'):
+                    ddl = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()['sql']
+                    db.execute('DROP TABLE ' + table)
+                    db.execute(ddl.replace(",'absent'", ''))
+                db.execute("DELETE FROM module_migrations WHERE module='staff' AND version=11")
+                db.execute("INSERT INTO staff_duty_schedules VALUES (?,?,'2027-01-03','off',?,CURRENT_TIMESTAMP)",
+                           (team,pid,team))
+                for _ in range(2):
+                    schema.init(db)
+                    self.assertEqual(db.conn.execute('PRAGMA foreign_keys').fetchone()[0],1)
+                    self.assertEqual(db.execute("SELECT status FROM staff_duty_schedules").fetchone()['status'],'off')
+                db.commit()
+
+        def save(c, status, code=200, day='2027-01-05'):
+            item = dict(profile_id=pid, work_date_ve=day, status=status)
+            r = c.put(url, json=dict(team_id=team,items=[item]))
+            self.assertEqual(r.status_code, code, r.data)
+
+        def bind(c, account, code):
+            r = c.post('/api/staff', json=dict(team=team,profile=pid,action='bind',account=ids[account]))
+            self.assertEqual(r.status_code, code, r.data)
+
+        save(admin,'duty',409,'2027-01-04')
+        save(admin,'absent')
+        bind(boss,'one',409)
+        req = dict(profile_id=pid, work_date_ve='2027-01-05', status='off')
+        self.assertEqual(lead.post(url+'/requests',json=dict(items=[req],reason='swap')).status_code,200)
+        save(boss,'duty')
+        bind(admin,'one',200)
+        bind(boss,'two',200)
+        bind(boss,'three',409)
+        for value in ('off','absent'):
+            save(boss,value,409)
+        save(admin,'absent',day='2027-01-06')
+        clock.return_value = datetime(2027,1,5,15)
+        with a.app.app_context():
+            db = a.get_db()
+            bid = db.execute("SELECT id FROM staff_bindings WHERE profile_id=? AND slot=1",(pid,)).fetchone()['id']
+        release = dict(action='release',team=team,profile=pid,account=ids['one'],binding=bid,ruling='half')
+        for amount, code in ((1,400),(0,200)):
+            r = boss.post('/api/staff',json=dict(release,custom_base_micros=amount))
+            self.assertEqual(r.status_code,code,r.data)
+        with a.app.app_context():
+            db = a.get_db()
+            row = db.execute("SELECT * FROM staff_duty_change_requests WHERE profile_id=?", (pid,)).fetchone()
+            self.assertEqual((row['status'],row['reviewed_by']),('canceled',team))
+            clock.return_value = datetime(2027,1,6,4)
+            schedule.enforce_daily(db,clock.return_value)
+            rows = db.execute('SELECT end_reason FROM staff_bindings WHERE profile_id=?',(pid,)).fetchall()
+            self.assertEqual(sum(r['end_reason']=='schedule_absent_unbind' for r in rows),1)
+            self.assertEqual(db.execute("SELECT custom_base_micros FROM payroll_unbind_rulings WHERE profile_id=?",
+                                        (pid,)).fetchone()['custom_base_micros'],0)

@@ -13,7 +13,7 @@ function bound(metric,n){
     return decimal(n,2)+'%';
 }
 const days=n=>decimal(BigInt(n)*5n,1);
-const rulings={pending:'Por confirmar',none:'Sin descuento · 100%',half:'Media jornada (sin bonos)',full:'Ausencia (sin pago)'};
+const rulings={pending:'Por confirmar',none:'Sin descuento · 100%',half:'Media jornada · ausencia con base ajustable',full:'Ausencia (sin pago)'};
 const metrics={collected_amount:'Cobrado',collected_count:'Pagos',amount_recovery_rate:'Recuperación (%)',count_recovery_rate:'Recup. cant. (%)'};
 const payModes={points:'Por puntos',protected:'Protección por días'};
 const baseLabel=cycle=>cycle==='weekly'?'Base semanal':'Base mensual';
@@ -108,13 +108,15 @@ export function rankLabel(row){
     if(row.internal_candidate&&row.external_candidate===false)return 'Top2 · Equipo';
     return row.internal_candidate||row.candidate?'Primer puesto':'';
 }
+export const halfBase=day=>BigInt(day.custom_base_micros??(BigInt(day.rate_micros)/2n));
+export const rankBase=day=>day.rank_base_micros??day.rank_bonus_micros;
 function dailyView({entry:e,items},manage=false,today){
     const rows=items.map(d=>{
-        const decision=manage?`<select data-day="${d.work_date_ve}">${choice(d.unbind_ruling,rulings)}</select>`:
+        const decision=manage?`<select data-day="${d.work_date_ve}">${choice(d.unbind_ruling,rulings)}</select>${d.unbind_ruling==='half'?btn('half-'+d.work_date_ve,'Editar base'):''}`:
             `<span>${rulings[d.unbind_ruling]}</span>`;
         const changes=d.adjustments.map(a=>`<div>${a.kind==='allowance'?'+':'−'}${money(a.amount_micros)} ${esc(a.currency)}
             <span translate="no">${esc(a.reason)}</span> ${manage?btn('void-'+a.id,'Anular'):''}</div>`).join('');
-        const basic=[esc(d.work_date_ve),attendance[d.attendance],money(d.base_micros),
+        const basic=[esc(d.work_date_ve)+(d.holiday_multiplier===2?' <mark>Feriado ×2</mark>':''),attendance[d.attendance],money(d.base_micros),
             d.unbound_today?(manage?esc(d.unbind_time_ve)+' ':'')+decision:'—',
             money(d.bonus_micros)+(manage?hits(d):''),`<span>${ranks[d.rank_type]}</span> · ${money(d.rank_bonus_micros)}`,changes||'—'];
         if(!manage)return basic;
@@ -184,9 +186,23 @@ function detailDialog(root,data,url,refresh,today){
         }catch(e){error(d).textContent=e.message;}
         finally{form.inert=false;}
     }
+    function halfDialog(day){
+        dialog(root,esc(day.work_date_ve)+' · '+esc(data.entry.currency),
+            amount('custom','Base por media jornada',halfBase(day))+'<small>0 – '+money(day.rate_micros)+'</small>',async v=>{
+                if(BigInt(units(v.custom,6))>BigInt(day.rate_micros))throw Error('Número inválido');
+                await saveExact(url('rulings'),{profile_id:pid,work_date_ve:day.work_date_ve,ruling:'half'},
+                    {custom_base_micros:v.custom});
+                await mutate(async()=>{});
+            });
+    }
     form.onchange=e=>{
         const field=e.target;
         if(!field.dataset.day)return;
+        if(field.value==='half'){
+            const day=data.items.find(i=>i.work_date_ve===field.dataset.day);
+            field.value=day.unbind_ruling;
+            return halfDialog(day);
+        }
         mutate(async()=>{
             try{
                 await api(url('rulings'),{method:'PUT',body:{profile_id:pid,work_date_ve:field.dataset.day,ruling:field.value}});
@@ -195,6 +211,7 @@ function detailDialog(root,data,url,refresh,today){
     };
     form.onclick=e=>{
         const key=e.target.closest('[data-op]')?.dataset.op;
+        if(key?.startsWith('half-'))return halfDialog(data.items.find(i=>i.work_date_ve===key.slice(5)));
         if(key?.startsWith('rank-')){
             const work_date_ve=key.slice(5,15), rank_type=key.slice(16);
             mutate(()=>api(url('marks'),{method:'PUT',body:{profile_id:pid,work_date_ve,rank_type}}));
@@ -203,7 +220,7 @@ function detailDialog(root,data,url,refresh,today){
             const day=data.items.find(d=>d.work_date_ve===key.slice(5));
             const edit=dialog(root,day.work_date_ve+' · '+data.entry.currency,
                 select('attendance','Asistencia',attendance)+select('rank_type','Bono Rank',ranks)+
-                amount('bonus','Importe',day.rank_bonus_micros)+
+                amount('bonus','Importe (×1)',rankBase(day))+
                 label('ACTA',`<input type="number" required min="0" step="0.5" name="acta" value="${days(day.acta_halves)}">`)+
                 '<span>Cuentas</span> '+day.account_count,async v=>{
                     await saveExact(url('marks'),{profile_id:pid,work_date_ve:day.work_date_ve,attendance:v.attendance,

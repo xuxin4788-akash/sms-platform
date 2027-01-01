@@ -5,7 +5,7 @@ import {escapeHtml} from '../core/format.js';
 const url='/api/staff/schedule';
 const esc=v=>escapeHtml(String(v??''));
 const label=es=>t(es,window.panelLabels[es]||es);
-const status=v=>v==='duty'?label('Turno'):v==='off'?label('Descanso'):t('Sin horario','漏填');
+const status=v=>v==='duty'?label('Turno'):v==='absent'?label('Ausencia'):v==='off'?label('Descanso'):t('Sin horario','漏填');
 const weekDay=i=>t(['Lu','Ma','Mi','Ju','Vi','Sá','Do'][i],'周'+'一二三四五六日'[i]);
 const shifted=(day,n)=>new Date(Date.parse(day+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
 
@@ -26,7 +26,7 @@ export async function schedule(area,team,lead,badge){
     }
     function render(data){
         const {dates,requests,people,progress,counts}=data;
-        const editable=lead&&data.direct, changes=new Map();
+        const editable=lead?data.direct:dates[6]>=data.today, changes=new Map();
         const current=dates.includes(data.today);
         const canRequest=day=>current&&day>=data.today;
         const pending=requests.filter(r=>r.status==='pending');
@@ -36,7 +36,7 @@ export async function schedule(area,team,lead,badge){
         const labels={pending:t('Pendiente','待审'),approved:t('Aprobada','已批准'),
             rejected:t('Rechazada','已驳回'),canceled:t('Cancelada','已撤回')};
         const legend=[['duty-worked','Trabajó'],['duty-bound','Turno · Entrada pendiente'],
-            ['duty-absent','Ausencia en turno'],['off','Descanso'],['waiting','En revisión']];
+            ['duty-absent','Ausencia en turno'],['absent','Ausencia'],['off','Descanso'],['waiting','En revisión']];
         function heading(day,i){
             const today=day===data.today, absent=data.absent_counts?.[i];
             return `<th${today?' class="today-col"':''}>${today?t('Hoy','今日')+' · ':''}${weekDay(i)} · ${esc(day.slice(5))}
@@ -48,13 +48,13 @@ export async function schedule(area,team,lead,badge){
             <strong>${esc(data.week)} — ${esc(dates[6])} · VE</strong>
             <button data-move="7">${t('Siguiente','下周')} →</button></div>
             <p class="window">${data.transition?t('Transición hasta el 01/01/2027','过渡期至 2027-01-01')+' · ':''}
-            ${data.direct?t('Edición directa para líderes','组长可直接编辑'):t('Semana cerrada · Cambios con aprobación','已锁定 · 调班需审批')}</p>
+            ${!lead?t('Edición desde hoy','可直接编辑今日及以后排班'):data.direct?t('Edición directa para líderes','组长可直接编辑'):t('Semana cerrada · Cambios con aprobación','已锁定 · 调班需审批')}</p>
             <p role="alert"></p>
-            ${lead?(editable?`<div class="hire-actions"><button data-copy-week>${t('Copiar semana anterior','套用上周')}</button>
+            ${editable?`<div class="hire-actions"><button data-copy-week>${t('Copiar semana anterior','套用上周')}</button>
             <button data-default>${t('Turno de lunes a sábado','周一至周六全员值班')}</button>
             <button class="primary" data-save-week>${t('Guardar horario','保存排班')}</button></div>`:
-            `<button data-fill>${t('Solicitar turnos faltantes','批量补报漏填值班')}</button>`):
-            `<h3>${t('Progreso por líder · días cubiertos','各组长排班进度 · 已排人日')}</h3>
+            lead?`<button data-fill>${t('Solicitar turnos faltantes','批量补报漏填值班')}</button>`:''}
+            ${lead?'':`<h3>${t('Progreso por líder · días cubiertos','各组长排班进度 · 已排人日')}</h3>
             <div class="hire-actions"><select data-filter><option value="">${t('Todos los líderes','全部组长')}</option>
             ${progress.map(l=>`<option translate="no" value="${Number(l.id)}">${esc(l.username)}</option>`).join('')}</select>
             ${progress.map(l=>`<span translate="no">${esc(l.username)} · ${l.filled}/${l.total}</span>`).join('')}</div>`}
@@ -78,7 +78,7 @@ export async function schedule(area,team,lead,badge){
             if(busy)return;
             busy=host.inert=true;
             try{
-                await api(url+path,{method,body});
+                await api(url+path,{method,body:method==='PUT'&&team?{...body,team_id:Number(team)}:body});
                 if(host.isConnected)await load(data.week);
             }catch(e){error.textContent=e.message;}
             finally{host.inert=busy=false;}
@@ -88,7 +88,7 @@ export async function schedule(area,team,lead,badge){
             const d=document.createElement('dialog');
             d.className='hire';
             d.innerHTML=`<form><h3>${esc(title)}</h3>
-                ${items?`<select name="status"><option value="duty">${status('duty')}</option><option value="off">${status('off')}</option></select>`:''}
+                ${items?`<select name="status"><option value="duty">${status('duty')}</option><option value="off">${status('off')}</option><option value="absent">${status('absent')}</option></select>`:''}
                 <label>${items?t('Motivo','原因'):t('Nota','备注')}<textarea name="note" maxlength="500" ${items?'required':''}></textarea></label>
                 <button type="button">${t('Cancelar','取消')}</button><button class="primary">${t('Confirmar','确认')}</button></form>`;
             host.append(d);
@@ -121,7 +121,7 @@ export async function schedule(area,team,lead,badge){
                     const wait=waiting.has(k);
                     const info=!wait&&!changes.has(k)&&v==='duty'?p.days?.[i]:null;
                     cell.className=wait?'waiting':info?'duty-'+info.state:v||'missing';
-                    const b=document.createElement(lead?'button':'span');
+                    const b=document.createElement('button');
                     b.textContent=status(v)+(wait?' · '+labels.pending:'');
                     if(info?.state==='absent'){
                         b.textContent=day!==data.today?label('No trabajó'):
@@ -134,9 +134,9 @@ export async function schedule(area,team,lead,badge){
                         accounts.textContent=info.accounts.join('\n');
                         b.append(accounts);
                     }
-                    b.disabled=wait||(!editable&&!canRequest(day));
-                    if(lead)b.onclick=()=>{
-                        const item={profile_id:p.id,work_date_ve:day,status:v==='duty'?'off':'duty'};
+                    b.disabled=lead?(wait||(!editable&&!canRequest(day))):day<data.today;
+                    b.onclick=()=>{
+                        const item={profile_id:p.id,work_date_ve:day,status:v==='duty'?'off':v==='off'?'absent':'duty'};
                         if(!editable)return reason(p.number+' · '+day,null,[item]);
                         changes.set(k,item);
                         paint();
@@ -149,7 +149,7 @@ export async function schedule(area,team,lead,badge){
             const result=[];
             for(const p of people)dates.forEach((day,i)=>{
                 const v=fn(p,i);
-                if(v&&!waiting.has(key(p,i))){
+                if(v&&(lead?!waiting.has(key(p,i)):day>=data.today&&(!filter||String(p.lead_id)===filter))){
                     const item={profile_id:p.id,work_date_ve:day,status:v};
                     if(editable)changes.set(key(p,i),item);
                     result.push(item);
@@ -168,7 +168,8 @@ export async function schedule(area,team,lead,badge){
         }else if(lead){
             $('[data-fill]').hidden=!current;
             $('[data-fill]').onclick=()=>reason(t('Completar semana','补报本周'),null,bulk((p,i)=>canRequest(dates[i])&&!p.statuses[i]&&'duty'));
-        }else{
+        }
+        if(!lead){
             $('[data-filter]').value=filter;
             $('[data-filter]').onchange=e=>{filter=e.target.value;paint();};
         }

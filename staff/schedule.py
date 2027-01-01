@@ -50,6 +50,9 @@ def calendar(now, week=None):
 
 
 def save(db, team, pid, day, status, now):
+    if status in ('off', 'absent') and day >= SCHEDULE_ENFORCE_FROM and day == h.boundary(now)[0]:
+        if db.execute('SELECT 1 FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL', (pid,)).fetchone():
+            raise StaffError(409, 'Desvincule las cuentas primero / 请先解除当前工作账号绑定')
     db.execute(
         """INSERT INTO staff_duty_schedules
         (team_id,profile_id,work_date_ve,status,updated_by,updated_at) VALUES (?,?,?,?,?,?)
@@ -116,7 +119,7 @@ def attendance(db, team, lead, dates, now, monitored):
                 reason = b['end_reason']
                 if (
                     day == today
-                    or reason in ('schedule_off_unbind', 'schedule_missing_unbind')
+                    or reason in ('schedule_off_unbind', 'schedule_absent_unbind', 'schedule_missing_unbind')
                     or (reason == 'morning_unbind' and end <= bounds[i] + timedelta(hours=9, minutes=30))
                     or (not monitored and reason == 'no_checkin_unbind')
                 ):
@@ -169,6 +172,9 @@ def matrix(db, team, lead, info, now=None):
         p.update(previous=cells[:7], statuses=cells[7:])
         p['days'] = [None] * 7
         for i, day in enumerate(dates):
+            if day <= today and p['statuses'][i] == 'absent':
+                absent_counts[i] += 1
+                p['days'][i] = dict(state='absent', accounts=[], reason='scheduled')
             if day > today or p['statuses'][i] != 'duty':
                 continue
             key = (p['id'], i)
@@ -266,10 +272,11 @@ def install(app, get_db, login_required, permissions):
     @login_required
     def schedule_submit():
         db, u = get_db(), g.user
-        if u['role'] != 'data_agent':
+        manager = u['role'] in ('admin', 'team_admin')
+        if u['role'] != 'data_agent' and not (manager and request.method == 'PUT'):
             raise StaffError(403)
         data = body()
-        team, uid = data.get('team_id', u['team_creator_id']), u['id']
+        team, uid = data.get('team_id', u['id'] if manager else u['team_creator_id']), u['id']
         direct = request.method == 'PUT'
         items = data.get('items')
         if not isinstance(items, list) or not 1 <= len(items) <= 7000:
@@ -277,12 +284,13 @@ def install(app, get_db, login_required, permissions):
         reason = '' if direct else note(data.get('reason'), True)
         authorize(db, team, uid, write=True)
         now = h.clock()
+        scope = '' if manager else ' AND lead_id=?'
         people = {
             r['id']: r
             for r in db.execute(
                 f"""SELECT id,team_id,confirmed_at FROM staff_profiles
-            WHERE team_id=? AND lead_id=? AND {ACTIVE}""",
-                (team, uid),
+            WHERE team_id=?{scope} AND {ACTIVE}""",
+                (team,) if manager else (team, uid),
             ).fetchall()
         }
         pending = {
@@ -304,14 +312,20 @@ def install(app, get_db, login_required, permissions):
                 d = date.fromisoformat(day)
             except (ValueError, TypeError):
                 raise StaffError() from None
-            if day != d.isoformat() or status not in ('duty', 'off') or (pid, day) in seen:
+            if day != d.isoformat() or status not in ('duty', 'off', 'absent') or (pid, day) in seen:
                 raise StaffError()
             seen.add((pid, day))
-            if calendar(now, (d - timedelta(days=d.weekday())).isoformat())['direct'] != direct:
+            if manager and day < current['today']:
+                raise StaffError(409, 'Fecha pasada / 不可修改历史排班')
+            if not manager and calendar(now, (d - timedelta(days=d.weekday())).isoformat())['direct'] != direct:
                 raise StaffError(409, 'Horario bloqueado o ventana modificada / 排班窗口已变化，请刷新')
             if not direct and not current['today'] <= day <= current['dates'][-1]:
                 raise StaffError(409, 'Solo desde hoy hasta el domingo / 仅可申请今天至本周日的排班')
-            if (pid, day) in pending:
+            if manager and (pid, day) in pending:
+                db.execute("""UPDATE staff_duty_change_requests SET status='canceled',reviewed_by=?,
+                    reviewed_at=?,review_note=? WHERE team_id=? AND profile_id=? AND work_date_ve=? AND status='pending'""",
+                    (uid, now, 'Ajustado directamente por administración / 管理员已直接调整', team, pid, day))
+            elif (pid, day) in pending:
                 raise StaffError(409, 'Solicitud pendiente / 已有待审申请')
             if direct:
                 save(db, team, pid, day, status, now)
@@ -371,12 +385,6 @@ def install(app, get_db, login_required, permissions):
             today = h.boundary(now)[0]
             if r['work_date_ve'] < today:
                 raise StaffError(409, 'Fecha pasada / 不能批准已过期的排班')
-            if (r['requested_status'] == 'off' and r['work_date_ve'] == today
-                    and today >= SCHEDULE_ENFORCE_FROM and db.execute(
-                        'SELECT 1 FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',
-                        (p['id'],),
-                    ).fetchone()):
-                raise StaffError(409, 'Desvincule las cuentas antes de aprobar el descanso de hoy / 请先解除当前工作账号绑定再批准今日休息')
             save(db, team, p['id'], r['work_date_ve'], r['requested_status'], now)
         db.execute(
             """UPDATE staff_duty_change_requests SET status=?,reviewed_by=?,reviewed_at=?,
@@ -398,7 +406,7 @@ _BINDINGS = """SELECT b.id,b.profile_id,b.account_id,b.started_at,p.team_id,p.le
 def _release_reason(row, day, cutoff, now, monitored, hits):
     status = status_for(row['confirmed_at'], day, row['status'])
     if status != 'duty':
-        return 'schedule_off' if status else 'schedule_missing'
+        return 'schedule_' + (status or 'missing')
     if (
         now >= cutoff
         and row['team_id'] in monitored

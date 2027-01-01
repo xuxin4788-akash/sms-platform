@@ -98,7 +98,7 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
         action, team = data['action'], data.get('team')
         options = {}
         if not training and not lead and action in ('release','approve'):
-            options = {k:data.pop(k) for k in ('ruling','note') if k in data}
+            options = {k:data.pop(k) for k in ('ruling','note','custom_base_micros') if k in data}
         if request.path.endswith(('/batch-unbind','/unbind')):
             if set(data)!={'team','action','items'} or action not in ('release','request','approve','confirm_absence'):
                 return invalid
@@ -113,7 +113,7 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
         if training:
             if action not in ('bind','release'):
                 return denied
-        elif 'request_id' not in data and bool(lead) != (action in ('bind','request_bind','request')):
+        elif action!='bind' and 'request_id' not in data and bool(lead) != (action in ('request_bind','request')):
             return denied
         for key in ('account','team','revision','lead_id'):
             if key in data and not (key=='lead_id' and data[key] is None):
@@ -214,6 +214,8 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
             day = handover.boundary(now)[0]
             if not training and day>=schedule.SCHEDULE_ENFORCE_FROM:
                 status = schedule.effective_status(db,profile,day)
+                if status=='absent':
+                    raise risk.StaffError(409,'Hoy está marcado como ausencia / 今日排班缺勤，不可绑定工作账户')
                 if status=='off':
                     raise risk.StaffError(409,'Hoy tiene descanso programado / 今日排班休息，不可绑定工作账户')
                 if not status:
@@ -222,7 +224,7 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
             slots = dual.active_slots(db,pid)
             if len(slots)>=2:
                 return jsonify(error='Máximo dos cuentas / 每人最多两个账户'),409
-            if not training and action=='bind' and slots:
+            if lead and not training and action=='bind' and slots:
                 return jsonify(error='Solicite aprobación para la segunda cuenta / 已有 1 个绑定账户，绑定第 2 个需提交管理员审批'),409
             if db.execute("SELECT 1 FROM staff_bind_requests WHERE account_id=? AND decision IS NULL",
                           (account,)).fetchone():
@@ -233,6 +235,8 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
                 return dual.reserve(db,profile,account,uid,now)
             if not dual.assign(db,profile,account,slots,uid,now):
                 return stale
+            if not lead and slots:
+                handover.cancel_bind_requests(db, now, profile_id=pid, actor_id=uid)
         else:
             # Only training releases reach here. They do not rotate formal work accounts.
             bid = data['binding']

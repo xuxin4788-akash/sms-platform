@@ -5,8 +5,8 @@ SET LOCAL lock_timeout='5s';
 SELECT pg_advisory_xact_lock(hashtext('sms_platform_init_db'));
 DO $requirements$
 BEGIN
- IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (9,10)
- THEN RAISE EXCEPTION 'Expected staff v9/v10'; END IF;
+ IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (9,10,11)
+ THEN RAISE EXCEPTION 'Expected staff v9/v10/v11'; END IF;
 END $requirements$;
 
 -- BEGIN DESKTOP
@@ -77,8 +77,8 @@ DECLARE
  spec record;
 BEGIN
  IF (SELECT max(version) FROM module_migrations WHERE module='desktop') IS DISTINCT FROM 1
- OR COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (9,10)
- THEN RAISE EXCEPTION 'Expected desktop v1 and staff v9/v10'; END IF;
+ OR COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (9,10,11)
+ THEN RAISE EXCEPTION 'Expected desktop v1 and staff v9/v10/v11'; END IF;
  FOR spec IN SELECT * FROM (VALUES
     ('desktop_sessions', 'id:text profile_id:text portal_user_id:int4 team_id:int4 lead_id:int4~ token_hash:text device_id:text app_version:text created_at:timestamp last_seen_at:timestamp last_focus_state:text revoked_at:timestamp~ revoke_reason:text~'),
     ('desktop_activity_daily', 'profile_id:text work_date_ve:text team_id:int4 lead_id:int4~ staff_number:text active_sec:int4 idle_sec:int4 unfocused_sec:int4 max_idle_sec:int4 idle_5m_count:int4 idle_10m_count:int4 online_state:text focused_state:text app_version:text first_seen_at:timestamp last_seen_at:timestamp updated_at:timestamp'),

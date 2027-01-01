@@ -2259,7 +2259,7 @@ class StaffV9Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db)
                 db.commit()
-            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],10)
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],11)
 
 
 class StaffV8Upgrade(base.PolicyTest):
@@ -2289,7 +2289,7 @@ class StaffV8Upgrade(base.PolicyTest):
                     SELECT ?,?,id,team_id,team_id,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
                     FROM staff_profiles WHERE id='old'""",(field,field,field))
             db.commit()
-            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],10)
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],11)
 
 
 class StaffV5Upgrade(base.PolicyTest):
@@ -2329,7 +2329,7 @@ class StaffV5Upgrade(base.PolicyTest):
             for _ in range(2):
                 schema.init(db)
                 db.commit()
-            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],10)
+            self.assertEqual(db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()['v'],11)
             self.assertEqual(db.execute("SELECT number FROM staff_profiles WHERE id='old'").fetchone()['number'],'OLD')
             self.assertFalse(db.execute("SELECT 1 FROM staff_handover_log").fetchone())
             install(db)

@@ -18,6 +18,13 @@ AMOUNTS = (
 )
 
 
+def displayed_rate(row):
+    by_count = row['metric'] == 'count_recovery_rate' or (
+        not row['assigned_amount_micros'] and row['assigned_count'] > 0)
+    value = row['count_recovery_rate_bps'] if by_count else row['recovery_rate_bps']
+    return f"{value//100}.{value%100:02}%"
+
+
 def totals(cc):
     return dict(
         country=cc,
@@ -239,7 +246,7 @@ def sheet(data):
                     d['attendance'],
                     detail(lambda r: r['assigned_count']),
                     detail(lambda r: r['collected_count']),
-                    detail(lambda r: f"{r['recovery_rate_bps']//100}.{r['recovery_rate_bps']%100:02}%"),
+                    detail(displayed_rate),
                     detail(lambda r: amount(r['collected_amount_micros']) + ' ' + r['client_currency']),
                     d['rank_type'],
                     amount(d['rank_bonus_micros']),

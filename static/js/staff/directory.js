@@ -3,6 +3,7 @@ import { state } from '../core/state.js';
 import { smsText } from '../core/i18n.js';
 import { escapeHtml, formatDate } from '../core/format.js';
 
+import {units} from '../pages/intervals.js';
 import { downloadSheet } from '../core/spreadsheet.js';
 
 export function openStaff(initialTeam) {
@@ -107,7 +108,10 @@ export function mountStaff(container, initialTeam, options={}) {
         if(options.controls)options.controls.inert=true;
         body.inert = true;
         try {
-            const result=await api('/api/staff'+(fields.items?'/bindings/batch-unbind':''),{method:'POST',body:{action,team:data.team,...fields},
+            const {custom_base_micros:custom,...rest}=fields;
+            const payload={action,team:data.team,...rest};
+            const requestBody=custom==null?payload:JSON.stringify(payload).slice(0,-1)+',"custom_base_micros":'+custom+'}';
+            const result=await api('/api/staff'+(fields.items?'/bindings/batch-unbind':''),{method:'POST',body:requestBody,
                 headers:{'Content-Type':'application/json','X-Work-User':String(viewer.id)}});
             if (!valid()) return;
             if(result.rotated_passwords?.length) receipt(result.rotated_passwords);
@@ -128,18 +132,35 @@ export function mountStaff(container, initialTeam, options={}) {
         d.className='hire';
         d.innerHTML=`<form><h3>${esc(title)}</h3>
             ${[['none',t('Jornada completa','正常出勤（不扣薪）')],
-               ['half',t('Media jornada (sin bonos)','半勤（半天底薪，奖金全扣）')],
+               ['half',t('Media jornada · ausencia con base ajustable','半勤（按缺勤计，管理员定额底薪）')],
                ['full',t('Ausencia (sin pago)','缺勤（扣除当日全部底薪与奖金）')]]
               .map(([v,label])=>`<p><label><input type="radio" name="ruling" required value="${v}">${label}</label></p>`).join('')}
+            <label hidden data-half>${t('Base opcional por persona (por defecto 50%)','每人底薪（可留空，默认各自 50%）')}
+                <input inputmode="decimal" data-base pattern="[0-9]+([.][0-9]{1,6})?"></label>
             <label>${t('Nota','备注')}<input name="note" maxlength="200"></label>
             <button type="button">${t('Cancelar','取消')}</button><button class="primary">${t('Confirmar','确认')}</button></form>`;
         body.append(d);
         d.onclose=()=>d.remove();
         d.querySelector('button').onclick=()=>d.close();
+        const input=d.querySelector('[data-base]');
+        d.onchange=e=>{
+            if(e.target.name==='ruling')d.querySelector('[data-half]').hidden=input.disabled=e.target.value!=='half';
+        };
+        input.oninput=()=>input.setCustomValidity('');
         d.querySelector('form').onsubmit=e=>{
             e.preventDefault();
+            const args={...fields,...Object.fromEntries(new FormData(e.target))};
+            if(args.ruling==='half'&&input.value.trim()){
+                try{
+                    args.custom_base_micros=units(input.value,6);
+                }catch{
+                    input.setCustomValidity(t('Número inválido','金额无效'));
+                    input.reportValidity();
+                    return;
+                }
+            }
             d.close();
-            save(action,{...fields,...Object.fromEntries(new FormData(e.target))});
+            save(action,args);
         };
         d.showModal();
     }
@@ -331,19 +352,19 @@ export function mountStaff(container, initialTeam, options={}) {
         for (const p of list) {
             const row = $('tbody').insertRow();
             const q=p.pending_bind, second=!training&&p.bindings.length===1;
-            const action=second?'request_bind':'bind';
+            const action=second&&!manager?'request_bind':'bind';
             row.dataset.search = [p.number,p.full_name,q?.username,...p.bindings.map(b=>b.username)].join(' ').toLowerCase();
             const owner = data.leaders.find(l=>l.id===p.lead_id);
             function assignment(){
-                if(!lead)return '<span translate="no">'+esc(owner?.username || '—')+'</span> '+btn('edit',t('Editar','编辑'));
-                if(q)return '';
+                if(manager&&(!p.enabled||p.resigned))return '';
+                if(q&&!manager)return '';
                 if((p.slot_count ?? p.bindings.length)>=2)return '2 / 2';
                 if(!choices)return t('Sin cuentas libres','无空闲账户');
                 return `<select class="form-control"><option value="">${t('Elegir cuenta','选择账户')}</option>${choices}</select>
-                    ${btn(action,second?t('Solicitar 2.ª cuenta','申请绑定第 2 个'):t('Vincular','绑定'))}`;
+                    ${btn(action,second&&!manager?t('Solicitar 2.ª cuenta','申请绑定第 2 个'):t('Vincular','绑定'))}`;
             }
             row.innerHTML = `<td><strong translate="no">${esc(p.number)}</strong></td><td><span translate="no">${esc(p.full_name)}</span>
-                ${training||p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${assignment()}</td><td></td>`;
+                ${training||p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${manager?'<span translate="no">'+esc(owner?.username||'—')+'</span> '+btn('edit',t('Editar','编辑'))+'<br>':''}${assignment()}</td><td></td>`;
             if(q){
                 const bar=document.createElement('div');
                 bar.dataset.pendingBind='';

@@ -34,7 +34,7 @@ contract() {
 }
 contract
 # Recreate the v9 boundary, then upgrade twice with real runtime privileges.
-query -c "DROP TABLE staff_bind_requests; DELETE FROM module_migrations WHERE module='staff' AND version=10"
+query -c "DROP TABLE staff_bind_requests; DELETE FROM module_migrations WHERE module='staff' AND version>=10"
 [[ $(query -c "SELECT max(version) FROM module_migrations WHERE module='staff'") == 9 ]]
 for pass in 1 2; do query <deploy/install-staff.sql; contract; done
 query -c 'GRANT DELETE ON staff_bind_requests TO sms_runtime'
@@ -92,6 +92,24 @@ query <deploy/install-staff.sql
 contract
 export STAFF_DOCUMENT_KEY=$(python -c 'import secrets;print(secrets.token_hex(32))')
 query -U sms_runtime -c "INSERT INTO staff_profiles(id,number,full_name,team_id,enabled,created_by,created_at) VALUES ('p','T','Test',1,1,1,CURRENT_TIMESTAMP)"
+query <<'SQL'
+DELETE FROM module_migrations WHERE module='staff' AND version=11;
+ALTER TABLE staff_duty_schedules DROP CONSTRAINT staff_duty_schedules_status_check, ADD CHECK(status IN ('duty','off'));
+ALTER TABLE staff_duty_change_requests DROP CONSTRAINT staff_duty_change_requests_previous_status_check,
+ DROP CONSTRAINT staff_duty_change_requests_requested_status_check,
+ ADD CHECK(previous_status IN ('duty','off')), ADD CHECK(requested_status IN ('duty','off'));
+INSERT INTO staff_duty_schedules VALUES(1,'p','2027-01-01','off',1,now());
+INSERT INTO staff_duty_change_requests VALUES('req',1,'p',1,'2027-01-01',NULL,'duty','change','pending',1,now());
+SQL
+for pass in 1 2; do query <deploy/install-staff.sql; contract; done
+[[ $(query -c "SELECT s.status,r.previous_status IS NULL,r.requested_status FROM staff_duty_schedules s JOIN staff_duty_change_requests r USING(profile_id)") == 'off|t|duty' ]]
+query -U sms_runtime -c "UPDATE staff_duty_schedules SET status='absent'; UPDATE staff_duty_change_requests SET previous_status='absent',requested_status='absent'"
+query -c 'GRANT TRUNCATE ON staff_duty_schedules TO sms_runtime'
+if contract 2>"$tmp/error"; then exit 1; fi
+query -c 'REVOKE TRUNCATE ON staff_duty_schedules FROM sms_runtime; ALTER TABLE staff_duty_schedules DROP CONSTRAINT staff_duty_schedules_status_check'
+if contract 2>"$tmp/error"; then exit 1; fi
+query <deploy/install-staff.sql
+contract
 python - <<'PY' | query -U sms_runtime -c 'COPY staff_documents(profile_id,field,ciphertext,version) FROM STDIN'
 from io import BytesIO
 from PIL import Image
@@ -182,9 +200,31 @@ for pass in 1 2; do
 done
 [[ $(query -c "SELECT count(*),max(version) FROM module_migrations WHERE module='cases'") == '5|5' ]]
 [[ $(query -c "SELECT name,is_active FROM case_rule_versions WHERE id='historic'") == 'Historic|t' ]]
-echo "Cases v5 and payroll v3 runtime contracts OK"
+payroll_contract() {
+    python -c 'from payroll.schema import contract; print(contract())' |
+        PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
+}
+query <<'SQL'
+DELETE FROM module_migrations WHERE module='payroll' AND version=4;
+ALTER TABLE payroll_unbind_rulings DROP COLUMN custom_base_micros;
+INSERT INTO payroll_unbind_rulings VALUES('half',1,'p','2027-01-01','half',1,now());
+SQL
+for pass in 1 2; do query <deploy/install-payroll.sql; payroll_contract; done
+[[ $(query -c "SELECT ruling,custom_base_micros IS NULL FROM payroll_unbind_rulings") == 'half|t' ]]
+query -U sms_runtime -c 'UPDATE payroll_unbind_rulings SET custom_base_micros=0'
+for bad in 'custom_base_micros=-1' "ruling='full'"; do
+    if query -U sms_runtime -c "UPDATE payroll_unbind_rulings SET $bad" 2>"$tmp/error"; then exit 1; fi
+    grep -q 'check constraint' "$tmp/error"
+done
+query -c 'GRANT DELETE ON payroll_unbind_rulings TO sms_runtime'
+if payroll_contract 2>"$tmp/error"; then exit 1; fi
+query -c 'REVOKE DELETE ON payroll_unbind_rulings FROM sms_runtime; ALTER TABLE payroll_unbind_rulings DROP CONSTRAINT payroll_half_only'
+if payroll_contract 2>"$tmp/error"; then exit 1; fi
+query <deploy/install-payroll.sql
+payroll_contract
+echo "Cases v5 and payroll v4 runtime contracts OK"
 for pass in 1 2; do query <deploy/install-desktop.sql; done
 python -c 'from desktop_watch.schema import contract; print(contract())' |
     PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
 contract
-echo "Staff v10 and desktop v1 runtime contracts OK"
+echo "Staff v11 and desktop v1 runtime contracts OK"

@@ -7,9 +7,14 @@ from calendar import monthrange
 from cases import analytics, stages, rules
 from cases.rules import integer, require, signed
 from core.time_utils import VE_TZ, ve_day_utc_bounds
-from staff.attribution import payroll_people, payroll_bindings
+from staff.attribution import payroll_people, payroll_bindings, payroll_schedules
 
 CURRENCY = rules.BONUS_CURRENCY
+DOUBLE_PAY_HOLIDAYS = ('12-25', '01-01')
+
+
+def holiday_multiplier(day, attendance, as_of):
+    return 2 if day <= as_of and attendance == 'present' and day[5:] in DOUBLE_PAY_HOLIDAYS else 1
 
 
 class Conflict(Exception):
@@ -115,11 +120,10 @@ def lead_pay(period, group, config, marks, as_of):
     denominator = daily_target * base_days
     halves = 0
     if mode == 'protected':
-        halves = sum(
-            LEAD_HALVES[marks.get((group['lead_id'], day), 'present')]
-            for day in dates
-            if config['effective_from'] <= day <= as_of
-        )
+        for day in dates:
+            if config['effective_from'] <= day <= as_of:
+                status = marks.get((group['lead_id'], day), 'present')
+                halves += LEAD_HALVES[status] * holiday_multiplier(day, status, as_of)
         salary = base * halves // (2 * base_days)
     else:
         salary = base * group['actual_points_hundredths'] // denominator if denominator else 0
@@ -265,7 +269,8 @@ def commission(day, cc, percentages):
     for hit in day['bonus_detail']:
         rate = percentages.get((hit['client_code'], hit['stage'], cc))
         if rate is None:
-            fixed += hit['tier'].get('tl_bonus_micros', 0)
+            value = hit['tier'].get('tl_bonus_micros', 0)
+            fixed += value * day.get('holiday_multiplier', 1) if value > 0 else value
         else:
             bases[rate] += hit['bonus_micros']
     rate = percentages.get((day['client_code'], day['stage_code'], cc))
@@ -287,7 +292,7 @@ def spans(rows, key):
     return result
 
 
-def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=None, attendance=None):
+def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=None, attendance=None, custom_base_micros=None):
     # Keep the full calendar but never project open bindings or bonuses beyond VE today.
     if day > (as_of or today().isoformat()):
         bindings, details = (), []
@@ -296,7 +301,7 @@ def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=No
     overlap = [
         (end, r) for start, end, r in bindings
         if start < hi and end > lo and not (
-            end < hi and (r['end_reason'] in ('no_checkin_unbind','schedule_off_unbind','schedule_missing_unbind')
+            end < hi and (r['end_reason'] in ('no_checkin_unbind','schedule_off_unbind','schedule_absent_unbind','schedule_missing_unbind')
                           or (r['end_reason'] == 'morning_unbind' and end <= cutoff))
         )
     ]
@@ -311,12 +316,24 @@ def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=No
     if not attendance and not active and any(lo<=end<hi and row['end_reason']=='no_checkin_unbind'
                                               for _,end,row in bindings):
         attendance = 'absent'
-    if attendance=='absent' or ruling in ('half','full'):
+    attendance = attendance or 'present'
+    if ruling == 'half' and attendance != 'off':
+        attendance = 'absent'
+    if ruling != 'half':
+        custom_base_micros = None
+    eligible = attendance == 'present' and ruling != 'full'
+    if not eligible:
         details = []
-    factor = {'full': 0, 'half': 1}.get(ruling, 2) if active else 0
+    multiplier = holiday_multiplier(day, attendance, as_of or today().isoformat()) if eligible else 1
+    factor = 2 if active and eligible else 0
+    base = integer(rate * multiplier) if factor else 0
+    if ruling == 'half' and attendance != 'off':
+        base = rate // 2 if custom_base_micros is None else custom_base_micros
     return dict(
         work_date_ve=day,
-        attendance=attendance or 'present',
+        attendance=attendance,
+        custom_base_micros=custom_base_micros,
+        holiday_multiplier=multiplier,
         bound=int(bool(active)),
         account_count=len({b['account_id'] for b in active}),
         account_username=', '.join(dict.fromkeys(b['username'] for b in active)),
@@ -327,7 +344,7 @@ def daily(day, cc, bindings, history, rates, decision, details, bounds, as_of=No
         unbind_time_ve=last.replace(tzinfo=timezone.utc).astimezone(VE_TZ).strftime('%H:%M') if last else '',
         unbind_ruling=ruling,
         rate_micros=rate,
-        base_micros=rate * factor // 2,
+        base_micros=base,
         bonus_micros=signed(sum(h['bonus_micros'] for h in details)),
         bonus_detail=details,
         factor=factor,
@@ -373,8 +390,9 @@ def ledger(db, team, period, person=None, *, portal=False, as_of=None):
         (r['profile_id'], r['work_date_ve']): dict(r)
         for r in db.execute('SELECT * FROM payroll_daily_marks' + scope, params).fetchall()
     }
+    schedules = payroll_schedules(db, team, lo, hi, person['id'] if person else None)
     rulings = {
-        (r['profile_id'], r['work_date_ve']): r['ruling']
+        (r['profile_id'], r['work_date_ve']): dict(r)
         for r in db.execute('SELECT * FROM payroll_unbind_rulings' + scope, params).fetchall()
     }
     changes = defaultdict(list)
@@ -395,8 +413,13 @@ def ledger(db, team, period, person=None, *, portal=False, as_of=None):
     for pid, person_row in people.items():
         for day in dates:
             key = pid, day
+            decision = rulings.get(key, {})
+            attendance = marks.get(key, {}).get('attendance')
+            if attendance is None and schedules.get(key) == 'absent':
+                attendance = 'absent'
             model = daily(day, person_row['country'], bindings[pid], history, rates,
-                          rulings.get(key), [], bounds[day], as_of, marks.get(key, {}).get('attendance'))
+                          decision.get('ruling'), [], bounds[day], as_of, attendance,
+                          decision.get('custom_base_micros'))
             models[key] = model
             if model['unbind_ruling'] in ('half','full') or day > as_of or model['attendance']!='present':
                 excluded.add(key)
@@ -407,24 +430,30 @@ def ledger(db, team, period, person=None, *, portal=False, as_of=None):
         days = []
         for day in dates:
             item = models[pid, day]
+            multiplier = item['holiday_multiplier']
             details = earned[pid][day]
+            for hit in details:
+                if hit['bonus_micros'] > 0:
+                    hit['bonus_micros'] = integer(hit['bonus_micros'] * multiplier)
             item.update(bonus_detail=details, bonus_micros=signed(sum(h['bonus_micros'] for h in details)))
             mark = marks.get((pid, day), {})
             config = settings.get((item['stage_id'], cc), {})
             item.update(
                 acta_halves=mark.get('acta_halves', 0),
                 rank_type=mark.get('rank_type', ''),
-                rank_bonus_micros=mark.get('rank_bonus_micros', 0),
+                rank_base_micros=mark.get('rank_bonus_micros', 0),
+                rank_bonus_micros=0,
                 performance=performance[pid, day],
-                points_hundredths=config.get('points_weight_hundredths', 0),
+                points_hundredths=integer(config.get('points_weight_hundredths', 0) * multiplier),
                 top1_micros=config.get('top1_micros', 0),
                 top2_micros=config.get('top2_micros', 0),
             )
             item['rank_candidate'] = any(r['candidate'] for r in item['performance'])
-            if item['unbind_ruling'] in ('half','full') or item['attendance'] != 'present' or day > as_of:
-                item.update(rank_bonus_micros=0, rank_type='', rank_candidate=False, bonus_detail=[], bonus_micros=0)
-            if item['attendance'] != 'present' or item['unbind_ruling']=='full':
-                item.update(base_micros=0, bonus_micros=0, factor=0, points_hundredths=0)
+            if (pid, day) in excluded:
+                item.update(rank_base_micros=0, rank_type='', rank_candidate=False, bonus_detail=[],
+                            bonus_micros=0, points_hundredths=0)
+            else:
+                item['rank_bonus_micros'] = integer(item['rank_base_micros'] * multiplier)
             item['tl_bonus_micros'] = commission(item, cc, percentages) if p['lead_id'] else 0
             item['adjustments'] = changes[pid, day]
             for kind in ('allowance', 'deduction'):
@@ -484,6 +513,7 @@ def ledger(db, team, period, person=None, *, portal=False, as_of=None):
                         'adjustments',
                         'unbound_today',
                         'unbind_ruling',
+                        'holiday_multiplier',
                     )
                 }
                 for d in days

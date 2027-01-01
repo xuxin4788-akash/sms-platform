@@ -84,7 +84,7 @@ def directory(db, team, lead, training=False, *, now):
                 profiles[r['profile_id']]['bindings'].append(dict(r,started_at=str(r['started_at'])))
     else:
         profiles = {r['id']:dict(r, bindings=[], pending_bind=None) for r in db.execute(
-            """SELECT id,number,full_name,enabled,lead_id,revision FROM staff_profiles WHERE stage='confirmed' AND team_id=?"""
+            """SELECT id,number,full_name,enabled,lead_id,revision,resigned_at IS NOT NULL AS resigned FROM staff_profiles WHERE stage='confirmed' AND team_id=?"""
             + (' AND lead_id=? AND enabled=1' if lead else '') + ' ORDER BY number',
             (team,lead) if lead else (team,)).fetchall()}
         for r in db.execute("""SELECT b.id,b.profile_id,b.account_id,u.username,b.started_at,
@@ -101,11 +101,11 @@ def directory(db, team, lead, training=False, *, now):
                 profiles[r['profile_id']]['pending_bind'] = {k:r[k] for k in (
                     'id','account_id','username','requested_by','requester','requested_at','expires_at','expires_in_ms')}
     free = []
-    if lead:
+    if lead or not training:
         free = [dict(r) for r in db.execute("""SELECT u.id,u.username FROM users u
             WHERE u.team_creator_id=? AND u.is_active=1 AND u.deleted_at IS NULL AND u.role='team_member'
             AND NOT EXISTS (SELECT 1 FROM staff_bindings b WHERE b.account_id=u.id AND b.ended_at IS NULL)
             AND NOT EXISTS (SELECT 1 FROM staff_bind_requests q WHERE q.account_id=u.id
                             AND q.decision IS NULL AND q.expires_at>?)
-            ORDER BY u.username""",(team,now)).fetchall() if r['id'] in scope]
+            ORDER BY u.username""",(team,now)).fetchall() if not lead or r['id'] in scope]
     return dict(pool_size=len(scope) if training else None, profiles=list(profiles.values()), accounts=free, leaders=[] if lead else leaders(db,team))

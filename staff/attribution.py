@@ -98,6 +98,14 @@ def payroll_people(db, team=None, portal_user=None):
     }
 
 
+def payroll_schedules(db, team, lo, hi, profile_id=None):
+    scope = ' AND profile_id=?' if profile_id is not None else ''
+    args = (team, lo, hi) + ((profile_id,) if scope else ())
+    return {(r['profile_id'], r['work_date_ve']): r['status'] for r in db.execute(
+        """SELECT profile_id,work_date_ve,status FROM staff_duty_schedules
+           WHERE team_id=? AND work_date_ve BETWEEN ? AND ?""" + scope, args).fetchall()}
+
+
 def payroll_bindings(db, team, start, end):
     rows = db.execute(
         """SELECT b.profile_id,b.account_id,b.started_at,b.ended_at,b.end_reason,u.username

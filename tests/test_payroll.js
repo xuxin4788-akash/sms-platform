@@ -73,3 +73,10 @@ test('daily rates use the rule metric or counts when there is no assigned amount
     assert.equal(rankLabel({...row,external_candidate:null}),'Primer puesto');
     assert.equal(rankLabel({internal_candidate:false,external_candidate:false}),'');
 });
+
+test('half pay preserves zero and integer precision, holiday edits use the single award',async()=>{
+    const {halfBase,rankBase}=await page;
+    assert.equal(halfBase({rate_micros:'9007199254740995',custom_base_micros:null}),4503599627370497n);
+    assert.equal(halfBase({rate_micros:7,custom_base_micros:0}),0n);
+    assert.equal(rankBase({rank_base_micros:39,rank_bonus_micros:78}),39);
+});

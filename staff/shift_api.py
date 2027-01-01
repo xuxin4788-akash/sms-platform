@@ -69,7 +69,7 @@ def validate(db, user, permissions, team, items, previous=None):
     return rows
 
 
-def unbind(db, user, permissions, team, items, action, write_ruling, *, ruling=None, note=''):
+def unbind(db, user, permissions, team, items, action, write_ruling, *, ruling=None, note='', custom_base_micros=None):
     lead = user['role'] == 'data_agent'
     if (
         user['role'] not in ('admin', 'team_admin', 'data_agent')
@@ -143,12 +143,21 @@ def unbind(db, user, permissions, team, items, action, write_ruling, *, ruling=N
                     and any(r['id'] not in alerts for r in rows))
         if not isinstance(note,str) or not note.isprintable() or len(note.strip())>200:
             raise StaffError()
+        if custom_base_micros is not None and (not required or ruling != 'half'):
+            raise StaffError()
         if required:
             if ruling not in ('none','half','full'):
                 raise StaffError()
             journal_note = f'[{ruling}] {note.strip()}'.rstrip()
+            if custom_base_micros is not None:
+                if type(custom_base_micros) is not int or not 0 <= custom_base_micros <= 2**63-1:
+                    raise StaffError()
+                journal_note = f'[half {custom_base_micros} micros] {note.strip()}'.rstrip()
             for pid in sorted({r['profile_id'] for r in rows if r['id'] not in alerts}):
-                write_ruling(db, team, pid, h.boundary(now)[0], ruling, uid, now)
+                try:
+                    write_ruling(db, team, pid, h.boundary(now)[0], ruling, uid, now, custom_base_micros)
+                except (ValueError, OverflowError):
+                    raise StaffError(400, 'Importe fuera de rango / 金额超出当日底薪范围') from None
         if confirming:
             for item in items:
                 bid = item['binding']
