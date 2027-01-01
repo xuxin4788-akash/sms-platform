@@ -27,16 +27,17 @@ export function mountStaff(container, initialTeam, options={}) {
     const message=(es,n)=>t(es,window.panelLabels[es]||es).replace('{n}',n);
     const manager=['admin','team_admin'].includes(viewer.role);
     if(manager)box.dataset.attendance='';
-    let timer;
+    let timer, countdown;
     const observer=new MutationObserver(()=>{
         if(box.isConnected)return;
         clearTimeout(timer);
+        clearTimeout(countdown);
         observer.disconnect();
     });
     box.innerHTML = `<div class="flex-between"><h2>${training?t('Personal y cuentas','培训绑号'):t('Personal y cuentas de trabajo','员工档案与工作账户')}</h2>
         ${modal?`<button class="btn btn-secondary btn-sm" data-close>${t('Cerrar','关闭')}</button>`:''}</div>
-        <p class="text-secondary mb-3">${training?t('Hasta dos cuentas por persona. Desvinculación inmediata.','每人最多两个培训账户，解绑立即生效。'):t('Hasta dos cuentas por persona. Al desvincular se renueva la contraseña y se cierra la sesión.',
-        '每人最多两个账户。解绑生效时自动改密并踢下线。')}</p>
+        <p class="text-secondary mb-3">${training?t('Hasta dos cuentas por persona. Desvinculación inmediata.','每人最多两个培训账户，解绑立即生效。'):t('Una cuenta por persona. La segunda requiere aprobación y se rechaza tras 10 minutos sin respuesta. Al desvincular se renueva la contraseña y se cierra la sesión.',
+        '默认每人绑定 1 个账户。第 2 个账户需管理员审批，10 分钟无回复自动驳回。解绑生效时自动改密并踢下线。')}</p>
         ${training?'':`<div class="mb-3"><button data-bindings class="btn btn-secondary">Cuentas de trabajo</button>
         <button data-log class="btn btn-secondary">Relevos diarios</button></div>`}
         <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -49,12 +50,13 @@ export function mountStaff(container, initialTeam, options={}) {
     if(modal)box.oncancel = e => { if(busy)e.preventDefault(); };
     const team = $('[data-team]'), query = $('input'), body = $('[data-body]'), error = $('[role=alert]');
     team.hidden=Boolean(options.externalTeam);
-    const choicesFor = rows => rows.map(r => `<option value="${r.id}">${esc(r.username)}</option>`).join('');
+    const choicesFor = rows => rows.map(r => `<option value="${esc(String(r.id))}" translate="no">${esc(r.username)}</option>`).join('');
     let journal=false, data, busy = false, generation = 0;
     const valid = () => box.isConnected && state.user === viewer;
     async function refresh() {
         const seq = ++generation;
         clearTimeout(timer);
+        clearTimeout(countdown);
         observer.disconnect();
         const selected=options.externalTeam || team.value || initialTeam;
         query.hidden=journal;
@@ -69,15 +71,33 @@ export function mountStaff(container, initialTeam, options={}) {
             team.value = data.team;
             if(journal) showJournal();
             else render();
-            if(!training&&data.morning&&!journal){
+            if(!training&&!journal){
+                startCountdown();
                 observer.observe(document.body,{childList:true,subtree:true});
-                timer=setTimeout(()=>{
+                if(data.morning)timer=setTimeout(()=>{
                     if(valid()&&!busy)refresh();
                 },data.cutoff_ms+100);
             }
         } catch(e) {
             if (seq === generation) { body.textContent = ''; error.textContent = e.message; }
         }
+    }
+    function startCountdown(){
+        const clocks=[...body.querySelectorAll('[data-bind-clock]')];
+        if(!clocks.length)return;
+        const start=performance.now();
+        function tick(){
+            if(!valid())return;
+            let expired=false;
+            for(const el of clocks){
+                const left=Math.max(0,Math.ceil((Number(el.dataset.bindClock)-(performance.now()-start))/1000));
+                el.textContent=[Math.floor(left/60),left%60].map(n=>String(n).padStart(2,'0')).join(':');
+                if(!left)expired=true;
+            }
+            if(expired&&!busy)return refresh();
+            countdown=setTimeout(tick,1000);
+        }
+        tick();
     }
     async function save(action, fields) {
         if (busy || !valid()) return;
@@ -272,8 +292,8 @@ export function mountStaff(container, initialTeam, options={}) {
         form.querySelector('input:not(:disabled)').focus();
     }
     function render() {
-        const pending = p => p.bindings.some(b=>b.pending);
-        const list = data.profiles.sort((a,b)=>Number(pending(b))-Number(pending(a)));
+        const pending = p => p.pending_bind?2:Number(p.bindings.some(b=>b.pending));
+        const list = data.profiles.sort((a,b)=>pending(b)-pending(a));
         const labels = {request:data.morning?t('Desvincular y renovar clave','解绑并重置密码'):t('Solicitar baja del vínculo','申请解绑'), approve:t('Aprobar','批准解绑'),
             reject:t('Rechazar','驳回'),release:t('Desvincular',training?'解绑':'管理员解绑')};
         const btn = (key,label) => `<button type="button" class="btn btn-secondary btn-sm" data-action="${key}">${label}</button>`;
@@ -293,8 +313,9 @@ export function mountStaff(container, initialTeam, options={}) {
             ${lead?'':'<button data-approve class="btn btn-secondary btn-sm">Aprobar en lote</button>'}
             <strong data-selection aria-live="polite" translate="no"></strong>`}
             ${training && !data.pool_size ? '<p>Solicite al administrador que agregue cuentas de capacitación.</p>' : ''}
-            <div class="flex-between mb-3"  style="margin-top:16px"><strong>${list.length} ${t('personas','名员工')} ·
-            ${list.flatMap(p=>p.bindings).filter(b=>b.pending).length} ${t('pendientes','项待审批')}</strong>
+            <div class="flex-between mb-3"  style="margin-top:16px"><strong>${list.length} ${t('personas','名员工')}
+            ${training?'':` · ${t('Desvinculaciones pendientes','待审批解绑')} ${list.flatMap(p=>p.bindings).filter(b=>b.pending).length} ·
+            ${t('Segundas cuentas pendientes','待审批双号绑定')} ${list.filter(p=>p.pending_bind).length}`}</strong>
             ${lead?'':btn('new',t('Alta de empleado','新增员工'))}</div>
             ${lead?'':`<form class="card mb-3" style="padding:14px" hidden>
              <label>${t('Número único · permanente','唯一工号 · 保存后不可改')}<input required name="number" maxlength="40" pattern="[A-Za-z0-9][A-Za-z0-9_.\\-]{0,39}" class="form-control"></label>
@@ -309,12 +330,34 @@ export function mountStaff(container, initialTeam, options={}) {
         const choices = choicesFor(data.accounts);
         for (const p of list) {
             const row = $('tbody').insertRow();
-            row.dataset.search = [p.number,p.full_name,...p.bindings.map(b=>b.username)].join(' ').toLowerCase();
+            const q=p.pending_bind, second=!training&&p.bindings.length===1;
+            const action=second?'request_bind':'bind';
+            row.dataset.search = [p.number,p.full_name,q?.username,...p.bindings.map(b=>b.username)].join(' ').toLowerCase();
             const owner = data.leaders.find(l=>l.id===p.lead_id);
-            row.innerHTML = `<td><strong>${esc(p.number)}</strong></td><td>${esc(p.full_name)}
-                ${training||p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${lead ?
-                ((p.slot_count ?? p.bindings.length) >= 2?'2 / 2':choices?`<select class="form-control"><option value="">${t('Elegir cuenta','选择账户')}</option>${choices}</select>${btn('bind',t('Vincular','绑定'))}`:t('Sin cuentas libres','无空闲账户')) :
-                esc(owner?.username || '—')+' '+btn('edit',t('Editar','编辑'))}</td><td></td>`;
+            function assignment(){
+                if(!lead)return '<span translate="no">'+esc(owner?.username || '—')+'</span> '+btn('edit',t('Editar','编辑'));
+                if(q)return '';
+                if((p.slot_count ?? p.bindings.length)>=2)return '2 / 2';
+                if(!choices)return t('Sin cuentas libres','无空闲账户');
+                return `<select class="form-control"><option value="">${t('Elegir cuenta','选择账户')}</option>${choices}</select>
+                    ${btn(action,second?t('Solicitar 2.ª cuenta','申请绑定第 2 个'):t('Vincular','绑定'))}`;
+            }
+            row.innerHTML = `<td><strong translate="no">${esc(p.number)}</strong></td><td><span translate="no">${esc(p.full_name)}</span>
+                ${training||p.enabled?'':t(' · Inactivo',' · 已停用')}</td><td>${assignment()}</td><td></td>`;
+            if(q){
+                const bar=document.createElement('div');
+                bar.dataset.pendingBind='';
+                bar.className='absence-banner';
+                bar.innerHTML=`<strong translate="no">${esc(q.username)}</strong> ·
+                    ${t('Solicitante','申请人')} <span translate="no">${esc(q.requester)}</span>
+                    <b translate="no" data-bind-clock="${Number(q.expires_in_ms)}"></b>
+                    ${lead?btn('cancel_bind',t('Retirar','撤回')):
+                      btn('approve_bind',t('Aprobar','批准绑定'))+btn('reject_bind',t('Rechazar','驳回'))}`;
+                for(const button of bar.querySelectorAll('button')){
+                    button.onclick=()=>save(button.dataset.action,{request_id:q.id});
+                }
+                row.cells[2].append(bar);
+            }
             if(!lead||training) row.cells[0].insertAdjacentHTML('beforeend','<br>'+btn('files',t('Ver adjuntos','证件与照片')));
             if(!lead||training) row.querySelector('[data-action=files]').onclick=async()=>{
                 const {preview}=await import('./preview.js');
@@ -345,9 +388,9 @@ export function mountStaff(container, initialTeam, options={}) {
             for (const b of p.bindings) {
                 const area = document.createElement('div');
                 const actions = training ? ['release'] : lead ? (b.pending&&!data.morning?[]:['request']) : (b.pending?['approve','reject']:['release']);
-                area.innerHTML = `<strong>${esc(b.username)}</strong> · ${esc(formatDate(b.started_at))}
+                area.innerHTML = `<strong translate="no">${esc(b.username)}</strong> · ${esc(formatDate(b.started_at))}
                     ${training?'<span>Vinculada por</span> <span translate="no">'+esc(b.binder)+'</span>':''}
-                    ${b.pending?t('Pendiente','待审批')+' '+esc(b.requester):''}
+                    ${b.pending?t('Pendiente','待审批')+' <span translate="no">'+esc(b.requester)+'</span>':''}
                     ${actions.map(k=>btn(k,labels[k])).join(' ')}`;
                 row.cells[3].append(area);
                 for (const button of area.querySelectorAll('button')) button.onclick=()=>{
@@ -365,11 +408,11 @@ export function mountStaff(container, initialTeam, options={}) {
                 };
             }
             if (!lead) row.querySelector('[data-action=edit]').onclick=()=>edit(p);
-            const bind = row.querySelector('[data-action=bind]');
+            const bind = row.querySelector('[data-action='+action+']');
             if (bind) bind.onclick=()=>{
                 const select = row.querySelector('select');
                 if (select.value && confirm(p.number+' · '+p.full_name+' → '+select.selectedOptions[0].text+'?'))
-                    save('bind',{profile:p.id,account:Number(select.value)});
+                    save(action,{profile:p.id,account:Number(select.value)});
             };
         }
         if(!training){
@@ -381,6 +424,7 @@ export function mountStaff(container, initialTeam, options={}) {
                     const hit=Number(b.checked_in);
                     row.cells[4].children[j].dataset.hit=hit;
                     const label=document.createElement('label');
+                    label.translate=false;
                     label.style.whiteSpace='nowrap';
                     label.dataset.hit=hit;
                     if(!lead||!b.pending||data.morning){
@@ -396,6 +440,7 @@ export function mountStaff(container, initialTeam, options={}) {
                     label.append(' '+b.username);
                     left.append(label,document.createElement('br'));
                     const status=document.createElement('div');
+                    status.translate=false;
                     status.dataset.hit=hit;
                     status.textContent=b.username+' · '+(b.checkin_time_ve||t('Sin entrada','未打卡'));
                     const alert=alerts.get(b.id);
@@ -423,6 +468,9 @@ export function mountStaff(container, initialTeam, options={}) {
     if(manager)box.addEventListener('attendance',({detail})=>{
         if(!valid()||busy||journal||!data||!body.querySelector('tbody'))return;
         const items=detail.items.filter(r=>r.team_id===data.team);
+        const ids=rows=>rows.map(r=>r.id).sort().join(',');
+        const dual=detail.pending_bind_requests?.items.filter(r=>r.team_id===data.team);
+        if(dual && ids(dual)!==ids(data.profiles.map(p=>p.pending_bind).filter(Boolean)))return refresh();
         // Discard obsolete checkbox selections if a late check-in or a release changed the list.
         if(detail.work_date_ve!==data.work_date_ve ||
            JSON.stringify(items)!==JSON.stringify(data.no_checkin_alerts.items))refresh();

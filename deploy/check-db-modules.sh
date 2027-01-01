@@ -39,7 +39,7 @@ try:
     print("专用浏览器 desktop v1 字段、外键、索引与最小权限检查通过")
     print("工资逐日明细账 v3 字段、外键、索引与最小权限检查通过")
     print("分案与回款 v4 权限、规则冻结及去重索引检查通过")
-    print("档案 v9 全部字段、权限及索引契约通过")
+    print("档案 v10 全部字段、权限及索引契约通过")
     specs={
       'staff_duty_schedules':'team_id profile_id work_date_ve status updated_by updated_at',
       'staff_duty_change_requests':'id team_id profile_id lead_id work_date_ve previous_status requested_status reason status requested_by requested_at reviewed_by reviewed_at review_note',
@@ -53,6 +53,7 @@ try:
       'staff_lead_codes':'lead_id country code next_seq updated_by updated_at',
       'staff_invite_links':'id country recruiter_id',
       'staff_bindings':'id profile_id account_id slot bound_by started_at ended_at ended_by end_reason',
+      'staff_bind_requests':'id team_id profile_id account_id requested_by requested_at expires_at decision decided_by decided_at',
       'staff_requests':'id binding_id requested_by requested_at decision decided_by decided_at',
       'staff_documents':'profile_id field ciphertext version',
       'staff_document_log':'profile_id actor operation field occurred_at'}
@@ -72,6 +73,8 @@ try:
         ok=ok and not missing and grants==required
     for name,table,keys,predicate in [('staff_account','staff_bindings',['account_id'],'ended_at IS NULL'),
             ('staff_slot','staff_bindings',['profile_id','slot'],'ended_at IS NULL'),
+            ('staff_bind_req_profile','staff_bind_requests',['profile_id'],'decision IS NULL'),
+            ('staff_bind_req_account','staff_bind_requests',['account_id'],'decision IS NULL'),
             ('staff_pending','staff_requests',['binding_id'],'decision IS NULL'),
             ('staff_portal_user','staff_profiles',['portal_user_id'],'portal_user_id IS NOT NULL'),
             ('staff_change_one_pending','staff_profile_change_requests',['profile_id'],"status = 'pending'::text")]:
@@ -83,9 +86,9 @@ try:
         print(name,'唯一索引检查',good)
         ok=ok and good
     key=os.getenv('STAFF_DOCUMENT_KEY','')
-    print('档案字段、表权限和五项索引检查',ok)
+    print('档案字段、表权限和七项索引检查',ok)
     if not ok:
-        raise RuntimeError('Invalid staff v9 schema')
+        raise RuntimeError('Invalid staff v10 schema')
     print('证件密钥格式及分机密钥区分检查',bool(re.fullmatch('[a-fA-F0-9]{64}',key)) and key.lower()!=os.getenv('EXTENSION_KEY','').lower())
     db.rollback()
     db.close()

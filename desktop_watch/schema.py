@@ -14,8 +14,8 @@ def init(db, *, runtime=False):
         db.executescript(sql)
         db.commit()
         return
-    if not db.execute("SELECT max(version) FROM module_migrations WHERE module='staff' HAVING max(version)=9").fetchone():
-        raise ValueError('Expected staff v9')
+    if not db.execute("SELECT max(version) FROM module_migrations WHERE module='staff' HAVING max(version) IN (9,10)").fetchone():
+        raise ValueError('Expected staff v9/v10')
     ddl = sql.split('-- BEGIN DESKTOP\n')[1].split('-- END DESKTOP\n')[0]
     for statement in ddl.split(';'):
         if statement.strip():

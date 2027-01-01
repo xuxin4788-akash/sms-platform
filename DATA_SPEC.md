@@ -632,7 +632,13 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 - sms.impersonation 记录 IMPERSONATE_START 与 IMPERSONATE_END。来源 IP 优先采用 Nginx 覆写的 X-Real-IP。silent 为默认且不得携带非空备注，note 另记写操作的方法、路由模板、状态和双方身份。手动切回与退出登录仅记结束事件。备注单行最多 200 字，禁止输入敏感信息。日志不采集请求体、查询参数、密码、证件或令牌。业务审计按当前操作身份记录。
 - 分案规则表单和列表统一使用 Nombre de la regla（规则名称），联系人与员工继续使用 Nombre（姓名）。
 
-### 员工入职 staff v9
+### 员工入职 staff v10
+
+#### 正式员工第二个工作账户
+
+- 组长可为在职正式员工直接绑定首个工作账户。第二个账户须通过 `request_bind` 申请，由系统管理员或具备 users、manage 的本队管理员批准或驳回。原申请人可以撤回，不能自批。培训账户仍可直接绑定两个。
+- `staff_bind_requests` 按员工、账户分别限制为一条待审申请。占位不计入排班、出勤或工资。申请时间以 UTC 记录，满 10 分钟即失效。work-watch 每 15 秒扫描，绑定页读取和写入也会处理到期记录。离职、停用、转组时取消待审申请。
+- 批准时复核在职、风控、排班、组长与账号权限、账户空闲及仅一个有效绑定。成功后从批准时刻起计算新绑定，写入 same_day_assign，初始未打卡。管理员每 30 秒通过 `no-checkin-alerts?with_dual=1` 只读查询授权团队的未过期待审记录。
 
 #### 证件临时通过和复审
 
@@ -744,7 +750,7 @@ Data Agent 使用专属首页 Resumen de agentes 和有话务授权时的呼叫�
 
 ### 安装和访问
 
-- 依赖 staff v5/v6/v7/v8/v9。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在同一事务内新装八张表或将旧阶段字典和规则升级至 v4，在 `module_migrations` 保留版本 1、2、3 并登记版本 4。升级保留历史阶段 ID、分配记录和原规则版本。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
+- 依赖 staff v5/v6/v7/v8/v9/v10。仅由数据库所有者在批准的迁移窗口用 `psql -X -v ON_ERROR_STOP=1 -f deploy/install-cases.sql` 显式安装。脚本在同一事务内新装八张表或将旧阶段字典和规则升级至 v4，在 `module_migrations` 保留版本 1、2、3 并登记版本 4。升级保留历史阶段 ID、分配记录和原规则版本。Web 不自动安装，测试用 `cases.schema.init`。部署验收脚本调用 `cases.schema.contract()` 核验版本、不可变触发器、部分唯一索引和 sms_runtime 的 SELECT、INSERT、UPDATE 权限。禁止 DELETE、TRUNCATE 和转授。
 - `#/case-imports`、`#/users` 的阶段管理 与 `/api/cases/*` 共用授权。系统管理员必须选择团队，可跨团队逐一管理。团队管理员仅能操作自己的团队，要求账号启用未归档、`business_access` 归属一致、`case_import === true` 且具备 manage（沿用现有缺省授权）。仅系统管理员能在团队 Permisos 开关，沿用 access_history 审计。关闭后保留所有批次与版本。普通员工、组长、招聘和培训无权访问。
 - 所有查询按团队隔离，甲方代码在团队内唯一。甲方可编辑代号和名称，停用后默认隐藏，可重新启用。停用后拒绝新导入、新阶段分配及为该甲方新建规则（POST /api/cases/rules 返回 409），保留历史批次、规则、业绩与工资。币种和国家在创建时确定，避免旧金额更换口径。导入不写入通讯录、员工档案、发送流水或计费表，也不触发发送。
 
@@ -813,7 +819,7 @@ cases v4 沿用原有权限和既有数据。系统管理员必须指定团队�
 
 ### 存储与访问
 
-- 本模块提供实时查询，不做结算或转账。依赖 staff v5/v6/v7/v8/v9 和 cases v2、v3 或 v4。由数据库所有者显式执行 `deploy/install-payroll.sql`，在单事务内支持新装及 v1、v2 升级。module_migrations 保留 payroll 1、2，登记 3。已有组长配置默认为 points，金额原值不变，不回填出勤。重复安装保留各版本记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对七表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
+- 本模块提供实时查询，不做结算或转账。依赖 staff v5/v6/v7/v8/v9/v10 和 cases v2、v3 或 v4。由数据库所有者显式执行 `deploy/install-payroll.sql`，在单事务内支持新装及 v1、v2 升级。module_migrations 保留 payroll 1、2，登记 3。已有组长配置默认为 points，金额原值不变，不回填出勤。重复安装保留各版本记录。若仍存在 payroll_periods、payroll_entries、payroll_daily_items 任一旧表，契约检查拒绝通过，须由数据库所有者先清理旧版表。sms_runtime 对七表仅有 SELECT、INSERT、UPDATE，不得转授、删除、截断、建表、创建引用或触发器。
 - admin 指定团队，team_admin 须为本队活跃管理员且有 case_import、manage。写操作按用户 ID 升序锁操作人与团队并复验会话和授权。团队导出（含日薪模板）还要求 export。员工端要求有效 staff_member、完成首登改密、未拉黑并在 staff 允许的访问期限内，仅展示本人，隐藏作废项、调整 ID 和内部操作人。响应禁止缓存。
 - 每个 stage=confirmed 的员工每个 VE 日显示一行，包括无业务日及离职员工。时间戳存 naive UTC，业务日使用 America/Caracas。按周为 ISO 周一至周日（YYYY-Www），按半月为 1–15 日和 16 日至月末（YYYY-MM-H1/H2）。提供含本期在内的最近 26 期，也支持指定对齐起止日期，最多 16 天。周期只用于筛选，不创建周期实体或工资快照。同一天在两种查询中读取相同的绑定、裁定、调整和业务数据。**历史显示会随生效标准、激活规则、档案、绑定、阶段、委案、回款、裁定和调整变化。** 如需保留某次查询结果，可导出当次工作簿。
 

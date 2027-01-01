@@ -55,15 +55,47 @@ def expire_unbind_requests(db, now=None, *, team=None):
     ).rowcount
 
 
+BIND_REQUEST_TTL = timedelta(minutes=10)
+
+
+def expire_bind_requests(db, now=None, *, team=None, profile_id=None, account_id=None, request_id=None):
+    now = now or clock()
+    where = "q.decision IS NULL AND q.expires_at<=?"
+    args = [now]
+    for column, value in (('team_id', team), ('profile_id', profile_id),
+                          ('account_id', account_id), ('id', request_id)):
+        if value is not None:
+            where += f" AND q.{column}=?"
+            args.append(value)
+    query = f"SELECT q.id FROM staff_bind_requests q WHERE {where}"
+    if db.db_type == 'postgres':
+        query += " ORDER BY q.id FOR UPDATE OF q SKIP LOCKED"
+    elif not db.execute(query, args).fetchone():
+        return 0
+    return db.execute(f"""UPDATE staff_bind_requests SET decision='expired',decided_by=NULL,decided_at=?
+        WHERE decision IS NULL AND id IN ({query})""", (now, *args)).rowcount
+
+
+def cancel_bind_requests(db, now, *, profile_id=None, account_id=None, actor_id=None):
+    if profile_id is None and account_id is None:
+        raise ValueError('Missing binding scope')
+    return db.execute("""UPDATE staff_bind_requests SET decision='canceled',decided_by=?,decided_at=?
+        WHERE decision IS NULL AND (profile_id=? OR account_id=?)""",
+        (actor_id, now, profile_id, account_id)).rowcount
+
+
 def scan_expired_requests(db):
     try:
         if db.db_type == 'postgres':
             db.execute("SET LOCAL statement_timeout='3s'")
             db.execute("SET LOCAL lock_timeout='250ms'")
-        if expire_unbind_requests(db):
+        now = clock()
+        changed = expire_unbind_requests(db, now)
+        changed += expire_bind_requests(db, now)
+        if changed:
             db.commit()
     except Exception:
-        logging.getLogger(__name__).warning("Unbind request expiry deferred")
+        logging.getLogger(__name__).warning("Binding request expiry deferred")
     finally:
         db.rollback()
 

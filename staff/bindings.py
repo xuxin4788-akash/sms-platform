@@ -13,7 +13,7 @@ def lock_lifecycle(db, targets, *related):
             marks = ','.join('?' for _ in ids)
             rows = db.execute(f"""SELECT b.account_id FROM staff_bindings b
                 JOIN staff_profiles p ON p.id=b.profile_id AND p.stage='confirmed'
-                WHERE b.bound_by IN ({marks}) AND b.ended_at IS NULL""",tuple(ids)).fetchall()
+                WHERE p.lead_id IN ({marks}) AND b.ended_at IS NULL""",tuple(ids)).fetchall()
             result.update(r['account_id'] for r in rows)
         return result
     accounts = members()
@@ -24,6 +24,8 @@ def lock_lifecycle(db, targets, *related):
 
 def release(db, account, actor, reason, binding=None):
     """Caller holds the account lock. Keep closed assignments for future attribution."""
+    if reason == 'account_change':
+        handover.cancel_bind_requests(db, handover.clock(), account_id=account, actor_id=actor)
     row = db.execute('SELECT id FROM staff_bindings WHERE account_id=? AND ended_at IS NULL',
                      (account,)).fetchone()
     if not row or (binding and row['id'] != binding):
@@ -68,8 +70,17 @@ def release_training(db, team, actor):
 
 def release_roster(db, uid, actor, removed=None):
     """Only the originating lead's active links, never a read-only analyst's scope."""
-    rows = db.execute("""SELECT id,account_id FROM staff_bindings
-                         WHERE bound_by=? AND ended_at IS NULL""", (uid,)).fetchall()
+    # The second slot is bound by the approver, but belongs to the profile's lead.
+    rows = db.execute("""SELECT b.id,b.account_id FROM staff_bindings b
+        JOIN staff_profiles p ON p.id=b.profile_id WHERE b.ended_at IS NULL AND
+        ((p.stage='confirmed' AND p.lead_id=?) OR (p.stage='in_training' AND b.bound_by=?))""",
+        (uid, uid)).fetchall()
+    pending = db.execute("""SELECT account_id FROM staff_bind_requests
+        WHERE requested_by=? AND decision IS NULL ORDER BY account_id""", (uid,)).fetchall()
+    now = handover.clock()
+    for r in pending:
+        if removed is None or str(r['account_id']) in removed:
+            handover.cancel_bind_requests(db, now, account_id=r['account_id'], actor_id=actor)
     close_bindings(db, [r['id'] for r in rows if removed is None or str(r['account_id']) in removed],
                    actor, 'lead_removed')
 

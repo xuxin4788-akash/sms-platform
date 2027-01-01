@@ -1,4 +1,4 @@
-"""Install the same additive staff v9 schema in both test database engines."""
+"""Install the same additive staff v10 schema in both test database engines."""
 from pathlib import Path
 
 
@@ -7,8 +7,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy' / 'install-staff.sql'
 
 def contract():
     sql = SCRIPT.read_text().split('-- BEGIN STAFF CONTRACT')[1].split('-- END STAFF CONTRACT')[0]
-    if not all(name in sql for name in ('staff_duty_schedules','staff_duty_change_requests','staff_duty_one_pending','staff_handover_log','staff_handover_team_day','version=9','staff_recheck_date','due_date_ve','provisional_until_ve','staff_apply_capture_tokens','staff_apply_capture_link','staff_change_attachments','staff_correction_one_active','staff_change_identity_pending','staff_capture_tokens','staff_capture_profile')):
-        raise RuntimeError('Incomplete staff v9 contract')
+    if not all(name in sql for name in ('staff_bind_requests','staff_bind_req_profile','staff_bind_req_account','staff_bind_req_team_pending',
+            'staff_duty_schedules','staff_duty_change_requests','staff_duty_one_pending','staff_handover_log','staff_handover_team_day','version=10','staff_recheck_date','due_date_ve','provisional_until_ve','staff_apply_capture_tokens','staff_apply_capture_link','staff_change_attachments','staff_correction_one_active','staff_change_identity_pending','staff_capture_tokens','staff_capture_profile')):
+        raise RuntimeError('Incomplete staff v10 contract')
     return sql
 
 
@@ -152,7 +153,7 @@ def _check_capture(conn, fields):
     keys = {(r[3],r[2],r[4]) for r in conn.execute('PRAGMA foreign_key_list(staff_capture_tokens)')}
     idx = [(r[2],r[3]) for r in conn.execute('PRAGMA index_xinfo(staff_capture_profile)') if r[5]]
     ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='staff_capture_tokens'").fetchone()[0]
-    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=9
+    if (conn.execute("SELECT max(version) FROM module_migrations WHERE module='staff'").fetchone()[0]!=10
             or "CHECK(purpose IN ('payout_photo','portrait','front'))" not in ddl
             or columns('staff_capture_tokens')!=expected or any(requests[k]!=(kind,0) for k,kind in fields.items())
             or not {('id',),('token_hash',),('object_key',)} <= unique
@@ -165,7 +166,8 @@ def _check_corrections(conn, script):
     def normalized(sql):
         return ''.join(sql.replace('IF NOT EXISTS', '').split()).lower()
 
-    for name in ('staff_apply_capture_tokens','staff_apply_capture_link','staff_duty_schedules','staff_duty_change_requests','staff_duty_team_day',
+    for name in ('staff_bind_requests','staff_bind_req_profile','staff_bind_req_account','staff_bind_req_team_pending',
+                 'staff_apply_capture_tokens','staff_apply_capture_link','staff_duty_schedules','staff_duty_change_requests','staff_duty_team_day',
                  'staff_duty_one_pending','staff_duty_req_team','staff_profile_corrections','staff_change_attachments','staff_correction_one_active',
                  'staff_correction_team','staff_change_identity_pending','staff_change_attachment_field',
                  'staff_change_attachment_profile'):

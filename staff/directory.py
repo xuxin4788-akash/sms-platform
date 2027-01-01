@@ -1,4 +1,6 @@
 """Read the existing permission policies and return only permitted profiles and accounts."""
+from datetime import datetime, timedelta
+
 import access_policy
 import business_policy
 from . import handover
@@ -39,6 +41,34 @@ TRAINING = """stage='in_training' AND training_number IS NOT NULL AND EXISTS (
     SELECT 1 FROM users r WHERE r.id=staff_profiles.recruiter_id AND r.team_creator_id=?)"""
 
 
+def pending_binds(db, teams, now):
+    for i in range(0, len(teams), 400):
+        batch = teams[i:i+400]
+        marks = ','.join('?' for _ in batch)
+        rows = db.execute(f"""SELECT q.id,q.team_id,coalesce(nullif(trim(t.full_name),''),t.username) AS team_name,q.profile_id,
+            p.number AS employee_number,p.full_name,q.account_id,u.username,q.requested_by,
+            l.username AS requester,q.requested_at,q.expires_at
+            FROM staff_bind_requests q JOIN staff_profiles p ON p.id=q.profile_id AND p.team_id=q.team_id
+            JOIN users t ON t.id=q.team_id JOIN users u ON u.id=q.account_id AND u.team_creator_id=t.id
+            JOIN users l ON l.id=q.requested_by AND l.team_creator_id=t.id
+            WHERE q.team_id IN ({marks}) AND q.decision IS NULL AND q.expires_at>?
+            AND p.stage='confirmed' AND p.lead_id=l.id AND p.enabled=1 AND p.resigned_at IS NULL
+            AND u.role='team_member' AND u.is_active=1 AND u.deleted_at IS NULL
+            AND l.role='data_agent' AND l.is_active=1 AND l.deleted_at IS NULL
+            ORDER BY q.expires_at,q.id""", (*batch, now)).fetchall()
+        for row in rows:
+            expiry = datetime.fromisoformat(str(row['expires_at']))
+            yield dict(row, requested_at=str(row['requested_at']), expires_at=str(expiry),
+                       expires_in_ms=(expiry-now)//timedelta(milliseconds=1))
+
+
+def bind_alerts(db, teams, now):
+    keys = ('id','team_id','team_name','profile_id','employee_number','full_name',
+            'account_id','username','requester','expires_in_ms')
+    items = [{k:r[k] for k in keys} for r in pending_binds(db, teams, now)]
+    return dict(count=len(items), items=items)
+
+
 def directory(db, team, lead, training=False, *, now):
     scope = access_policy.lead_members(db,lead,team) if lead else None
     if training:
@@ -53,7 +83,7 @@ def directory(db, team, lead, training=False, *, now):
             if r['profile_id'] in profiles and r['account_id'] in scope:
                 profiles[r['profile_id']]['bindings'].append(dict(r,started_at=str(r['started_at'])))
     else:
-        profiles = {r['id']:dict(r, bindings=[]) for r in db.execute(
+        profiles = {r['id']:dict(r, bindings=[], pending_bind=None) for r in db.execute(
             """SELECT id,number,full_name,enabled,lead_id,revision FROM staff_profiles WHERE stage='confirmed' AND team_id=?"""
             + (' AND lead_id=? AND enabled=1' if lead else '') + ' ORDER BY number',
             (team,lead) if lead else (team,)).fetchall()}
@@ -66,10 +96,16 @@ def directory(db, team, lead, training=False, *, now):
                     ORDER BY b.started_at""",(handover.request_cutoff(now),team)).fetchall():
             if r['profile_id'] in profiles and (not lead or r['account_id'] in scope):
                 profiles[r['profile_id']]['bindings'].append(dict(r,started_at=str(r['started_at'])))
+        for r in pending_binds(db, [team], now):
+            if r['profile_id'] in profiles and (not lead or (r['requested_by']==lead and r['account_id'] in scope)):
+                profiles[r['profile_id']]['pending_bind'] = {k:r[k] for k in (
+                    'id','account_id','username','requested_by','requester','requested_at','expires_at','expires_in_ms')}
     free = []
     if lead:
         free = [dict(r) for r in db.execute("""SELECT u.id,u.username FROM users u
             WHERE u.team_creator_id=? AND u.is_active=1 AND u.deleted_at IS NULL AND u.role='team_member'
             AND NOT EXISTS (SELECT 1 FROM staff_bindings b WHERE b.account_id=u.id AND b.ended_at IS NULL)
-            ORDER BY u.username""",(team,)).fetchall() if r['id'] in scope]
+            AND NOT EXISTS (SELECT 1 FROM staff_bind_requests q WHERE q.account_id=u.id
+                            AND q.decision IS NULL AND q.expires_at>?)
+            ORDER BY u.username""",(team,now)).fetchall() if r['id'] in scope]
     return dict(pool_size=len(scope) if training else None, profiles=list(profiles.values()), accounts=free, leaders=[] if lead else leaders(db,team))

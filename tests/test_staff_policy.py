@@ -50,8 +50,15 @@ class Staff(base.PolicyTest):
         def bind(mid):
             return write('bind',profile=p['id'],account=mid)
         self.assertEqual(bind(accounts[0]),200)
+        self.assertEqual(bind(accounts[1]),409)
+        def reserve(mid):
+            return write('request_bind',profile=p['id'],account=mid)
         with ThreadPoolExecutor(2) as pool:
-            self.assertEqual(sorted(pool.map(bind,accounts[1:3])),[200,409])
+            self.assertEqual(sorted(pool.map(reserve,accounts[1:3])),[200,409])
+        def approve_second():
+            rid = read()['profiles'][-1]['pending_bind']['id']
+            self.assertEqual(write('approve_bind','manager',request_id=rid),200)
+        approve_second()
         self.assertEqual(write('bind',profile=p2['id'],account=accounts[0]),409)
         binding = read()['profiles'][1]['bindings'][0]
         details = dict(first,binding=binding['id'])
@@ -93,7 +100,8 @@ class Staff(base.PolicyTest):
 
         x,y = accounts[1:3]
         self.assertEqual(bind(x),200)
-        self.assertEqual(bind(y),200)
+        self.assertEqual(reserve(y),200)
+        approve_second()
         roster(analyst,[x,y],False)
         roster(analyst,[y],False)
         links = {b['account_id']:b for b in read()['profiles'][0]['bindings']}
@@ -212,10 +220,15 @@ class Handovers(base.PolicyTest):
                 full_name='=2+2',lead_id=lead)).status_code,200)
 
         def bind(*indices):
-            people=leader.get(url).json['profiles']
             for i in indices:
-                res=leader.post(url,json=dict(team=team,action='bind',profile=people[i//2]['id'],account=accounts[i]))
+                p=leader.get(url).json['profiles'][i//2]
+                action='request_bind' if p['bindings'] else 'bind'
+                res=leader.post(url,json=dict(team=team,action=action,profile=p['id'],account=accounts[i]))
                 self.assertEqual(res.status_code,200,res.data)
+                if action=='request_bind':
+                    rid=owner.get(url).json['profiles'][i//2]['pending_bind']['id']
+                    res=owner.post(url,json=dict(team=team,action='approve_bind',request_id=rid))
+                    self.assertEqual(res.status_code,200,res.data)
 
         def items():
             return [dict(profile=p['id'],account=b['account_id'],binding=b['id'],
@@ -387,3 +400,160 @@ class Handovers(base.PolicyTest):
             logs=db.execute("SELECT account_id,note FROM staff_handover_log WHERE event_type='no_checkin_unbind'").fetchall()
             self.assertTrue(any(r['account_id']==accounts[2] for r in logs))
             self.assertTrue(all(not r['note'] for r in logs))
+
+
+class SecondAccount(base.PolicyTest):
+    def check_policy(self, a):
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+        from test_payroll_policy import seed
+        from test_schedule_policy import client
+        from staff import handover, risk
+
+        ids = seed(a)
+        team, lead = ids['boss'], ids['lead']
+        staff = '/api/staff'
+        alerts = staff+'/bindings/no-checkin-alerts'
+        pid, other = 'a'*32, 'b'*32
+        clock = self.enterContext(patch('staff.handover.clock',return_value=datetime(2027,1,1,12)))
+        clients = {name:client(a,ids[name]) for name in ('lead','boss','admin','other')}
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_bindings SET ended_at='2026-12-31' WHERE id='three'")
+            for name in ('one','two','three'):
+                for cap in a.access_policy.MEMBER_BUNDLE:
+                    db.execute('INSERT INTO access_grants VALUES (?,?,?,?)',(lead,team,cap,str(ids[name])))
+            for key in (pid,other):
+                db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,lead_id,enabled,created_by,created_at)
+                    VALUES (?,?,'QA',?,?,1,?,'2026-12-01')""",(key,key[:4],team,lead,team))
+                db.execute("INSERT INTO staff_duty_schedules VALUES (?,?,'2027-01-01','duty',?,CURRENT_TIMESTAMP)",
+                           (team,key,lead))
+            db.commit()
+
+        def post(action, who='lead', status=200, **params):
+            r = clients[who].post(staff,json=dict(action=action,team=team,**params))
+            self.assertEqual(r.status_code,status,r.data)
+            return r.json
+
+        def profile(key=pid):
+            return next(p for p in clients['lead'].get(staff).json['profiles'] if p['id']==key)
+
+        def request(key=pid, name='two'):
+            result = post('request_bind',profile=key,account=ids[name])
+            self.assertTrue(result['bind_requested'])
+            self.assertEqual(result['expires_in_ms'],600000)
+            q = profile(key)['pending_bind']
+            self.assertEqual(q['username'],name)
+            self.assertNotIn(ids[name],[r['id'] for r in clients['lead'].get(staff).json['accounts']])
+            return q['id']
+
+        def decision(rid, expected, actor=None):
+            with a.app.app_context():
+                row = a.get_db().execute('SELECT * FROM staff_bind_requests WHERE id=?',(rid,)).fetchone()
+                self.assertEqual((row['decision'],row['decided_by']),(expected,actor))
+                self.assertEqual(row['decided_at'] is None,expected is None)
+
+        def end(key):
+            with a.app.app_context():
+                db = a.get_db()
+                db.execute("UPDATE staff_bindings SET ended_at=? WHERE profile_id=? AND ended_at IS NULL",
+                           (clock.return_value,key))
+                db.commit()
+
+        post('request_bind',status=409,profile=pid,account=ids['two'])
+        post('bind',profile=pid,account=ids['one'])
+        post('bind',status=409,profile=pid,account=ids['two'])
+        rid = request()
+        post('bind',status=409,profile=other,account=ids['two'])
+        post('request_bind',status=409,profile=pid,account=ids['three'])
+        post('bind',profile=other,account=ids['three'])
+        post('request_bind',status=409,profile=other,account=ids['two'])
+        for who in ('lead','other'):
+            post('approve_bind',who,403,request_id=rid)
+            post('reject_bind',who,403,request_id=rid)
+        post('cancel_bind','boss',403,request_id=rid)
+        get = clients['boss'].get
+        original = get(alerts).json
+        self.assertNotIn('pending_bind_requests',original)
+        extra = alerts+'?with_dual=1'
+        result = get(extra).json
+        dual = result.pop('pending_bind_requests')
+        self.assertEqual(result,original)
+        self.assertEqual(dual['count'],1)
+        self.assertEqual(set(dual['items'][0]),set(
+            'id team_id team_name profile_id employee_number full_name account_id username requester expires_in_ms'.split()))
+        self.assertEqual(clients['other'].get(extra).json['pending_bind_requests']['count'],0)
+        self.assertEqual(clients['other'].get(extra+'&team='+str(team)).status_code,403)
+        post('cancel_bind',request_id=rid)
+        decision(rid,'canceled',lead)
+        rid = request()
+        post('reject_bind','boss',request_id=rid)
+        decision(rid,'reject',team)
+
+        for action in ('approve_bind','cancel_bind','get','watch'):
+            rid = request()
+            clock.return_value += timedelta(minutes=10,seconds=int(action=='cancel_bind'))
+            self.assertEqual(get(extra).json['pending_bind_requests']['count'],0)
+            decision(rid,None)  # polling never writes
+            if action=='get':
+                self.assertIsNone(profile()['pending_bind'])
+            elif action=='watch':
+                with a.app.app_context():
+                    db = a.get_db()
+                    if db.db_type=='postgres':
+                        with a.app.app_context():
+                            locker = a.get_db()
+                            locker.execute('SELECT id FROM staff_bind_requests WHERE id=? FOR UPDATE',(rid,)).fetchone()
+                            db.execute("SET LOCAL lock_timeout='1s'")
+                            self.assertEqual(handover.expire_bind_requests(db,request_id=rid),0)
+                            locker.rollback()
+                    handover.scan_expired_requests(db)
+            else:
+                post(action,'lead' if action=='cancel_bind' else 'boss',409,request_id=rid)
+            decision(rid,'expired')
+
+        for check, failure in [('risk.check_profile',dict(side_effect=risk.BlockedApplicant())),
+                               ('schedule.effective_status',dict(return_value='off'))]:
+            rid = request()
+            with patch('staff.'+check,**failure):
+                post('approve_bind','boss',409,request_id=rid)
+            decision(rid,'canceled',team)
+        rid = request(other)
+        end(other)
+        post('approve_bind','boss',409,request_id=rid)
+        decision(rid,'canceled',team)
+        for enabled, owner in [(False,lead),(True,None)]:
+            post('bind',profile=other,account=ids['three'])
+            rid = request(other)
+            rev = profile(other)['revision']
+            end(other)
+            post('edit','boss',profile=other,revision=rev,full_name='B',enabled=enabled,lead_id=owner)
+            decision(rid,'canceled',team)
+            if not enabled:
+                post('edit','boss',profile=other,revision=rev+1,full_name='B',enabled=True,lead_id=lead)
+
+        rid = request()
+        post('approve_bind','admin',request_id=rid)
+        decision(rid,'approve',ids['admin'])
+        post('approve_bind','boss',409,request_id=rid)
+        self.assertEqual(len(profile()['bindings']),2)
+        post('bind',status=409,profile=pid,account=ids['three'])
+        with a.app.app_context():
+            db = a.get_db()
+            b = db.execute("SELECT * FROM staff_bindings WHERE profile_id=? AND slot=2",(pid,)).fetchone()
+            self.assertEqual((b['bound_by'],b['account_id']),(ids['admin'],ids['two']))
+            log = db.execute("""SELECT * FROM staff_handover_log WHERE to_profile_id=? AND account_id=?
+                                AND event_type='same_day_assign'""",(pid,ids['two'])).fetchone()
+            self.assertEqual((log['checked_in'],log['actor_id']),(0,ids['admin']))
+        clock.return_value += timedelta(seconds=1)
+        matrix = get(staff+'/schedule?week=2026-12-28').json
+        person = next(p for p in matrix['people'] if p['id']==pid)
+        self.assertEqual(person['days'][4]['accounts'],['one','two'])
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE staff_bindings SET ended_at=? WHERE profile_id=? AND slot=2",(clock.return_value,pid))
+            db.commit()
+        rid = request()
+        res = clients['boss'].post(staff+'/roster/'+pid+'/resign',json=dict(reason='left',revision=profile()['revision']))
+        self.assertEqual(res.status_code,200,res.data)
+        decision(rid,'canceled',team)

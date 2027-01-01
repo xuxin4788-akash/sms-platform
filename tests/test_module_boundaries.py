@@ -456,7 +456,7 @@ with ExitStack() as stack:
                 for table in ('staff_capture_tokens', 'staff_profile_change_requests'):
                     text = text.replace('SELECT count(*) FROM ' + table, '', 1)
             self.assertNotRegex(text,
-                r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|documents|document_log|review_log|invite_links|lead_codes|sequences|blacklist|attachments|apply_rate|capture_tokens|apply_capture_tokens|profile_change_requests|profile_corrections|change_attachments|duty_schedules|duty_change_requests)\b',
+                r'(?i)\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+staff_(?:bindings|profiles|requests|bind_requests|documents|document_log|review_log|invite_links|lead_codes|sequences|blacklist|attachments|apply_rate|capture_tokens|apply_capture_tokens|profile_change_requests|profile_corrections|change_attachments|duty_schedules|duty_change_requests)\b',
                 f'{source.name} must use staff interfaces')
 
 

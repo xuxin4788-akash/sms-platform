@@ -6,15 +6,19 @@ from uuid import uuid4
 
 from flask import g, jsonify, request
 
-from . import application, risk, handover, shift_api, reviews, schedule
+from . import application, risk, handover, shift_api, reviews, schedule, dual
 from .bindings import release
-from .directory import TRAINING, directory, leaders, teams
+from .directory import TRAINING, bind_alerts, directory, leaders, teams
 from access_policy import lead_members
 
 
 FIELDS = {
     'create': {'number','full_name','lead_id'},
     'edit': {'profile','revision','full_name','lead_id','enabled'},
+    'request_bind': {'profile','account'},
+    'cancel_bind': {'request_id'},
+    'approve_bind': {'request_id'},
+    'reject_bind': {'request_id'},
     'bind': {'profile','account'},
     'request': {'profile','account','binding'},
     'release': {'profile','account','binding'},
@@ -51,7 +55,11 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
                 scope = [t['id'] for t in options if selected is None or str(t['id'])==selected]
                 if not scope:
                     return denied
-                return shift_api.private(jsonify(handover.overdue_no_checkin(db,scope,handover.clock())))
+                now = handover.clock()
+                result = handover.overdue_no_checkin(db,scope,now)
+                if request.args.get('with_dual')=='1':
+                    result['pending_bind_requests'] = bind_alerts(db,scope,now)
+                return shift_api.private(jsonify(result))
             team = str(options[0]['id']) if selected is None else selected
             if team not in {str(t['id']) for t in options}:
                 return denied
@@ -59,8 +67,11 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
             if request.path.startswith('/api/staff/handover-log'):
                 return shift_api.journal(db,user,team,request.path.endswith('/export'))
             now = handover.clock()
-            if not training and handover.expire_unbind_requests(db, now, team=team):
-                db.commit()
+            if not training:
+                changed = handover.expire_unbind_requests(db, now, team=team)
+                changed += handover.expire_bind_requests(db, now, team=team)
+                if changed:
+                    db.commit()
             result = directory(db,team,lead,training,now=now)
             if not training:
                 day, cutoff = handover.boundary(now)
@@ -102,17 +113,19 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
         if training:
             if action not in ('bind','release'):
                 return denied
-        elif bool(lead) != (action in ('bind','request')):
+        elif 'request_id' not in data and bool(lead) != (action in ('bind','request_bind','request')):
             return denied
         for key in ('account','team','revision','lead_id'):
             if key in data and not (key=='lead_id' and data[key] is None):
                 if type(data[key]) != int or not 0 < data[key] < 2**31:
                     return invalid
-        for key in ('profile','binding','pending'):
+        for key in ('profile','binding','pending','request_id'):
             if key in data and (not isinstance(data[key],str) or not re.fullmatch('[a-f0-9]{32}',data[key])):
                 return invalid
         if team not in {t['id'] for t in teams(db,user,permissions)}:
             return denied
+        if 'request_id' in data:
+            return dual.decide(db,user,permissions,team,data['request_id'],action)
         # Match grant editor lock order. Re-check scope after waiting.
         lock_users(db, *actor_lock_ids(user), team, data.get('account'), data.get('lead_id'))
         current = verify_actor(db, user)
@@ -192,9 +205,12 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
                     return stale
                 if owner != profile['lead_id'] or not data['enabled']:
                     schedule.cancel_pending(db, user['id'], now, profile_id=pid)
-        elif action=='bind':
-            if not training and not profile['enabled']:
+                    handover.cancel_bind_requests(db, now, profile_id=pid, actor_id=uid)
+        elif action in ('bind','request_bind'):
+            if not training and (not profile['enabled'] or profile['resigned_at']):
                 return denied
+            handover.expire_bind_requests(db,now,profile_id=pid)
+            handover.expire_bind_requests(db,now,account_id=account)
             day = handover.boundary(now)[0]
             if not training and day>=schedule.SCHEDULE_ENFORCE_FROM:
                 status = schedule.effective_status(db,profile,day)
@@ -203,17 +219,20 @@ def install(app, get_db, login_required, lock, permissions, write_ruling):
                 if not status:
                     raise risk.StaffError(409,'Sin horario aprobado para hoy / 今日未排班，请组长提交补报审批后再绑定')
             risk.check_profile(db,profile)
-            slots = {r['slot'] for r in db.execute(
-                'SELECT slot FROM staff_bindings WHERE profile_id=? AND ended_at IS NULL',(pid,)).fetchall()}
+            slots = dual.active_slots(db,pid)
             if len(slots)>=2:
                 return jsonify(error='Máximo dos cuentas / 每人最多两个账户'),409
-            if not db.execute("""INSERT INTO staff_bindings(id,profile_id,account_id,slot,bound_by,started_at)
-                    VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-                    (uuid4().hex,pid,account,2 if 1 in slots else 1,uid,now)).rowcount:
+            if not training and action=='bind' and slots:
+                return jsonify(error='Solicite aprobación para la segunda cuenta / 已有 1 个绑定账户，绑定第 2 个需提交管理员审批'),409
+            if db.execute("SELECT 1 FROM staff_bind_requests WHERE account_id=? AND decision IS NULL",
+                          (account,)).fetchone():
+                return jsonify(error='Cuenta reservada / 账户已被待审申请占用'),409
+            if action=='request_bind':
+                if len(slots)!=1:
+                    return stale
+                return dual.reserve(db,profile,account,uid,now)
+            if not dual.assign(db,profile,account,slots,uid,now):
                 return stale
-            if not training:
-                handover.record(db,dict(team_id=team,lead_id=lead,profile_id=pid,account_id=account),
-                                uid,'same_day_assign',now,False)
         else:
             # Only training releases reach here. They do not rotate formal work accounts.
             bid = data['binding']

@@ -174,6 +174,23 @@ CREATE TABLE IF NOT EXISTS staff_bindings (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS staff_account ON staff_bindings(account_id) WHERE ended_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS staff_slot ON staff_bindings(profile_id,slot) WHERE ended_at IS NULL;
+CREATE TABLE IF NOT EXISTS staff_bind_requests (
+    id TEXT PRIMARY KEY NOT NULL,
+    team_id INTEGER NOT NULL REFERENCES users(id),
+    profile_id TEXT NOT NULL REFERENCES staff_profiles(id),
+    account_id INTEGER NOT NULL REFERENCES users(id),
+    requested_by INTEGER NOT NULL REFERENCES users(id),
+    requested_at TIMESTAMP NOT NULL,
+    expires_at TIMESTAMP NOT NULL,
+    decision TEXT CHECK(decision IN ('approve','reject','expired','canceled')),
+    decided_by INTEGER REFERENCES users(id),
+    decided_at TIMESTAMP,
+    CHECK ((decision IS NULL AND decided_by IS NULL AND decided_at IS NULL)
+        OR (decision IS NOT NULL AND decided_at IS NOT NULL AND (decision<>'expired' OR decided_by IS NULL)))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS staff_bind_req_profile ON staff_bind_requests(profile_id) WHERE decision IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS staff_bind_req_account ON staff_bind_requests(account_id) WHERE decision IS NULL;
+CREATE INDEX IF NOT EXISTS staff_bind_req_team_pending ON staff_bind_requests(team_id, expires_at) WHERE decision IS NULL;
 CREATE TABLE IF NOT EXISTS staff_requests (
     id TEXT PRIMARY KEY, binding_id TEXT NOT NULL REFERENCES staff_bindings(id),
     requested_by INTEGER NOT NULL REFERENCES users(id), requested_at TIMESTAMP NOT NULL,
@@ -300,6 +317,7 @@ CREATE TABLE IF NOT EXISTS staff_apply_capture_tokens (
 CREATE INDEX IF NOT EXISTS staff_apply_capture_link ON staff_apply_capture_tokens(invite_link_id,created_at DESC);
 INSERT INTO module_migrations(module,version) VALUES ('staff',8) ON CONFLICT(module,version) DO NOTHING;
 INSERT INTO module_migrations(module,version) VALUES ('staff',9) ON CONFLICT(module,version) DO NOTHING;
+INSERT INTO module_migrations(module,version) VALUES ('staff',10) ON CONFLICT(module,version) DO NOTHING;
 -- END SHARED SCHEMA
 -- PG INVARIANTS
 ALTER TABLE staff_profiles
@@ -367,12 +385,14 @@ REVOKE ALL ON staff_handover_log FROM PUBLIC,sms_runtime;
 GRANT SELECT, INSERT ON staff_handover_log TO sms_runtime;
 REVOKE ALL ON staff_duty_schedules,staff_duty_change_requests FROM PUBLIC,sms_runtime;
 GRANT SELECT, INSERT, UPDATE ON staff_duty_schedules,staff_duty_change_requests TO sms_runtime;
+REVOKE ALL ON staff_bind_requests FROM PUBLIC,sms_runtime;
+GRANT SELECT, INSERT, UPDATE ON staff_bind_requests TO sms_runtime;
 -- BEGIN STAFF CONTRACT
 DO $contract$
 DECLARE problem text;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=9)
-       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>9) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version=10)
+       OR EXISTS (SELECT 1 FROM public.module_migrations WHERE module='staff' AND version>10) THEN
         RAISE EXCEPTION 'Unexpected staff migration version';
     END IF;
     IF (SELECT array_agg(attname::text||':'||format_type(atttypid,atttypmod)||
@@ -511,7 +531,7 @@ BEGIN
         WHERE adrelid='public.staff_profile_change_requests'::regclass AND
         ((attname='request_kind' AND pg_get_expr(adbin,adrelid)='''self_change''::text')
         OR (attname='previous_meta_json' AND pg_get_expr(adbin,adrelid)='''{}''::text')))<>2 THEN
-        RAISE EXCEPTION 'Invalid staff v9 duty or correction contract';
+        RAISE EXCEPTION 'Invalid staff v10 duty or correction contract';
     END IF;
     IF (SELECT count(*) FROM pg_attribute WHERE attrelid='public.staff_profiles'::regclass AND NOT attisdropped
         AND attnotnull=(attname='id_recheck_note') AND
@@ -548,6 +568,7 @@ BEGIN
         ('staff_attachments','id profile_id field storage object_key mime size_bytes sha256 version uploaded_by uploaded_at deleted_at deleted_by','SELECT INSERT UPDATE'),
         ('staff_profiles','id country portal_user_id payout_method payout_account payout_confirmed_at resigned_at resign_reason resigned_by portal_access_until number full_name team_id lead_id enabled revision created_by created_at stage recruiter_id invite_link_id training_number phone_hash identity_hash contact_phone source notes updated_at training_issued_at confirmed_at rejected_at reject_reason email first_names last_names residence_state power_backup power_backup_other age avail_9_to_6 has_stable_internet has_android has_computer id_recheck_due_ve id_recheck_note id_recheck_by id_recheck_set_at','SELECT INSERT UPDATE'),
         ('staff_bindings','id profile_id account_id slot bound_by started_at ended_at ended_by end_reason','SELECT INSERT UPDATE'),
+        ('staff_bind_requests','id team_id profile_id account_id requested_by requested_at expires_at decision decided_by decided_at','SELECT INSERT UPDATE'),
         ('staff_requests','id binding_id requested_by requested_at decision decided_by decided_at','SELECT INSERT UPDATE'),
         ('staff_documents','profile_id field ciphertext version','SELECT INSERT UPDATE'),
         ('staff_document_log','profile_id actor operation field occurred_at','INSERT'),
@@ -571,7 +592,7 @@ BEGIN
         SELECT FROM pg_attribute WHERE attrelid='public.users'::regclass AND attname='must_change_password' AND attnotnull AND NOT attisdropped)
        OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.staff_lead_codes'::regclass AND contype='p'
            AND pg_get_constraintdef(oid)='PRIMARY KEY (lead_id, country)') THEN
-        RAISE EXCEPTION 'Invalid staff v9 runtime or portal contract';
+        RAISE EXCEPTION 'Invalid staff v10 runtime or portal contract';
     END IF;
     IF (SELECT count(*) FROM pg_constraint WHERE conrelid='public.staff_profiles'::regclass
         AND convalidated AND contype='c' AND conname IN ('staff_stage','staff_confirmed','staff_disabled','staff_trained',
@@ -605,6 +626,9 @@ BEGIN
         ('staff_bindings',ARRAY['id'],''),
         ('staff_bindings',ARRAY['account_id'],'(ended_at IS NULL)'),
         ('staff_bindings',ARRAY['profile_id','slot'],'(ended_at IS NULL)'),
+        ('staff_bind_requests',ARRAY['id'],''),
+        ('staff_bind_requests',ARRAY['profile_id'],'(decision IS NULL)'),
+        ('staff_bind_requests',ARRAY['account_id'],'(decision IS NULL)'),
         ('staff_requests',ARRAY['id'],''),
         ('staff_requests',ARRAY['binding_id'],'(decision IS NULL)'),
         ('staff_documents',ARRAY['profile_id','field'],'')
@@ -620,6 +644,24 @@ BEGIN
         AND contype='c' AND convalidated AND pg_get_expr(conbin,conrelid)='(slot = ANY (ARRAY[1, 2]))') THEN
         RAISE EXCEPTION 'Missing two account limit';
     END IF;
+    IF (SELECT array_agg(attname::text||':'||format_type(atttypid,atttypmod)||
+            CASE WHEN attnotnull THEN '!' ELSE '' END ORDER BY attnum)
+        FROM pg_attribute WHERE attrelid='public.staff_bind_requests'::regclass AND attnum>0 AND NOT attisdropped)
+        IS DISTINCT FROM ARRAY['id:text!','team_id:integer!','profile_id:text!','account_id:integer!','requested_by:integer!',
+            'requested_at:timestamp without time zone!','expires_at:timestamp without time zone!','decision:text',
+            'decided_by:integer','decided_at:timestamp without time zone']
+        OR EXISTS (SELECT FROM (VALUES
+            ('staff_bind_req_profile',ARRAY['profile_id'],true),
+            ('staff_bind_req_account',ARRAY['account_id'],true),
+            ('staff_bind_req_team_pending',ARRAY['team_id','expires_at'],false)
+        ) e(idx,cols,uniq) WHERE NOT EXISTS (
+            SELECT FROM pg_index i WHERE i.indexrelid=to_regclass('public.'||idx)
+            AND i.indrelid='public.staff_bind_requests'::regclass AND i.indisvalid AND i.indisready
+            AND i.indisunique=uniq AND i.indimmediate AND pg_get_expr(i.indpred,i.indrelid)='(decision IS NULL)'
+            AND ARRAY(SELECT pg_get_indexdef(i.indexrelid,n,true) FROM generate_series(1,i.indnkeyatts) n)=cols))
+        OR has_any_column_privilege('sms_runtime','public.staff_bind_requests',
+            'REFERENCES,SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION,UPDATE WITH GRANT OPTION')
+    THEN RAISE EXCEPTION 'Invalid staff v10 binding approval contract'; END IF;
 END $contract$;
 -- END STAFF CONTRACT
 COMMIT;

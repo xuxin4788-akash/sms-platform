@@ -797,47 +797,53 @@ let attendanceTimer, attendanceSeq=0;
 function clearAttendance(){
     clearTimeout(attendanceTimer);
     ++attendanceSeq;
-    document.querySelector('[data-absence-count]')?.remove();
-    document.querySelector('[data-absence-dashboard]')?.remove();
+    clearAttendanceBadges();
 }
-function drawAttendance({count,items}){
+function clearAttendanceBadges(){
+    document.querySelectorAll('[data-absence-count],[data-dual-count],[data-absence-dashboard],[data-dual-dashboard]').forEach(el=>el.remove());
+}
+function drawAttendance(result){
     const menu=document.querySelector('[data-personnel="staff-roster"]');
     const dashboard=document.querySelector('[data-attendance-slot]');
-    document.querySelector('[data-absence-count]')?.remove();
-    dashboard?.replaceChildren();
-    if(!count)return;
-    const badge=document.createElement('b');
-    badge.dataset.absenceCount='';
-    badge.className='absence-badge';
-    badge.textContent=count;
-    badge.title=smsText('Sin fichar 09:30 VE','09:30 VE 未打卡');
-    menu?.append(badge);
-    if(!dashboard)return;
-    const card=document.createElement('section');
-    card.dataset.absenceDashboard='';
-    card.className='absence-banner';
-    card.translate=false;
-    const heading=document.createElement('strong');
-    heading.textContent=smsText('Cuentas sin fichar a las 09:30 VE','09:30 VE 未打卡账号')+' · '+count;
-    card.append(heading);
-    const groups=new Map();
-    for(const item of items){
-        if(!groups.has(item.team_id))groups.set(item.team_id,[]);
-        groups.get(item.team_id).push(item);
+    clearAttendanceBadges();
+    draw(result,false);
+    if(result.pending_bind_requests)draw(result.pending_bind_requests,true);
+    function draw({count,items},dual){
+        if(!count)return;
+        const badge=document.createElement('b');
+        badge.dataset[dual?'dualCount':'absenceCount']='';
+        badge.className='absence-badge';
+        const title=smsText('Segundas cuentas pendientes','待审批双号绑定');
+        badge.textContent=dual?smsText('2ª','双号')+' · '+count:count;
+        badge.title=dual?title:smsText('Sin fichar 09:30 VE','09:30 VE 未打卡');
+        menu?.append(badge);
+        if(!dashboard)return;
+        const card=document.createElement('section');
+        card.dataset[dual?'dualDashboard':'absenceDashboard']='';
+        card.className='absence-banner';
+        card.translate=false;
+        const heading=document.createElement('strong');
+        heading.textContent=(dual?title:smsText('Cuentas sin fichar a las 09:30 VE','09:30 VE 未打卡账号'))+' · '+count;
+        card.append(heading);
+        const groups=new Map();
+        for(const item of items){
+            if(!groups.has(item.team_id))groups.set(item.team_id,[]);
+            groups.get(item.team_id).push(item);
+        }
+        for(const [team,rows] of groups){
+            const line=document.createElement('div'),summary=document.createElement('span');
+            summary.textContent=rows[0].team_name+' ('+rows.length+') · '+rows.slice(0,4).map(r=>
+                r.employee_number+' '+r.full_name+' ('+r.username+')'+(r.late_checkin_ve?
+                    smsText(' · Entrada tardía ',' · 迟到已上线 ')+r.late_checkin_ve:'')).join(', ')+(rows.length>4?' …':'');
+            const link=document.createElement('a');
+            link.className='btn btn-danger btn-sm';
+            link.href='#/staff-roster?bindings='+team;
+            link.textContent=smsText('Revisar cuentas de trabajo','前往工作账号绑定处理');
+            line.append(summary,link);
+            card.append(line);
+        }
+        dashboard.append(card);
     }
-    for(const [team,rows] of groups){
-        const line=document.createElement('div'),summary=document.createElement('span');
-        summary.textContent=rows[0].team_name+' ('+rows.length+') · '+rows.slice(0,4).map(r=>
-            r.employee_number+' '+r.full_name+' ('+r.username+')'+(r.late_checkin_ve?
-                smsText(' · Entrada tardía ',' · 迟到已上线 ')+r.late_checkin_ve:'')).join(', ')+(rows.length>4?' …':'');
-        const link=document.createElement('a');
-        link.className='btn btn-danger btn-sm';
-        link.href='#/staff-roster?bindings='+team;
-        link.textContent=smsText('Revisar cuentas de trabajo','前往工作账号绑定处理');
-        line.append(summary,link);
-        card.append(line);
-    }
-    dashboard.append(card);
 }
 async function refreshAttendance(){
     clearTimeout(attendanceTimer);
@@ -845,7 +851,7 @@ async function refreshAttendance(){
     if(!viewer?.staff_roster || !['admin','team_admin'].includes(viewer.role))return clearAttendance();
     if(document.hidden)return;
     try{
-        const result=await api('/api/staff/bindings/no-checkin-alerts');
+        const result=await api('/api/staff/bindings/no-checkin-alerts?with_dual=1');
         if(seq!==attendanceSeq||state.user!==viewer)return;
         drawAttendance(result);
         document.querySelector('[data-attendance]')?.dispatchEvent(new CustomEvent('attendance',{detail:result}));

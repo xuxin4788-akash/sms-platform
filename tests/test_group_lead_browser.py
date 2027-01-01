@@ -1,4 +1,5 @@
 """Use a temporary database and independent manager and lead browsers."""
+import re
 import shutil
 import threading
 import unittest
@@ -179,12 +180,35 @@ class GroupLeadBrowser(unittest.TestCase):
             page.select_option('dialog tbody select',str(ids['worker']))
             page.click('[data-action=bind]')
             expect(page.locator('dialog [data-pick]')).to_have_count(1)
-            page.select_option('dialog tbody select',str(spare))
-            page.click('[data-action=bind]')
+            for decision in ('reject_bind','approve_bind'):
+                page.select_option('dialog tbody select',str(spare))
+                page.click('[data-action=request_bind]')
+                expect(page.locator('[data-bind-clock]')).to_have_text(re.compile(r'09:5[0-9]'))
+                manager.evaluate("window.dispatchEvent(new Event('staff-bindings-changed'))")
+                expect(manager.locator('[data-dual-count]')).to_have_text('2ª · 1')
+                expect(manager.locator('[data-pending-bind]')).to_contain_text('spare')
+                if decision=='reject_bind':
+                    editor.click('[data-page=dashboard]')
+                    banner=editor.locator('[data-dual-dashboard]')
+                    expect(banner).to_contain_text('Segundas cuentas pendientes')
+                    expect(banner.locator('a')).to_have_attribute('href',f'#/staff-roster?bindings={ids["boss"]}')
+                manager.locator('[data-pick]').check()
+                with manager.expect_response('**/no-checkin-alerts?with_dual=1'):
+                    manager.evaluate("window.dispatchEvent(new Event('staff-bindings-changed'))")
+                expect(manager.locator('[data-pick]')).to_be_checked()
+                manager.click('[data-action='+decision+']')
+                expect(manager.locator('[data-dual-count]')).to_have_count(0)
+                expect(manager.locator('[data-pending-bind]')).to_have_count(0)
+                page.click('dialog [data-refresh]')
+                expect(page.locator('[data-pending-bind]')).to_have_count(0)
             expect(page.locator('dialog [data-pick]')).to_have_count(2)
             page.locator('dialog td div').filter(has_text='worker').locator('[data-action=request]').click()
             page.locator('dialog tbody',has_text='Pendiente').wait_for()
-            self.enterContext(patch('staff.handover.checkins',return_value={spare:'09:00'}))
+            with a.app.app_context():
+                db=a.get_db()
+                ms=(datetime(2026,12,24,14)-datetime(1970,1,1)).days*86400000+14*3600000
+                db.execute("INSERT INTO work_activity_mark VALUES (?,?,?,?,'start','')",(spare,ids['boss'],ms,ms))
+                db.commit()
             manager.click('dialog [data-refresh]')
             picks=manager.locator('dialog [data-pick]')
             all_accounts=manager.locator('dialog [data-select-all]')
@@ -228,7 +252,7 @@ class GroupLeadBrowser(unittest.TestCase):
             manager.click('[data-approve]')
             expect(manager.locator('dialog [role=alert]')).to_have_text('No hay solicitudes pendientes en la selección.')
             page.click('dialog [data-refresh]')
-            page.locator('[data-action=bind]').wait_for()
+            page.locator('[data-action=request_bind]').wait_for()
             page.click('dialog [data-close]')
             manager.click('dialog [data-close]')
             manager.click(f'button[onclick="showPermModal({ids["lead"]})"]')

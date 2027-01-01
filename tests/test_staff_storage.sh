@@ -33,6 +33,16 @@ contract() {
         PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
 }
 contract
+# Recreate the v9 boundary, then upgrade twice with real runtime privileges.
+query -c "DROP TABLE staff_bind_requests; DELETE FROM module_migrations WHERE module='staff' AND version=10"
+[[ $(query -c "SELECT max(version) FROM module_migrations WHERE module='staff'") == 9 ]]
+for pass in 1 2; do query <deploy/install-staff.sql; contract; done
+query -c 'GRANT DELETE ON staff_bind_requests TO sms_runtime'
+if contract 2>"$tmp/error"; then exit 1; fi
+query -c 'REVOKE DELETE ON staff_bind_requests FROM sms_runtime; DROP INDEX staff_bind_req_account'
+if contract 2>"$tmp/error"; then exit 1; fi
+query <deploy/install-staff.sql
+contract
 # Emulate a v2 database that already contains a pending application.
 query <<'SQL'
 ALTER TABLE staff_profiles DROP COLUMN email, DROP COLUMN first_names, DROP COLUMN last_names,
@@ -159,3 +169,8 @@ done
 [[ $(query -c "SELECT count(*),max(version) FROM module_migrations WHERE module='cases'") == '4|4' ]]
 [[ $(query -c "SELECT name,is_active FROM case_rule_versions WHERE id='historic'") == 'Historic|t' ]]
 echo "Cases v4 and payroll v3 runtime contracts OK"
+for pass in 1 2; do query <deploy/install-desktop.sql; done
+python -c 'from desktop_watch.schema import contract; print(contract())' |
+    PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
+contract
+echo "Staff v10 and desktop v1 runtime contracts OK"

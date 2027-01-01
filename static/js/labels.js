@@ -1,5 +1,12 @@
 // Original UI copy -> translation in the other language. No remote translation service.
 window.panelLabels = {
+  'Una cuenta por persona. La segunda requiere aprobación y se rechaza tras 10 minutos sin respuesta. Al desvincular se renueva la contraseña y se cierra la sesión.': '默认每人绑定 1 个账户。第 2 个账户需管理员审批，10 分钟无回复自动驳回。解绑生效时自动改密并踢下线。',
+  'Solicitar 2.ª cuenta': '申请绑定第 2 个',
+  'Segundas cuentas pendientes': '待审批双号绑定',
+  'Desvinculaciones pendientes': '待审批解绑',
+  'Solicitante': '申请人',
+  'Retirar': '撤回',
+  '2ª': '双号',
   'Nueva versión disponible': '发现新版本',
   'Descargar actualización': '下载更新',
   'Más tarde': '稍后',

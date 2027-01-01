@@ -12,7 +12,7 @@ import business_policy
 from auth.passwords import hash_password
 from core.spreadsheet import attachment
 from database.locks import lock_users
-from . import rechecks, accounts, application, rate_limit, risk, workflow, schedule
+from . import rechecks, accounts, application, rate_limit, risk, workflow, schedule, handover
 from .bindings import close_bindings
 from .directory import teams, leaders
 from .risk import StaffError
@@ -469,7 +469,9 @@ def install(app,get_db,login_required,permissions):
                     raise StaffError(409,'Desvincule primero / 请先解除工作账户绑定')
                 if lead and lead not in {r['id'] for r in leaders(db,p['team_id'])}:
                     raise StaffError(403)
-                schedule.cancel_pending(db, g.user['id'], datetime.utcnow(), profile_id=pid)
+                now = handover.clock()
+                schedule.cancel_pending(db, g.user['id'], now, profile_id=pid)
+                handover.cancel_bind_requests(db, now, profile_id=pid, actor_id=g.user['id'])
                 extra['lead_id'] = lead
         if 'full_name' in data:
             extra['full_name'] = application.required(data.pop('full_name'),100)
@@ -535,6 +537,7 @@ def install(app,get_db,login_required,permissions):
             if not isinstance(ids,list) or any(type(i) is not int for i in ids) or sorted(ids)!=sorted(bindings):
                 raise StaffError(409,'Actualice los datos / 绑定已变更，请刷新')
         now = datetime.utcnow()
+        handover.cancel_bind_requests(db, handover.clock(), profile_id=pid, actor_id=g.user['id'])
         requests_api.close_all(db,p,now)
         schedule.cancel_pending(db, g.user['id'], now, profile_id=pid)
         close_bindings(db,list(bindings.values()),g.user['id'],'resigned')

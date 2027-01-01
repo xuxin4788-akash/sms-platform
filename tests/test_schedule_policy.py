@@ -580,7 +580,7 @@ class Upgrade(base.PolicyTest):
                 db.execute("SELECT max(version) v FROM module_migrations WHERE module='staff'").fetchone()[
                     'v'
                 ],
-                9,
+                10,
             )
 
 
