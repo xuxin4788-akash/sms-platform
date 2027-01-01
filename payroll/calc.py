@@ -195,13 +195,13 @@ def bonuses(db, team, lo, hi, people, hints, marks, excluded):
                 continue
             if match is None:
                 match = stages.matcher(db, team, lo, hi, client_id=cid)
-            key = match(r['account_id'], r['day'], pid)
+            key = analytics.performance_stage(r, match)
             if key == stages.UNASSIGNED and r['metric'] == 'collected':
                 hints['unassigned_stage_count'] += 1
             if pid not in people:
                 continue
             part = groups[pid, r['day'], key]
-            part[r['metric'] + '_count'] += 1
+            part[r['metric'] + '_count'] += r['count']
             part[r['metric'] + '_amount_micros'] += r['amount']
         if groups or marks:
             rule, spec, rule_by_key, _ = analytics.select_bonus_bundle(db, team, cid)
@@ -229,7 +229,7 @@ def bonuses(db, team, lo, hi, people, hints, marks, excluded):
                     client_currency=client['currency'],
                     stage=key,
                     metric=metric,
-                    candidate=False,
+                    candidate=False, internal_candidate=False, external_candidate=None, external_top_value=None,
                 )
                 performance[pid, d].append(row)
                 if (pid, d) in excluded:
@@ -239,15 +239,22 @@ def bonuses(db, team, lo, hi, people, hints, marks, excluded):
                 hit = calculate_bonus(client, rule_by_key.get((key, cc), rule), spec, cc, key, part)
                 if hit:
                     result[pid][d].append(hit)
-            for rows in best.values():
+            benchmarks = analytics.external_benchmarks(db, team, cid, lo, hi) if best else {}
+            for key, rows in best.items():
                 # Never compare counts, money and percentages against each other.
                 metrics_used = {r['metric'] for r in rows}
                 metric = next(iter(metrics_used)) if len(metrics_used) == 1 else 'collected_amount'
                 field = rules.METRICS[metric]
                 highest = max(r[field] for r in rows)
+                external = max((r[field] for r in benchmarks.get(key, ())), default=None)
                 for row in rows:
                     row['rank_metric'] = metric
-                    row['candidate'] = row[field] == highest
+                    internal = row[field] == highest
+                    row['internal_candidate'] = internal
+                    row['external_top_value'] = external
+                    if external is not None:
+                        row['external_candidate'] = internal and row[field] >= external
+                    row['candidate'] = internal if external is None else row['external_candidate']
     return result, performance, percentages
 
 

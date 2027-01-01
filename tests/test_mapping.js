@@ -93,3 +93,16 @@ test('rule labels distinguish rule names from personal names',()=>{
     assert.match(page,/'Tipo','Nombre de la regla','Versión'/);
     assert.match(read('labels.js'),/['"]Nombre de la regla['"]:\s*['"]规则名称['"]/);
 });
+
+test('daily summary maps agent instead of case, shares bucket and freezes extension choice',async()=>{
+    const {mappingState,conflict}=await tools;
+    const spec={columns:{external_case_id:'Caso',bucket:'账龄',paid_amount:'回款金额'}};
+    const state=mappingState(spec,'daily_summary');
+    state.detect({headers:['账龄','催收员姓名','回款金额'],suggested:{raw_agent_ref:'催收员姓名',collected_amount:'回款金额'}},'');
+    assert.deepEqual(state.unmatched,[]);
+    state.edits.include_extensions=true;
+    assert.deepEqual(state.value(),{include_extensions:true,columns:{
+        raw_agent_ref:'催收员姓名',bucket:'账龄',collected_amount:'回款金额'}});
+    assert.equal(conflict(state.draft(state.value()).columns),false);
+    assert.equal(conflict({...state.columns,extension_amount:'回款金额'},'daily_summary'),true);
+});

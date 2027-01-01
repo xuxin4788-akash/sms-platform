@@ -17,23 +17,38 @@ from .rules import DATES, MAX, label, require
 LIMIT = 10 * 1024**2
 SERIAL = re.compile(r'[0-9]{1,7}(?:\.[0-9]{1,14})?')
 COMMON = {'external_case_id', 'raw_agent_ref', 'currency'}
+DAILY_STATS = {'assigned_count', 'collected_count', 'collected_amount'}
 KIND_FIELDS = {
+    'daily_summary': DAILY_STATS | {'raw_agent_ref', 'currency', 'work_date_ve', 'department',
+                                   'team_group', 'bucket', 'assigned_amount', 'followed_count',
+                                   'extension_count', 'extension_amount', 'reported_rate'},
     'assignment': COMMON | {'debtor_name', 'phone', 'identity', 'dpd', 'bucket', 'principal',
                             'total_due', 'assigned_date', 'due_date'},
     'repayment': COMMON | {'external_tx_id', 'paid_amount', 'paid_at', 'paid_date_ve'},
 }
 ALIASES = {
+    'reported_rate': '催回率|回收率|recuperacion|recovery rate|rate',
+    'extension_amount': '当日展期金额|展期金额|monto prorroga|extension amount',
+    'extension_count': '当日展期笔数|展期笔数|展期单数|prorrogas|extension count',
+    'collected_amount': '当日催回金额|催回金额|回款金额|已回款金额|monto cobrado|collected amount',
+    'collected_count': '当日催回订单数|催回订单数|回款笔数|催回笔数|pagos|collected count',
+    'followed_count': '跟进单数|跟进数|seguimiento',
+    'assigned_amount': '有效金额|分案金额|分案总额|monto asignado',
+    'assigned_count': '有效单数|分案单数|分案数|asignados|assigned count',
+    'team_group': '小组|grupo|group',
+    'department': '部门|departamento|dept',
+    'work_date_ve': '日期|业务日期|fecha|date',
     'external_case_id': 'case id|case|loan id|contrato|id caso|caso|credito|expediente|案件编号|案件号|合同号',
     'debtor_name': 'name|debtor|nombre|cliente|deudor|姓名|债务人',
     'phone': 'telefono|celular|mobile|手机号|电话',
     'identity': 'cedula|documento|dni|身份证号|证件号',
     'dpd': 'dias de mora|dias mora|逾期天数',
-    'bucket': 'tramo|账龄',
+    'bucket': 'tramo|账龄|阶段|stage|bucket',
     'principal': 'capital|本金',
     'total_due': 'saldo|deuda|total a pagar|应还金额|应还总额',
     'assigned_date': 'assignment date|fecha asignacion|fecha de asignacion|分案日期',
     'due_date': 'vencimiento|fecha de vencimiento|到期日',
-    'raw_agent_ref': 'agent|agente|asesor|gestor|cobrador|usuario|催收员|工号|账号',
+    'raw_agent_ref': 'agent|agente|asesor|gestor|cobrador|usuario|催收员|工号|账号|催收员姓名',
     'currency': 'moneda|币种',
     'external_tx_id': 'tx id|transaction id|id pago|transaccion|referencia|交易号|流水号',
     'paid_amount': 'amount|payment|monto|pago|monto pagado|importe|回款金额|还款金额',
@@ -205,15 +220,20 @@ def field_aliases(field):
     return [norm(field), *map(norm, ALIASES[field].split('|'))]
 
 
+def anchor(kind):
+    return 'raw_agent_ref' if kind == 'daily_summary' else 'external_case_id'
+
+
 def headers(data, filename, spec, kind=None, case_aliases=None):
     """Return only a bounded header projection. Never include sample rows."""
     require(0 < len(data) <= LIMIT and (kind is None or kind in KIND_FIELDS))
     sheets = []
     target = spec.get('header_row')
-    case_names = field_aliases('external_case_id')
+    case_names = field_aliases(anchor(kind))
     if case_aliases:
         names = [case_aliases] if isinstance(case_aliases, str) else case_aliases
         case_names = [norm(name) for name in names if norm(name)] + case_names
+    if case_aliases or kind == 'daily_summary':
         # CSV delimiter scoring and header detection must recognize the same names.
         spec = dict(spec, columns={'external_case_id': case_names})
     best, index, previous_width = [], None, 0
@@ -245,7 +265,7 @@ def headers(data, filename, spec, kind=None, case_aliases=None):
     fields = KIND_FIELDS[kind] if kind else ALIASES
     suggested = {}
     for field in sorted(fields):
-        candidates = case_names if field == 'external_case_id' else field_aliases(field)
+        candidates = case_names if field == anchor(kind) else field_aliases(field)
         for alias in candidates:
             if alias in positions:
                 suggested[field] = positions[alias]
@@ -257,18 +277,20 @@ def headers(data, filename, spec, kind=None, case_aliases=None):
 def records(data, filename, spec, kind=None):
     require(0 < len(data) <= LIMIT and (kind is None or kind in KIND_FIELDS))
     mapping = spec.get('columns', {})
-    fields = KIND_FIELDS[kind] if kind else ALIASES.keys() | mapping.keys()
+    fields = KIND_FIELDS[kind] if kind else KIND_FIELDS['assignment'] | KIND_FIELDS['repayment'] | mapping.keys()
     explicit = {}
     for field in sorted(fields & mapping.keys()):
         aliases = mapping[field]
         explicit[field] = [norm(v) for v in (aliases if isinstance(aliases, list) else [aliases])]
     automatic = fields - mapping.keys() - set(spec.get('ignored_columns', ()))
     defaults = {k: field_aliases(k) for k in sorted(automatic)}
-    case_aliases = explicit.get('external_case_id', defaults.get('external_case_id'))
+    case_aliases = explicit.get(anchor(kind), defaults.get(anchor(kind)))
     require(case_aliases)
+    # Score CSV delimiters with the daily identifier, without changing the returned map.
+    probe = dict(spec, columns={'external_case_id': case_aliases})
     header = None
     count = 0
-    for i, cells in enumerate(stream(data, filename, spec), 1):
+    for i, cells in enumerate(stream(data, filename, probe), 1):
         require(i <= 50000 + spec.get('header_row', 15) and len(cells) <= 256)
         if header is None:
             require(i <= spec.get('header_row', 15))
@@ -276,7 +298,7 @@ def records(data, filename, spec, kind=None):
                 continue
             names = [norm(text(v)) for v in cells]
             positions = {v: j for j, v in enumerate(names) if v}
-            # Ignore title rows. Once a case ID identifies the header, reject ambiguity.
+            # Ignore title rows. Reject ambiguous columns on the first matching header.
             if not any(v in positions for v in case_aliases):
                 continue
             require(len(positions) == sum(bool(v) for v in names))
@@ -291,7 +313,7 @@ def records(data, filename, spec, kind=None):
                     if alias in positions and positions[alias] not in reserved:
                         header[field] = positions[alias]
                         break
-            require('external_case_id' in header and len(header) == len(set(header.values())))
+            require(anchor(kind) in header and len(header) == len(set(header.values())))
             width = len(cells)
             yield dict(spec, header_row=i, columns={k: label(text(cells[j])) for k, j in header.items()})
             continue
@@ -315,11 +337,6 @@ def records(data, filename, spec, kind=None):
 def clean(row, kind, spec, day, currency):
     values = {k: label(text(v)) for k, v in row.items()}
     require(values.get('currency', spec.get('default_currency', currency)).upper() == currency)
-    out = dict(
-        external_case_id=values['external_case_id'],
-        currency=currency,
-        raw_agent_ref=values.get('raw_agent_ref', ''),
-    )
 
     def amount(key):
         return money(row[key], spec.get('decimal_sep') if type(row[key]) is str else '.')
@@ -327,6 +344,33 @@ def clean(row, kind, spec, day, currency):
     def date(key):
         return stamp(values[key], spec.get('date_formats', DATES))
 
+    if kind == 'daily_summary':
+        require(values.get('raw_agent_ref') and DAILY_STATS.intersection(values))
+        include = spec.get('include_extensions', False)
+        out = {k: values.get(k, '') for k in ('raw_agent_ref', 'bucket', 'department', 'team_group')}
+        out.update(currency=currency, include_extensions=include, reported_rate_bps=None,
+                   work_date_ve=date('work_date_ve')[1] if 'work_date_ve' in values else day)
+        for k in ('assigned_count', 'followed_count', 'collected_count', 'extension_count'):
+            value = values.get(k, '0')
+            require(re.fullmatch(r'[0-9]+(?:[.,]0+)?', value))
+            out[k] = int(Decimal(value.replace(',', '.')))
+            require(out[k] <= 2147483647)
+        for k in ('assigned_amount', 'collected_amount', 'extension_amount'):
+            out[k + '_micros'] = amount(k) if k in values else 0
+        for suffix, limit in (('_count', 2147483647), ('_amount_micros', MAX)):
+            effective = out['collected' + suffix] + (out['extension' + suffix] if include else 0)
+            require(effective <= limit)
+            out['effective_collected' + suffix] = effective
+        if 'reported_rate' in values:
+            raw = values['reported_rate'].replace(',', '.')
+            require(re.fullmatch(r'[0-9]+(?:[.][0-9]+)?(?:[Ee][+-]?[0-9]{1,3})?%?', raw))
+            bps = Decimal(raw.rstrip('%')) * (100 if raw.endswith('%') else 10000)
+            require(bps <= 100000)
+            out['reported_rate_bps'] = int(bps.to_integral_value())
+        return out
+
+    out = dict(external_case_id=values['external_case_id'], currency=currency,
+               raw_agent_ref=values.get('raw_agent_ref', ''))
     if kind == 'repayment':
         field = 'paid_at' if 'paid_at' in values else 'paid_date_ve'
         utc, paid = date(field)

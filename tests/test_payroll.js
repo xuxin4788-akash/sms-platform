@@ -61,3 +61,15 @@ test('monthly denominator and protected salary survive employee filters and empt
     for(const filter of [{q:'A01'},{pending_unbind:'1'},{country:'bo'}])
         assert.equal(filterReport(report,{lead_id:'8',...filter}).groups.length,0);
 });
+
+test('daily rates use the rule metric or counts when there is no assigned amount',async()=>{
+    const {displayedRate,rankLabel}=await page;
+    const row={assigned_amount_micros:10,assigned_count:68,count_recovery_rate_bps:735,recovery_rate_bps:1000,internal_candidate:true};
+    assert.equal(displayedRate(row),1000);
+    assert.equal(displayedRate({...row,assigned_amount_micros:'0'}),735);
+    assert.equal(displayedRate({...row,metric:'count_recovery_rate'}),735);
+    assert.equal(rankLabel({...row,external_candidate:true}),'Top1 · Todos los equipos');
+    assert.equal(rankLabel({...row,external_candidate:false}),'Top2 · Equipo');
+    assert.equal(rankLabel({...row,external_candidate:null}),'Primer puesto');
+    assert.equal(rankLabel({internal_candidate:false,external_candidate:false}),'');
+});

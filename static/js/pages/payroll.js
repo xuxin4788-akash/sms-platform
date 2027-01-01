@@ -99,6 +99,15 @@ function picker(root,load){
 const attendance={present:'Presente',off:'Libre',absent:'Falta'};
 const ranks={'':'Sin premio',top1:'Top1 · Externo',top2:'Top2 · Interno'};
 const performanceCell=(d,fn)=>d.performance.map(r=>`<div>${stageTitle(r.client_code,r.stage)} · ${fn(r)}</div>`).join('')||'—';
+export function displayedRate(row){
+    const byCount=row.metric==='count_recovery_rate'||(Number(row.assigned_amount_micros)===0&&row.assigned_count>0);
+    return byCount?row.count_recovery_rate_bps:row.recovery_rate_bps;
+}
+export function rankLabel(row){
+    if(row.external_candidate===true)return 'Top1 · Todos los equipos';
+    if(row.internal_candidate&&row.external_candidate===false)return 'Top2 · Equipo';
+    return row.internal_candidate||row.candidate?'Primer puesto':'';
+}
 function dailyView({entry:e,items},manage=false,today){
     const rows=items.map(d=>{
         const decision=manage?`<select data-day="${d.work_date_ve}">${choice(d.unbind_ruling,rulings)}</select>`:
@@ -114,8 +123,8 @@ function dailyView({entry:e,items},manage=false,today){
         return [...basic,days(d.acta_halves),money(d.tl_bonus_micros),controls,
             esc(d.account_username)||'—',stageTitle(d.client_code,d.stage_code),money(d.rate_micros),
             performanceCell(d,r=>r.assigned_count),performanceCell(d,r=>r.collected_count),
-            performanceCell(d,r=>decimal(r.recovery_rate_bps,2)+'%'),
-            performanceCell(d,r=>money(r.collected_amount_micros)+' '+esc(r.client_currency)+(r.candidate?' <strong>Primer puesto</strong> · <span>'+metrics[r.rank_metric]+'</span>':''))];
+            performanceCell(d,r=>decimal(displayedRate(r),2)+'%'),
+            performanceCell(d,r=>money(r.collected_amount_micros)+' '+esc(r.client_currency)+(rankLabel(r)?' <strong>'+rankLabel(r)+'</strong> · <span>'+esc(metrics[r.rank_metric])+'</span>':''))];
     });
     const heads=['Fecha','Asistencia','Base','Desvinculación','Bono','Bono Rank','Ajustes'];
     if(manage)heads.push('ACTA','Bono TL','Acciones','Cuenta','Cliente · Etapa','Base diaria','Asignaciones','Pagos','Recuperación (%)','Cobrado');

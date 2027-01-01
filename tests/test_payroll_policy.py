@@ -892,3 +892,68 @@ class MultiStagePay(base.PolicyTest):
         self.assertEqual(explicit['active_rules'], [explicit['rule']])
         self.assertEqual(explicit['summary']['bonus_bob_micros'], 40)
         self.assertEqual(explicit['summary']['bonus_usdt_micros'], 0)
+
+
+class DailyRanking(base.PolicyTest):
+    def check_policy(self, a):
+        import json
+        from payroll.calc import ledger
+
+        ids = seed(a)
+        team = ids['boss']
+        day = '2026-01-05'
+        period = dict(date_from=day, date_to=day)
+        client = a.app.test_client()
+        with client.session_transaction() as s:
+            s.update(user_id=team, session_token='pay')
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE case_repayments SET match_status='voided'")
+            db.execute("UPDATE case_account_stages SET ended_at=started_at WHERE id='three'")
+            db.execute("UPDATE case_rule_versions SET is_active=FALSE,archived_at=CURRENT_TIMESTAMP WHERE id='rule'")
+            db.commit()
+
+        entries = [dict(bucket='S1', country=cc, metric='count_recovery_rate', tl_mode='fixed',
+                        tiers=[dict(min=700, min_op='>=', max=None, max_op=None,
+                                    bonus_micros=100, tl_bonus_micros=20)]) for cc in ('bo','ve')]
+        entries[0].update(tl_mode='percent', tl_rate_bps=1000)
+        del entries[0]['tiers'][0]['tl_bonus_micros']
+        rule = client.post('/api/cases/rules', json=dict(kind='bonus_tiers', name='Daily',
+            client_id='client', spec=dict(mode='interval', entries=entries), activate_new=True))
+        self.assertEqual(rule.status_code,201,rule.json)
+
+        for include, ext, expected in [(False,6,False), (True,6,True), (True,8,True), (False,None,None)]:
+            # one has S1 assigned despite the sheet's t0. three falls back to s1.
+            raw = ('agent,bucket,assigned count,collected count,collected amount,extension count,extension amount\n'
+                   'one,t0,100,5,20,3,2\nthree,s1,100,2,5,0,0\n')
+            if ext is not None:
+                raw += f'M-3D,s1,100,{ext},9000,0,0\nM-Fydi,s1,100,1,9999,0,0\n'
+            resp = client.post('/api/cases/imports/commit',data=dict(kind='daily_summary',
+                client_id='client', business_date=day, override=json.dumps(dict(include_extensions=include)),
+                file=(BytesIO(raw.encode()),'daily.csv')))
+            self.assertEqual(resp.status_code,201,resp.json)
+            report = client.get('/api/cases/performance', query_string=dict(client_id='client', **period)).json
+            self.assertEqual(len(report['items']),2)
+            self.assertEqual({b['bucket'] for r in report['items'] for b in r['buckets']},{'S1'})
+            total = report['summary']
+            self.assertEqual((total['assigned_count'],total['collected_count'],total['collected_amount_micros'],
+                              total['bonus_usdt_micros']), (200,10 if include else 7,27000000 if include else 25000000,
+                                                             100 if include else 0))
+            with a.app.app_context():
+                rows,hints = ledger(a.get_db(),team,period,as_of=day)
+            self.assertEqual(hints['unmatched_count'],0)
+            days = {r['entry']['country']:r['items'][0] for r in rows}
+            self.assertEqual(set(days), {'ve','bo'})
+            self.assertEqual((days['ve']['bonus_micros'],days['ve']['tl_bonus_micros']),
+                             (100,20) if include else (0,0))
+            winner, = days['ve']['performance']
+            other, = days['bo']['performance']
+            self.assertFalse(other['internal_candidate'])
+            self.assertFalse(other['candidate'])
+            self.assertEqual(winner['count_recovery_rate_bps'],800 if include else 500)
+            self.assertTrue(winner['internal_candidate'])
+            self.assertIs(winner['external_candidate'],expected)
+            self.assertEqual(winner['external_top_value'],None if ext is None else ext*100)
+            self.assertIs(winner['candidate'],expected is not False)
+            self.assertEqual(client.post('/api/cases/imports/'+resp.json['id']+'/void',
+                                         json=dict(void_reason='replace')).status_code,200)

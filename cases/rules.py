@@ -5,7 +5,9 @@ import re
 
 MAX = 2**63 - 1
 FIELDS = set(
-    'external_case_id debtor_name phone identity dpd bucket principal total_due currency assigned_date due_date raw_agent_ref external_tx_id paid_amount paid_at paid_date_ve'.split()
+    'external_case_id debtor_name phone identity dpd bucket principal total_due currency assigned_date due_date raw_agent_ref external_tx_id paid_amount paid_at paid_date_ve '
+    'work_date_ve department team_group assigned_count assigned_amount followed_count collected_count '
+    'collected_amount extension_count extension_amount reported_rate'.split()
 )
 DATES = ('%Y-%m-%d', '%d/%m/%Y', '%m/%d/%Y', '%d-%m-%Y', '%Y/%m/%d')
 COMPOSITE = ['external_case_id', 'paid_date_ve', 'paid_amount_micros']
@@ -59,7 +61,7 @@ def mapping(s):
     require(
         set(s)
         <= set(
-            'columns ignored_columns sheet_name header_row skip_summary_rows date_formats decimal_sep default_currency bucket_ranges repayment_dedup_fields match_extension'.split()
+            'columns ignored_columns sheet_name header_row skip_summary_rows date_formats decimal_sep default_currency bucket_ranges repayment_dedup_fields match_extension include_extensions'.split()
         )
     )
     cols = s.get('columns', {})
@@ -78,7 +80,7 @@ def mapping(s):
     if 'sheet_name' in s:
         label(s['sheet_name'])
     require(integer(s.get('header_row', 1), 50000) > 0)
-    for key in ('skip_summary_rows', 'match_extension'):
+    for key in ('skip_summary_rows', 'match_extension', 'include_extensions'):
         require(type(s.get(key, False)) is bool)
     dates = s.get('date_formats', list(DATES))
     require(isinstance(dates, list) and dates and all(d in DATES for d in dates))

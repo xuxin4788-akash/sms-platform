@@ -88,10 +88,19 @@ def new_rule(db, team, client, kind, name, spec, minimum=1):
     return row
 
 
+IMPORT_TABLE = dict(assignment='case_assignments', repayment='case_repayments',
+                    daily_summary='case_daily_summaries')
+
+
+def daily_counts(batch, external):
+    return dict(external_rows=external, invalid_rows=batch['error_rows'],
+                matched_rows=batch['valid_rows'] - batch['unmatched_rows'] - external)
+
+
 def file_import(db, team, body, commit):
     client = one(db, team, 'case_clients', body['client_id'])
     kind = body['kind']
-    require(client['is_active'] and kind in ('assignment', 'repayment'))
+    require(client['is_active'] and kind in parser.KIND_FIELDS)
     file = request.files['file']
     filename = label(file.filename.replace('\\', '/').split('/')[-1])
     data = file.read(parser.LIMIT + 1)
@@ -144,6 +153,8 @@ def file_import(db, team, body, commit):
     )
     mapping, preview, rows, issues = imports.plan(db, batch, data, spec, client['currency'])
     counts = {k: v for k, v in batch.items() if k.endswith(('_rows', '_micros'))}
+    if kind == 'daily_summary':
+        counts.update(daily_counts(batch, sum(r['status'] == 'external' for r in rows)))
     if not commit:
         return jsonify(
             **safe_numbers(counts),
@@ -157,9 +168,9 @@ def file_import(db, team, body, commit):
         rid = new_rule(db, team, cid, 'import_mapping', filename, mapping)['id']
     batch['rule_version_id'] = rid
     imports.insert(db, 'case_import_batches', [batch])
-    imports.insert(db, 'case_assignments' if kind == 'assignment' else 'case_repayments', rows)
+    imports.insert(db, IMPORT_TABLE[kind], rows)
     imports.insert(db, 'case_import_issues', issues)
-    return jsonify(safe_numbers(batch)), 201
+    return jsonify(safe_numbers({**batch, **counts})), 201
 
 
 def install(app, get_db, login_required):
@@ -194,7 +205,7 @@ def install(app, get_db, login_required):
                         db.execute(
                             "SELECT max(version) AS v FROM module_migrations WHERE module='cases'"
                         ).fetchone()['v']
-                        != 4
+                        != 5
                     ):
                         return jsonify(error='Módulo no instalado / 模块尚未安装'), 503
                     if write:
@@ -484,7 +495,7 @@ def install(app, get_db, login_required):
             version = one(db, team, 'case_rule_versions', body['rule_version_id'])
             require(version['kind'] == 'import_mapping')
             saved = rules.validate('import_mapping', version['spec_json'])
-            case_aliases = saved.get('columns', {}).get('external_case_id')
+            case_aliases = saved.get('columns', {}).get(parser.anchor(body.get('kind')))
         response = jsonify(parser.headers(
             file.read(parser.LIMIT + 1), file.filename, spec, body.get('kind') or None, case_aliases
         ))
@@ -502,10 +513,23 @@ def install(app, get_db, login_required):
     @route('imports', ('GET',))
     @route('imports/<bid>', ('GET',))
     def case_batches(db, team, body, bid=None):
+        # Preserve the original batch counts after manual resolution and voids.
+        external = {r['batch_id']: r['n'] for r in db.execute(
+            '''SELECT s.batch_id,count(*) AS n FROM case_daily_summaries s
+               WHERE s.team_id=? AND s.staff_profile_id IS NULL AND NOT EXISTS (
+                   SELECT 1 FROM case_import_issues i WHERE i.team_id=s.team_id AND i.id=s.id)'''
+            + (' AND s.batch_id=?' if bid else '') + ' GROUP BY s.batch_id',
+            (team, bid) if bid else (team,)).fetchall()}
+
+        def summary(batch):
+            if batch['kind'] == 'daily_summary':
+                batch.update(daily_counts(batch, external.get(batch['id'], 0)))
+            return safe_numbers(batch)
+
         if not bid:
             return jsonify(
                 batches=[
-                    safe_numbers(dict(r))
+                    summary(dict(r))
                     for r in db.execute(
                         'SELECT * FROM case_import_batches WHERE team_id=? ORDER BY created_at DESC', (team,)
                     ).fetchall()
@@ -515,7 +539,7 @@ def install(app, get_db, login_required):
         issues = db.execute(
             'SELECT * FROM case_import_issues WHERE team_id=? AND batch_id=? ORDER BY row_num', (team, bid)
         ).fetchall()
-        return jsonify(batch=safe_numbers(batch), issues=[dict(i) for i in issues])
+        return jsonify(batch=summary(batch), issues=[dict(i) for i in issues])
 
     @route('imports/<bid>/void')
     def case_void(db, team, body, bid):
@@ -524,7 +548,12 @@ def install(app, get_db, login_required):
         if batch['status'] != 'committed':
             raise Conflict
         now = datetime.utcnow()
-        if batch['kind'] == 'assignment':
+        if batch['kind'] == 'daily_summary':
+            db.execute(
+                "UPDATE case_daily_summaries SET status='voided',updated_at=? WHERE team_id=? AND batch_id=?",
+                (now, team, bid),
+            )
+        elif batch['kind'] == 'assignment':
             if db.execute(
                 """SELECT 1 FROM case_repayments r JOIN case_assignments a ON a.id=r.assignment_id
                 WHERE a.team_id=? AND a.batch_id=? AND r.match_status<>'voided' LIMIT 1""",
@@ -558,8 +587,12 @@ def install(app, get_db, login_required):
             raise Conflict
         now = datetime.utcnow()
         payment = batch['kind'] == 'repayment'
-        row = one(db, team, 'case_repayments' if payment else 'case_assignments', iid)
-        if not payment:
+        row = one(db, team, IMPORT_TABLE[batch['kind']], iid)
+        if batch['kind'] == 'daily_summary':
+            if row['status'] != 'unmatched_staff' or row['batch_id'] != batch['id']:
+                raise Conflict
+            at = row['work_date_ve']
+        elif not payment:
             at = row['assigned_date']
         elif (issue['detail'] or '').endswith(':date_only'):
             at = row['paid_date_ve']
@@ -569,7 +602,11 @@ def install(app, get_db, login_required):
         if not owner:
             raise PermissionError
         args = (owner['staff_profile_id'], owner['lead_id'], team, iid)
-        if payment:
+        if batch['kind'] == 'daily_summary':
+            db.execute(
+                '''UPDATE case_daily_summaries SET status='matched',updated_at=?,
+                   staff_profile_id=?,lead_id=? WHERE team_id=? AND id=?''', (now, *args))
+        elif payment:
             aid = row['assignment_id']
             if not aid:
                 source = db.execute(

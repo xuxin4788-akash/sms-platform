@@ -149,6 +149,20 @@ cases_contract() {
         PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
 }
 cases_contract
+# Recreate v4 and verify the upgrade, grants and partial uniqueness contract.
+query <<'SQL'
+DROP TABLE case_daily_summaries;
+ALTER TABLE case_import_batches DROP CONSTRAINT case_import_batches_kind_check,
+ ADD CHECK(kind IN ('assignment','repayment'));
+DELETE FROM module_migrations WHERE module='cases' AND version=5;
+SQL
+for pass in 1 2; do query <deploy/install-cases.sql; cases_contract; done
+query -c 'GRANT DELETE ON case_daily_summaries TO sms_runtime'
+if cases_contract 2>"$tmp/error"; then exit 1; fi
+query -c 'REVOKE DELETE ON case_daily_summaries FROM sms_runtime; DROP INDEX case_live_daily_summary'
+if cases_contract 2>"$tmp/error"; then exit 1; fi
+query <deploy/install-cases.sql
+cases_contract
 # Reproduce the v3 index on an existing database, including a live rule.
 query <<'SQL'
 DROP INDEX case_live_rule;
@@ -158,7 +172,7 @@ INSERT INTO case_rule_versions(id,team_id,kind,version,name,spec_json,is_active,
 SQL
 if cases_contract 2>"$tmp/error"; then exit 1; fi
 grep -q 'Invalid case_live_rule' "$tmp/error"
-query -c "DELETE FROM module_migrations WHERE module='cases' AND version=4"
+query -c "DELETE FROM module_migrations WHERE module='cases' AND version>=4"
 query <deploy/install-payroll.sql
 for pass in 1 2; do
     query <deploy/install-cases.sql
@@ -166,9 +180,9 @@ for pass in 1 2; do
     python -c 'from payroll.schema import contract; print(contract())' |
         PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
 done
-[[ $(query -c "SELECT count(*),max(version) FROM module_migrations WHERE module='cases'") == '4|4' ]]
+[[ $(query -c "SELECT count(*),max(version) FROM module_migrations WHERE module='cases'") == '5|5' ]]
 [[ $(query -c "SELECT name,is_active FROM case_rule_versions WHERE id='historic'") == 'Historic|t' ]]
-echo "Cases v4 and payroll v3 runtime contracts OK"
+echo "Cases v5 and payroll v3 runtime contracts OK"
 for pass in 1 2; do query <deploy/install-desktop.sql; done
 python -c 'from desktop_watch.schema import contract; print(contract())' |
     PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime

@@ -33,9 +33,28 @@ def dedup(row, spec):
     return sha256(rules.encode({k: row[k] for k in fields}).encode()).hexdigest()
 
 
+def daily_key(row):
+    return row['work_date_ve'], row['raw_agent_ref'].lower(), row['bucket'].lower()
+
+
 def existing(db, team, client, kind, rows):
     assignments = defaultdict(list)
     seen = set()
+    if kind == 'daily_summary':
+        stages = {r['code'].lower(): r['code'] for r in db.execute(
+            "SELECT code FROM case_stages WHERE team_id=? AND client_id=?", (team, client)
+        ).fetchall()}
+        for row in rows:
+            row['bucket'] = stages.get(row['bucket'].lower(), row['bucket'])
+        days = sorted({r['work_date_ve'] for r in rows})
+        for i in range(0, len(days), 500):
+            part = days[i:i + 500]
+            marks = ','.join('?' for _ in part)
+            seen.update(daily_key(r) for r in db.execute(
+                f"""SELECT work_date_ve,raw_agent_ref,bucket FROM case_daily_summaries
+                    WHERE team_id=? AND client_id=? AND status<>'voided' AND work_date_ve IN ({marks})""",
+                (team, client, *part)).fetchall())
+        return assignments, seen
     by_case = kind == 'assignment'
     keys = list({r['external_case_id'] for r in rows})
     for i in range(0, len(keys), 500):
@@ -73,7 +92,7 @@ def issue(batch, num, code, row=None, date_only=False):
         batch_id=batch['id'],
         row_num=num,
         issue_code=code,
-        external_case_id=row['external_case_id'] if row else None,
+        external_case_id=row.get('external_case_id') if row else None,
         raw_agent_ref=row['raw_agent_ref'] if row else None,
         # Preserve payment precision for later manual resolution without a schema change.
         detail=code + ':date_only' if date_only else code,
@@ -82,10 +101,13 @@ def issue(batch, num, code, row=None, date_only=False):
 
 def plan(db, batch, data, spec, currency):
     team, kind = batch['team_id'], batch['kind']
+    daily = kind == 'daily_summary'
     payment = kind == 'repayment'
     stream = parser.records(data, batch['filename'], spec, kind=kind)
     mapping = rules.validate('import_mapping', next(stream))
     cols = mapping['columns']
+    if daily:
+        rules.require('raw_agent_ref' in cols and parser.DAILY_STATS.intersection(cols))
     if payment:
         rules.require('paid_amount' in cols and ('paid_at' in cols or 'paid_date_ve' in cols))
     if payment and spec.get('repayment_dedup_fields') == ['external_tx_id']:
@@ -115,19 +137,21 @@ def plan(db, batch, data, spec, currency):
     errors = len(issues)
     for row in rows:
         num = row.pop('row_num')
-        case = row['external_case_id']
-        key = row['dedup_key'] if payment else (case, row['assigned_date'])
+        case = row.get('external_case_id')
+        if daily:
+            key = daily_key(row)
+        else:
+            key = row['dedup_key'] if payment else (case, row['assigned_date'])
         result = 'duplicate'
         if key in seen:
             duplicates += 1
         else:
             seen.add(key)
             date_only = row.pop('_date_only', False)
-            at = (
-                row['assigned_date']
-                if not payment
-                else (row['paid_date_ve'] if date_only else row['paid_at_utc'])
-            )
+            if payment:
+                at = row['paid_date_ve'] if date_only else row['paid_at_utc']
+            else:
+                at = row['work_date_ve'] if daily else row['assigned_date']
             owner = resolver.resolve(row['raw_agent_ref'], at, spec.get('match_extension'))
             row.update(
                 id=uuid4().hex,
@@ -136,7 +160,17 @@ def plan(db, batch, data, spec, currency):
                 client_id=batch['client_id'],
                 created_at=batch['created_at'],
             )
-            if payment:
+            if daily:
+                if owner:
+                    result = 'matched'
+                elif resolver.known_team_ref(row['raw_agent_ref'], spec.get('match_extension')):
+                    result = 'unmatched_staff'
+                else:
+                    result = 'external'
+                row.update(status=result, updated_at=batch['created_at'])
+                if result != 'external':
+                    amount += row['effective_collected_amount_micros']
+            elif payment:
                 source = next(
                     (a for a in assignments[case] if a['assigned_date'] <= row['paid_date_ve']), None
                 )
@@ -171,6 +205,13 @@ def plan(db, batch, data, spec, currency):
                 )
                 if k in row
             }
+            if daily:
+                sample.update({k: row[k] for k in (
+                    'raw_agent_ref', 'work_date_ve', 'department', 'team_group', 'assigned_count',
+                    'assigned_amount_micros', 'followed_count', 'effective_collected_count',
+                    'effective_collected_amount_micros', 'reported_rate_bps', 'include_extensions',
+                    'collected_count', 'collected_amount_micros', 'extension_count', 'extension_amount_micros'
+                )})
             preview.append(dict(sample, row_num=num, result=result))
     rules.integer(amount)
     batch.update(

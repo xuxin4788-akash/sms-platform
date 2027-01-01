@@ -1,20 +1,29 @@
 // The rule editor keeps aliases and advanced settings. Uploads resolve one header per field.
 export const groups={
     common:{external_case_id:'ID del caso *',raw_agent_ref:'Número o cuenta del gestor',currency:'Moneda'},
+    daily_summary:{work_date_ve:'Fecha del informe',department:'Departamento',team_group:'Grupo de trabajo',
+        assigned_count:'Casos asignados',assigned_amount:'Monto asignado',followed_count:'Casos con seguimiento',
+        collected_count:'Pagos del día',collected_amount:'Monto cobrado del día',extension_count:'Prórrogas del día',
+        extension_amount:'Monto prorrogado',reported_rate:'Tasa informada'},
     assignment:{total_due:'Total adeudado',principal:'Capital',assigned_date:'Fecha de asignación',
         bucket:'Tramo del caso',dpd:'Días de mora',due_date:'Fecha de vencimiento'},
     optional:{debtor_name:'Nombre del deudor',phone:'Teléfono',identity:'Documento de identidad'},
     repayment:{paid_amount:'Importe pagado *',paid_at:'Fecha y hora del pago',paid_date_ve:'Día del pago (VE)',external_tx_id:'ID de transacción'}
 };
-const titles={common:'Campos comunes',assignment:'Asignaciones',optional:'Datos opcionales del deudor',repayment:'Pagos'};
+const titles={daily_summary:'Resumen diario',common:'Campos comunes',assignment:'Asignaciones',optional:'Datos opcionales del deudor',repayment:'Pagos'};
 const scopes=kind=>Object.keys(groups).filter(g=>!kind||g==='common'||g===kind||(kind==='assignment'&&g==='optional'));
-const fields=kind=>scopes(kind).flatMap(g=>Object.keys(groups[g]));
+function groupFields(group,kind){
+    if(kind==='daily_summary'&&group==='common')return {raw_agent_ref:'Número o cuenta del gestor *',
+        currency:groups.common.currency,bucket:groups.assignment.bucket};
+    return groups[group];
+}
+const fields=kind=>scopes(kind).flatMap(g=>Object.keys(groupFields(g,kind)));
 const normalize=s=>s.toLowerCase().normalize('NFKD').replace(/[^a-z0-9\u4e00-\u9fff]/g,'');
 export const aliases=value=>Array.isArray(value)?value:value?[value]:[];
 export const parseAliases=text=>[...new Set(text.split(/[,，]/).map(v=>v.trim()).filter(Boolean))];
 
 export function conflict(columns,kind){
-    if(!kind)return conflict(columns,'assignment')||conflict(columns,'repayment');
+    if(!kind)return conflict(columns,'assignment')||conflict(columns,'repayment')||conflict(columns,'daily_summary');
     const seen=new Map();
     for(const field of fields(kind)){
         for(const alias of aliases(columns[field])){
@@ -37,7 +46,7 @@ export function resolveColumns(spec,kind,{headers,suggested}){
         used.add(selected[key]);
     }
     for(const key of eligible){
-        if(!(key in selected)&&suggested[key]&&!used.has(suggested[key]))selected[key]=suggested[key];
+        if((!(key in selected)||(kind==='daily_summary'&&!selected[key]))&&suggested[key]&&!used.has(suggested[key]))selected[key]=suggested[key];
     }
     return selected;
 }
@@ -65,7 +74,7 @@ export function mappingState(spec,kind){
         columns=kind?matches:{...matches,...authored};
         if(kind){
             const saved=resolveColumns(spec,kind,info);
-            unmatched=fields(kind).filter(k=>original[k]&&!saved[k]);
+            unmatched=fields(kind).filter(k=>original[k]&&(!saved[k]||!aliases(original[k]).some(a=>normalize(a)===normalize(saved[k]))));
         }
     }
     function select(key,value){
@@ -110,7 +119,8 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file,ruleId}){
         <label>Moneda predeterminada<input data-opt="default_currency" maxlength="3" pattern="[A-Za-z]{3}" placeholder="USD"></label>
         <label><input type="checkbox" data-opt="skip_summary_rows">Omitir totales</label>
         <label><input type="checkbox" data-opt="match_extension">Permitir coincidencia por extensión</label>
-        ${kind==='assignment'?'':'<label>Deduplicación de pagos<select data-opt="dedup"><option value="">Automático</option><option value="combo">Combinación de caso, día e importe</option><option value="tx">Exigir ID de transacción</option></select></label>'}
+        ${!kind||kind==='daily_summary'?'<label><input type="checkbox" data-opt="include_extensions">Incluir prórrogas en cobros</label>':''}
+        ${kind&&kind!=='repayment'?'':'<label>Deduplicación de pagos<select data-opt="dedup"><option value="">Automático</option><option value="combo">Combinación de caso, día e importe</option><option value="tx">Exigir ID de transacción</option></select></label>'}
         <p data-map-status role="status"></p>
         <p data-map-notice role="status" hidden><span>Columnas de la regla no encontradas. Se usará el mapa visible.</span> <strong translate="no"></strong></p><div data-columns></div>
         ${upload?'':'<details><summary>JSON avanzado</summary><pre translate="no"></pre></details>'}`;
@@ -129,9 +139,12 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file,ruleId}){
         const notice=$('[data-map-notice]');
         notice.hidden=pending||!!problem||!unmatched.length;
         notice.querySelector('strong').textContent=unmatched.join(', ');
-        const invalid=upload&&(!detected||!columns.external_case_id||kind==='repayment'&&
-            (!columns.paid_amount||!(columns.paid_at||columns.paid_date_ve)||opt('dedup').value==='tx'&&!columns.external_tx_id));
-        const error=problem||(conflict(columns,kind)?clash:invalid?missing:'');
+        const daily=kind==='daily_summary';
+        const invalid=upload&&(!detected||(daily?
+            !columns.raw_agent_ref||!(columns.assigned_count||columns.collected_count||columns.collected_amount):
+            !columns.external_case_id||kind==='repayment'&&
+            (!columns.paid_amount||!(columns.paid_at||columns.paid_date_ve)||opt('dedup').value==='tx'&&!columns.external_tx_id)));
+        const error=problem||(conflict(columns,kind)?clash:invalid?(daily?'Indique el gestor y al menos una cifra de asignaciones o cobros.':missing):'');
         status.textContent=pending?'Leyendo encabezados…':error;
         if(!upload)$('pre').textContent=JSON.stringify(value(),null,2);
         return error;
@@ -157,7 +170,7 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file,ruleId}){
             section.innerHTML=optional?'<summary></summary>':'<strong></strong>';
             section.firstChild.textContent=titles[group];
             if(group==='repayment')section.insertAdjacentHTML('beforeend','<small>Elija la hora o el día del pago.</small>');
-            for(const [key,title] of Object.entries(groups[group])){
+            for(const [key,title] of Object.entries(groupFields(group,kind))){
                 const label=document.createElement('label');
                 label.textContent=title;
                 const input=document.createElement(upload?'select':'input');

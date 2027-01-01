@@ -7,14 +7,15 @@ import {escapeHtml,formatDate} from '../core/format.js';
 import {state} from '../core/state.js';
 
 const esc = value => escapeHtml(String(value ?? '')).replaceAll('"','&quot;').replaceAll("'",'&#39;');
+const literalAgent=v=>`<span translate="no">${esc(v)}</span>`;
 const templates = {
     import_mapping:{columns:{},skip_summary_rows:true},
     priority_scoring:{dpd_weights:{M0:1},amount_weights:{small:1,medium:2,large:3},no_touch_days_bonus:0,promise_overdue_bonus:0},
     bonus_tiers:{metric:'recovery_rate',buckets:{M0:[{min:0,max:10000,rate_bps:200,flat_bonus_micros:0}]}}
 };
 const kinds = {import_mapping:'Mapa de columnas',priority_scoring:'Prioridad',bonus_tiers:'Reglas de bonos',
-    repayment:'Pagos',assignment:'Asignaciones'};
-const results = {unmatched_staff:'Sin gestor',unmatched_case:'Sin caso',invalid_row:'Fila inválida',
+    daily_summary:'Resumen diario',repayment:'Pagos',assignment:'Asignaciones'};
+const results = {external:'Otro equipo (solo clasificación)',unmatched_staff:'Sin gestor',unmatched_case:'Sin caso',invalid_row:'Fila inválida',
     active:'Asignado',matched:'Vinculado',duplicate:'Duplicado',committed:'Importado',voided:'Anulado'};
 function ruleName(rule) {
     const name = esc(rule.name);
@@ -33,7 +34,10 @@ const options = rows => rows.map(r=>`<option translate="no" value="${esc(r.id)}"
 const table = (heads,rows) => `<div class="case-scroll"><table><thead><tr>${heads.map(h=>`<th>${h}</th>`).join('')}</tr></thead>
     <tbody>${rows.map(row=>'<tr>'+row.map(cell=>'<td>'+cell+'</td>').join('')+'</tr>').join('')}</tbody></table></div>`;
 const badge = text => `<span class="badge" data-ui>${text}</span>`;
-const summary = b => table(['Filas','Válidas','Duplicadas','Inválidas','Sin vincular','Total'],
+const summary = b => b.external_rows!=null?
+    table(['Filas','Válidas','Equipo vinculado','Otro equipo (solo clasificación)','Equipo sin vincular','Duplicadas','Inválidas','Total'],
+        [[b.total_rows,b.valid_rows,b.matched_rows,b.external_rows,b.unmatched_rows,b.duplicate_rows,b.invalid_rows,money(b.total_amount_micros)]]):
+    table(['Filas','Válidas','Duplicadas','Inválidas','Sin vincular','Total'],
     [[b.total_rows,b.valid_rows,b.duplicate_rows,b.error_rows,b.unmatched_rows,money(b.total_amount_micros)]]);
 const tabs = {clients:'Clientes',rules:'Reglas',upload:'Importar',history:'Lotes',
     performance:'Rendimiento y bonos'};
@@ -475,7 +479,7 @@ async function mount(host) {
         } else if (tab==='upload') {
             const {rules}=await get('rules');
             view.innerHTML=`<form><label>Cliente<select required name="client_id">${options(clients.filter(c=>c.is_active))}</select></label>
-                <label>Tipo<select name="kind"><option value="assignment">Asignaciones</option><option value="repayment">Pagos</option></select></label>
+                <label>Tipo<select name="kind"><option value="assignment">Asignaciones</option><option value="repayment">Pagos</option><option value="daily_summary">Resumen diario</option></select></label>
                 <label>Fecha de negocio (VE)<input type="date" name="business_date"></label>
                 <label>Mapa de columnas<select name="rule_version_id"></select></label>
                 <label class="drop">Arrastre un archivo CSV o XLSX (10 MB máx.)<input type="file" required name="file" accept=".csv,.xlsx"></label>
@@ -530,9 +534,14 @@ async function mount(host) {
                 if (seq!==revision) return;
                 result.innerHTML=summary(p)+
                     button('Guardar mapa como regla','draft')+
+                    (f.kind.value==='daily_summary'?
+                        table(['Fila','Gestor','Fecha','Tramo del caso','Casos asignados','Pagos efectivos','Moneda','Monto','Estado'],
+                            p.preview.map(r=>[r.row_num,literalAgent(r.raw_agent_ref),esc(r.work_date_ve),esc(r.bucket),
+                                esc(r.assigned_count),esc(r.effective_collected_count),esc(r.currency),
+                                r.result==='invalid_row'?'—':money(r.effective_collected_amount_micros),badge(results[r.result])])):
                     table(['Fila','Caso','Fecha','Moneda','Monto','Estado'],p.preview.map(r=>[
                         r.row_num,esc(r.external_case_id),esc(r.assigned_date||r.paid_date_ve),esc(r.currency),
-                        r.result==='invalid_row'?'—':money(r.paid_amount_micros??r.total_due_micros??r.principal_micros??0),badge(results[r.result])]))+
+                        r.result==='invalid_row'?'—':money(r.paid_amount_micros??r.total_due_micros??r.principal_micros??0),badge(results[r.result])])))+
                     button('Confirmar importación','commit');
                 actions.draft=()=>render('rules',{cid:data.get('client_id'),mapping:mapping.draft(p.mapping)});
                 actions.commit=async()=>{
@@ -564,7 +573,7 @@ async function mount(host) {
                         (start+100<issues.length ? button('Siguiente','offset',start+100) : '');
                     $('section').innerHTML=summary(batch)+pages+
                         table(['Fila','Caso','Gestor','Incidencia','Acciones'],issues.slice(start,start+100).map(i=>[
-                    i.row_num,esc(i.external_case_id),esc(i.raw_agent_ref),badge(results[i.issue_code]),
+                    i.row_num,esc(i.external_case_id),literalAgent(i.raw_agent_ref),badge(results[i.issue_code]),
                     i.resolved_at?badge('Resuelto'):batch.status==='committed'&&i.issue_code.startsWith('unmatched')?
                         button('Vincular','resolve',i.id):'—']));
                     $('section').scrollIntoView({block:'nearest'});

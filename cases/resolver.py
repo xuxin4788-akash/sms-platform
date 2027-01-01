@@ -15,6 +15,11 @@ class Resolver:
         self.ext = defaultdict(list)
         self.leads = {}
         self.reviews = defaultdict(list)
+        self.accounts, self.extensions = set(), set()
+        for account in db.execute("""SELECT username,extnumber FROM users
+                WHERE team_creator_id=? AND role='team_member'""", (team,)).fetchall():
+            self.accounts.add(key(account['username']))
+            self.extensions.add(key(account['extnumber']))
         profiles, bindings, reviews = history(db, team)
         for p in profiles:
             self.numbers[key(p['number'])].append(p['id'])
@@ -32,6 +37,11 @@ class Resolver:
             )
             self.names[key(b['username'])].append(link)
             self.ext[key(b['extnumber'])].append(link)
+
+    def known_team_ref(self, ref, extension=False):
+        ref = key(ref)
+        return bool(ref and (ref in self.numbers or ref in self.accounts or
+                             (extension and ref in self.extensions)))
 
     def resolve(self, ref, at, extension=False, number_only=False):
         """A VE date string denotes a whole day, a naive UTC datetime an instant."""

@@ -1391,7 +1391,7 @@ class CasesV2Upgrade(base.PolicyTest):
                 schema.init(db,runtime=True)
                 db.commit()
             # Restore the v3 predicate and repeat the owner upgrade with a live rule.
-            db.execute("DELETE FROM module_migrations WHERE module='cases' AND version=4")
+            db.execute("DELETE FROM module_migrations WHERE module='cases' AND version>=4")
             db.execute("DROP INDEX case_live_rule")
             db.execute("""CREATE UNIQUE INDEX case_live_rule ON case_rule_versions
                 (team_id,coalesce(client_id,''),kind) WHERE is_active""")
@@ -1411,7 +1411,7 @@ class CasesV2Upgrade(base.PolicyTest):
             versions = db.execute(
                 "SELECT version FROM module_migrations WHERE module='cases' ORDER BY version"
             ).fetchall()
-            self.assertEqual([r['version'] for r in versions], [1, 2, 3, 4])
+            self.assertEqual([r['version'] for r in versions], [1, 2, 3, 4, 5])
             self.assertEqual(
                 db.execute(
                     """SELECT count(*) AS n FROM case_stages s JOIN case_account_stages h
@@ -1482,3 +1482,128 @@ class IndependentBonusRules(base.PolicyTest):
         self.assertEqual(active(), set(rules.values()))
         self.assertEqual(c.post(url+'/'+classic+'/activate', json={}).status_code, 200)
         self.assertEqual(active(), {classic})
+
+
+class DailySummary(base.PolicyTest):
+    def check_policy(self, a):
+        from openpyxl import Workbook
+        with a.app.app_context():
+            db = a.get_db()
+            schema.init(db)
+            team = db.execute("""INSERT INTO users(username,role,password_hash,session_token)
+                VALUES ('daily','team_admin','x','daily') RETURNING id""").fetchone()['id']
+            db.execute("""INSERT INTO business_access(uid,team_id,settings)
+                VALUES (?,?,'{"case_import":true}')""", (team, team))
+            db.execute("""INSERT INTO case_clients VALUES ('cid',?,'AC','Alpha','MX','MXN',TRUE,?,
+                CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", (team, team))
+            for code in ('T0', 'T-1', 'S1'):
+                db.execute("""INSERT INTO case_stages(id,team_id,code,name,client_id,created_by,created_at,updated_at)
+                    VALUES (?,?,?,?,'cid',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", (code, team, code, code, team))
+            db.execute("""INSERT INTO staff_profiles(id,number,full_name,team_id,enabled,created_by,created_at)
+                VALUES ('pid','N01','Test',?,1,?,'2024-01-01')""", (team, team))
+            db.execute("""INSERT INTO users(username,role,password_hash,team_creator_id,extnumber)
+                VALUES ('free','team_member','x',?,'456')""", (team,))
+            db.commit()
+        client = a.app.test_client()
+        with client.session_transaction() as sess:
+            sess.update(user_id=team, session_token='daily')
+
+        book = Workbook()
+        sheet = book.active
+        sheet.append(['催收绩效日报表'])
+        sheet.append('日期 账龄 部门 小组 催收员姓名 有效单数 有效金额 跟进单数 当日催回订单数 当日催回金额 当日展期笔数 当日展期金额 催回率'.split())
+        for ref, stage, count, rate in [
+            ('N01','t0','69.0','3.0E-4'), ('free','t-1','3480.0','7.35%'),
+            ('M-3D','s1',12,0.0735), ('M-Fydi','t0',3,0), ('n01','T0',1,0),
+            ('x','t0','69.5',0), ('y','t0',-1,0)
+        ]:
+            sheet.append([None,stage,'dept','g',ref,count,'1,234.50',1,0,'0.00',2,11.25,rate])
+        buf = BytesIO()
+        book.save(buf)
+
+        def upload(action='preview', extra=None, status=200):
+            response = client.post('/api/cases/imports/'+action, data=dict(
+                kind='daily_summary', client_id='cid', business_date='2027-01-01',
+                file=(BytesIO(buf.getvalue()),'report.xlsx'), **(extra or {})))
+            self.assertEqual(response.status_code, status, response.json)
+            return response.json
+
+        self.assertEqual(len(upload('headers')['suggested']), 13)
+        upload(extra=dict(override='{"include_extensions":1}'), status=400)
+        preview = upload()
+        self.assertEqual([preview[k+'_rows'] for k in ('valid','matched','external','unmatched','duplicate','invalid')],
+                         [4,1,2,1,1,2])
+        first, free, ext = preview['preview'][:3]
+        self.assertEqual([r['bucket'] for r in (first,free,ext)], ['T0','T-1','S1'])
+        self.assertEqual([r['reported_rate_bps'] for r in (first,free,ext)], [3,735,735])
+        self.assertEqual((first['assigned_count'], first['assigned_amount_micros'], free['assigned_count']),
+                         (69,1234500000,3480))
+        self.assertEqual((first['effective_collected_count'], first['effective_collected_amount_micros']), (0,0))
+        opts = dict(override=json.dumps(dict(preview['mapping'], include_extensions=True)))
+        batch = upload('commit', opts, 201)
+        self.assertEqual(batch['total_amount_micros'], 22500000)
+        self.assertEqual(upload()['duplicate_rows'], 5)
+        upload('commit', opts, 409)
+        path = '/api/cases/imports/'+batch['id']
+        details = client.get(path).json
+        self.assertEqual(details['batch']['external_rows'], 2)
+        self.assertEqual(len(details['issues']), 3)
+        issue, = [r for r in details['issues'] if r['issue_code']=='unmatched_staff']
+        self.assertEqual(issue['raw_agent_ref'], 'free')
+        resolve = '/api/cases/issues/'+issue['id']+'/resolve'
+        self.assertEqual(client.post(resolve,json=dict(staff_number='free')).status_code,403)
+        self.assertEqual(client.post(resolve,json=dict(staff_number='N01')).status_code,200)
+        self.assertEqual(client.post(resolve,json=dict(staff_number='N01')).status_code,409)
+        with a.app.app_context():
+            db = a.get_db()
+            from cases.resolver import Resolver
+            resolver = Resolver(db, team)
+            self.assertTrue(resolver.known_team_ref('456', True))
+            self.assertFalse(resolver.known_team_ref('456'))
+            self.assertEqual(db.execute("""SELECT count(*) AS n FROM case_daily_summaries
+                WHERE status='external' AND staff_profile_id IS NULL AND account_id IS NULL AND lead_id IS NULL""").fetchone()['n'],2)
+            self.assertEqual(db.execute("""SELECT count(*) AS n FROM case_daily_summaries
+                WHERE status='matched' AND staff_profile_id='pid'""").fetchone()['n'],2)
+            with self.assertRaises(Exception):
+                db.execute("UPDATE case_daily_summaries SET raw_agent_ref='n01',bucket='t0' WHERE raw_agent_ref='free'")
+            db.rollback()
+        self.assertEqual(client.post(path+'/void',json=dict(void_reason='correction')).status_code,200)
+        self.assertEqual(upload('commit', opts, 201)['valid_rows'],4)
+
+
+class SQLiteDailyUpgrade(unittest.TestCase):
+    def test_rebuild_preserves_history_and_foreign_keys(self):
+        import voice_test_util as fixture
+
+        a = fixture.setup_db()
+        self.addCleanup(fixture.teardown_db)
+        with a.app.app_context():
+            db = a.get_db()
+            db.commit()
+            db.execute('PRAGMA foreign_keys=ON')
+            previous = schema.SCRIPT.read_text().split('CREATE TABLE IF NOT EXISTS case_daily_summaries')[0]
+            previous = previous.replace("'repayment','daily_summary'", "'repayment'") + '-- END CASES'
+            with patch.object(schema, 'SCRIPT') as script:
+                script.read_text.return_value = previous
+                schema.init(db)
+            owner = db.execute("SELECT id FROM users WHERE role='admin'").fetchone()['id']
+            db.execute("""INSERT INTO case_clients VALUES ('c',?,'AC','A','MX','MXN',TRUE,?,
+                CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", (owner, owner))
+            db.execute("""INSERT INTO case_rule_versions(id,team_id,kind,version,name,spec_json,created_by,created_at)
+                VALUES ('r',?,'import_mapping',1,'Map','{}',?,CURRENT_TIMESTAMP)""", (owner, owner))
+            db.execute("""INSERT INTO case_import_batches VALUES ('b',?,'c','assignment','r','file','hash',
+                '2026-01-01','committed',1,1,0,0,1,42,?,CURRENT_TIMESTAMP,NULL,NULL,NULL)""", (owner, owner))
+            db.execute("""INSERT INTO case_assignments(id,team_id,client_id,batch_id,external_case_id,currency,
+                assigned_date,status,created_at,updated_at) VALUES ('a',?,'c','b','A','MXN','2026-01-01',
+                'unmatched',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", (owner,))
+            db.execute("""INSERT INTO case_import_issues(id,team_id,batch_id,row_num,issue_code)
+                VALUES ('a',?,'b',2,'unmatched_staff')""", (owner,))
+            db.commit()
+            for _ in range(2):
+                schema.init(db)
+                self.assertFalse(db.execute('PRAGMA foreign_key_check').fetchall())
+                row = db.execute("""SELECT b.total_amount_micros FROM case_import_batches b
+                    JOIN case_assignments a ON a.batch_id=b.id JOIN case_import_issues i ON i.id=a.id""").fetchone()
+                self.assertEqual(row['total_amount_micros'], 42)
+                self.assertIn('daily_summary', db.execute(
+                    "SELECT sql FROM sqlite_master WHERE name='case_import_batches'").fetchone()['sql'])

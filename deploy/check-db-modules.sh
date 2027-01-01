@@ -38,7 +38,7 @@ try:
     c.execute(desktop_contract())
     print("专用浏览器 desktop v1 字段、外键、索引与最小权限检查通过")
     print("工资逐日明细账 v3 字段、外键、索引与最小权限检查通过")
-    print("分案与回款 v4 权限、规则冻结及去重索引检查通过")
+    print("分案与回款 v5 权限、规则冻结及去重索引检查通过")
     print("档案 v10 全部字段、权限及索引契约通过")
     specs={
       'staff_duty_schedules':'team_id profile_id work_date_ve status updated_by updated_at',

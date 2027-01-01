@@ -41,7 +41,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS case_general_version ON case_rule_versions(tea
 CREATE UNIQUE INDEX IF NOT EXISTS case_live_rule ON case_rule_versions(team_id,coalesce(client_id,''),kind) WHERE is_active AND kind<>'bonus_tiers';
 CREATE TABLE IF NOT EXISTS case_import_batches (
  id TEXT PRIMARY KEY, team_id INTEGER NOT NULL, client_id TEXT NOT NULL,
- kind TEXT NOT NULL CHECK(kind IN ('assignment','repayment')), rule_version_id TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('assignment','repayment','daily_summary')), rule_version_id TEXT NOT NULL,
  filename TEXT NOT NULL, file_sha256 TEXT NOT NULL, business_date TEXT NOT NULL,
  status TEXT NOT NULL CHECK(status IN ('committed','voided')),
  total_rows INTEGER NOT NULL, valid_rows INTEGER NOT NULL, duplicate_rows INTEGER NOT NULL,
@@ -103,7 +103,52 @@ INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',3,CURRE
  ON CONFLICT(module,version) DO NOTHING;
 INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',4,CURRENT_TIMESTAMP)
  ON CONFLICT(module,version) DO NOTHING;
+CREATE TABLE IF NOT EXISTS case_daily_summaries (
+ id TEXT PRIMARY KEY NOT NULL,
+ team_id INTEGER NOT NULL REFERENCES users(id),
+ client_id TEXT NOT NULL REFERENCES case_clients(id),
+ batch_id TEXT NOT NULL REFERENCES case_import_batches(id),
+ work_date_ve TEXT NOT NULL CHECK(work_date_ve ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
+ department TEXT NOT NULL DEFAULT '',
+ team_group TEXT NOT NULL DEFAULT '',
+ raw_agent_ref TEXT NOT NULL CHECK(length(trim(raw_agent_ref)) > 0),
+ bucket TEXT NOT NULL DEFAULT '',
+ account_id INTEGER REFERENCES users(id),
+ staff_profile_id TEXT REFERENCES staff_profiles(id),
+ lead_id INTEGER REFERENCES users(id),
+ assigned_count INTEGER NOT NULL DEFAULT 0 CHECK(assigned_count >= 0),
+ assigned_amount_micros BIGINT NOT NULL DEFAULT 0 CHECK(assigned_amount_micros >= 0),
+ followed_count INTEGER NOT NULL DEFAULT 0 CHECK(followed_count >= 0),
+ collected_count INTEGER NOT NULL DEFAULT 0 CHECK(collected_count >= 0),
+ collected_amount_micros BIGINT NOT NULL DEFAULT 0 CHECK(collected_amount_micros >= 0),
+ extension_count INTEGER NOT NULL DEFAULT 0 CHECK(extension_count >= 0),
+ extension_amount_micros BIGINT NOT NULL DEFAULT 0 CHECK(extension_amount_micros >= 0),
+ effective_collected_count INTEGER NOT NULL DEFAULT 0 CHECK(effective_collected_count >= 0),
+ effective_collected_amount_micros BIGINT NOT NULL DEFAULT 0 CHECK(effective_collected_amount_micros >= 0),
+ include_extensions BOOLEAN NOT NULL DEFAULT FALSE,
+ reported_rate_bps INTEGER CHECK(reported_rate_bps IS NULL OR (reported_rate_bps >= 0 AND reported_rate_bps <= 100000)),
+ currency TEXT NOT NULL CHECK(length(currency) = 3),
+ status TEXT NOT NULL CHECK(status IN ('matched', 'unmatched_staff', 'external', 'voided')),
+ created_at TIMESTAMP NOT NULL,
+ updated_at TIMESTAMP NOT NULL,
+ FOREIGN KEY(team_id,client_id,batch_id) REFERENCES case_import_batches(team_id,client_id,id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS case_live_daily_summary ON case_daily_summaries(team_id, client_id, work_date_ve, lower(raw_agent_ref), lower(bucket)) WHERE status<>'voided';
+CREATE INDEX IF NOT EXISTS case_daily_summary_batch ON case_daily_summaries(team_id, batch_id);
+CREATE INDEX IF NOT EXISTS case_daily_summary_day ON case_daily_summaries(team_id, client_id, work_date_ve) WHERE status<>'voided';
+CREATE INDEX IF NOT EXISTS case_daily_summary_staff ON case_daily_summaries(team_id, staff_profile_id, work_date_ve) WHERE status='matched';
+INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',5,CURRENT_TIMESTAMP)
+ ON CONFLICT(module,version) DO NOTHING;
 -- END CASES
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_import_batches'::regclass
+    AND conname='case_import_batches_kind_check' AND convalidated
+    AND pg_get_expr(conbin,conrelid)=$expr$(kind = ANY (ARRAY['assignment'::text, 'repayment'::text, 'daily_summary'::text]))$expr$) THEN
+   ALTER TABLE case_import_batches DROP CONSTRAINT IF EXISTS case_import_batches_kind_check,
+     ADD CONSTRAINT case_import_batches_kind_check CHECK(kind IN ('assignment','repayment','daily_summary'));
+ END IF;
+END $$;
 DO $live_rule$
 BEGIN
  IF EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('case_live_rule')
@@ -134,12 +179,63 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER case_rule_frozen BEFORE UPDATE OF id,team_id,client_id,version,kind,name,spec_json,created_by,created_at
  ON case_rule_versions FOR EACH ROW EXECUTE FUNCTION case_rule_immutable();
-REVOKE ALL ON case_stages,case_account_stages,case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues FROM PUBLIC,sms_runtime;
-GRANT SELECT,INSERT,UPDATE ON case_stages,case_account_stages,case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues TO sms_runtime;
+REVOKE ALL ON case_stages,case_account_stages,case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues,case_daily_summaries FROM PUBLIC,sms_runtime;
+GRANT SELECT,INSERT,UPDATE ON case_stages,case_account_stages,case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues,case_daily_summaries TO sms_runtime;
 -- BEGIN CONTRACT
 DO $$
 DECLARE t text; idx text;
 BEGIN
+ IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_import_batches'::regclass
+    AND conname='case_import_batches_kind_check' AND convalidated
+    AND pg_get_expr(conbin,conrelid)=$expr$(kind = ANY (ARRAY['assignment'::text, 'repayment'::text, 'daily_summary'::text]))$expr$) THEN
+   RAISE EXCEPTION 'Invalid case import kinds';
+ END IF;
+ IF EXISTS (SELECT FROM (VALUES
+    ('id','text'::regtype,true),
+    ('team_id','integer'::regtype,true),
+    ('client_id','text'::regtype,true),
+    ('batch_id','text'::regtype,true),
+    ('work_date_ve','text'::regtype,true),
+    ('department','text'::regtype,true),
+    ('team_group','text'::regtype,true),
+    ('raw_agent_ref','text'::regtype,true),
+    ('bucket','text'::regtype,true),
+    ('account_id','integer'::regtype,false),
+    ('staff_profile_id','text'::regtype,false),
+    ('lead_id','integer'::regtype,false),
+    ('assigned_count','integer'::regtype,true),
+    ('assigned_amount_micros','bigint'::regtype,true),
+    ('followed_count','integer'::regtype,true),
+    ('collected_count','integer'::regtype,true),
+    ('collected_amount_micros','bigint'::regtype,true),
+    ('extension_count','integer'::regtype,true),
+    ('extension_amount_micros','bigint'::regtype,true),
+    ('effective_collected_count','integer'::regtype,true),
+    ('effective_collected_amount_micros','bigint'::regtype,true),
+    ('include_extensions','boolean'::regtype,true),
+    ('reported_rate_bps','integer'::regtype,false),
+    ('currency','text'::regtype,true),
+    ('status','text'::regtype,true),
+    ('created_at','timestamp'::regtype,true),
+    ('updated_at','timestamp'::regtype,true)
+ ) AS expected(col,typ,required) WHERE NOT EXISTS (
+    SELECT FROM pg_attribute WHERE attrelid='case_daily_summaries'::regclass AND NOT attisdropped
+    AND attname=col AND atttypid=typ AND attnotnull=required)) THEN
+   RAISE EXCEPTION 'Invalid case_daily_summaries columns';
+ END IF;
+ IF EXISTS (SELECT FROM (VALUES
+    ('case_live_daily_summary',true,'team_id,client_id,work_date_ve,lower(raw_agent_ref),lower(bucket)','(status <> ''voided''::text)'),
+    ('case_daily_summary_batch',false,'team_id,batch_id',NULL),
+    ('case_daily_summary_day',false,'team_id,client_id,work_date_ve','(status <> ''voided''::text)'),
+    ('case_daily_summary_staff',false,'team_id,staff_profile_id,work_date_ve','(status = ''matched''::text)')
+ ) AS expected(name,uniq,keys,predicate) WHERE NOT EXISTS (
+    SELECT FROM pg_index WHERE indexrelid=to_regclass(expected.name) AND indrelid='case_daily_summaries'::regclass
+    AND indisunique=uniq AND indisvalid AND indisready
+    AND pg_get_expr(indpred,indrelid) IS NOT DISTINCT FROM predicate
+    AND (SELECT string_agg(pg_get_indexdef(indexrelid,n,true),',' ORDER BY n)
+         FROM generate_series(1,indnkeyatts) n)=keys)) THEN
+   RAISE EXCEPTION 'Invalid daily summary indexes';
+ END IF;
  IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='case_stages'::regclass
     AND attname='client_id' AND NOT attisdropped AND atttypid='text'::regtype)
     OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_stages'::regclass
@@ -190,13 +286,13 @@ BEGIN
  IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8,9,10) THEN
    RAISE EXCEPTION 'Expected staff v5/v6/v7/v8/v9/v10';
  END IF;
- IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 4 THEN
+ IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 5 THEN
    RAISE EXCEPTION 'Invalid cases version';
  END IF;
  IF has_schema_privilege('sms_runtime',current_schema(),'CREATE') OR has_database_privilege('sms_runtime',current_database(),'CREATE') THEN
     RAISE EXCEPTION 'Invalid cases permissions for schema or database';
  END IF;
- FOREACH t IN ARRAY ARRAY['case_stages','case_account_stages','case_clients','case_rule_versions','case_import_batches','case_assignments','case_repayments','case_import_issues'] LOOP
+ FOREACH t IN ARRAY ARRAY['case_stages','case_account_stages','case_clients','case_rule_versions','case_import_batches','case_assignments','case_repayments','case_import_issues','case_daily_summaries'] LOOP
   IF NOT has_table_privilege('sms_runtime',t,'SELECT') OR NOT has_table_privilege('sms_runtime',t,'INSERT')
      OR NOT has_table_privilege('sms_runtime',t,'UPDATE')
      OR has_table_privilege('sms_runtime',t,'DELETE,TRUNCATE,TRIGGER,REFERENCES')

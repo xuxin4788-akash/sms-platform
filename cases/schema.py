@@ -8,6 +8,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy/install-cases.sql'
 def contract():
     sql = SCRIPT.read_text().split('-- BEGIN CONTRACT')[1].split('-- END CONTRACT')[0]
     for name in (
+        'case_daily_summaries',
+        'case_live_daily_summary',
         'case_stage_client_code_ci',
         'case_rule_active_unarchived',
         'case_live_rule',
@@ -30,6 +32,33 @@ def init(db, *, runtime=False):
     if db.execute("SELECT max(version) AS v FROM module_migrations WHERE module='staff'").fetchone()['v'] not in (5, 6, 7, 8, 9, 10):
         raise ValueError('Expected staff v5/v6/v7/v8/v9/v10')
     shared, pg = script.split('-- END CASES')
+    if db.db_type != 'sqlite':
+        return _install(db, shared, pg)
+    shared = shared.replace("~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'",
+                            "GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'")
+    db.execute('SAVEPOINT cases_upgrade')
+    try:
+        old = db.execute("SELECT sql FROM sqlite_master WHERE name='case_import_batches'").fetchone()
+        # Rebuild the FK graph child-first without ever disabling foreign keys.
+        tables = ('case_import_batches', 'case_assignments', 'case_repayments', 'case_import_issues')
+        rebuild = old and 'daily_summary' not in old['sql']
+        if rebuild:
+            for table in reversed(tables):
+                db.execute(f'CREATE TEMP TABLE saved_{table} AS SELECT * FROM {table}')
+                db.execute(f'DROP TABLE {table}')
+        _install(db, shared, pg)
+        if rebuild:
+            for table in tables:
+                db.execute(f'INSERT INTO {table} SELECT * FROM saved_{table}')
+                db.execute(f'DROP TABLE saved_{table}')
+    except Exception:
+        db.execute('ROLLBACK TO cases_upgrade')
+        raise
+    finally:
+        db.execute('RELEASE cases_upgrade')
+
+
+def _install(db, shared, pg):
     legacy = False
     if db.db_type == 'sqlite':
         columns = {r['name'] for r in db.execute('PRAGMA table_info(case_stages)').fetchall()}
