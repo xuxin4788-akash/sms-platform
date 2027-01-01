@@ -1,120 +1,53 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="es">
 <head>
-<meta charset="UTF-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';" />
-<title>Configurar servidor</title>
-<style>
-  :root {
-    --primary: #2563EB;
-    --primary-hover: #1D4ED8;
-    --border: #E2E8F0;
-    --text: #1E293B;
-    --muted: #64748B;
-    --bg: #F8FAFC;
-    --success: #10B981;
-    --danger: #EF4444;
-  }
-  * { box-sizing: border-box; }
-  html, body {
-    margin: 0; padding: 0; height: 100%;
-    font-family: 'Inter', system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    background: var(--bg); color: var(--text);
-    -webkit-user-select: none; user-select: none;
-  }
-  .wrap {
-    display: flex; flex-direction: column; height: 100%;
-    padding: 28px 28px 20px;
-  }
-  .logo {
-    display: flex; align-items: center; gap: 12px; margin-bottom: 6px;
-  }
-  .logo .dot {
-    width: 40px; height: 40px; border-radius: 10px;
-    background: var(--primary);
-    display: flex; align-items: center; justify-content: center;
-    color: #fff; font-weight: 700; font-size: 18px;
-  }
-  .logo h1 { font-size: 18px; margin: 0; font-weight: 600; }
-  .logo p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
-  .divider { height: 1px; background: var(--border); margin: 18px 0; }
-  label { font-size: 13px; font-weight: 500; display: block; margin-bottom: 8px; }
-  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.5; }
-  input[type="text"] {
-    width: 100%; padding: 11px 12px;
-    border: 1px solid var(--border); border-radius: 8px;
-    font-size: 14px; color: var(--text); outline: none;
-    transition: border-color .15s, box-shadow .15s;
-    -webkit-user-select: text; user-select: text;
-  }
-  input[type="text"]:focus {
-    border-color: var(--primary);
-    box-shadow: 0 0 0 3px rgba(37,99,235,0.12);
-  }
-  .actions { display: flex; gap: 10px; margin-top: 22px; }
-  button {
-    flex: 1; padding: 11px 14px; border-radius: 8px;
-    border: 1px solid var(--border); background: #fff;
-    font-size: 14px; font-weight: 500; color: var(--text);
-    cursor: pointer; transition: background .15s, border-color .15s;
-  }
-  button.primary {
-    background: var(--primary); border-color: var(--primary); color: #fff;
-  }
-  button.primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
-  button:disabled { opacity: .6; cursor: not-allowed; }
-  .status {
-    margin-top: 16px; padding: 10px 12px; border-radius: 8px;
-    font-size: 13px; display: none; line-height: 1.4;
-  }
-  .status.show { display: block; }
-  .status.ok { background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0; }
-  .status.err { background: #FEF2F2; color: #B91C1C; border: 1px solid #FECACA; }
-  .status.info { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; }
-  .footer {
-    margin-top: auto; font-size: 11px; color: var(--muted); text-align: center;
-  }
-  .spinner {
-    display: inline-block; width: 13px; height: 13px;
-    border: 2px solid rgba(255,255,255,.4); border-top-color: #fff;
-    border-radius: 50%; animation: spin .7s linear infinite;
-    vertical-align: -2px; margin-right: 6px;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-</style>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'">
+<title>Pagoserve Work Browser</title>
+<link rel="stylesheet" href="config.css">
+<script defer src="config.js"></script>
 </head>
 <body>
-<div class="wrap">
-  <div class="logo">
-    <div class="dot">SMS</div>
-    <div>
-      <h1>Plataforma de Marketing SMS</h1>
-      <p>Cliente de escritorio</p>
+<main id="login" hidden>
+  <form id="auth">
+    <div class="brand"><b>P</b> Pagoserve <span>Work Browser</span>
+      <button type="button" id="language">中文</button>
     </div>
+    <h1 id="heading"></h1>
+    <label><span data-label="account"></span><input id="user" autocomplete="username" maxlength="128" required></label>
+    <label><span data-label="password"></span><input id="password" type="password" autocomplete="current-password" maxlength="128" required></label>
+    <label id="newField" hidden><span data-label="next"></span>
+      <input id="next" type="password" autocomplete="new-password" minlength="8" maxlength="128">
+      <small data-label="rules"></small>
+    </label>
+    <button class="primary" id="submit"></button>
+    <button type="button" hidden id="cancel" data-label="cancel"></button>
+    <div class="server"><input id="origin" type="url" required aria-label="Servidor / 服务器"><button type="button" id="test" data-label="test"></button></div>
+    <output id="message" role="status"></output>
+    <small data-label="privacy"></small>
+  </form>
+</main>
+<header id="bar" hidden>
+  <div class="top">
+    <div class="slots">
+      <button data-slot="1"></button><button data-slot="2"></button>
+    </div>
+    <div id="tabs"></div>
+    <button data-act="add" data-tip="add">＋</button>
+    <span id="badge"></span>
+    <button data-act="logout" data-label="logout"></button>
   </div>
-
-  <div class="divider"></div>
-
-  <label for="server">Direccion del servidor</label>
-  <input id="server" type="text" placeholder="http://47.87.38.52" autocomplete="off" spellcheck="false" />
-  <div class="hint">
-    Introduce la direccion de tu servidor (IP o dominio). Ejemplos:<br />
-    <code>http://47.87.38.52</code> &nbsp;o&nbsp; <code>https://sms.tuempresa.com</code><br />
-    La conexion se comprueba automaticamente antes de guardar.
+  <div class="tools">
+    <button data-act="back" data-tip="back">←</button>
+    <button data-act="forward" data-tip="forward">→</button>
+    <button data-act="reload" data-tip="reload">↻</button>
+    <input id="address" autocomplete="off" spellcheck="false" data-tip="address">
+    <button data-act="split" data-label="split"></button>
+    <input id="width" type="range" min="300" max="600" value="390" data-tip="width" hidden>
+    <button data-act="float" data-label="float"></button>
+    <button data-act="wa">WhatsApp</button>
   </div>
-
-  <div id="status" class="status"></div>
-
-  <div class="actions">
-    <button id="testBtn">Probar conexion</button>
-    <button id="saveBtn" class="primary">Guardar y continuar</button>
-  </div>
-
-  <div class="footer">
-    Los datos se almacenan en el servidor central. Esta aplicacion es un cliente de acceso.
-  </div>
-</div>
-
-<script src="config.js"></script>
+  <div id="notice" role="status" hidden></div>
+</header>
 </body>
 </html>

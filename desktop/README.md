@@ -1,90 +1,21 @@
-# Cliente de Escritorio - Plataforma de Marketing SMS
+# Pagoserve Work Browser 2.0 · Windows x64
 
-Cliente de escritorio construido con **Electron** que actua como ventana dedicada
-para acceder al servidor central de la plataforma. El backend y los datos siguen
-en el servidor; esta aplicacion solo es un cliente de acceso.
+安装版按用户安装，便携版直接运行。两种版本都将配置和持久分区存放在当前 Windows 用户的数据目录。便携版也会保留本机登录态。请勿在共享 Windows 账号下直接关窗交班。
 
-## Requisitos para desarrollar/empaquetar
+1. 默认连接 https://pagoserve.com。仅使用可信的服务器地址。测试连接不携带密码或员工令牌。开发时仅 localhost 和 127.0.0.1 支持 HTTP。
+2. 以员工工号和个人密码登录，按提示完成首次改密。在登录页右上角切换 Español / 中文。工作账号 1、2 在各自的 /panel 中独立登录。分区色标区分账号，绑定和审批权限仍由服务端决定。
+3. “并列录入”可调宽度。“置顶小窗”适合手动复制粘贴，两者均打开 /panel#/quick-contact-embed 并跟随工作账号。服务端尚未启用该路由时展示现有面板或登录页。
+4. WhatsApp 仅通过专用按钮打开。独立窗口不提供外链、桌面令牌、输入采样、水印或访问统计。日常关闭保留登录态。交班请主动退出，清除两个工作分区和 WhatsApp 分区。
+5. 启动时验证桌面会话。令牌优先使用 Electron safeStorage 加密。系统加密不可用时使用模式 0600 的本地文件，Windows 实际访问权限取决于用户目录 ACL。不会保存个人密码。会话被吊销时清除本地数据，网络故障时禁止离线进入工作区。
 
-- Node.js 18+ (recomendado 20)
-- En Windows: Windows 10/11
-- En macOS: macOS 11+ (para firmar/notarizar se necesita cuenta de Apple)
-- En Linux: dependencias de Electron GTK (AppImage)
+## 工作区统计
 
-## Uso en desarrollo
+仅工作标签页和侧栏提供输入时间。客户端不采集按键值、表单、剪贴板或系统空闲时间。每 30 秒发一次聚合脉冲，不补传失败的脉冲。主窗口失焦、最小化、切到 WhatsApp 或置顶小窗时计入失焦。回到前台或发生页面输入后 60 秒内算活跃，连续空闲跨过 5/10 分钟各计一次，不弹提醒。单个脉冲最长 90 秒。
 
-```bash
-cd desktop
-npm install
-npm start
-```
+只有普通工作标签页统计脱敏网址。去掉凭据、查询和片段，按 desktop v1 规则替换路径段，仅前台选中页累计停留时间。水印显示工号、姓名及委内瑞拉时间，只覆盖主工作区。
 
-Al iniciar por primera vez se abre la ventana de configuracion:
+## 构建和验证
 
-1. Introduce la direccion del servidor (ej. `http://47.87.38.52` o
-   `https://sms.tuempresa.com`).
-2. Pulsa **Probar conexion** para verificar.
-3. Pulsa **Guardar y continuar**.
+在 desktop 目录使用 Node 24 和 npm ci 安装依赖。npm test 运行无 GUI 的单测，npm start 启动开发版，npm run dist:win 构建 Windows x64。GitHub Actions 的 Build Desktop Client 上传安装版、便携版、差分元数据和 latest.yml，保留 30 天，不发布 Release。
 
-La direccion se guarda en el equipo del usuario
-(`userData/server-config.json`) y en los siguientes arranques se abre
-directamente la plataforma.
-
-Si el servidor no es accesible al iniciar, se vuelve a mostrar la pantalla de
-configuracion automaticamente.
-
-## Generar el instalador de Windows (.exe)
-
-En un equipo **Windows** (recomendado):
-
-```bash
-cd desktop
-npm install
-npm run dist:win
-```
-
-Los instaladores se generan en `desktop/dist/`:
-
-- `SMS-Plataforma-Setup-1.0.0.exe` — instalador clasico NSIS (permite elegir
-  carpeta, crea accesos directos).
-- `SMS-Plataforma-Portable-1.0.0.exe` — version portable, no requiere
-  instalacion.
-
-> Nota: electron-builder no puede producir binarios fiables de Windows desde
-> Linux/macOS sin Wine. La forma mas sencilla y segura es construir en Windows
-> (fisico o maquina virtual) o usar el flujo de CI descrito abajo.
-
-## Compilacion automatica con GitHub Actions
-
-El repositorio incluye el workflow `.github/workflows/desktop.yml`. Cada vez que
-se publique un tag con el prefijo `desktop-v` (por ejemplo `desktop-v1.0.0`),
-se construyen automaticamente los instaladores para Windows, macOS y Linux, y
-se suben como artefactos de la ejecucion.
-
-Pasos:
-
-```bash
-git tag desktop-v1.0.0
-git push origin desktop-v1.0.0
-```
-
-Luego, en GitHub: Actions → ejecucion del workflow → descarga el artefacto
-`sms-plataforma-win` (contiene el `.exe`).
-
-Tambien puedes lanzar la compilacion manualmente desde la pestana Actions
-(boton "Run workflow").
-
-## Menu de la aplicacion
-
-- **Archivo → Recargar** (Ctrl+R): recarga la pagina.
-- **Archivo → Reconfigurar servidor...**: vuelve a la pantalla de configuracion
-  para cambiar la direccion del servidor.
-- **Ver → Herramientas de desarrollador** (F12): consola para depuracion.
-
-## Notas de seguridad
-
-- El cliente usa `contextIsolation: true`, `nodeIntegration: false` y `sandbox:
-  true` en la ventana principal; solo la ventana de configuracion tiene un
-  `preload` reducido que expone unicamente `testServer` y `saveServer`.
-- El contenido que se carga es la URL del servidor configurado por el usuario.
-- Los datos y credenciales residen en el servidor central, no en el cliente.
+Windows 验收时请用测试员工验证首次改密、两分区不同登录态、切换时的分屏和置顶窗、WhatsApp 扫码与重启保留、吊销后退出清理。通过服务端核对脱敏日统计。不要使用生产凭证做自动化测试。

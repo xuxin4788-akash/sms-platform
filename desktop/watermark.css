@@ -1,0 +1,3 @@
+body { margin:0; pointer-events:none; overflow:hidden; color:rgba(64,94,133,.16); font:600 15px "Segoe UI",sans-serif;
+  display:grid; grid-template-columns:repeat(auto-fill,minmax(290px,1fr)); grid-auto-rows:165px; place-items:center }
+span { transform:rotate(-23deg); white-space:pre-line; text-align:center; max-width:280px; overflow-wrap:anywhere; text-shadow:0 1px rgba(255,255,255,.16) }

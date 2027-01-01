@@ -2,69 +2,52 @@ name: Build Desktop Client
 
 on:
   push:
-    tags:
-      - 'desktop-v*'
-    paths:
-      - 'desktop/**'
-      - '.github/workflows/desktop.yml'
+    branches: [main]
+    tags: ['desktop-v*']
+    paths: ['desktop/**', '.github/workflows/desktop.yml']
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            builder: win
-            artifact_name: sms-plataforma-win
-          - os: macos-latest
-            builder: mac
-            artifact_name: sms-plataforma-mac
-          - os: ubuntu-latest
-            builder: linux
-            artifact_name: sms-plataforma-linux
-
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: desktop
+        shell: bash
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: 'npm'
+          node-version: 24
+          cache: npm
           cache-dependency-path: desktop/package-lock.json
-
-      - name: Install dependencies
-        working-directory: desktop
-        run: npm ci || npm install
-
-      - name: Build Electron app
-        working-directory: desktop
-        shell: bash
-        run: npx electron-builder --${{ matrix.builder }} --x64 --publish never
-
-      - name: List build output
-        working-directory: desktop
-        shell: bash
+      - run: npm ci
+      - name: Check client syntax
         run: |
-          echo "--- dist directory ---"
-          ls -la dist/ || { echo "ERROR: dist/ does not exist"; exit 1; }
-          echo "--- installer files ---"
-          find dist -maxdepth 2 -type f \( -name "*.exe" -o -name "*.dmg" -o -name "*.AppImage" -o -name "*.zip" -o -name "*.blockmap" -o -name "*.yml" \) -print
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            node --input-type=module --check < "$file"
+          done < <(find . -type d \( -name node_modules -o -name dist \) -prune -o -type f -name '*.js' -print0)
+      - run: npm test
+      - name: Build installer and portable browser
+        run: npx electron-builder --win --x64 --publish never
+      - name: Verify Windows outputs
+        run: |
+          version=$(node -p "require('./package.json').version")
+          for file in "Pagoserve-Work-Setup-$version.exe" "Pagoserve-Work-Portable-$version.exe" "Pagoserve-Work-Setup-$version.exe.blockmap" latest.yml; do
+            test -s "dist/$file"
+            sha256sum "dist/$file"
+          done
+      - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
+          name: Pagoserve-Work-Browser-win-x64
           path: |
             desktop/dist/*.exe
-            desktop/dist/*.dmg
-            desktop/dist/*.AppImage
-            desktop/dist/*.zip
             desktop/dist/*.blockmap
-            desktop/dist/*.yml
-          if-no-files-found: error
+            desktop/dist/latest.yml
           retention-days: 30
+          if-no-files-found: error
