@@ -68,10 +68,11 @@ def expire_bind_requests(db, now=None, *, team=None, profile_id=None, account_id
             where += f" AND q.{column}=?"
             args.append(value)
     query = f"SELECT q.id FROM staff_bind_requests q WHERE {where}"
+    # Keep idle watch ticks and directory reads free of UPDATE locks.
+    if not db.execute(f"SELECT EXISTS ({query}) AS expired", args).fetchone()['expired']:
+        return 0
     if db.db_type == 'postgres':
         query += " ORDER BY q.id FOR UPDATE OF q SKIP LOCKED"
-    elif not db.execute(query, args).fetchone():
-        return 0
     return db.execute(f"""UPDATE staff_bind_requests SET decision='expired',decided_by=NULL,decided_at=?
         WHERE decision IS NULL AND id IN ({query})""", (now, *args)).rowcount
 
