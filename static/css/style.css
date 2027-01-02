@@ -2332,3 +2332,10 @@ body.embed-body:has(.contact-embed) { overflow:auto; }
 @media(max-width:360px) {
     .contact-embed .qe-controls, .contact-embed #qe-grid tr { grid-template-columns:minmax(0,1fr); }
 }
+
+.case-panel .case-adjust { margin-block: 1.5rem; padding: 1rem; border: 1px solid #98abb950; border-radius: 12px; }
+.case-panel .case-excel { display: inline-block; background: #116448; color: white; padding: .6rem 1rem; border-radius: .5rem; margin-right: 1rem; }
+.case-panel .case-detail { width: min(94vw, 1440px); max-height: 85vh; overflow: auto; border: none; border-radius: 12px; }
+.case-panel .case-detail::backdrop { background: #10263a66; }
+.case-panel .case-detail [data-close] { float: right; }
+.case-panel tr:has(.case-total) { font-weight: 700; background: #659cb51a; }

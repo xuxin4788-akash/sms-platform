@@ -8,6 +8,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'deploy/install-cases.sql'
 def contract():
     sql = SCRIPT.read_text().split('-- BEGIN CONTRACT')[1].split('-- END CONTRACT')[0]
     for name in (
+        'case_bonus_day_overrides', 'case_rule_bonus_eff', 'case_live_bonus_override',
+        'case_bonus_override_day', 'case_rule_bonus_effective', 'case_rule_effective_from_fmt',
+        'effective_from', 'case_rule_frozen',
         'case_daily_summaries',
         'case_live_daily_summary',
         'case_stage_client_code_ci',
@@ -98,6 +101,20 @@ def _install(db, shared, pg):
                         CONSTRAINT case_rule_active_unarchived CHECK(NOT (is_active AND archived_at IS NOT NULL))''')
         if 'archived_by' not in fields:
             db.execute('ALTER TABLE case_rule_versions ADD COLUMN archived_by INTEGER REFERENCES users(id)')
+        if 'effective_from' not in fields:
+            db.execute('DROP TRIGGER IF EXISTS case_rule_frozen')
+            db.execute("""ALTER TABLE case_rule_versions ADD COLUMN effective_from TEXT
+                CONSTRAINT case_rule_effective_from_fmt CHECK(effective_from IS NULL OR
+                effective_from GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')""")
+            db.execute("""UPDATE case_rule_versions SET effective_from='2000-01-01'
+                          WHERE kind='bonus_tiers' AND effective_from IS NULL""")
+        # SQLite cannot add a table constraint in place with populated FK children.
+        db.execute("""CREATE TRIGGER IF NOT EXISTS case_rule_bonus_effective BEFORE INSERT ON case_rule_versions
+            WHEN NEW.kind='bonus_tiers' AND NEW.effective_from IS NULL
+            BEGIN SELECT RAISE(ABORT,'Missing bonus effective date'); END""")
+        db.execute("""CREATE INDEX IF NOT EXISTS case_rule_bonus_eff ON case_rule_versions
+            (team_id,coalesce(client_id,''),effective_from)
+            WHERE kind='bonus_tiers' AND is_active AND archived_at IS NULL""")
         if legacy:
             db.execute("INSERT INTO case_stages SELECT *,NULL FROM v1_stages")
             db.execute("INSERT INTO case_account_stages SELECT * FROM v1_assignments")
@@ -108,5 +125,5 @@ def _install(db, shared, pg):
         if legacy:
             db.execute("RELEASE stage_upgrade")
         db.execute("""CREATE TRIGGER IF NOT EXISTS case_rule_frozen BEFORE UPDATE OF
-            id,team_id,client_id,version,kind,name,spec_json,created_by,created_at ON case_rule_versions
+            id,team_id,client_id,version,kind,name,spec_json,effective_from,created_by,created_at ON case_rule_versions
             BEGIN SELECT RAISE(ABORT,'Append a new rule version'); END""")

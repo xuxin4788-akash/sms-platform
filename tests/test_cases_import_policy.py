@@ -664,6 +664,7 @@ class Analytics(base.PolicyTest):
                 collected_count=2,
                 collected_amount_micros=300000000,
                 bonus_micros=3000004,
+                daily_bonus_micros=0,
                 recovery_rate_bps=4000,
                 count_recovery_rate_bps=10000,
                 unmatched_count=2,
@@ -1381,6 +1382,11 @@ class CasesV2Upgrade(base.PolicyTest):
                 schema.init(db, runtime=True)
                 db.commit()
             db.execute("DELETE FROM module_migrations WHERE module='cases' AND version>=3")
+            db.execute('DROP INDEX case_rule_bonus_eff')
+            db.execute('DROP TRIGGER case_rule_frozen' + (' ON case_rule_versions' if db.db_type=='postgres' else ''))
+            if db.db_type=='sqlite':
+                db.execute('DROP TRIGGER case_rule_bonus_effective')
+            db.execute('ALTER TABLE case_rule_versions DROP COLUMN effective_from')
             for column in ('archived_at','archived_by'):
                 db.execute('ALTER TABLE case_rule_versions DROP COLUMN '+column)
             db.execute('''INSERT INTO case_rule_versions
@@ -1400,18 +1406,19 @@ class CasesV2Upgrade(base.PolicyTest):
                 schema.init(db, runtime=True)
                 db.commit()
             db.execute("""INSERT INTO case_rule_versions
-                (id,team_id,kind,version,name,spec_json,is_active,created_by,created_at)
-                VALUES ('second',?,'bonus_tiers',2,'second','{}',TRUE,?,CURRENT_TIMESTAMP)""",(owner,owner))
+                (id,team_id,kind,version,name,spec_json,is_active,created_by,created_at,effective_from)
+                VALUES ('second',?,'bonus_tiers',2,'second','{}',TRUE,?,CURRENT_TIMESTAMP,'2000-01-01')""",(owner,owner))
             db.commit()
             self.assertIsNone(db.execute("SELECT archived_at FROM case_rule_versions WHERE id='old'").fetchone()['archived_at'])
-            for update in ("name='changed'","archived_at=CURRENT_TIMESTAMP"):
+            self.assertEqual(db.execute("SELECT effective_from FROM case_rule_versions WHERE id='old'").fetchone()['effective_from'], '2000-01-01')
+            for update in ("effective_from='2027-01-01'","name='changed'","archived_at=CURRENT_TIMESTAMP"):
                 with self.assertRaises(Exception):
                     db.execute("UPDATE case_rule_versions SET "+update+" WHERE id='old'")
                 db.rollback()
             versions = db.execute(
                 "SELECT version FROM module_migrations WHERE module='cases' ORDER BY version"
             ).fetchall()
-            self.assertEqual([r['version'] for r in versions], [1, 2, 3, 4, 5])
+            self.assertEqual([r['version'] for r in versions], [1, 2, 3, 4, 5, 6])
             self.assertEqual(
                 db.execute(
                     """SELECT count(*) AS n FROM case_stages s JOIN case_account_stages h
@@ -1542,6 +1549,11 @@ class DailySummary(base.PolicyTest):
         opts = dict(override=json.dumps(dict(preview['mapping'], include_extensions=True)))
         batch = upload('commit', opts, 201)
         self.assertEqual(batch['total_amount_micros'], 22500000)
+        self.assertEqual(client.get('/api/cases/rules').json['rules'], [])
+        archived, = client.get('/api/cases/rules?kind=import_mapping&include_archived=1').json['rules']
+        self.assertEqual((archived['id'], archived['archived_by']), (batch['rule_version_id'], team))
+        self.assertTrue(archived['archived_at'])
+        self.assertFalse(archived['is_active'])
         self.assertEqual(upload()['duplicate_rows'], 5)
         upload('commit', opts, 409)
         path = '/api/cases/imports/'+batch['id']
@@ -1607,3 +1619,118 @@ class SQLiteDailyUpgrade(unittest.TestCase):
                 self.assertEqual(row['total_amount_micros'], 42)
                 self.assertIn('daily_summary', db.execute(
                     "SELECT sql FROM sqlite_master WHERE name='case_import_batches'").fetchone()['sql'])
+
+
+class DatedBonus(base.PolicyTest):
+    def check_policy(self, a):
+        from openpyxl import load_workbook
+        from test_payroll_policy import seed
+        import re
+
+        ids = seed(a)
+        client = a.app.test_client()
+        with client.session_transaction() as session:
+            session.update(user_id=ids['boss'], session_token='pay')
+        root = '/api/cases/'
+        day = '2026-01-06'
+        tier = dict(min=15, min_op='>=', max=20, max_op='<', bonus_micros=2500000)
+        entry = dict(bucket='S1', country='ve', metric='collected_amount', tl_mode='fixed', tiers=[tier])
+        rule = dict(name='=1+2', kind='bonus_tiers', client_id='client', activate_new=True,
+                    spec=dict(mode='interval', entries=[entry]), effective_from=day)
+        url = root+'rules'
+        self.assertEqual(client.post(url, json=dict(rule,effective_from='2026-02-30')).status_code, 400)
+        created = client.post(url, json=rule)
+        self.assertEqual(created.status_code, 201, created.json)
+        self.assertEqual(client.post(url, json=rule).status_code, 409)
+        self.assertEqual(client.get(url+'?kind=bad').status_code, 400)
+        self.assertEqual(sum(r['is_active'] for r in client.get(url+'?kind=bonus_tiers').json['rules']), 2)
+        path = root+'bonus-overrides'
+        cut = dict(client_id='client', work_date_ve=day, reduction_bps=500)
+        self.assertEqual(client.post(path,json=cut).status_code,201)
+        self.assertEqual(client.post(path,json=dict(cut, bucket='S1', reduction_bps=10001)).status_code,400)
+        specific = client.post(path,json=dict(cut,bucket='s1',reduction_bps=3000))
+        self.assertEqual(specific.status_code, 201)
+        self.assertEqual(client.post(path,json=dict(cut,bucket='S1',reduction_bps=3000)).json, specific.json)
+        self.assertEqual(len(client.get(path).json['overrides']),2)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE case_repayments SET lead_id=? WHERE staff_profile_id='ve'", (ids['lead'],))
+            db.commit()
+            with self.assertRaises(Exception):
+                db.execute("""INSERT INTO case_bonus_day_overrides
+                    SELECT 'dupe',team_id,client_id,work_date_ve,'S1',500,reason,TRUE,created_by,created_at,updated_by,updated_at
+                    FROM case_bonus_day_overrides WHERE bucket='s1'""")
+            db.rollback()
+        perf = root+'performance'
+        params = '?client_id=client&date_from=2026-01-05&date_to='+day+'&q=ONE&lead_id='+str(ids['lead'])
+        report = client.get(perf+params).json
+        item, = report['items']
+        self.assertEqual((item['accounts'],item['lead_name']), (['one'],'lead'))
+        self.assertEqual(item['daily_bonus_micros'],2500010)
+        self.assertEqual(item['bonus_micros'],0)
+        for bad in ('&lead_id=-1','&q='+'x'*121):
+            self.assertEqual(client.get(perf+'?client_id=client'+bad).status_code,400)
+        self.assertEqual(client.get(perf+'/details?client_id=other').status_code,403)
+        response = client.get(perf+'/details'+params+'&detail_bucket=S1&staff_profile_id=ve')
+        for token in (b'debtor_name',b'phone_tail',b'identity_hash',b'external_case_id'):
+            self.assertNotIn(token,response.data)
+        self.assertEqual([x['bonus_micros'] for x in response.json['daily']], [10,2500000])
+        self.assertEqual(response.json['daily'][1]['reduction_bps'],3000)
+        self.assertEqual(len(response.json['sources']),2)
+        one_day = params.replace('2026-01-05',day)
+        self.assertEqual(client.get(perf+one_day).json['summary']['bonus_micros'],2500000)
+        export = perf+'/export'+params+'&format=xlsx'
+        output = client.get(export)
+        self.assertEqual(output.status_code,200)
+        book = load_workbook(BytesIO(output.data))
+        self.assertEqual(book.sheetnames,['Reglas_bonos','Origen','Diario','Resumen'])
+        self.assertEqual(book['Origen']['C2'].data_type,'s')
+        self.assertIn('ROUNDDOWN',book['Reglas_bonos']['M3'].value)
+        self.assertIn('Reglas_bonos!$O$3',book['Diario']['N3'].value)
+        self.assertNotIn('2.5',book['Diario']['N3'].value)
+        self.assertIn('Origen!',book['Diario']['K3'].value)
+        self.assertIn('Diario!',book['Resumen']['N6'].value)
+        for sheet in book:
+            for row in sheet.rows:
+                for cell in row:
+                    if cell.data_type == 'f':
+                        self.assertFalse(set(re.findall(r'([A-Z]+)\(',cell.value))-
+                            set('IF AND MAX ROUNDDOWN ROUND SUM SUMIFS SUMPRODUCT'.split()))
+        values = load_workbook(BytesIO(output.data),data_only=True)
+        self.assertEqual(values['Diario']['N3'].value,2.5)
+        self.assertEqual(values['Resumen']['N6'].value,2.50001)
+        self.assertEqual(values['Resumen']['A7'].value,'Total')
+        self.assertEqual([values['Resumen'][f'O{n}'].value for n in (8,9)],['USDT','BOB'])
+        empty = load_workbook(BytesIO(client.get(export.replace('ONE','none')).data))
+        self.assertNotIn('SUMIFS', empty['Diario']['N3'].value)
+        self.assertEqual(client.post(path+'/'+specific.json['id']+'/deactivate',json={}).status_code,200)
+        self.assertEqual(client.get(perf+one_day).json['summary']['bonus_micros'],0)
+        entry['metric']='amount_recovery_rate'
+        self.assertEqual(client.post(url,json=dict(rule, effective_from='2026-01-05')).status_code,201)
+        self.assertIn('MAX(',load_workbook(BytesIO(client.get(export).data))['Reglas_bonos']['M2'].value)
+        entry.update(metric='collected_count', tiers=[dict(tier,min=i,max=i+1,bonus_micros=(i+1)*1000000)
+                                                       for i in range(100)])
+        large = client.post(url,json=dict(rule,effective_from='2026-01-07'))
+        self.assertEqual(large.status_code,201)
+        output = client.get(export+'&rule_version_id='+large.json['id'])
+        formulas = load_workbook(BytesIO(output.data))['Diario']
+        self.assertLess(len(formulas['N2'].value),8192)
+        self.assertIn('+IF(',formulas['N2'].value)
+        self.assertEqual(load_workbook(BytesIO(output.data),data_only=True)['Diario']['N2'].value,2)
+        self.assertEqual(client.get(perf+'/details'+params+'&team_id='+str(ids['other'])).status_code,403)
+
+
+class Reductions(unittest.TestCase):
+    def test_clamp(self):
+        from cases.rules import apply_target_reduction, interval_tier
+        tiers = [dict(min=n, min_op='>=', max=n+500, max_op='<', bonus_micros=7, tl_bonus_micros=3)
+                 for n in (1500,2000)]
+        entry = dict(metric='amount_recovery_rate',bucket='A',country='ve',tiers=tiers)
+        shifted = apply_target_reduction(entry,500)
+        self.assertEqual([(t['min'],t['max']) for t in shifted['tiers']],[(1000,1500),(1500,2000)])
+        for metric in ('collected_amount','collected_count'):
+            self.assertEqual(apply_target_reduction(dict(entry,metric=metric),500)['tiers'][0]['min'],1425)
+        spec = dict(entries=[apply_target_reduction(entry,2000)])
+        sample = dict(bucket='A',country='ve',recovery_rate_bps=0)
+        self.assertIsNone(interval_tier(spec,sample))
+        self.assertEqual(interval_tier(spec,dict(sample,recovery_rate_bps=1))[1]['tl_bonus_micros'],3)

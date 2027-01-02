@@ -1,19 +1,14 @@
 import {downloadSheet,importDialog} from '../core/spreadsheet.js';
 import {smsText} from '../core/i18n.js';
 import {mappingEditor} from './mapping.js';
-import {editor,conflicts,duplicateMessage,fingerprint,orderError} from './intervals.js';
+import {stageOptions,units,editor,conflicts,duplicateMessage,fingerprint,orderError} from './intervals.js';
 import {api} from '../core/api.js';
-import {escapeHtml,formatDate} from '../core/format.js';
+import {escapeHtml,formatDate,todayLocalStr as today} from '../core/format.js';
 import {state} from '../core/state.js';
 
 const esc = value => escapeHtml(String(value ?? '')).replaceAll('"','&quot;').replaceAll("'",'&#39;');
 const literalAgent=v=>`<span translate="no">${esc(v)}</span>`;
-const templates = {
-    import_mapping:{columns:{},skip_summary_rows:true},
-    priority_scoring:{dpd_weights:{M0:1},amount_weights:{small:1,medium:2,large:3},no_touch_days_bonus:0,promise_overdue_bonus:0},
-    bonus_tiers:{metric:'recovery_rate',buckets:{M0:[{min:0,max:10000,rate_bps:200,flat_bonus_micros:0}]}}
-};
-const kinds = {import_mapping:'Mapa de columnas',priority_scoring:'Prioridad',bonus_tiers:'Reglas de bonos',
+const kinds = {bonus_tiers:'Reglas de bonos',
     daily_summary:'Resumen diario',repayment:'Pagos',assignment:'Asignaciones'};
 const results = {external:'Otro equipo (solo clasificación)',unmatched_staff:'Sin gestor',unmatched_case:'Sin caso',invalid_row:'Fila inválida',
     active:'Asignado',matched:'Vinculado',duplicate:'Duplicado',committed:'Importado',voided:'Anulado'};
@@ -55,25 +50,55 @@ const staffName=r=>display([r.staff_number,r.staff_name].filter(Boolean).join(' 
 
 function bonusTable(data,download) {
     const lead=data.group_by==='lead', s=data.summary;
-    const bonus=r=>{
-        if(r.bonus_currency)return money(r.bonus_micros)+' '+esc(r.bonus_currency);
-        if(r.bonus_usdt_micros!=null)return money(r.bonus_usdt_micros)+' USDT · '+money(r.bonus_bob_micros)+' BOB';
-        return money(r.bonus_micros);
+    const bonus=(r,p='')=>{
+        if(!r.bonus_currency&&r[p+'bonus_usdt_micros']!=null)
+            return money(r[p+'bonus_usdt_micros'])+' USDT · '+money(r[p+'bonus_bob_micros'])+' BOB';
+        return money(r[p+'bonus_micros'])+' '+esc(r.bonus_currency);
     };
-    const metrics=r=>[display(r.staff_country?.toUpperCase()),r.assigned_count,money(r.assigned_amount_micros),r.collected_count,
-        money(r.collected_amount_micros),fixed(r.recovery_rate_bps,2)+'%',fixed(r.count_recovery_rate_bps,2)+'%',bonus(r)];
-    const rows=data.items.flatMap(r=>{
+    const metrics=r=>[display(r.staff_country?.toUpperCase()),esc(r.assigned_count),money(r.assigned_amount_micros),
+        esc(r.collected_count),money(r.collected_amount_micros),fixed(r.recovery_rate_bps,2)+'%',
+        fixed(r.count_recovery_rate_bps,2)+'%',bonus(r),bonus(r,'daily_')];
+    const rows=data.items.flatMap((r,i)=>{
         const name=lead?display(r.lead_name):staffName(r);
-        return [[`<strong>${name}</strong>`,badge('Total'),...metrics(r)],
-            ...r.buckets.map(b=>[name,data.stage_source==='account_stage'&&b.bucket==='SIN_ETAPA'?badge('Sin etapa'):display(b.bucket),...metrics(b)])];
+        function line(b,j){
+            const total=b===r;
+            const stage=total?badge('Total'):data.stage_source==='account_stage'&&b.bucket==='SIN_ETAPA'
+                ?badge('Sin etapa'):display(b.bucket);
+            return [total?`<strong class="case-total">${name}</strong>`:name,...(lead?[]:[display(r.lead_name)]),
+                literalAgent(b.accounts.join(' / ')),stage,...metrics(b),button('Ver detalle','inspect',i+':'+j)];
+        }
+        return [...(r.buckets.length>1?[line(r,-1)]:[]),...r.buckets.map(line)];
     });
-    rows.push([badge('Total'),'—',...metrics(s)]);
-    return `<p><span>Sin vincular</span> ${s.unmatched_count} · <span>Importe sin vincular</span> ${money(s.unmatched_amount_micros)}</p>
-        <a href="${esc(download)}" download>Exportar CSV</a>`+
-        '<p>El bono estimado se calcula sobre todo el intervalo. Consulte Nómina y bonos para ver el acumulado diario real.</p>'+
-        table([lead?'Líder':'Gestor',data.stage_source==='account_stage'?'Etapa':'Tramo','País','Casos','Importe asignado','Pagos','Cobrado','Recuperación','Recup. cant.','Bono estimado'],rows);
+    rows.push([badge('Total'),...(lead?[]:['—']),'—','—',...metrics(s),'']);
+    return `<p><span>Sin vincular</span> ${esc(s.unmatched_count)} · <span>Importe sin vincular</span> ${money(s.unmatched_amount_micros)}</p>
+        <a class="case-excel" href="${esc(download)}&amp;format=xlsx" download>Exportar Excel (con fórmulas)</a>
+        <a href="${esc(download)}&amp;format=csv" download>Exportar CSV</a>`+
+        '<p>El bono estimado usa la regla al cierre. El acumulado suma los bonos de cada día antes de ajustes de nómina.</p>'+
+        table([...(lead?['Líder']:['Gestor','Líder']),'Cuentas (trabajo)',data.stage_source==='account_stage'?'Etapa':'Tramo',
+            'País','Casos','Importe asignado','Pagos','Cobrado','Recuperación','Recup. cant.','Bono estimado',
+            'Bono diario acumulado','Acciones'],rows);
 }
 
+function breakdown({daily,sources}){
+    const metricLabels={collected_amount:'Monto cobrado',collected_count:'Cantidad de pagos (entero)',
+        amount_recovery_rate:'Recuperación monto (%)',count_recovery_rate:'Recuperación cant. (%)'};
+    const headings=['Casos asignados','Importe asignado','Seguimiento','Pagos originales','Monto original',
+        'Prórrogas','Monto prórroga','Pagos efectivos','Monto efectivo'];
+    const metrics=r=>[esc(r.assigned_count),money(r.assigned_amount_micros),esc(r.followed_count),
+        esc(r.collected_count),money(r.collected_amount_micros),esc(r.extension_count),money(r.extension_amount_micros),
+        esc(r.effective_collected_count),money(r.effective_collected_amount_micros)];
+    return '<h3>Bonos por día</h3>'+table(['Fecha (VE)','Cuentas (trabajo)','Etapa','Regla','Versión','Vigencia desde',
+        'Reducción','Métrica','Intervalo','Bono diario','Recuperación','Recup. cant.',...headings],
+        daily.map(r=>[esc(r.work_date_ve),literalAgent(r.accounts.join(' / ')),display(r.bucket),display(r.rule_name),
+            display(r.rule_version),display(r.effective_from),fixed(r.reduction_bps,2)+'%',esc(metricLabels[r.metric]||'—'),
+            display(r.tier_label),money(r.bonus_micros)+' '+esc(r.bonus_currency),fixed(r.recovery_rate_bps,2)+'%',
+            fixed(r.count_recovery_rate_bps,2)+'%',...metrics(r)]))+
+        '<h3>Cuentas y lotes de origen</h3>'+table(['Fecha (VE)','Cuenta de trabajo','Ref. original','Etapa','Tramo original',
+            'Origen','Archivo','Moneda','Incluye prórrogas','Tasa archivo',...headings],
+        sources.map(r=>[esc(r.work_date_ve),literalAgent(r.account_username),literalAgent(r.raw_agent_ref),display(r.bucket),
+            display(r.raw_bucket),esc(kinds[r.source_kind]),literalAgent(r.batch_filename),esc(r.currency),r.include_extensions?'Sí':'No',
+            r.reported_rate_bps==null?'—':fixed(r.reported_rate_bps,2)+'%',...metrics(r)]));
+}
 async function analyticsView(view,tab,clients,rules,team,actions,stages) {
     const kind='bonus_tiers';
     view.innerHTML=`<form>
@@ -81,6 +106,8 @@ async function analyticsView(view,tab,clients,rules,team,actions,stages) {
         <label>Desde<input name="date_from" type="date"></label>
         <label>Hasta<input name="date_to" type="date"></label>
         <label>País del empleado<select name="country"><option value="">Todos</option><option value="ve">Venezuela</option><option value="bo">Bolivia</option></select></label>
+        <label>Líder<select name="lead_id"><option value="">Todos</option></select></label>
+        <label>Buscar por código, nombre, cuenta o líder<input name="q" maxlength="120" type="search"></label>
         <label>Agrupar por<select name="group_by"><option value="staff">Gestor</option><option value="lead">Líder</option></select></label>
         <label>Criterio<select name="stage_source"><option value="account_stage">Por etapa de cuenta</option><option value="case_bucket">Por tramo del caso</option></select></label>
         <label>Etapa o tramo<span data-filter></span></label>
@@ -110,9 +137,10 @@ async function analyticsView(view,tab,clients,rules,team,actions,stages) {
     let revision=0;
     form.oninput=()=>{revision++;results.replaceChildren();};
     async function query() {
-        const current=revision;
+        const current=++revision;
         const params=new URLSearchParams(new FormData(form));
         params.set('team_id',team);
+        if(!params.get('lead_id'))params.delete('lead_id');
         const data=await api('/api/cases/'+tab+'?'+params);
         if(current!==revision) return;
         for(const k of ['date_from','date_to']) {
@@ -125,8 +153,28 @@ async function analyticsView(view,tab,clients,rules,team,actions,stages) {
             `<span translate="no">${esc(r.name)} · v${esc(r.version)}</span>`).join(' / '):
             '<span>Sin regla de bonos activa</span>';
         const currency=clients.find(c=>c.id===f.client_id.value).currency;
-        results.innerHTML=`<p>${info} · ${esc(currency)}</p>`+(data.items.length?'':'<p>Sin datos</p>')+
-            bonusTable(data,'/api/cases/performance/export?'+params);
+        f.lead_id.innerHTML='<option value="">Todos</option>'+options(data.leads);
+        f.lead_id.value=params.get('lead_id')||'';
+        const notice=data.applied_overrides.map(o=>badge(esc(o.work_date_ve)+' · '+(esc(o.bucket)||'★')+' −'+fixed(o.reduction_bps,2)+'%')).join(' ');
+        results.innerHTML=(notice?'<p><span>Días especiales</span> '+notice+'</p>':'')+`<p>${info} · ${esc(currency)}</p>`+(data.items.length?'':'<p>Sin datos</p>')+
+            bonusTable(data,'/api/cases/performance/export?'+params)+
+            '<dialog class="case-detail"><button type="button" data-close>Cerrar</button><div></div></dialog>';
+        const dialog=results.querySelector('dialog');
+        let request=0;
+        dialog.querySelector('[data-close]').onclick=()=>dialog.close();
+        dialog.onclose=()=>{request++;};
+        actions.inspect=id=>{
+            const [i,j]=id.split(':').map(Number), row=data.items[i], query=new URLSearchParams(params);
+            if(j>=0)query.set('detail_bucket',row.buckets[j].bucket);
+            if(row.staff_profile_id)query.set('staff_profile_id',row.staff_profile_id);
+            else query.set('lead_id',row.lead_id);
+            const seq=++request, panel=dialog.querySelector('div');
+            panel.textContent='…';
+            dialog.showModal();
+            api('/api/cases/performance/details?'+query).then(detail=>{
+                if(seq===request&&current===revision&&dialog.open)panel.innerHTML=breakdown(detail);
+            }).catch(err=>{if(seq===request)panel.textContent=err.message;});
+        };
     }
     actions.save=query;
     if(clients.length) await query();
@@ -154,7 +202,7 @@ async function mount(host) {
         catch(e) { alert.textContent=e.message; }
         finally { busy=false; team.disabled=false; }
     }
-    async function render(tab, draft) {
+    async function render(tab) {
         active=tab;
         for (const b of panel.querySelectorAll('nav button')) b.classList.toggle('selected',b.dataset.id===tab);
         const view=document.createElement('article');
@@ -162,7 +210,7 @@ async function mount(host) {
         if (!team.value) { alert.textContent='Seleccione un equipo'; return; }
         const base='/api/cases/', suffix='?team_id='+team.value;
         const get=path=>api(base+path+suffix);
-        const historyRules=()=>api(base+'rules'+suffix+'&include_archived=1');
+        const historyRules=()=>api(base+'rules'+suffix+'&kind=bonus_tiers&include_archived=1');
         const post=(path,body={},method='POST')=>api(base+path+suffix,{method,body});
         const $=selector=>view.querySelector(selector);
         const {clients}=await get('clients');
@@ -299,13 +347,13 @@ async function mount(host) {
                 await render(tab);
             };
         } else if (tab==='rules') {
-            const {rules}=await get('rules');
+            const rules=(await api(base+'rules'+suffix+'&kind=bonus_tiers')).rules.filter(r=>r.kind==='bonus_tiers');
             const owners=new Map(),intervals=new Map();
             for(const r of rules){
                 if(r.kind!=='bonus_tiers')continue;
                 const spec=JSON.parse(r.spec_json);
                 if(spec.mode!=='interval')continue;
-                const keys=spec.entries.map(e=>fingerprint(r.client_id,e));
+                const keys=spec.entries.map(e=>fingerprint(r.client_id,e,r.effective_from));
                 intervals.set(r.id,keys);
                 for(const key of keys)if(!owners.has(key)||owners.get(key).version<r.version)owners.set(key,r);
             }
@@ -314,18 +362,19 @@ async function mount(host) {
             const archived=new Map();
             view.innerHTML=`<form><div data-editing hidden><strong>En edición</strong> · <span translate="no"></span>
                 <span>Se creará una nueva versión y se archivará la anterior.</span>
-                <label><input type="checkbox" data-auto>Activar al guardar</label>${button('Cancelar edición','cancel')}</div>
+${button('Cancelar edición','cancel')}</div>
                 <label>Cliente<select name="client_id"><option value="">Todo el equipo</option>${options(clients.filter(c=>c.is_active))}</select></label>
-                <label>Tipo<select name="kind">${Object.keys(templates).map(k=>`<option value="${k}">${kinds[k]}</option>`).join('')}</select></label>
+                <label>Vigencia desde<input type="date" required name="effective_from" value="${today()}"></label>
+                <label><input type="checkbox" data-auto checked>Activar al guardar</label>
                 <label>Nombre de la regla<input name="name" required maxlength="120"></label>
                 <strong data-classic hidden>JSON clásico</strong>
                 <fieldset data-editor hidden></fieldset>
-                <fieldset data-map hidden></fieldset>
+
                 <textarea name="spec" translate="no" spellcheck="false" rows="12" required></textarea>
-                ${button('Formatear JSON','format')}<button class="selected">Guardar nueva versión</button>
+                <button class="selected">Guardar nueva versión</button>
                 <output aria-live="polite"></output></form>`+
-                table(['Cliente','Tipo','Nombre de la regla','Versión','Estado','Acciones'],rules.map(r=>[
-                    r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),ruleName(r),
+                table(['Cliente','Vigencia desde','Nombre de la regla','Versión','Estado','Acciones'],rules.map(r=>[
+                    r.client_id?clientName(r.client_id):badge('Todo el equipo'),esc(r.effective_from),ruleName(r),
                     esc(r.version),r.is_active?badge('Activo'):badge('Inactivo'),button('Editar','edit',r.id)+
                     button('Copiar','copy',r.id)+(r.is_active?button('Desactivar','deactivate',r.id):button('Activar','activate',r.id))+
                     button('Eliminar','archive',r.id)]))+
@@ -334,24 +383,25 @@ async function mount(host) {
             history.ontoggle=()=>{
                 if(!history.open||archived.size)return;
                 run(async()=>{
-                    const rows=(await historyRules()).rules.filter(r=>r.archived_at);
+                    const rows=(await historyRules()).rules.filter(r=>r.kind==='bonus_tiers'&&r.archived_at);
                     for(const row of rows)archived.set(row.id,row);
-                    history.querySelector('section').innerHTML=table(['Cliente','Tipo','Nombre de la regla','Versión','Estado','Acciones'],
-                        rows.map(r=>[r.client_id?clientName(r.client_id):badge('Todo el equipo'),badge(kinds[r.kind]),ruleName(r),
+                    history.querySelector('section').innerHTML=table(['Cliente','Vigencia desde','Nombre de la regla','Versión','Estado','Acciones'],
+                        rows.map(r=>[r.client_id?clientName(r.client_id):badge('Todo el equipo'),esc(r.effective_from),ruleName(r),
                             esc(r.version),badge('Archivada')+' '+esc(formatDate(r.archived_at)),button('Ver','view',r.id)+button('Copiar','copy',r.id)]));
                 });
             };
             const f=$('form').elements;
             const classic=$('[data-classic]'), root=$('[data-editor]');
-            const ui=editor(root,(await get('stages')).stages,f.client_id,check);
-            const map=$('[data-map]');
-            let mapping,timer,revision=0;
+            const stages=(await get('stages')).stages;
+            const ui=editor(root,stages,f.client_id,check);
+            let timer,revision=0;
+            f.effective_from.oninput=check;
             function predecessor(){
                 return previous&&(previous.client_id||'')===f.client_id.value?previous.id:null;
             }
             function duplicate(){
-                if(f.kind.value!=='bonus_tiers')return false;
-                return !root.hidden&&conflicts(ui.entries(),f.client_id.value,latest,predecessor(),source);
+
+                return !root.hidden&&conflicts(ui.entries(),f.client_id.value,latest,predecessor(),source,f.effective_from.value);
             }
             function check() {
                 const n=++revision;
@@ -360,7 +410,7 @@ async function mount(host) {
                     alert.textContent='';
                     delete alert.dataset.duplicate;
                 }
-                const invalid=mapping&&!mapping.valid();
+                const invalid=!f.effective_from.value;
                 $('form > button.selected').disabled=!!invalid||!!f.client_id.querySelector('[data-legacy]');
                 if(invalid||(!root.hidden&&ui.entries().some(e=>!e.bucket))){
                     $('output').textContent='';
@@ -375,7 +425,7 @@ async function mount(host) {
                 $('output').textContent='…';
                 timer=setTimeout(async()=>{
                     try {
-                        const body={kind:f.kind.value,spec:mapping?mapping.value():f.spec.value};
+                        const body={kind:'bonus_tiers',spec:f.spec.value};
                         const payload=root.hidden?body:
                             `{"kind":"bonus_tiers","spec":${ui.spec()},"sample":${ui.sample()}}`;
                         const r=await post('rules/validate',payload);
@@ -387,19 +437,12 @@ async function mount(host) {
                     }
                 },350);
             }
-            function edit(kind, spec, raw) {
-                const bonus=kind==='bonus_tiers';
-                const visual=bonus&&(!raw||spec.mode==='interval');
-                classic.hidden=!(bonus&&!visual);
+            function edit(spec={}, raw) {
+                const visual=!raw||spec.mode==='interval';
+                classic.hidden=visual;
                 root.hidden=root.disabled=!visual;
-                map.hidden=map.disabled=kind!=='import_mapping';
-                const area=document.createElement('div');
-                map.replaceChildren(area);
-                mapping=map.hidden?null:mappingEditor(area,{spec,probe,change:check});
-                f.spec.hidden=visual||!!mapping;
-                f.spec.required=!f.spec.hidden;
-                $('[data-action=format]').hidden=bonus||!!mapping;
-                f.kind.value=kind;
+                f.spec.hidden=visual;
+                f.spec.required=!visual;
                 f.spec.value=visual?'':raw||pretty(spec);
                 if(visual)ui.load(raw);
                 (visual?$('[data-trial]'):$('form')).append($('output'));
@@ -421,26 +464,20 @@ async function mount(host) {
                 f.client_id.querySelector('[data-legacy]')?.remove();
                 check();
             };
-            f.kind.onchange=()=>{
-                previous=null;
-                source=new Set();
-                edit(f.kind.value,templates[f.kind.value]);
-            };
             f.spec.oninput=check;
-            actions.format=()=>{f.spec.value=pretty(JSON.parse(f.spec.value));check();};
             function openRule(id,copy){
                 const r=archived.get(id)||rules.find(x=>x.id===id);
                 editing=copy?null:r;
-                f.kind.disabled=!!editing;
+                f.effective_from.value=r.effective_from;
                 $('[data-editing]').hidden=copy;
                 $('[data-editing] [translate]').textContent=r.name+' v'+r.version;
-                $('[data-auto]').checked=$('[data-auto]').disabled=!!r.is_active;
+                $('[data-auto]').checked=true;
                 $('form > button.selected').textContent=window.panelText(copy?'Guardar nueva versión':'Guardar cambios');
                 previous=!copy&&intervals.has(id)?r:null;
                 source=new Set(copy?intervals.get(id):[]);
                 selectClient(r.client_id);
                 f.name.value=copy?r.name.slice(0,112)+' - copia':r.name;
-                edit(r.kind,JSON.parse(r.spec_json),r.spec_json);
+                edit(JSON.parse(r.spec_json),r.spec_json);
                 f.name.focus();
             }
             actions.view=id=>{history.querySelector('pre').textContent=pretty(JSON.parse(archived.get(id).spec_json));};
@@ -459,29 +496,52 @@ async function mount(host) {
             actions.save=async data=>{
                 if(duplicate()){
                     alert.dataset.duplicate='1';
-                    throw Error(smsText(duplicateMessage,'同甲方、同阶段、同员工国家不可保存两套规则，请修改甲方、阶段或员工国家中的至少一项'));
+                    throw Error(smsText(duplicateMessage,'同甲方、同阶段、同员工国家、同生效日期不可保存两套规则'));
                 }
                 if(f.client_id.querySelector('[data-legacy]'))return;
-                if(mapping){
-                    if(!mapping.valid())return;
-                    data.spec=mapping.value();
-                }
+                Object.assign(data,{kind:'bonus_tiers',activate_new:$('[data-auto]').checked});
                 if(!root.hidden)data.spec=ui.spec();
-                if(editing)Object.assign(data,{kind:editing.kind,replace_version_id:editing.id,activate_new:$('[data-auto]').checked});
+                if(editing)data.replace_version_id=editing.id;
                 await post('rules',data);
                 await render(tab);
             };
             actions.activate=async id=>{await post('rules/'+id+'/activate');await render(tab);};
-            if(draft){
-                f.client_id.value=draft.cid;
-                edit('import_mapping',draft.mapping);
-            }else edit('bonus_tiers',templates.bonus_tiers);
+            edit();
+            const card=document.createElement('section');
+            card.className='case-adjust';
+            view.append(card);
+            const {overrides}=await get('bonus-overrides');
+            card.innerHTML=`<h3>Ajuste de metas por día especial</h3>
+                <form data-special>
+                <label>Cliente<select name="client" required>${options(clients.filter(c=>c.is_active))}</select></label>
+                <label>Fecha (VE)<input type="date" name="day" required value="${today()}"></label>
+                <label>Etapa<select name="stage"></select></label>
+                <label>Reducir meta (%)<input name="cut" type="number" required min="0.01" step="0.01" max="100"></label>
+                <label>Motivo<input name="reason" maxlength="200"></label>
+                <button>Guardar ajuste</button></form>`+
+                table(['Cliente','Fecha (VE)','Etapa','Reducción','Motivo','Acciones'],overrides.map(o=>[
+                    esc(o.client_name),esc(o.work_date_ve),o.bucket?esc(o.bucket):badge('Todas'),
+                    fixed(o.reduction_bps,2)+'%',esc(o.reason),button('Desactivar','disableCut',o.id)]));
+            const adjust=card.querySelector('form'), fields=adjust.elements;
+            fields.client.onchange=()=>{fields.stage.innerHTML='<option value="">Todas</option>'+
+                options(stageOptions(stages,fields.client.value).map(([id,name])=>({id,name})));};
+            fields.client.onchange();
+            adjust.onsubmit=e=>{
+                e.preventDefault();
+                e.stopPropagation();
+                run(async()=>{
+                    await post('bonus-overrides',{client_id:fields.client.value,work_date_ve:fields.day.value,
+                        bucket:fields.stage.value,reduction_bps:Number(units(fields.cut.value,2)),reason:fields.reason.value});
+                    await render(tab);
+                });
+            };
+            actions.disableCut=async id=>{await post('bonus-overrides/'+id+'/deactivate');await render(tab);};
         } else if (tab==='upload') {
-            const {rules}=await get('rules');
+            const {rules}=await api(base+'rules'+suffix+'&kind=import_mapping');
             view.innerHTML=`<form><label>Cliente<select required name="client_id">${options(clients.filter(c=>c.is_active))}</select></label>
                 <label>Tipo<select name="kind"><option value="assignment">Asignaciones</option><option value="repayment">Pagos</option><option value="daily_summary">Resumen diario</option></select></label>
                 <label>Fecha de negocio (VE)<input type="date" name="business_date"></label>
-                <label>Mapa de columnas<select name="rule_version_id"></select></label>
+                <p>Importe los datos originales del cliente. Los bonos se calculan por fecha según las reglas vigentes.</p>
                 <label class="drop">Arrastre un archivo CSV o XLSX (10 MB máx.)<input type="file" required name="file" accept=".csv,.xlsx"></label>
                 <fieldset data-upload-map hidden></fieldset>
                 <button class="selected" disabled>Vista previa</button></form><section></section>`;
@@ -499,8 +559,7 @@ async function mount(host) {
                 holder.hidden=!file;
                 if(!file)return;
                 const matches=rules.filter(r=>r.kind==='import_mapping'&&r.is_active);
-                const rule=f.rule_version_id.value?rules.find(r=>r.id===f.rule_version_id.value):
-                    matches.find(r=>r.client_id===f.client_id.value)||matches.find(r=>!r.client_id);
+                const rule=matches.find(r=>r.client_id===f.client_id.value)||matches.find(r=>!r.client_id);
                 const change=()=>{
                     if(!area.isConnected)return;
                     clear();
@@ -510,15 +569,7 @@ async function mount(host) {
                 ruleId=rule?.id;
                 mapping=mappingEditor(area,{kind,file,ruleId,spec:rule?JSON.parse(rule.spec_json):{},probe,change});
             }
-            f.file.onchange=f.kind.onchange=f.rule_version_id.onchange=detect;
-            f.client_id.onchange=()=>{
-                clear();
-                f.rule_version_id.innerHTML='<option value="">Regla activa o detección automática</option>'+
-                    options(rules.filter(r=>r.kind==='import_mapping'&&(!r.client_id||r.client_id===f.client_id.value))
-                        .map(r=>({id:r.id,name:r.name+' · v'+r.version+(r.is_active?' ✓':'')})));
-                detect();
-            };
-            f.client_id.onchange();
+            f.file.onchange=f.kind.onchange=f.client_id.onchange=detect;
             $('.drop').ondragover=e=>e.preventDefault();
             $('.drop').ondrop=e=>{e.preventDefault();clear();f.file.files=e.dataTransfer.files;detect();};
             actions.save=async()=>{
@@ -533,7 +584,7 @@ async function mount(host) {
                 const p=await post('imports/preview',data);
                 if (seq!==revision) return;
                 result.innerHTML=summary(p)+
-                    button('Guardar mapa como regla','draft')+
+                    '<label><input type="checkbox" data-remember>Recordar columnas de este cliente</label>'+
                     (f.kind.value==='daily_summary'?
                         table(['Fila','Gestor','Fecha','Tramo del caso','Casos asignados','Pagos efectivos','Moneda','Monto','Estado'],
                             p.preview.map(r=>[r.row_num,literalAgent(r.raw_agent_ref),esc(r.work_date_ve),esc(r.bucket),
@@ -543,9 +594,9 @@ async function mount(host) {
                         r.row_num,esc(r.external_case_id),esc(r.assigned_date||r.paid_date_ve),esc(r.currency),
                         r.result==='invalid_row'?'—':money(r.paid_amount_micros??r.total_due_micros??r.principal_micros??0),badge(results[r.result])])))+
                     button('Confirmar importación','commit');
-                actions.draft=()=>render('rules',{cid:data.get('client_id'),mapping:mapping.draft(p.mapping)});
                 actions.commit=async()=>{
                     if (seq!==revision) return;
+                    if(result.querySelector('[data-remember]').checked)data.set('remember_mapping','1');
                     data.set('business_date',p.business_date);
                     data.set('file_sha256',p.file_sha256);
                     if (p.rule_version_id) data.set('rule_version_id',p.rule_version_id);

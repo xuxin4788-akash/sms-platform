@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS case_rule_versions (
  id TEXT PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES users(id), client_id TEXT,
  kind TEXT NOT NULL CHECK(kind IN ('import_mapping','priority_scoring','bonus_tiers')),
  version INTEGER NOT NULL CHECK(version>0), name TEXT NOT NULL, spec_json TEXT NOT NULL,
+ effective_from TEXT CONSTRAINT case_rule_effective_from_fmt
+   CHECK(effective_from IS NULL OR effective_from ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+   CONSTRAINT case_rule_bonus_effective CHECK(kind <> 'bonus_tiers' OR effective_from IS NOT NULL),
  is_active BOOLEAN NOT NULL DEFAULT FALSE, created_by INTEGER NOT NULL REFERENCES users(id),
  created_at TIMESTAMP NOT NULL, UNIQUE(team_id,client_id,kind,version), UNIQUE(team_id,id),
  FOREIGN KEY(team_id,client_id) REFERENCES case_clients(team_id,id)
@@ -139,6 +142,23 @@ CREATE INDEX IF NOT EXISTS case_daily_summary_day ON case_daily_summaries(team_i
 CREATE INDEX IF NOT EXISTS case_daily_summary_staff ON case_daily_summaries(team_id, staff_profile_id, work_date_ve) WHERE status='matched';
 INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',5,CURRENT_TIMESTAMP)
  ON CONFLICT(module,version) DO NOTHING;
+CREATE TABLE IF NOT EXISTS case_bonus_day_overrides (
+ id TEXT PRIMARY KEY NOT NULL,
+ team_id INTEGER NOT NULL REFERENCES users(id),
+ client_id TEXT NOT NULL,
+ work_date_ve TEXT NOT NULL CHECK(work_date_ve ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
+ bucket TEXT NOT NULL DEFAULT '',
+ reduction_bps INTEGER NOT NULL CHECK(reduction_bps > 0 AND reduction_bps <= 10000),
+ reason TEXT NOT NULL DEFAULT '' CHECK(length(reason) <= 200),
+ is_active BOOLEAN NOT NULL DEFAULT TRUE,
+ created_by INTEGER NOT NULL REFERENCES users(id), created_at TIMESTAMP NOT NULL,
+ updated_by INTEGER NOT NULL REFERENCES users(id), updated_at TIMESTAMP NOT NULL,
+ FOREIGN KEY(team_id,client_id) REFERENCES case_clients(team_id,id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS case_live_bonus_override ON case_bonus_day_overrides(team_id,client_id,work_date_ve,lower(bucket)) WHERE is_active;
+CREATE INDEX IF NOT EXISTS case_bonus_override_day ON case_bonus_day_overrides(team_id,client_id,work_date_ve) WHERE is_active;
+INSERT INTO module_migrations(module,version,applied_at) VALUES ('cases',6,CURRENT_TIMESTAMP)
+ ON CONFLICT(module,version) DO NOTHING;
 -- END CASES
 DO $$
 BEGIN
@@ -173,17 +193,32 @@ BEGIN
  END IF;
 END $upgrade$;
 CREATE UNIQUE INDEX IF NOT EXISTS case_stage_client_code_ci ON case_stages(team_id,coalesce(client_id,''),lower(code));
+ALTER TABLE case_rule_versions ADD COLUMN IF NOT EXISTS effective_from TEXT;
+UPDATE case_rule_versions SET effective_from='2000-01-01' WHERE kind='bonus_tiers' AND effective_from IS NULL;
+DO $dates$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_rule_versions'::regclass AND conname='case_rule_effective_from_fmt') THEN
+   ALTER TABLE case_rule_versions ADD CONSTRAINT case_rule_effective_from_fmt
+     CHECK(effective_from IS NULL OR effective_from ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+ END IF;
+ IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_rule_versions'::regclass AND conname='case_rule_bonus_effective') THEN
+   ALTER TABLE case_rule_versions ADD CONSTRAINT case_rule_bonus_effective
+     CHECK(kind <> 'bonus_tiers' OR effective_from IS NOT NULL);
+ END IF;
+END $dates$;
+CREATE INDEX IF NOT EXISTS case_rule_bonus_eff ON case_rule_versions(team_id,coalesce(client_id,''),effective_from)
+ WHERE kind='bonus_tiers' AND is_active AND archived_at IS NULL;
 CREATE OR REPLACE FUNCTION case_rule_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  RAISE EXCEPTION 'Append a new rule version';
 END $$;
-CREATE OR REPLACE TRIGGER case_rule_frozen BEFORE UPDATE OF id,team_id,client_id,version,kind,name,spec_json,created_by,created_at
+CREATE OR REPLACE TRIGGER case_rule_frozen BEFORE UPDATE OF id,team_id,client_id,version,kind,name,spec_json,effective_from,created_by,created_at
  ON case_rule_versions FOR EACH ROW EXECUTE FUNCTION case_rule_immutable();
-REVOKE ALL ON case_stages,case_account_stages,case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues,case_daily_summaries FROM PUBLIC,sms_runtime;
-GRANT SELECT,INSERT,UPDATE ON case_stages,case_account_stages,case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues,case_daily_summaries TO sms_runtime;
+REVOKE ALL ON case_stages,case_account_stages,case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues,case_daily_summaries,case_bonus_day_overrides FROM PUBLIC,sms_runtime;
+GRANT SELECT,INSERT,UPDATE ON case_stages,case_account_stages,case_clients,case_rule_versions,case_import_batches,case_assignments,case_repayments,case_import_issues,case_daily_summaries,case_bonus_day_overrides TO sms_runtime;
 -- BEGIN CONTRACT
 DO $$
-DECLARE t text; idx text;
+DECLARE t text; idx text; spec record;
 BEGIN
  IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_import_batches'::regclass
     AND conname='case_import_batches_kind_check' AND convalidated
@@ -252,7 +287,39 @@ BEGIN
      AND conname='case_rule_active_unarchived' AND pg_get_expr(conbin,conrelid)='(NOT (is_active AND (archived_at IS NOT NULL)))') THEN
    RAISE EXCEPTION 'Invalid rule archive contract';
  END IF;
+ IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='case_rule_versions'::regclass
+    AND attname='effective_from' AND atttypid='text'::regtype AND NOT attnotnull AND NOT attisdropped)
+ OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_rule_versions'::regclass AND convalidated
+    AND conname='case_rule_effective_from_fmt' AND pg_get_expr(conbin,conrelid)=$e$((effective_from IS NULL) OR (effective_from ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'::text))$e$)
+ OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_rule_versions'::regclass AND convalidated
+    AND conname='case_rule_bonus_effective' AND pg_get_expr(conbin,conrelid)=$e$((kind <> 'bonus_tiers'::text) OR (effective_from IS NOT NULL))$e$)
+ THEN RAISE EXCEPTION 'Invalid effective date contract'; END IF;
+ IF (SELECT string_agg(attname||':'||atttypid::regtype::text,',' ORDER BY attnum)
+     FROM pg_attribute WHERE attrelid='case_bonus_day_overrides'::regclass AND attnum>0 AND NOT attisdropped AND attnotnull)
+    IS DISTINCT FROM 'id:text,team_id:integer,client_id:text,work_date_ve:text,bucket:text,reduction_bps:integer,reason:text,is_active:boolean,created_by:integer,created_at:timestamp without time zone,updated_by:integer,updated_at:timestamp without time zone'
+ THEN RAISE EXCEPTION 'Invalid override columns'; END IF;
+ FOREACH t IN ARRAY ARRAY['PRIMARY KEY (id)','FOREIGN KEY (team_id) REFERENCES users(id)',
+    'FOREIGN KEY (team_id, client_id) REFERENCES case_clients(team_id, id)',
+    'FOREIGN KEY (created_by) REFERENCES users(id)','FOREIGN KEY (updated_by) REFERENCES users(id)',
+    'CHECK (((reduction_bps > 0) AND (reduction_bps <= 10000)))','CHECK ((length(reason) <= 200))',
+    $e$CHECK ((work_date_ve ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'::text))$e$] LOOP
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='case_bonus_day_overrides'::regclass
+      AND convalidated AND pg_get_constraintdef(oid)=t) THEN RAISE EXCEPTION 'Invalid override constraint %',t; END IF;
+ END LOOP;
+ FOR spec IN SELECT * FROM (VALUES
+    ('case_rule_bonus_eff','case_rule_versions',false,'team_id,COALESCE(client_id, ''''::text),effective_from',
+      $e$((kind = 'bonus_tiers'::text) AND is_active AND (archived_at IS NULL))$e$),
+    ('case_live_bonus_override','case_bonus_day_overrides',true,'team_id,client_id,work_date_ve,lower(bucket)','is_active'),
+    ('case_bonus_override_day','case_bonus_day_overrides',false,'team_id,client_id,work_date_ve','is_active')
+ ) AS specs(n,tab,uniq,cols,pred) LOOP
+    IF NOT EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass(spec.n) AND indrelid=to_regclass(spec.tab)
+       AND indisunique=spec.uniq AND indisvalid AND indisready AND pg_get_expr(indpred,indrelid)=spec.pred
+       AND (SELECT string_agg(pg_get_indexdef(indexrelid,i,true),',' ORDER BY i) FROM generate_series(1,indnkeyatts) i)=spec.cols)
+    THEN RAISE EXCEPTION 'Invalid bonus index %',spec.n; END IF;
+ END LOOP;
  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='case_rule_versions'::regclass
+     AND tgtype=19 AND pg_get_triggerdef(oid) LIKE '%UPDATE OF id, team_id, client_id, version, kind, name, spec_json, effective_from, created_by, created_at ON %'
+     AND tgfoid='case_rule_immutable()'::regprocedure
      AND tgname='case_rule_frozen' AND tgenabled IN ('O','A')) THEN
    RAISE EXCEPTION 'Missing immutable rule trigger';
  END IF;
@@ -286,13 +353,13 @@ BEGIN
  IF COALESCE((SELECT max(version) FROM module_migrations WHERE module='staff'),0) NOT IN (5,6,7,8,9,10,11) THEN
    RAISE EXCEPTION 'Expected staff v5/v6/v7/v8/v9/v10/v11';
  END IF;
- IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 5 THEN
+ IF (SELECT max(version) FROM module_migrations WHERE module='cases') IS DISTINCT FROM 6 THEN
    RAISE EXCEPTION 'Invalid cases version';
  END IF;
  IF has_schema_privilege('sms_runtime',current_schema(),'CREATE') OR has_database_privilege('sms_runtime',current_database(),'CREATE') THEN
     RAISE EXCEPTION 'Invalid cases permissions for schema or database';
  END IF;
- FOREACH t IN ARRAY ARRAY['case_stages','case_account_stages','case_clients','case_rule_versions','case_import_batches','case_assignments','case_repayments','case_import_issues','case_daily_summaries'] LOOP
+ FOREACH t IN ARRAY ARRAY['case_stages','case_account_stages','case_clients','case_rule_versions','case_import_batches','case_assignments','case_repayments','case_import_issues','case_daily_summaries','case_bonus_day_overrides'] LOOP
   IF NOT has_table_privilege('sms_runtime',t,'SELECT') OR NOT has_table_privilege('sms_runtime',t,'INSERT')
      OR NOT has_table_privilege('sms_runtime',t,'UPDATE')
      OR has_table_privilege('sms_runtime',t,'DELETE,TRUNCATE,TRIGGER,REFERENCES')

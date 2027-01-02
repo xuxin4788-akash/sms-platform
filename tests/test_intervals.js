@@ -98,3 +98,11 @@ test('stage catalog orders each client and deduplicates active team codes',async
     assert.deepEqual(stageOptions(stages,''),[['A','A'],['B','B'],['C','C']]);
     assert.deepEqual(stageOptions(stages,'c'),[]);
 });
+
+test('a later effective date is a distinct bonus schedule',async()=>{
+    const {fingerprint,conflicts}=await tools;
+    const entry={bucket:'S1',country:'ve'};
+    const owners=new Map([[fingerprint('ac',entry,'2026-01-05'),'r']]);
+    assert.equal(conflicts([entry],'ac',owners,null,new Set(),'2026-01-05'),true);
+    assert.equal(conflicts([entry],'ac',owners,null,new Set(),'2026-01-06'),false);
+});

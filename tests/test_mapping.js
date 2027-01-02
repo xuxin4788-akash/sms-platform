@@ -90,7 +90,7 @@ test('rule labels distinguish rule names from personal names',()=>{
     const read=path=>require('node:fs').readFileSync(__dirname+'/../static/js/'+path,'utf8');
     const page=read('pages/cases.js');
     assert.match(page,/<label>Nombre de la regla<input name="name"/);
-    assert.match(page,/'Tipo','Nombre de la regla','Versión'/);
+    assert.match(page,/'Vigencia desde','Nombre de la regla','Versión'/);
     assert.match(read('labels.js'),/['"]Nombre de la regla['"]:\s*['"]规则名称['"]/);
 });
 
@@ -105,4 +105,13 @@ test('daily summary maps agent instead of case, shares bucket and freezes extens
         raw_agent_ref:'催收员姓名',bucket:'账龄',collected_amount:'回款金额'}});
     assert.equal(conflict(state.draft(state.value()).columns),false);
     assert.equal(conflict({...state.columns,extension_amount:'回款金额'},'daily_summary'),true);
+});
+
+test('remembered header names win, missing ones use unclaimed suggestions',async()=>{
+    const {mappingState}=await tools;
+    const state=mappingState({columns:{principal:'Custom',external_case_id:'Old'}},'assignment',true);
+    state.detect({headers:['Caso','Saldo','Custom'],suggested:{external_case_id:'Caso',principal:'Saldo'}},'');
+    assert.equal(state.columns.principal,'Custom');
+    assert.equal(state.columns.external_case_id,'Caso');
+    assert.equal(state.changed(),true);
 });

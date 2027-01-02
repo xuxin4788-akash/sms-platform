@@ -183,13 +183,17 @@ def interval_tier(spec, sample):
     entry = next((e for e in spec['entries'] if e['bucket'] == bucket and e['country'] == country), None)
     if not entry:
         return None
-    value = sample.get(METRICS[entry['metric']], 0)
+    tier = match_tier(entry, sample.get(METRICS[entry['metric']], 0))
+    return (entry['metric'], tier) if tier else None
+
+
+def match_tier(entry, value):
     for t in entry['tiers']:
         if t['min'] is not None and (value < t['min'] or value == t['min'] and t['min_op'] == '>'):
             continue
         if t['max'] is not None and (value > t['max'] or value == t['max'] and t['max_op'] == '<'):
             continue
-        return entry['metric'], t
+        return t
     return None
 
 
@@ -251,3 +255,35 @@ def simulate(spec, sample):
         if tier['min'] <= metric <= tier['max']:
             return integer(amount * tier['rate_bps'] // 10000 + tier['flat_bonus_micros'])
     return 0
+
+
+def apply_target_reduction(entry, reduction_bps):
+    """Shift rate bounds in points and scale other bounds, never the rewards."""
+    if not reduction_bps:
+        return entry
+    integer(reduction_bps, 10000)
+
+    def shift(value):
+        if value is None:
+            return None
+        if entry['metric'] in ('amount_recovery_rate', 'count_recovery_rate'):
+            return value - reduction_bps
+        return value * (10000 - reduction_bps) // 10000
+
+    tiers = []
+    for t in entry['tiers']:
+        lo, hi = shift(t['min']), shift(t['max'])
+        op = t['min_op']
+        if hi is not None and (hi < 0 or hi == 0 and t['max_op'] == '<'):
+            continue
+        if lo is not None and lo <= 0:
+            lo, op = 0, '>' if t['min'] else op
+        # Scaling can collapse a gap onto a previously inclusive endpoint.
+        if tiers and tiers[-1]['max'] == lo and tiers[-1]['max_op'] == '<=':
+            op = '>'
+        if lo is not None and hi is not None and (
+            lo > hi or lo == hi and (op != '>=' or t['max_op'] != '<=')
+        ):
+            continue
+        tiers.append(dict(t, min=lo, max=hi, min_op=op))
+    return dict(entry, tiers=tiers)

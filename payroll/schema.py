@@ -23,7 +23,7 @@ def init(db, *, runtime=False):
         "AND name IN ('payroll_periods','payroll_entries','payroll_daily_items')"
     ).fetchone():
         raise ValueError('Database owner must first clean up legacy payroll v1 tables')
-    for module, versions in [('staff', (5, 6, 7, 8, 9, 10, 11)), ('cases', (2, 3, 4, 5))]:
+    for module, versions in [('staff', (5, 6, 7, 8, 9, 10, 11)), ('cases', (2, 3, 4, 5, 6))]:
         if (
             db.execute(
                 "SELECT max(version) AS v FROM module_migrations WHERE module=?", (module,)

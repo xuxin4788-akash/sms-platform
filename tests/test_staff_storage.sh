@@ -167,12 +167,29 @@ cases_contract() {
         PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
 }
 cases_contract
+# Restore a v5 database with a live, undated bonus before upgrading twice.
+query <<'SQL'
+DROP TABLE case_bonus_day_overrides;
+DROP TRIGGER case_rule_frozen ON case_rule_versions;
+ALTER TABLE case_rule_versions DROP COLUMN effective_from;
+CREATE TRIGGER case_rule_frozen BEFORE UPDATE OF id,team_id,client_id,version,kind,name,spec_json,created_by,created_at
+ ON case_rule_versions FOR EACH ROW EXECUTE FUNCTION case_rule_immutable();
+DELETE FROM module_migrations WHERE module='cases' AND version=6;
+INSERT INTO case_rule_versions(id,team_id,kind,version,name,spec_json,is_active,created_by,created_at)
+ VALUES ('v5',1,'bonus_tiers',2,'Before','{}',FALSE,1,CURRENT_TIMESTAMP);
+SQL
+for pass in 1 2; do query <deploy/install-cases.sql; cases_contract; done
+[[ $(query -c "SELECT effective_from FROM case_rule_versions WHERE id='v5'") == '2000-01-01' ]]
+query -c 'GRANT DELETE ON case_bonus_day_overrides TO sms_runtime'
+if cases_contract 2>"$tmp/error"; then exit 1; fi
+query -c 'REVOKE DELETE ON case_bonus_day_overrides FROM sms_runtime'
+cases_contract
 # Recreate v4 and verify the upgrade, grants and partial uniqueness contract.
 query <<'SQL'
 DROP TABLE case_daily_summaries;
 ALTER TABLE case_import_batches DROP CONSTRAINT case_import_batches_kind_check,
  ADD CHECK(kind IN ('assignment','repayment'));
-DELETE FROM module_migrations WHERE module='cases' AND version=5;
+DELETE FROM module_migrations WHERE module='cases' AND version>=5;
 SQL
 for pass in 1 2; do query <deploy/install-cases.sql; cases_contract; done
 query -c 'GRANT DELETE ON case_daily_summaries TO sms_runtime'
@@ -185,8 +202,8 @@ cases_contract
 query <<'SQL'
 DROP INDEX case_live_rule;
 CREATE UNIQUE INDEX case_live_rule ON case_rule_versions(team_id,coalesce(client_id,''),kind) WHERE is_active;
-INSERT INTO case_rule_versions(id,team_id,kind,version,name,spec_json,is_active,created_by,created_at)
- VALUES ('historic',1,'bonus_tiers',1,'Historic','{}',TRUE,1,CURRENT_TIMESTAMP);
+INSERT INTO case_rule_versions(id,team_id,kind,version,name,spec_json,effective_from,is_active,created_by,created_at)
+ VALUES ('historic',1,'bonus_tiers',1,'Historic','{}','2000-01-01',TRUE,1,CURRENT_TIMESTAMP);
 SQL
 if cases_contract 2>"$tmp/error"; then exit 1; fi
 grep -q 'Invalid case_live_rule' "$tmp/error"
@@ -198,7 +215,7 @@ for pass in 1 2; do
     python -c 'from payroll.schema import contract; print(contract())' |
         PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime
 done
-[[ $(query -c "SELECT count(*),max(version) FROM module_migrations WHERE module='cases'") == '5|5' ]]
+[[ $(query -c "SELECT count(*),max(version) FROM module_migrations WHERE module='cases'") == '6|6' ]]
 [[ $(query -c "SELECT name,is_active FROM case_rule_versions WHERE id='historic'") == 'Historic|t' ]]
 payroll_contract() {
     python -c 'from payroll.schema import contract; print(contract())' |
@@ -222,7 +239,7 @@ query -c 'REVOKE DELETE ON payroll_unbind_rulings FROM sms_runtime; ALTER TABLE 
 if payroll_contract 2>"$tmp/error"; then exit 1; fi
 query <deploy/install-payroll.sql
 payroll_contract
-echo "Cases v5 and payroll v4 runtime contracts OK"
+echo "Cases v6 and payroll v4 runtime contracts OK"
 for pass in 1 2; do query <deploy/install-desktop.sql; done
 python -c 'from desktop_watch.schema import contract; print(contract())' |
     PGOPTIONS='-c default_transaction_read_only=on' query -U sms_runtime

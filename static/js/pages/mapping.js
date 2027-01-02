@@ -35,7 +35,7 @@ export function conflict(columns,kind){
     return false;
 }
 
-export function resolveColumns(spec,kind,{headers,suggested}){
+export function resolveColumns(spec,kind,{headers,suggested},remembered=false){
     const selected={}, used=new Set();
     const eligible=fields(kind).filter(key=>!spec.ignored_columns?.includes(key));
     const byName=new Map(headers.map(v=>[normalize(v),v]));
@@ -46,7 +46,7 @@ export function resolveColumns(spec,kind,{headers,suggested}){
         used.add(selected[key]);
     }
     for(const key of eligible){
-        if((!(key in selected)||(kind==='daily_summary'&&!selected[key]))&&suggested[key]&&!used.has(suggested[key]))selected[key]=suggested[key];
+        if((!(key in selected)||((remembered||kind==='daily_summary')&&!selected[key]))&&suggested[key]&&!used.has(suggested[key]))selected[key]=suggested[key];
     }
     return selected;
 }
@@ -64,13 +64,13 @@ export function serialize(spec,columns,kind){
 }
 
 // Keep the saved rule immutable. The probe may run repeatedly as the sheet changes.
-export function mappingState(spec,kind){
+export function mappingState(spec,kind,remembered=false){
     const original=spec.columns||{}, authored={...original};
     const edits={...spec}, ignored=new Set(spec.ignored_columns);
     let columns={...original}, dirty=false, unmatched=[];
     function detect(info,sheet){
         if(!sheet)delete edits.sheet_name;
-        const matches=resolveColumns({columns:authored,ignored_columns:[...ignored]},kind,info);
+        const matches=resolveColumns({columns:authored,ignored_columns:[...ignored]},kind,info,remembered);
         columns=kind?matches:{...matches,...authored};
         if(kind){
             const saved=resolveColumns(spec,kind,info);
@@ -108,10 +108,10 @@ const missing='Revise los campos obligatorios y la fecha del pago.';
 export function mappingEditor(root,{kind='',spec={},probe,change,file,ruleId}){
     const $=q=>root.querySelector(q);
     const upload=!!kind;
-    const state=mappingState(spec,kind);
+    const state=mappingState(spec,kind,!!ruleId);
     const {edits,value}=state;
     let optionsChanged=false, generation=0, problem='', pending=false, detected=false;
-    root.innerHTML=`<legend>Mapa de columnas</legend>
+    root.innerHTML=`<legend>Columnas del archivo</legend>
         ${upload?'':'<label>Archivo de muestra<input type="file" accept=".csv,.xlsx" data-sample></label>'}
         <label>Hoja<select data-opt="sheet_name"></select></label>
         <label>Fila de encabezados<input data-opt="header_row" type="number" min="1" max="50000" placeholder="Automático"></label>
@@ -122,7 +122,7 @@ export function mappingEditor(root,{kind='',spec={},probe,change,file,ruleId}){
         ${!kind||kind==='daily_summary'?'<label><input type="checkbox" data-opt="include_extensions">Incluir prórrogas en cobros</label>':''}
         ${kind&&kind!=='repayment'?'':'<label>Deduplicación de pagos<select data-opt="dedup"><option value="">Automático</option><option value="combo">Combinación de caso, día e importe</option><option value="tx">Exigir ID de transacción</option></select></label>'}
         <p data-map-status role="status"></p>
-        <p data-map-notice role="status" hidden><span>Columnas de la regla no encontradas. Se usará el mapa visible.</span> <strong translate="no"></strong></p><div data-columns></div>
+        <p data-map-notice role="status" hidden><span>Algunas columnas cambiaron. Revise la selección.</span> <strong translate="no"></strong></p><div data-columns></div>
         ${upload?'':'<details><summary>JSON avanzado</summary><pre translate="no"></pre></details>'}`;
     const opt=key=>$('[data-opt="'+key+'"]');
     const sheet=opt('sheet_name'), row=opt('header_row'), status=$('[data-map-status]');

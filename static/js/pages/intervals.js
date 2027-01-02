@@ -22,12 +22,12 @@ function signed(input){
     const s=String(input).trim();
     return s.startsWith('-')?String(-BigInt(units(s.slice(1),6))):units(s,6);
 }
-export const duplicateMessage='No se permiten dos reglas para el mismo cliente, etapa y país del empleado. Cambie el cliente, la etapa o el país del empleado.';
-export const fingerprint=(client,e)=>quote([client||'',e.bucket.trim(),e.country]);
-export function conflicts(entries,client,owners=new Map(),previous=null,source=new Set()){
+export const duplicateMessage='No se permiten dos reglas para el mismo cliente, etapa, país del empleado y fecha de vigencia.';
+export const fingerprint=(client,e,date='')=>quote([client||'',e.bucket.trim(),e.country,date]);
+export function conflicts(entries,client,owners=new Map(),previous=null,source=new Set(),date=''){
     const seen=new Set();
     return entries.some(e=>{
-        const key=fingerprint(client,e);
+        const key=fingerprint(client,e,date);
         if(seen.has(key)||source.has(key)||(owners.has(key)&&owners.get(key)!==previous))return true;
         seen.add(key);
         return false;

@@ -199,7 +199,7 @@ def seed(a, *, incentives=False, holidays=False):
                 ve["tiers"][0].update(bonus_micros=12, tl_bonus_micros=3)
             validate('bonus_tiers', spec)
         db.execute(
-            """INSERT INTO case_rule_versions (id,team_id,client_id,kind,version,name,spec_json,is_active,created_by,created_at) VALUES ('rule',?,'client','bonus_tiers',1,'bonus',?,TRUE,?,CURRENT_TIMESTAMP)""",
+            """INSERT INTO case_rule_versions (id,team_id,client_id,kind,version,name,spec_json,is_active,created_by,created_at,effective_from) VALUES ('rule',?,'client','bonus_tiers',1,'bonus',?,TRUE,?,CURRENT_TIMESTAMP,'2000-01-01')""",
             (t, json.dumps(spec), t),
         )
         db.execute(

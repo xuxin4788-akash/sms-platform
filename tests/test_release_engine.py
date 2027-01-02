@@ -660,9 +660,21 @@ class Engine(unittest.TestCase):
         delta = b"".join(p.encode()+b"\0" for p in paths)
         e.git = lambda *a: b"" if "--diff-filter=D" in a else delta
         e.installer = lambda m, rev: (SCRIPT.parent / f"install-{m}.sql").read_bytes()
-        self.assertEqual(e.versions(e.TARGET),dict(staff=11,cases=5,payroll=4,desktop=1))
+        self.assertEqual(e.versions(e.TARGET),dict(staff=11,cases=6,payroll=4,desktop=1))
         versions=e.versions
-        e.versions=lambda rev: dict(staff=10,cases=5,payroll=3,desktop=1) if rev==e.BASE else versions(rev)
+        e.versions=lambda rev: dict(staff=10,cases=6,payroll=3,desktop=1) if rev==e.BASE else versions(rev)
+        self.assertEqual(e.validate_scope(vars(args)), paths)
+
+    def test_cases_only_upgrade_with_payroll_dependency(self):
+        e = self.e
+        e.BASE, e.TARGET = "8a741d1", "HEAD"
+        args = e.parse_args(["--prepare", "--target", "HEAD", "--migrate", "cases", "--baseline-deadlocks", "3"])
+        e.MIGRATIONS = tuple(args.migrate)
+        paths = {"deploy/install-cases.sql", "deploy/install-payroll.sql"}
+        e.git = lambda *a: b"" if "--diff-filter=D" in a else b"".join(p.encode()+b"\0" for p in paths)
+        e.installer = lambda m, rev: (SCRIPT.parent / f"install-{m}.sql").read_bytes()
+        versions = e.versions
+        e.versions = lambda rev: dict(staff=11,cases=5,payroll=4,desktop=1) if rev==e.BASE else versions(rev)
         self.assertEqual(e.validate_scope(vars(args)), paths)
 
     def test_image_scope_and_host_checks(self):

@@ -208,19 +208,16 @@ def bonuses(db, team, lo, hi, people, hints, marks, excluded):
             part[r['metric'] + '_count'] += r['count']
             part[r['metric'] + '_amount_micros'] += r['amount']
         if groups or marks:
-            rule, spec, rule_by_key, _ = analytics.select_bonus_bundle(db, team, cid)
-            entries = (
-                {(e['bucket'], e['country']): e for e in spec.get('entries', [])}
-                if spec.get('mode') == 'interval'
-                else {}
-            )
-            for (bucket, cc), entry in entries.items():
-                if entry.get('tl_mode') == 'percent':
-                    percentages[client['code'], bucket, cc] = entry['tl_rate_bps']
+            resolver = analytics.BonusResolver(db, team, cid, lo, hi)
+            for d in {k[1] for k in marks} | {k[1] for k in groups}:
+                for bucket, cc in resolver.keys:
+                    entry = resolver.resolve(d, bucket, cc)[1]
+                    if entry.get('tl_mode') == 'percent':
+                        percentages[d, client['code'], bucket, cc] = entry['tl_rate_bps']
             best = {}
             for (pid, d, key), part in sorted(groups.items()):
                 cc = people[pid]['country']
-                entry = entries.get((key, cc), {})
+                rule, _, entry, cut = resolver.resolve(d, key, cc)
                 metrics = dict(
                     **part,
                     recovery_rate_bps=analytics.rate(part),
@@ -240,8 +237,10 @@ def bonuses(db, team, lo, hi, people, hints, marks, excluded):
                     continue
                 if key != stages.UNASSIGNED:
                     best.setdefault((d, key), []).append(row)
-                hit = calculate_bonus(client, rule_by_key.get((key, cc), rule), spec, cc, key, part)
+                spec = dict(mode='interval', entries=[entry]) if entry and not entry.get('legacy') else {}
+                hit = calculate_bonus(client, rule, spec, cc, key, part)
                 if hit:
+                    hit.update(effective_from=rule['effective_from'], reduction_bps=cut)
                     result[pid][d].append(hit)
             benchmarks = analytics.external_benchmarks(db, team, cid, lo, hi) if best else {}
             for key, rows in best.items():
@@ -267,13 +266,13 @@ def commission(day, cc, percentages):
     bases = defaultdict(int)
     fixed = 0
     for hit in day['bonus_detail']:
-        rate = percentages.get((hit['client_code'], hit['stage'], cc))
+        rate = percentages.get((day['work_date_ve'], hit['client_code'], hit['stage'], cc))
         if rate is None:
             value = hit['tier'].get('tl_bonus_micros', 0)
             fixed += value * day.get('holiday_multiplier', 1) if value > 0 else value
         else:
             bases[rate] += hit['bonus_micros']
-    rate = percentages.get((day['client_code'], day['stage_code'], cc))
+    rate = percentages.get((day['work_date_ve'], day['client_code'], day['stage_code'], cc))
     if rate is not None:
         bases[rate] += day['rank_bonus_micros']
     return signed(fixed + sum(value * rate // 10000 for rate, value in bases.items()))
