@@ -57,8 +57,8 @@ test('CDR CSV uses applied filters even after edits and drops paging', async () 
     const voiceCdr = {teamId:'3', accountId:'7', ext:'new', applied:{
         teamId:'2',accountId:'5',query:'country=mx&ext=old&page=3&per_page=10&refresh=1'}};
     const ctx = vm.createContext({state:{voiceCdr}, URLSearchParams,
-        voiceAdminView:()=>true, voiceAccountView:()=>true,
-        downloadCsvExport:url=>{exported=url;}, document:{getElementById:()=>null}});
+        voiceAdminView:()=>true, voiceAccountView:()=>true, showToast:assert.fail,
+        downloadCsvExport:(url, name, notify)=>{assert.equal(notify, assert.fail); exported=url;}, document:{getElementById:()=>null}});
     vm.runInContext(block('function voiceReportUrl(', 'function resetVoiceAccounts(') +
                     block('async function voiceCdrExport()', '\n    }')+'\n}',ctx);
     await ctx.voiceCdrExport();

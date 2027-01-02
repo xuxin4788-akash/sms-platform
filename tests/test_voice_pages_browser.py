@@ -40,7 +40,16 @@ class VoicePages(unittest.TestCase):
             page.route('https://**/*', lambda route: route.abort())
             local = '2026-12-20 00:15:00'
             data = dict(country='mx', records=[dict(inicio=local,grabacion="qa")], total=1, rows=[])
-            page.route('**/api/admin/voice/**', lambda route: route.fulfill(json=data))
+            def report(route):
+                if 'export=1' not in route.request.url:
+                    return route.fulfill(json=data)
+                route.fulfill(body='calls,1', content_type='text/csv', headers={
+                    'Content-Disposition': 'attachment; filename=voice_INCOMPLETO.csv',
+                    'X-Export-Truncated': '1', 'X-Provider-Total': '10', 'X-Exported-Rows': '1',
+                    'X-Archive-Until': local,
+                })
+
+            page.route('**/api/admin/voice/**', report)
             sample = io.BytesIO()
             with wave.open(sample,'wb') as wav:
                 wav.setparams((1,2,8000,0,'NONE','NONE'))
@@ -76,6 +85,13 @@ class VoicePages(unittest.TestCase):
                     self.assertEqual(loads('voice'), 0)
                 if route == 'voice-cdr':
                     self.assertIn(local, page.locator('#page-content').inner_text())
+                if route in ('voice-cdr', 'voice-cdr-stats'):
+                    with page.expect_download() as csv:
+                        page.click(selector)
+                    self.assertEqual(csv.value.suggested_filename, 'voice_INCOMPLETO.csv')
+                    self.assertEqual(csv.value.path().read_bytes(), b'calls,1')
+                    self.assertIn(local, page.locator('#toast-container .warning').last.inner_text())
+                    self.assertIn('1/10', page.locator('#toast-container .error').last.inner_text())
                 self.assertEqual(errors, [], route)
             self.assertEqual((loads('extensions'), loads('voice'), loads('voice-filters')), (1, 1, 1))
             play = '[onclick^=voiceCdrPlayRecord]'

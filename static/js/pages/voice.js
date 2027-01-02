@@ -1,4 +1,4 @@
-import { downloadBlob } from '../core/download.js';
+import { downloadCsvExport } from '../core/download.js';
 import { api } from '../core/api.js';
 import { state } from '../core/state.js';
 import { escapeHtml, todayLocalStr, withToday, voiceCdrClock } from '../core/format.js';
@@ -89,36 +89,6 @@ export function createPage({ loadingHtml, showToast, panelConfirm, refreshConfig
         return params.toString();
     }
 
-    // Shared CSV download for CDR exports: carries the server's truncation signal
-    // (X-Export-Truncated header + Content-Disposition with the _INCOMPLETO_ marker)
-    // into the final file name and surfaces a blocking-quality notice, so an
-    // incomplete reconciliation report can never be mistaken for the full one
-    // (review P1-01 — the front used to overwrite the server file name and lost
-    // the truncation marker entirely).
-    async function downloadCsvExport(url, fallbackName) {
-        var response = await fetch(url, { credentials: 'include' });
-        if (!response.ok) {
-            var dataE = await response.json().catch(function () { return {}; });
-            throw new Error(dataE.error || 'Error al exportar');
-        }
-        var until = response.headers.get('X-Archive-Until');
-        if (until) showToast('仅导出已同步部分，截止 ' + until + '（VE，不含该秒）', 'warning');
-        var truncated = response.headers.get('X-Export-Truncated') === '1';
-        var fileName = fallbackName;
-        var cd = response.headers.get('Content-Disposition') || '';
-        var m = /filename="?([^";]+)"?/.exec(cd);
-        if (m && m[1]) fileName = m[1];
-        var blob = await response.blob();
-        const { native } = await downloadBlob(blob, fileName);
-        if (truncated) {
-            var total = response.headers.get('X-Provider-Total') || '-';
-            var got = response.headers.get('X-Exported-Rows') || '-';
-            showToast('Datos INCOMPLETOS (' + got + '/' + total + '). Reduzca el rango de fechas.', 'error');
-        } else if (!native) {
-            showToast('Exportacion completada', 'success');
-        }
-    }
-
     async function voiceCdrExport() {
         var btn = document.getElementById('voice-cdr-export-btn');
         var defaultHtml = btn ? btn.innerHTML : '';
@@ -130,7 +100,7 @@ export function createPage({ loadingHtml, showToast, panelConfirm, refreshConfig
             for (const key of ['page','per_page','refresh']) qs.delete(key);
             qs.set('export', '1');
             await downloadCsvExport(voiceReportUrl('cdr', st, qs),
-                'cdr_voice_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv');
+                'cdr_voice_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv', showToast);
         } catch (err) {
             showToast(err.message, 'error');
         } finally {
@@ -415,7 +385,7 @@ export function createPage({ loadingHtml, showToast, panelConfirm, refreshConfig
             for (const key of ['page','per_page','refresh']) qs.delete(key);
             qs.set('export', '1');
             await downloadCsvExport(voiceReportUrl('extension-stats', st, qs),
-                'estadisticas_extensiones_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv');
+                'estadisticas_extensiones_' + (st.dateFrom || 'all') + '_' + (st.dateTo || 'all') + (st.ext ? '_' + st.ext : '') + '.csv', showToast);
         } catch (err) {
             showToast(err.message, 'error');
         } finally {

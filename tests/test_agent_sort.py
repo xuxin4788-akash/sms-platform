@@ -1,7 +1,14 @@
-"""Exercise the overview UI with synthetic rows and no database or network."""
+"""Exercise the overview UI with synthetic rows and a disposable local Flask server."""
+import io
+import json
 import shutil
+import threading
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from openpyxl import load_workbook
+from werkzeug.serving import make_server
 
 try:
     from playwright.sync_api import sync_playwright
@@ -11,6 +18,77 @@ except ImportError:
 
 @unittest.skipUnless(sync_playwright and shutil.which('chromium'), 'requires Playwright and Chromium')
 class OverviewSort(unittest.TestCase):
+    def test_lead_downloads_without_voice_page(self):
+        import voice_test_util as V
+        from account_grants import MEMBER_BUNDLE
+
+        a = V.setup_db()
+        self.addCleanup(V.teardown_db)
+        with a.app.app_context():
+            db = a.get_db()
+            def add(name, role, team=None):
+                return db.execute("""INSERT INTO users(username,password_hash,role,team_creator_id,country)
+                    VALUES (?,?,?,?,'mx')""", (name, a.hash_password('sample123'), role, team)).lastrowid
+
+            team = add('boss', 'team_admin')
+            lead = add('lead', 'data_agent', team)
+            member = add('worker', 'team_member', team)
+            settings = dict(data=True, manage=True, export=True, staff_onboarding=True)
+            db.execute('INSERT INTO business_access(uid,team_id,settings) VALUES (?,?,?)',
+                       (team, team, json.dumps(settings)))
+            db.execute("INSERT INTO access_grants VALUES (?,?,'group_lead','')", (lead, team))
+            for cap in (*MEMBER_BUNDLE, 'read_export'):
+                db.execute('INSERT INTO access_grants VALUES (?,?,?,?)', (lead, team, cap, str(member)))
+            db.execute("""INSERT INTO sms_records(created_by,phone,content,status,created_at,retry_history)
+                VALUES (?,'1234567890','export sample','sent',CURRENT_TIMESTAMP,'[]')""", (member,))
+            db.commit()
+
+        server = make_server('127.0.0.1', 0, a.app, threaded=True)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+            page = browser.new_page()
+            page.set_default_timeout(8000)
+            errors, voice = [], []
+            page.on('pageerror', lambda e: errors.append(str(e)))
+            page.on('request', lambda r: voice.append(r.url) if '/pages/voice.js' in r.url else None)
+            page.route('https://**/*', lambda route: route.abort())
+            page.goto(f'http://127.0.0.1:{server.server_port}/panel', wait_until='domcontentloaded')
+            self.assertEqual(page.evaluate('typeof window.downloadCsvExport'), 'function')
+            page.fill('#login-username', 'lead')
+            page.fill('#login-password', 'sample123')
+            page.press('#login-password', 'Enter')
+
+            def export(selector, kind, filename):
+                with page.expect_download() as file, page.expect_response(
+                        lambda r: urlsplit(r.url).path == '/api/agent/report'
+                        and parse_qs(urlsplit(r.url).query).get('export') == ['1']) as response:
+                    page.click(selector)
+                self.assertEqual(response.value.status, 200)
+                params = parse_qs(urlsplit(response.value.url).query)
+                self.assertEqual(params['kind'], [kind])
+                self.assertEqual(params['member'], [str(member)])
+                self.assertRegex(file.value.suggested_filename, filename)
+                self.assertIsNone(file.value.failure())
+                self.assertNotIn('ReferenceError', page.locator('#toast-container').inner_text())
+                self.assertNotIn('is not defined', page.locator('#toast-container').inner_text())
+                return file.value.path().read_bytes()
+
+            for selector, kind, prefix in [('[data-export-promises]', 'promises', 'promesas'),
+                                           ('[data-export]', 'overview', 'resumen')]:
+                data = export(selector, kind, rf'^{prefix}-.+\.xlsx$')
+                book = load_workbook(io.BytesIO(data))
+                self.assertIn('worker', [cell.value for row in book.active for cell in row])
+            page.click('[data-field=sms]')
+            data = export('dialog[open] button:text-is("CSV")', 'read_sms', rf'^read_sms-{member}\.csv$')
+            self.assertIn('sent,1,0,', data.decode('utf-8-sig'))
+            self.assertNotIn('export sample', data.decode('utf-8-sig'))
+            self.assertFalse(voice)
+            self.assertFalse(errors)
+            browser.close()
+
     def test_sort_and_export(self):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
