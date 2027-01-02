@@ -22,6 +22,8 @@ class FiveMemberScope(base.PolicyTest):
             staff = [add('member'+str(i),'team_member',team) for i in range(6)]
             foreign = add('outside','team_member',other)
             allowed = staff[:5]
+            db.execute("""INSERT INTO contacts(created_by,name,phone,next_follow_up_at)
+                          VALUES (?,'client','123','2030-01-01 00:00:00')""", (allowed[0],))
             caps = ('read_sms','read_sms_detail','read_mail','read_mail_detail',
                     'read_voice','read_audio','read_export')
             for uid in allowed:
@@ -156,6 +158,13 @@ class FiveMemberScope(base.PolicyTest):
         result = c.get(overview+'&export=1&member='+str(allowed[0]))
         sheet = load_workbook(io.BytesIO(result.data)).active
         self.assertEqual(sheet.max_row,2)
+        self.assertEqual([r['promises'] for r in rows], [1,0,0,0,0])
+        self.assertEqual(sheet.max_column, 35)
+        self.assertEqual(sheet['F1'].value, 'Llamadas')
+        self.assertEqual(sheet['Y1'].value, 'Promesas')
+        self.assertEqual(sheet['Y2'].value, 1)
+        self.assertEqual(sheet['AI1'].value, 'Inactividad acumulada')
+        self.assertEqual(sheet['AI2'].number_format, '[h]:mm:ss')
         self.assertEqual(sheet['F2'].value,99)
         ordered = c.get(overview+f'&export=1&member={allowed[1]}&member={allowed[0]}&member={allowed[1]}')
         sheet = load_workbook(io.BytesIO(ordered.data)).active

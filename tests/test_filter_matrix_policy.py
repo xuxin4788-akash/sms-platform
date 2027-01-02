@@ -40,6 +40,24 @@ class FilterMatrix(base.PolicyTest):
             return c
 
         manager, admin = client(left, 'team_admin'), client(root, 'admin')
+        stats = '/api/sms/statistics'
+        worker = client(member, 'team_member')
+        self.assertEqual(manager.get(stats).json['total_promises'], 0)
+        with a.app.app_context():
+            db = a.get_db()
+            db.execute("UPDATE contacts SET next_follow_up_at='2030-01-01 10:00:00' WHERE name IN ('name0','name1')")
+            if db.db_type != 'postgres':
+                db.execute("UPDATE contacts SET next_follow_up_at=? WHERE name='name2'", (' \t　',))
+            db.commit()
+        self.assertTrue(manager.get(stats).json['cached'])
+        for viewer, selected, contacts, promises in [
+                (admin, None, 502, 2), (admin, peer, 1, 1), (manager, None, 501, 1),
+                (manager, left, 0, 0), (manager, member, 501, 1), (worker, None, 501, 1)]:
+            result = viewer.get(stats, query_string={'user_id': selected} if selected else {})
+            self.assertEqual(result.status_code, 200, result.json)
+            self.assertEqual((result.json['total_contacts'], result.json['total_promises']), (contacts, promises))
+        for viewer in (manager, worker):
+            self.assertEqual(viewer.get(stats, query_string={'user_id': peer}).status_code, 403)
         for c, expected in [(manager, [member]), (admin, [peer, member])]:
             query = dict(role='team_member', search='worker')
             users = c.get('/api/users', query_string=query).json['users']

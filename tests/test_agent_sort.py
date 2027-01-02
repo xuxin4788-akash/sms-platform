@@ -80,6 +80,9 @@ class OverviewSort(unittest.TestCase):
                                            ('[data-export]', 'overview', 'resumen')]:
                 data = export(selector, kind, rf'^{prefix}-.+\.xlsx$')
                 book = load_workbook(io.BytesIO(data))
+                if kind == 'promises':
+                    self.assertEqual(book.sheetnames, ['Promesas'])
+                    self.assertEqual(list(book.active.values)[1], ('worker', None, 0, None))
                 self.assertIn('worker', [cell.value for row in book.active for cell in row])
             page.click('[data-field=sms]')
             data = export('dialog[open] button:text-is("CSV")', 'read_sms', rf'^read_sms-{member}\.csv$')
@@ -107,15 +110,19 @@ class OverviewSort(unittest.TestCase):
                     modes.push(options.headers['X-Report-Refresh']);
                     return {start:todayLocalStr(),end:todayLocalStr(),coverage:[],
                             syncState:modes.length===2?'running':'complete',rows:[
-                    {id:1,name:'A10',staff_number:'F12',lead_name:'Ana',calls:2,idle_notices:2,idle_warnings:2,idle_intervals:2,idle_seconds:360,team:'T',export:true},
-                    {id:2,name:'A2',staff_number:'F2',lead_name:'Zed',calls:10,idle_notices:10,idle_warnings:10,idle_intervals:10,idle_seconds:1800,team:'T',export:true},
+                    {id:1,name:'A10',promises:2,staff_number:'F12',lead_name:'Ana',calls:2,idle_notices:2,idle_warnings:2,idle_intervals:2,idle_seconds:360,team:'T',export:true},
+                    {id:2,name:'A2',promises:10,staff_number:'F2',lead_name:'Zed',calls:10,idle_notices:10,idle_warnings:10,idle_intervals:10,idle_seconds:1800,team:'T',export:true},
                     {id:3,name:'B',lead_name:'Ana',team:'X',export:true},
-                    {id:4,name:'A1',calls:0,idle_notices:0,idle_warnings:0,idle_intervals:0,idle_seconds:0,team:'T',export:true}
+                    {id:4,name:'A1',promises:0,calls:0,idle_notices:0,idle_warnings:0,idle_intervals:0,idle_seconds:0,team:'T',export:true}
                 ]}};
                 await renderAgentReport(document.querySelector('main'));
             }""")
             names = page.locator('tbody td:first-child')
-            self.assertEqual(page.locator('th [data-sort]').count(), 33)
+            self.assertEqual(page.locator('th [data-sort]').count(), 34)
+            card = page.locator('.agent-totals .card', has_text='Promesas').locator('strong')
+            self.assertEqual(card.inner_text(), '12')
+            index = page.locator('[data-sort=promises]').evaluate('b => b.closest("th").cellIndex')
+            self.assertEqual(page.locator(f'tbody td:nth-child({index+1})').all_text_contents()[:3], ['0','10','2'])
             self.assertEqual(names.all_text_contents(), ['A1','A2','A10','B'])
             self.assertFalse(page.locator('[data-sort=team]').count())
             page.click('[data-sort=staff_number]')
@@ -123,7 +130,7 @@ class OverviewSort(unittest.TestCase):
             page.fill('[name=query]', 'f12')
             self.assertEqual(names.all_text_contents(), ['A10'])
             page.fill('[name=query]', '')
-            for key in ('idle_notices','idle_warnings','idle_intervals','idle_seconds'):
+            for key in ('promises','idle_notices','idle_warnings','idle_intervals','idle_seconds'):
                 for order in (['2','1','4','3'],['4','1','2','3']):
                     page.click(f'[data-sort={key}]')
                     page.click('[data-export]')

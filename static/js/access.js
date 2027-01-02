@@ -306,7 +306,7 @@ async function showPermModal(uid, onSaved) {
 function agentRollup(rows) {
     const totals = {};
     for (const row of rows) {
-        for (const key of ['calls','answered','seconds','sms','mail']) {
+        for (const key of ['calls','answered','seconds','sms','mail','promises']) {
             if (row[key] != null) totals[key] = (totals[key] || 0) + row[key];
         }
     }
@@ -484,7 +484,7 @@ async function renderAgentReport(container) {
         drops:'Desconexiones',offline:'Tiempo sin conexión',lead_name:'Líder asignado',country:'País',extensions:'Extensiones',calls:'Llamadas',
         answered:'Conectadas',missed:'Sin conexión',rate:'Conexión',seconds:'Duración',
         sms:'SMS',sms_ok:'SMS enviados',sms_failed:'SMS fallidos',segments:'Segmentos',
-        mail:'Correos',mail_ok:'Correos enviados',mail_failed:'Correos fallidos',unique_calls:'Destinos únicos',
+        mail:'Correos',mail_ok:'Correos enviados',mail_failed:'Correos fallidos',promises:'Promesas',unique_calls:'Destinos únicos',
         average:'Promedio',long_calls:'Más de 30 s',recordings:'Grabaciones',unique_sms:'Números SMS únicos',
         first:'Primera llamada',last:'Última llamada'
     };
@@ -660,7 +660,7 @@ async function renderAgentReport(container) {
         updatePromises();
         const total = agentRollup(visible);
         const cards = {members:'Miembros',calls:'Llamadas',answered:'Conectadas',rate:'Conexión',
-            seconds:'Duración',sms:'SMS',mail:'Correos'};
+            seconds:'Duración',sms:'SMS',mail:'Correos',promises:'Promesas'};
         if (visible.some(r=>r.warnings!=null)) {
             cards.warnings=cols.warnings;
             total.warnings=visible.reduce((n,r)=>n+(r.warnings||0),0);

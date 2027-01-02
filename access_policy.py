@@ -164,8 +164,11 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, parse_time=None,
         row['export'] = can_export and 'read_export' in rights[mid]
     if not counts_only and people:
         from staff.attribution import current_numbers
+        from reports.promises import count_member_promises
+        counts = count_member_promises(db, people.keys())
         numbers = current_numbers(db, people.keys())
         for mid, row in people.items():
+            row['promises'] = int(counts.get(mid, 0))
             row['staff_number'] = numbers.get((mid, team_ids[mid]), ('', False))[0]
     if export and (not people or not all(r['export'] for r in people.values())):
         raise PermissionError('Exportación no autorizada')
@@ -267,8 +270,8 @@ def overview_data(db, uid, team, lo, hi, routes, can_export, *, parse_time=None,
     return people, coverage, windows
 
 
-def export_promises(db, uid, team, routes, can_export, rights, scope):
-    from reports.promises import summarize_member_promises
+def export_promises(db, uid, team, can_export, rights, scope):
+    from reports.promises import list_member_promises
     from staff.attribution import current_numbers
 
     if not team or can_export is not True:
@@ -295,7 +298,7 @@ def export_promises(db, uid, team, routes, can_export, rights, scope):
     utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
     now = utc_now - timedelta(hours=4)
     numbers = current_numbers(db, ids)
-    stats = summarize_member_promises(db, routes(), ids, utc_now)
+    stats = list_member_promises(db, ids)
     rows = [(accounts[str(mid)], numbers.get((mid, team), ('', False))[0], stats[mid]) for mid in ids]
     return promise_workbook(rows, now)
 
@@ -306,29 +309,20 @@ def promise_workbook(rows, now):
     book = Workbook()
     sheet = book.active
     sheet.title = 'Promesas'
-    sheet.append(['Cuenta', 'Empleado vinculado', 'Contactos', 'Promesas', 'Vencidas', 'Cumplidas',
-                  'Próximas', 'Sin promesa', 'Vencidas (%)', 'Máx. atraso (días)', 'Últ. contacto VE'])
-    fields = ('total_contacts', 'promised', 'overdue', 'promised_done', 'upcoming', 'no_promise')
-    total = {key: sum(row[key] for _, _, row in rows) for key in fields}
-    total['overdue_rate'] = round(100 * total['overdue'] / total['promised'], 2) if total['promised'] else 0.0
-    total['overdue_days_max'] = max(row['overdue_days_max'] for _, _, row in rows)
-    total['last_touch'] = max(row['last_touch'] for _, _, row in rows)
-    for index, (name, number, row) in enumerate(rows + [('Total', '', total)], 2):
-        sheet.append([name, number, *(row[k] for k in fields), row['overdue_rate'],
-                      row['overdue_days_max'], row['last_touch']])
-        sheet.cell(index, 9).number_format = '0.00'
+    sheet.append(['Cuenta', 'Empleado vinculado', 'Promesas', 'Fecha de promesa VE'])
+    total = 0
+    for name, number, times in rows:
+        total += len(times)
+        for stamp in times or ['']:
+            sheet.append([name, number, len(times), stamp])
     sheet.freeze_panes = 'B2'
-    sheet.auto_filter.ref = f'A1:K{len(rows) + 1}'
-    info = book.create_sheet('Info')
-    info.append(['Generado VE', now.strftime('%Y-%m-%d %H:%M:%S')])
-    info.append(['Alcance', 'Solo conteo de promesas, sin datos de clientes'])
-    info.append(['Cuentas', len(rows)])
-    for page in book:
-        for column in page.columns:
-            page.column_dimensions[column[0].column_letter].width = 52 if page is info and column[0].column == 2 else 23
-            for cell in column:
-                if isinstance(cell.value, str):
-                    cell.data_type = 's'
+    sheet.auto_filter.ref = sheet.dimensions
+    sheet.append(['Total', '', total, ''])
+    for column in sheet.columns:
+        sheet.column_dimensions[column[0].column_letter].width = 23
+        for cell in column:
+            if isinstance(cell.value, str):
+                cell.data_type = 's'
     buf = io.BytesIO()
     book.save(buf)
     return Response(buf.getvalue(), mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -368,6 +362,7 @@ def agent_overview(db, uid, team, lo, hi, start, end, routes, can_export, *, man
                    recordings='Grabaciones',unique_calls='Destinos únicos',first='Primera VE',last='Última VE',
                    sms='SMS',sms_ok='SMS enviados',sms_failed='SMS fallidos',segments='Segmentos',
                    unique_sms='Números SMS únicos',mail='Correos',mail_ok='Correos enviados',mail_failed='Correos fallidos')
+    columns['promises'] = 'Promesas'
     columns['lead_name'] = 'Líder asignado'
     columns.update(presence='Estado actual',warnings='Alertas de inactividad',logouts='Salidas voluntarias',
                    drops='Desconexiones',offline='Sin conexión (s)',
@@ -626,7 +621,7 @@ def install(app, get_db, manager_required, login_required, lock, bounds, local_t
                            for r in rows if r['capability'] in REPORTS])
         key = request.args.get('kind')
         if key == 'promises':
-            return export_promises(db, uid, team, routes, can_export, rights, scope)
+            return export_promises(db, uid, team, can_export, rights, scope)
         day = request.args.get('day', today)
         end = request.args.get('end', day)
         try:

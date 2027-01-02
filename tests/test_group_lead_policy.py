@@ -124,9 +124,9 @@ class GroupLeadTest(base.PolicyTest):
                     self.assertTrue(all(r[3]=='Líder de grupo' for r in records))
         self.assertEqual(login('other').get('/api/users?role=group-lead').json['users'],[])
         sheet = load_workbook(BytesIO(agent.get(report+'&export=1').data)).active
-        self.assertEqual(sheet['Y1'].value,'Líder asignado')
-        self.assertEqual(sheet['Y2'].value,'lead')
-        self.assertEqual(sheet.max_column,34)
+        self.assertEqual(sheet['Z1'].value,'Líder asignado')
+        self.assertEqual(sheet['Z2'].value,'lead')
+        self.assertEqual(sheet.max_column,35)
         self.assertEqual(sheet['B1'].value,'Empleado vinculado')
         self.assertEqual(rows[0]['staff_number'],'')
         with a.app.app_context():

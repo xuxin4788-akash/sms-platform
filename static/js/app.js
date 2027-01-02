@@ -1144,6 +1144,7 @@ async function renderDashboard(container, opts) {
             '</div>' +
             '<div class="stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">' +
                 '<div class="stat-card"><div class="stat-label">Total Contactos</div><div class="stat-value" style="font-size:22px;">' + stats.total_contacts + '</div></div>' +
+                '<div class="stat-card"><div class="stat-label">Promesas</div><div class="stat-value" style="font-size:22px;">' + (stats.total_promises || 0) + '</div></div>' +
                 '<div class="stat-card"><div class="stat-label">Total Plantillas</div><div class="stat-value" style="font-size:22px;">' + stats.total_templates + '</div></div>' +
                 '<div class="stat-card"><div class="stat-label">' + (filtering ? 'Aceptados (filtro)' : 'Total Aceptados') + '</div><div class="stat-value" style="font-size:22px;">' + stats.total_sent + '</div></div>' +
             '</div>';
@@ -1199,6 +1200,7 @@ async function renderDashboard(container, opts) {
             '</div>' +
             '<div class="stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">' +
                 '<div class="stat-card"><div class="stat-label">Total Contactos</div><div class="stat-value" style="font-size:22px;">' + stats.total_contacts + '</div></div>' +
+                '<div class="stat-card"><div class="stat-label">Promesas</div><div class="stat-value" style="font-size:22px;">' + (stats.total_promises || 0) + '</div></div>' +
                 '<div class="stat-card"><div class="stat-label">Total Plantillas</div><div class="stat-value" style="font-size:22px;">' + stats.total_templates + '</div></div>' +
                 '<div class="stat-card"><div class="stat-label">' + (filtering ? 'Aceptados (filtro)' : 'Total Aceptados') + '</div><div class="stat-value" style="font-size:22px;">' + stats.total_sent + '</div></div>' +
             '</div>' +

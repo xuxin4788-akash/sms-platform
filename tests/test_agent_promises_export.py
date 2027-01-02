@@ -1,4 +1,4 @@
-"""Count-only agent exports on both disposable databases."""
+"""Current promise agent exports on both disposable databases."""
 import io
 import json
 from datetime import datetime, timezone
@@ -45,39 +45,28 @@ class PromiseExport(base.PolicyTest):
                     grant(user, 'read_export', mid)
             db.execute("""INSERT INTO staff_profiles
                 (id,number,training_number,full_name,team_id,enabled,created_by,created_at,recruiter_id)
-                VALUES ('binding','=QA','TR-0001','Sensitive Name',?,1,?,CURRENT_TIMESTAMP,?)""", (team, team, lead))
+                VALUES ('binding','=cmd','TR-0001','Sensitive Name',?,1,?,CURRENT_TIMESTAMP,?)""", (team, team, lead))
             db.execute("""INSERT INTO staff_bindings(id,profile_id,account_id,slot,bound_by,started_at)
                 VALUES ('binding','binding',?,1,?,CURRENT_TIMESTAMP)""", (z, team))
 
-            for uid, phone, due in [(z, '1234567890', '2026-12-12 21:00:00'),
+            for uid, phone, due in [(z, '1234567890', '2026-12-16 01:00:00.123456'),
                                     (z, '2234567890', '2026-12-15 19:00:00'),
-                                    (z, '3234567890', '2026-12-16 01:00:00'),
+                                    (z, '3234567890', '2026-12-12 21:00:00'),
                                     (z, '4234567890', None),
-                                    (alpha, '5234567890', '2026-12-15 20:00:00'),
+                                    (alpha, '5234567890', None),
                                     (pool, '6234567890', '2026-12-01 10:00:00')]:
                 db.execute("""INSERT INTO contacts(name,phone,email,created_by,next_follow_up_at,follow_up_note)
                     VALUES ('Private Client',?,?,?,?,'Private Note')""",
                     (phone, 'Private@example.org' if uid == alpha else '', uid, due))
-            for uid, phone in ((alpha, '1234567890'), (z, '+522234567890')):
-                db.execute("""INSERT INTO sms_records(created_by,phone,content,status,created_at,retry_history)
-                    VALUES (?,?,'x','sent','2026-12-15 23:00:00','[]')""", (uid, phone))
-            db.execute("""INSERT INTO email_records(recipient_email,status,created_by,created_at)
-                VALUES ('private@example.org','sent',?,'2026-12-16 01:30:00')""", (alpha,))
-            db.execute("INSERT INTO voice_configs(name,country) VALUES('test','mx') ON CONFLICT(country) DO NOTHING")
-            db.execute("""UPDATE voice_configs SET provider='infin8linx',api_domain='test.invalid',
-                        voice_appid='demo',voice_accesskey='demo',is_active=1 WHERE country='mx'""")
-            src = a.infinity_archive.source(a._real_infin8linx_rows()[0])
-            db.execute("""INSERT INTO infinity_progress VALUES
-                (?,'mx','2026-12-15 04:00:00','2026-12-16 01:00:00')""", (src,))
-            # An archived call can set the latest touch even for a contact without a promise.
-            for tag, phone, stamp, binding in (
-                ('valid', '524234567890', '00:30:00', 'matched'),
-                ('gap', '521234567890', '01:01:00', 'matched'),
-                ('unknown', '521234567890', '00:45:00', 'unknown'),
-            ):
-                db.execute("""INSERT INTO infinity_cdr VALUES
-                    (?,?,'mx',?,'700',0,0,?,?,?,'employee',?,'team')""",
-                    (src, tag, '2026-12-16 ' + stamp, json.dumps({'destnumber': phone}), binding, z, team))
+            db.execute("UPDATE contacts SET remark='Promesa de pago' WHERE created_by=?", (alpha,))
+            if db.db_type != 'postgres':
+                db.execute("UPDATE contacts SET next_follow_up_at=? WHERE created_by=?", (' \t\n　', alpha))
+                db.execute("UPDATE contacts SET next_follow_up_at=? WHERE created_by=?", (' 2026-12-01T10:00 ', pool))
+            from reports.promises import list_member_promises, count_member_promises
+            ids = [alpha, *range(-400, 0), z, alpha]
+            counts = count_member_promises(db, ids)
+            self.assertEqual(counts, {k: len(v) for k, v in list_member_promises(db, ids).items()})
+            self.assertEqual((counts[alpha], counts[z]), (0, 3))
             db.commit()
 
         def get(uid, *members, export=True, status=200):
@@ -97,31 +86,28 @@ class PromiseExport(base.PolicyTest):
         clock = self.enterContext(patch('access_policy.datetime', wraps=datetime))
         clock.now.return_value = datetime(2026, 12, 16, 2, tzinfo=timezone.utc)
         sync = self.enterContext(patch('infinity_archive.sync'))
+        touches = self.enterContext(patch('reports.promises.quality_touches', side_effect=AssertionError))
         book = get(lead, z, alpha, z)
-        self.assertEqual(book.sheetnames, ['Promesas', 'Info'])
-        sheet = book['Promesas']
+        self.assertEqual(book.sheetnames, ['Promesas'])
+        sheet = book.active
         self.assertEqual(sheet.freeze_panes, 'B2')
-        self.assertEqual(sheet.auto_filter.ref, 'A1:K3')
-        self.assertEqual(sheet['I2'].number_format, '0.00')
+        self.assertEqual(sheet.auto_filter.ref, 'A1:D5')
         self.assertEqual(list(sheet.values), [
-            ('Cuenta', 'Empleado vinculado', 'Contactos', 'Promesas', 'Vencidas', 'Cumplidas',
-             'Próximas', 'Sin promesa', 'Vencidas (%)', 'Máx. atraso (días)', 'Últ. contacto VE'),
-            ('zulu', '=QA', 4, 3, 1, 1, 1, 1, 33.33, 3, '2026-12-15 20:30:00'),
-            ('alpha', None, 1, 1, 0, 1, 0, 0, 0, 0, '2026-12-15 21:30:00'),
-            ('Total', None, 5, 4, 1, 2, 1, 1, 25, 3, '2026-12-15 21:30:00')])
-        self.assertEqual(list(book['Info'].values), [
-            ('Generado VE', '2026-12-15 22:00:00'),
-            ('Alcance', 'Solo conteo de promesas, sin datos de clientes'), ('Cuentas', 2)])
-        for page in book:
-            for row in page:
-                for cell in row:
-                    if isinstance(cell.value, str):
-                        self.assertEqual(cell.data_type, 's')
-                        self.assertNotRegex(cell.value, r'(?i)private|sensitive|@|\d{10}')
-        self.assertEqual([r[0] for r in get(lead)['Promesas'].values], ['Cuenta', 'alpha', 'zulu', 'Total'])
-        self.assertEqual([r[0] for r in get(lead, z)['Promesas'].values], ['Cuenta', 'zulu', 'Total'])
-        self.assertEqual(list(get(trainer, pool)['Promesas'].values)[1],
-                         ('pool', None, 1, 1, 1, 0, 0, 0, 100, 14, None))
+            ('Cuenta', 'Empleado vinculado', 'Promesas', 'Fecha de promesa VE'),
+            ('zulu', '=cmd', 3, '2026-12-12 21:00:00'),
+            ('zulu', '=cmd', 3, '2026-12-15 19:00:00'),
+            ('zulu', '=cmd', 3, '2026-12-16 01:00:00'),
+            ('alpha', None, 0, None),
+            ('Total', None, 3, None)])
+        for row in sheet:
+            for cell in row:
+                if isinstance(cell.value, str):
+                    self.assertEqual(cell.data_type, 's')
+                    self.assertNotRegex(cell.value, r'(?i)private|sensitive|@|\d{10}|Promesa de pago')
+        self.assertEqual([r[0] for r in get(lead).active.values], ['Cuenta', 'alpha', 'zulu', 'zulu', 'zulu', 'Total'])
+        self.assertEqual(list(get(lead, alpha).active.values)[-1], ('Total', None, 0, None))
+        self.assertEqual(list(get(trainer, pool).active.values)[1], ('pool', None, 1, '2026-12-01 10:00:00'))
+        touches.assert_not_called()
         sync.assert_not_called()
         get(lead, export=False, status=400)
         for bad in ('', '0', '-1', '1.5', 'all'):

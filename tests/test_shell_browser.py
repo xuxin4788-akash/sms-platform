@@ -17,6 +17,11 @@ class ShellBrowser(unittest.TestCase):
         import voice_test_util as fixture
         app = fixture.setup_db().app
         self.addCleanup(fixture.teardown_db)
+        with app.app_context():
+            db = fixture.A.get_db()
+            db.execute("""INSERT INTO contacts(name,phone,created_by,next_follow_up_at)
+                          SELECT 'sample','123',id,'2026-12-15 12:00:00' FROM users WHERE username='admin'""")
+            db.commit()
         server = make_server('127.0.0.1', 0, app, threaded=True)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -36,6 +41,8 @@ class ShellBrowser(unittest.TestCase):
             page.fill('#login-password', 'admin123')
             page.press('#login-password', 'Enter')
             page.wait_for_selector('#main-layout')
+            card = page.locator('#page-content .stat-card', has_text='Promesas')
+            self.assertEqual(card.locator('.stat-value').inner_text(), '1')
             version = page.locator('html').get_attribute('data-asset-version')
             self.assertEqual(modules, [])
             self.assertEqual(page.evaluate('voiceCdrClock(1162440)'), '322:54:00')

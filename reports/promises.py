@@ -121,25 +121,45 @@ def classify(db, routes, contacts, utc_now):
         yield c, touch, bucket, delay
 
 
-def summarize_member_promises(db, routes, member_ids, utc_now):
-    result = {uid: dict(total_contacts=0, promised=0, overdue=0, promised_done=0,
-                        upcoming=0, no_promise=0, overdue_rate=0.0, overdue_days_max=0,
-                        last_touch='') for uid in member_ids}
-    ids = list(result)
-    contacts = []
+def _batches(member_ids):
+    ids = list(member_ids)
     for offset in range(0, len(ids), 400):
         batch = ids[offset:offset + 400]
-        rows = db.execute(f"""SELECT created_by, phone, email, next_follow_up_at FROM contacts
-            WHERE created_by IN ({','.join('?' for _ in batch)})""", batch).fetchall()
-        contacts.extend(contact_keys(row) for row in rows)
-    for c, touch, bucket, delay in classify(db, routes, contacts, utc_now):
-        row = result[c['created_by']]
-        row['total_contacts'] += 1
-        row[bucket] += 1
-        row['overdue_days_max'] = max(row['overdue_days_max'], delay)
-        row['last_touch'] = max(row['last_touch'], touch)
-    for row in result.values():
-        row['promised'] = row['promised_done'] + row['overdue'] + row['upcoming']
-        if row['promised']:
-            row['overdue_rate'] = round(100 * row['overdue'] / row['promised'], 2)
+        yield batch, ','.join('?' for _ in batch)
+
+
+def promise_condition(db):
+    """PG stores a timestamp. SQLite also permits whitespace-only text."""
+    if db.db_type == 'postgres':
+        return 'next_follow_up_at IS NOT NULL'
+    # SQLite trim() defaults to ASCII spaces only. Match Python str.strip().
+    return ("next_follow_up_at IS NOT NULL AND trim(next_follow_up_at, "
+            "char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,8196,"
+            "8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) <> ''")
+
+
+def count_member_promises(db, member_ids):
+    result = dict.fromkeys(member_ids, 0)
+    for batch, placeholders in _batches(result):
+        rows = db.execute(f"""SELECT created_by, COUNT(*) AS n FROM contacts
+            WHERE created_by IN ({placeholders}) AND {promise_condition(db)}
+            GROUP BY created_by""", batch).fetchall()
+        for row in rows:
+            result[row['created_by']] = row['n']
+    return result
+
+
+def list_member_promises(db, member_ids):
+    """Return existing VE wall times, keeping duplicate times for distinct contacts."""
+    result = {uid: [] for uid in member_ids}
+    for batch, placeholders in _batches(result):
+        rows = db.execute(f"""SELECT created_by, next_follow_up_at FROM contacts
+            WHERE created_by IN ({placeholders}) AND {promise_condition(db)}""", batch).fetchall()
+        for row in rows:
+            stamp = row['next_follow_up_at']
+            if isinstance(stamp, str):
+                stamp = datetime.fromisoformat(stamp.strip())
+            result[row['created_by']].append(stamp.strftime('%Y-%m-%d %H:%M:%S'))
+    for times in result.values():
+        times.sort()
     return result

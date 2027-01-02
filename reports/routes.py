@@ -1,5 +1,6 @@
 """Read-only reporting views, registered without a Blueprint endpoint prefix."""
 from contextlib import contextmanager
+from functools import wraps
 import io
 import json
 import re
@@ -77,14 +78,47 @@ def install(app, deps):
         value = datetime.strptime(day, '%Y-%m-%d')
         return value + timedelta(days=int(end), hours=4 if offset is None else -offset)
 
+    def live_contact_totals(cached):
+        # Recheck membership even on cache hits. Only messaging metrics are cached.
+        @wraps(cached)
+        def wrapper():
+            db = get_db()
+            uid, role = g.user['id'], g.user['role']
+            selected = request.args.get('user_id', '').strip()
+            if selected and (not re.fullmatch(r'[1-9][0-9]{0,9}', selected) or int(selected) > 2147483647):
+                return jsonify(error='Usuario inválido'), 400
+            scope, params = '1=1', []
+            if role == 'team_admin':
+                scope = """created_by IN (SELECT id FROM users WHERE role<>'staff_member'
+                           AND (id=? OR team_creator_id=?))"""
+                params = [uid, uid]
+                if selected and not db.execute("SELECT 1 FROM users WHERE role<>'staff_member' "
+                        "AND id=? AND (id=? OR team_creator_id=?)", (int(selected), uid, uid)).fetchone():
+                    return jsonify(error='Sin permiso para ver este usuario'), 403
+            elif role != 'admin':
+                if selected and selected != str(uid):
+                    return jsonify(error='Sin permiso para ver este usuario'), 403
+                scope, params = 'created_by=?', [uid]
+            if selected:
+                scope += ' AND created_by=?'
+                params.append(int(selected))
+            response = cached(selected if role in ('admin', 'team_admin') else '')
+            if not response.is_json or response.status_code != 200:
+                return response
+            totals = db.execute(f"""SELECT COUNT(*) AS total_contacts,
+                COUNT(CASE WHEN {promises.promise_condition(db)} THEN 1 END) AS total_promises
+                FROM contacts WHERE {scope}""", params).fetchone()
+            return jsonify({**response.get_json(), **dict(totals)})
+        return wrapper
+
     @app.route('/api/sms/statistics', methods=['GET'])
     @login_required
+    @live_contact_totals
     @stats_cache_namespace('sms_stats')
-    def sms_statistics():
+    def sms_statistics(user_id):
         db = get_db()
         # Optional filters: date range (inclusive, YYYY-MM-DD) and single account
         date_from, date_to = date_range_params()
-        user_id = request.args.get('user_id', '').strip()
         # Reconciliation day boundary: 'carrier' (UTC+8, matches Rileci export),
         # 'local' (Venezuela, UTC-4 — same as the operators team), or 'utc'.
         # Defaults to 'local' so every panel shows Venezuelan local time.
@@ -112,29 +146,8 @@ def install(app, deps):
         if date_from and date_to and date_from > date_to:
             date_from, date_to = date_to, date_from
 
-        # Account filter (role scoped; team members can only be themselves)
-        account_filter = ''
-        account_params = []
-        if user_id and (not re.fullmatch(r'[1-9][0-9]{0,9}', user_id) or int(user_id)>2147483647):
-            return jsonify(error='Usuario inválido'), 400
-        if user_id and g.user['role'] not in ('admin', 'team_admin') and user_id != str(g.user['id']):
-            return jsonify(error='Sin permiso para ver este usuario'), 403
-        if g.user['role'] in ('admin', 'team_admin') and user_id:
-            try:
-                uid = int(user_id)
-            except (TypeError, ValueError):
-                uid = None
-            if uid is not None:
-                if g.user['role'] == 'team_admin' and uid != g.user['id']:
-                    # ensure the chosen user belongs to this team
-                    owner = db.execute(
-                        "SELECT COUNT(*) AS c FROM users WHERE role<>'staff_member' AND id=? AND (id=? OR team_creator_id=?)",
-                        [uid, g.user['id'], g.user['id']]
-                    ).fetchone()['c']
-                    if not owner:
-                        return jsonify({'error': 'Sin permiso para ver este usuario'}), 403
-                account_filter = ' AND created_by = ?'
-                account_params = [uid]
+        account_filter = ' AND created_by = ?' if user_id else ''
+        account_params = [int(user_id)] if user_id else []
 
         # ---------------------------------------------------------------
         # Provider-reconciliation view (carrier-style accounting).
@@ -214,21 +227,6 @@ def install(app, deps):
             for d in last_7_days
         ]
 
-        # Contacts are role-scoped (team_admin: whole team, member: own). Templates
-        # are shared across every account, so that total stays global.
-        if g.user['role'] == 'team_member':
-            total_contacts = db.execute(
-                "SELECT COUNT(*) as count FROM contacts WHERE created_by=?", [g.user['id']]
-            ).fetchone()['count']
-        elif g.user['role'] == 'team_admin':
-            total_contacts = db.execute(
-                "SELECT COUNT(*) as count FROM contacts WHERE created_by IN "
-                "(SELECT id FROM users WHERE role<>'staff_member' AND (id=? OR team_creator_id=?))",
-                [g.user['id'], g.user['id']]
-            ).fetchone()['count']
-        else:
-            total_contacts = db.execute("SELECT COUNT(*) as count FROM contacts").fetchone()['count']
-
         # Per-half-hour send series for one business day (the line chart below the
         # 7-day bars). Default target day = last non-empty day in last_7_days, else
         # the last day shown (or today). Uses the same reconciliation basis
@@ -259,7 +257,6 @@ def install(app, deps):
             'hourly': hourly,
             'reconciliation': recon,
             'filters': {'date_from': date_from, 'date_to': date_to, 'user_id': user_id if account_filter else ''},
-            'total_contacts': total_contacts,
             'total_templates': db.execute("SELECT COUNT(*) as count FROM templates").fetchone()['count']
         })
 
